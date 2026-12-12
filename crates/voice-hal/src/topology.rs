@@ -164,11 +164,13 @@ pub struct DeviceProfile {
 impl DeviceProfile {
     /// Discover host hardware topology and select optimal execution defaults.
     pub fn probe() -> Self {
-        let logical_cores = std::thread::available_parallelism()
+        let avail = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
+        let cpu_ids = probe_linux_cpu_ids(avail);
+        let logical_cores = cpu_ids.len().max(avail);
         let isa_features = probe_isa_features();
-        let clusters = probe_linux_cpu_clusters(logical_cores);
+        let clusters = probe_linux_cpu_clusters(&cpu_ids);
         Self::from_discovered(
             std::env::consts::ARCH,
             isa_features,
@@ -259,7 +261,7 @@ impl DeviceProfile {
     }
 
     /// Return core IDs for steady-state Perf cluster (excluding small efficiency cores and
-    /// avoiding high-watt Prime cores on all-big dual-cluster chips like SM8750).
+    /// avoiding high-watt Prime cores on dual-cluster SM8750 and tri-cluster SM8475/SM8650).
     pub fn steady_perf_cores(&self) -> Vec<usize> {
         let perf: Vec<usize> = self
             .clusters
@@ -267,7 +269,7 @@ impl DeviceProfile {
             .filter(|c| c.kind == ClusterKind::Perf)
             .flat_map(|c| c.core_ids.iter().copied())
             .collect();
-        if perf.len() >= 4 {
+        if perf.len() >= 3 {
             return perf;
         }
         let non_little = self.all_non_little_cores();
@@ -298,14 +300,24 @@ impl DeviceProfile {
     }
 
     /// Recommended core assignment for Stage 2 (Async Code2Wav Vocoder) workers.
-    /// On SM8750 (2 Prime + 6 Perf), isolates Vocoder onto the 2 Prime cores so AR and
-    /// Vocoder overlap with zero L2 thrashing!
+    /// Isolates Vocoder onto the Prime cluster whenever a distinct Perf cluster (>= 3 cores)
+    /// exists (e.g. SM8750 2+6, SM8650 1+5+2, SM8475 1+3+4) so AR and Vocoder overlap with
+    /// zero core contention!
     pub fn vocoder_worker_cores(&self) -> Vec<usize> {
-        if self.clusters.len() == 2
-            && self.clusters[0].kind == ClusterKind::Prime
-            && self.clusters[1].kind == ClusterKind::Perf
-        {
-            return self.clusters[0].core_ids.clone();
+        let prime: Vec<usize> = self
+            .clusters
+            .iter()
+            .filter(|c| c.kind == ClusterKind::Prime)
+            .flat_map(|c| c.core_ids.iter().copied())
+            .collect();
+        let perf_count: usize = self
+            .clusters
+            .iter()
+            .filter(|c| c.kind == ClusterKind::Perf)
+            .map(|c| c.core_ids.len())
+            .sum();
+        if !prime.is_empty() && perf_count >= 3 {
+            return prime;
         }
         let non_little = self.all_non_little_cores();
         if non_little.len() >= 4 {
@@ -339,9 +351,9 @@ pub fn classify_clusters(mut clusters: Vec<CpuCluster>) -> Vec<CpuCluster> {
         2 => {
             let hi = clusters[0].max_freq_khz;
             let lo = clusters[1].max_freq_khz;
-            // Distinguish all-big dual-cluster (SM8750: 4.32GHz + 3.53GHz, ratio >= 0.72)
-            // vs big.LITTLE dual-cluster (e.g. 2.8GHz + 1.8GHz, ratio < 0.72).
-            let is_all_big = hi == 0 || (lo * 100 >= hi * 72);
+            // Distinguish all-big dual-cluster (SM8750: 4.32GHz + 3.53GHz, ratio 81.7% >= 78%)
+            // vs big.LITTLE dual-cluster (e.g. A710 2.50GHz + A510 1.80GHz, ratio 72.3% < 78%).
+            let is_all_big = hi == 0 || (lo * 100 >= hi * 78);
             if is_all_big {
                 clusters[0].kind = ClusterKind::Prime;
                 clusters[1].kind = ClusterKind::Perf;
@@ -375,11 +387,51 @@ fn parse_sysfs_cache_kb(raw: &str) -> u64 {
     }
 }
 
-fn probe_linux_cpu_clusters(logical_cores: usize) -> Vec<CpuCluster> {
+fn parse_cpu_list(raw: &str) -> Vec<usize> {
+    let mut ids = Vec::new();
+    for part in raw.trim().split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Some((start_s, end_s)) = p.split_once('-') {
+            if let (Ok(start), Ok(end)) = (start_s.trim().parse::<usize>(), end_s.trim().parse::<usize>()) {
+                if start <= end && end.saturating_sub(start) < 1024 {
+                    ids.extend(start..=end);
+                }
+            }
+        } else if let Ok(id) = p.parse::<usize>() {
+            ids.push(id);
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+fn probe_linux_cpu_ids(fallback_count: usize) -> Vec<usize> {
+    // Always discover ALL hardware CPUs from sysfs (`present` / `online`) before cluster
+    // classification. Never truncate by CFS-quota `available_parallelism()` or transient
+    // Qualcomm `core_ctl` idle isolation masks (`sched_getaffinity` can temporarily hide
+    // Prime/Perf cores at process startup and otherwise misclassify LITTLE cores as Perf!).
+    let ids = std::fs::read_to_string("/sys/devices/system/cpu/present")
+        .or_else(|_| std::fs::read_to_string("/sys/devices/system/cpu/online"))
+        .ok()
+        .map(|s| parse_cpu_list(&s))
+        .unwrap_or_default();
+
+    if !ids.is_empty() {
+        return ids;
+    }
+
+    (0..fallback_count).collect()
+}
+
+fn probe_linux_cpu_clusters(cpu_ids: &[usize]) -> Vec<CpuCluster> {
     let mut by_freq: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
     let mut l2_by_core: BTreeMap<usize, u64> = BTreeMap::new();
 
-    for id in 0..logical_cores {
+    for &id in cpu_ids {
         let freq = std::fs::read_to_string(format!(
             "/sys/devices/system/cpu/cpu{id}/cpufreq/cpuinfo_max_freq"
         ))
@@ -412,7 +464,7 @@ fn probe_linux_cpu_clusters(logical_cores: usize) -> Vec<CpuCluster> {
             kind: ClusterKind::Uniform,
             max_freq_khz: 0,
             l2_cache_kb: l2_kb,
-            core_ids: (0..logical_cores).collect(),
+            core_ids: cpu_ids.to_vec(),
         }];
     }
 
@@ -565,7 +617,44 @@ mod tests {
         assert_eq!(profile.steady_perf_cores(), vec![2, 3, 4, 5, 6]);
         assert_eq!(profile.ar_worker_cores_for_batch(1), vec![2, 3, 4, 5, 6]);
         assert_eq!(profile.ar_worker_cores_for_batch(4), vec![2, 3, 4, 5]);
+        assert_eq!(profile.vocoder_worker_cores(), vec![7]);
         assert_eq!(profile.recommended_batch_size, 4);
+    }
+
+    #[test]
+    fn excludes_little_a510_and_isolates_prime_on_sm8475_k60() {
+        // Real Redmi K60 (Snapdragon 8+ Gen 1 taro): 4×A510 + 3×A710 + 1×X2
+        let sm8475_isa =
+            IsaFeatures::from_arm64_hwcaps((1 << 10) | (1 << 20), (1 << 1) | (1 << 13));
+        let raw = vec![
+            CpuCluster {
+                kind: ClusterKind::Uniform,
+                max_freq_khz: 1_804_800,
+                l2_cache_kb: 0,
+                core_ids: vec![0, 1, 2, 3],
+            },
+            CpuCluster {
+                kind: ClusterKind::Uniform,
+                max_freq_khz: 2_496_000,
+                l2_cache_kb: 0,
+                core_ids: vec![4, 5, 6],
+            },
+            CpuCluster {
+                kind: ClusterKind::Uniform,
+                max_freq_khz: 2_995_200,
+                l2_cache_kb: 0,
+                core_ids: vec![7],
+            },
+        ];
+        let profile = DeviceProfile::from_discovered("aarch64", sm8475_isa, 8, raw);
+        assert_eq!(profile.clusters[0].kind, ClusterKind::Prime);
+        assert_eq!(profile.clusters[1].kind, ClusterKind::Perf);
+        assert_eq!(profile.clusters[2].kind, ClusterKind::Little);
+        assert_eq!(profile.all_non_little_cores(), vec![7, 4, 5, 6]);
+        assert_eq!(profile.steady_perf_cores(), vec![4, 5, 6]);
+        assert_eq!(profile.vocoder_worker_cores(), vec![7]);
+        assert_eq!(profile.recommended_batch_size, 2);
+        assert_eq!(parse_cpu_list("0-3,5,7-7\n"), vec![0, 1, 2, 3, 5, 7]);
     }
 
     #[test]

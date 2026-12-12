@@ -2967,7 +2967,58 @@ impl<'a> AudioVaeDecoder<'a> {
         t_frames: usize,
         cancel: &CancelToken,
     ) -> Result<Vec<f32>, TtsError> {
-        debug_assert_eq!(latents_tm.len(), t_frames * self.latent_dim);
+        // Release-mode runtime bounds & state layout validation (closes P0-3):
+        // Never allow mismatched slices or foreign AudioVaeStreamState to enter unsafe kernels.
+        let expected_latents = t_frames
+            .checked_mul(self.latent_dim)
+            .ok_or_else(|| TtsError::InvalidArgument("AudioVAE latent size overflow".into()))?;
+        if latents_tm.len() != expected_latents {
+            return Err(TtsError::InvalidArgument(format!(
+                "AudioVAE latents length mismatch: got {}, expected {} ({}x{})",
+                latents_tm.len(),
+                expected_latents,
+                t_frames,
+                self.latent_dim
+            )));
+        }
+        let expected_init_hist = self
+            .init_dw
+            .left_pad()
+            .checked_mul(self.init_dw.channels)
+            .ok_or_else(|| TtsError::InvalidModel("AudioVAE init_dw history overflow".into()))?;
+        if state.init_dw_hist.len() != expected_init_hist
+            || state.block_prev_frames.len() != self.blocks.len()
+            || state.res_dw_hists.len() != self.blocks.len()
+            || state.final_conv_hist.len()
+                != self
+                    .final_conv
+                    .left_pad()
+                    .saturating_mul(self.final_conv.c_in)
+        {
+            return Err(TtsError::InvalidArgument(
+                "AudioVAE stream state layout does not match decoder".into(),
+            ));
+        }
+        for (bi, blk) in self.blocks.iter().enumerate() {
+            if state.block_prev_frames[bi].0.len() != blk.transconv.c_in
+                || state.res_dw_hists[bi].len() != blk.res_units.len()
+            {
+                return Err(TtsError::InvalidArgument(format!(
+                    "AudioVAE stream state block {bi} layout mismatch"
+                )));
+            }
+            for (ui, ru) in blk.res_units.iter().enumerate() {
+                let exp_ru = ru
+                    .dw_conv
+                    .left_pad()
+                    .saturating_mul(ru.dw_conv.channels);
+                if state.res_dw_hists[bi][ui].len() != exp_ru {
+                    return Err(TtsError::InvalidArgument(format!(
+                        "AudioVAE stream state block {bi} res_unit {ui} history mismatch"
+                    )));
+                }
+            }
+        }
         if t_frames == 0 {
             return Ok(Vec::new());
         }
@@ -2975,8 +3026,27 @@ impl<'a> AudioVaeDecoder<'a> {
             return Err(TtsError::Cancelled);
         }
 
+        // Verify total upsampled frame count won't overflow intermediate buffers
+        let mut check_t = t_frames;
+        for blk in &self.blocks {
+            check_t = check_t
+                .checked_mul(blk.transconv.stride)
+                .ok_or_else(|| TtsError::InvalidArgument("AudioVAE upsampled length overflow".into()))?;
+            if check_t
+                .checked_mul(blk.transconv.c_out)
+                .is_none_or(|elems| elems > isize::MAX as usize / std::mem::size_of::<f32>())
+            {
+                return Err(TtsError::InvalidArgument(
+                    "AudioVAE activation buffer size overflow".into(),
+                ));
+            }
+        }
+
         // model.0: depthwise CausalConv1d(64 -> 64, k=7)
-        state.buf_tmp1.resize(t_frames * self.init_dw.channels, 0.0);
+        let init_tmp_len = t_frames
+            .checked_mul(self.init_dw.channels)
+            .ok_or_else(|| TtsError::InvalidArgument("AudioVAE init_dw buffer overflow".into()))?;
+        state.buf_tmp1.resize(init_tmp_len, 0.0);
         self.init_dw.forward_stateful(
             pool,
             latents_tm,
@@ -4704,6 +4774,100 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(max_err_fc < 1e-6, "stateful final conv diverged: {max_err_fc}");
+
+        // 3. Multi-threaded FinalAudioConv1d regression with t_len = 257 (> grain 256, closes P0-2 test gap)
+        let t_par = 257usize;
+        let inp_par: Vec<f32> = (0..t_par * c_out)
+            .map(|i| ((i as f32) * 0.07).sin() * 0.5)
+            .collect();
+        let single_pool = ClusterThreadPool::for_role(&profile, ClusterRole::PerfSteady, Some(1));
+        let mut h_single = vec![0.0f32; fc.left_pad() * c_out];
+        let mut out_single = vec![0.0f32; t_par];
+        fc.forward_stateful_tanh(&single_pool, &inp_par, t_par, &mut h_single, &mut out_single);
+
+        let mut h_par = vec![0.0f32; fc.left_pad() * c_out];
+        let mut out_par = vec![0.0f32; t_par];
+        fc.forward_stateful_tanh(&pool, &inp_par, t_par, &mut h_par, &mut out_par);
+
+        let max_err_par = out_single
+            .iter()
+            .zip(out_par.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err_par < 1e-6, "parallel final conv (t=257) diverged: {max_err_par}");
+        assert_eq!(h_single, h_par);
+    }
+
+    #[test]
+    fn audio_vae_decode_chunk_stateful_rejects_mismatched_inputs_and_state() {
+        let profile = DeviceProfile::probe();
+        let pool = ClusterThreadPool::for_role(&profile, ClusterRole::PerfSteady, Some(1));
+        let cancel = CancelToken::new();
+
+        let latent_dim = 4usize;
+        let pw_w: Vec<f32> = vec![0.1f32; latent_dim * latent_dim];
+        let pw_bytes: Vec<u8> = pw_w.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let decoder = AudioVaeDecoder {
+            sample_rate: 44_100,
+            latent_dim,
+            hop_length: 1,
+            decoder_rates: Vec::new(),
+            init_dw: DepthwiseConv1d {
+                weight_kc: vec![0.1f32; latent_dim * 3],
+                bias: vec![0.0f32; latent_dim],
+                channels: latent_dim,
+                kernel: 3,
+                dilation: 1,
+            },
+            init_pw: PointwiseConv1d {
+                weight: FloatWeightView {
+                    dtype: QuantDType::F32,
+                    bytes: &pw_bytes,
+                    shape: [latent_dim, latent_dim, 1, 0],
+                    ndim: 3,
+                },
+                bias: vec![0.0f32; latent_dim],
+                c_in: latent_dim,
+                c_out: latent_dim,
+            },
+            blocks: Vec::new(),
+            final_act: Snake1dParams {
+                alpha: vec![1.0f32; latent_dim],
+                inv_alpha: vec![1.0f32; latent_dim],
+            },
+            final_conv: FinalAudioConv1d {
+                weight_kc: vec![0.1f32; 3 * latent_dim],
+                bias: 0.0,
+                c_in: latent_dim,
+                kernel: 3,
+            },
+        };
+
+        let mut state = decoder.new_stream_state();
+
+        // Empty t_frames=0 with empty slice is valid no-op
+        assert!(decoder
+            .decode_chunk_stateful(&pool, &mut state, &[], 0, &cancel)
+            .expect("empty chunk ok")
+            .is_empty());
+
+        // Mismatched latents length must return InvalidArgument in Release builds too (P0-3)
+        let err_short = decoder
+            .decode_chunk_stateful(&pool, &mut state, &[0.0f32; 3], 1, &cancel)
+            .unwrap_err();
+        assert!(matches!(err_short, TtsError::InvalidArgument(_)));
+
+        let err_overflow = decoder
+            .decode_chunk_stateful(&pool, &mut state, &[], usize::MAX, &cancel)
+            .unwrap_err();
+        assert!(matches!(err_overflow, TtsError::InvalidArgument(_)));
+
+        // Corrupted / foreign AudioVaeStreamState must return InvalidArgument
+        state.init_dw_hist.pop();
+        let err_state = decoder
+            .decode_chunk_stateful(&pool, &mut state, &[0.0f32; 4], 1, &cancel)
+            .unwrap_err();
+        assert!(matches!(err_state, TtsError::InvalidArgument(_)));
     }
 
     #[test]

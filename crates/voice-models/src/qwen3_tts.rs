@@ -9,7 +9,7 @@
 //!   and every 5 ms while awaiting stream chunks (`< 20ms` cancellation SLA).
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -23,7 +23,7 @@ use voice_hal::dsp::{f32_to_pcm16_le, SonicStreamScaler};
 use voice_hal::thread_pool::pin_current_thread_to_core;
 use voice_hal::{ClusterRole, ClusterThreadPool, DeviceProfile, RepackCache};
 
-use crate::code2wav::{Code2WavDecoder, Code2WavDims};
+use crate::code2wav::{Code2WavDecoder, Code2WavDims, Code2WavTapCache};
 use crate::qtts_format::QttsContainer;
 use crate::qwen3_ar::{
     ArGenerateConfig, BatchStreamEvent, Qwen3ArDims, Qwen3ArEngine, Qwen3ArSharedCache,
@@ -38,7 +38,7 @@ pub const QTTS_MAGIC: &[u8; 8] = b"QTTS0001";
 /// Because `Code2WavStreamState` preserves exact causal conv + sliding-window KV state across
 /// chunks with **0% overlap recompute**, chunk size can stay tight for low TTFA while building
 /// positive playback cushion even at `1.25×` and `1.50×` speeds.
-pub const FIRST_CHUNK_FRAMES: usize = 10;
+pub const FIRST_CHUNK_FRAMES: usize = 12;
 pub const STREAM_CHUNK_FRAMES: usize = 12;
 pub const LEFT_CONTEXT_FRAMES: usize = 0;
 /// Natural inter-sentence silence pause inserted between sentences in an audiobook paragraph (~180 ms).
@@ -47,17 +47,58 @@ const STREAM_CHANNEL_CAPACITY: usize = 64;
 const VOCODER_JOB_QUEUE_CAPACITY: usize = 32;
 
 #[inline]
-fn stream_chunk_threshold(emitted: usize, is_first_sentence: bool, rate: f32) -> usize {
+fn stream_chunk_threshold(emitted: usize, is_first_sentence: bool, is_batch_lane: bool, rate: f32) -> usize {
     if is_first_sentence && emitted == 0 {
         if rate > 1.35 {
-            16 // 1.28s raw -> 853ms @ 1.50x cushion (guarantees Chunk 2 arrives with margin!)
+            16 // 1.28s raw -> 853ms @ 1.50x cushion
         } else if rate > 1.05 {
             14 // 1.12s raw -> 896ms @ 1.25x cushion
         } else {
             FIRST_CHUNK_FRAMES // 800ms @ 1.0x
         }
+    } else if is_batch_lane && emitted == 0 {
+        // Front lane of a Batch=2..4 wave: emit first 6 frames ASAP (~600ms instead of 1.3s)
+        // with 0% overlap cost thanks to stateful Code2WavStreamState + pre-transposed taps!
+        6
     } else {
-        STREAM_CHUNK_FRAMES // 12 frames = 960ms raw -> ~540ms decode w/ 0% overlap (< 640ms @ 1.50x)
+        STREAM_CHUNK_FRAMES
+    }
+}
+
+/// Minimum live unplayed audio cushion (seconds of scaled playback) required before switching
+/// from high-cadence `B=1` (~28 f/s) into `Batch=2..4` (~10.5 f/s per lane).
+/// Bounded by `max_extra_b1_lead_in(rate)` so AR ALWAYS enters `Batch=4` on the paragraph body
+/// (even under Dozing clock caps) and frees all Perf cores for ultra-fast `Code2Wav`.
+#[inline]
+fn target_batch_cushion_sec(rate: f32) -> f64 {
+    if rate > 1.35 {
+        2.6
+    } else if rate > 1.05 {
+        2.4
+    } else {
+        1.4
+    }
+}
+
+#[inline]
+fn target_lead_in_ar_frames(rate: f32) -> usize {
+    if rate > 1.35 {
+        56
+    } else if rate > 1.05 {
+        48
+    } else {
+        36
+    }
+}
+
+#[inline]
+fn max_extra_b1_lead_in(rate: f32) -> usize {
+    if rate > 1.35 {
+        1
+    } else if rate > 1.05 {
+        1
+    } else {
+        1
     }
 }
 
@@ -302,6 +343,7 @@ pub struct Qwen3TtsPipeline {
     thermal_status: Option<Arc<AtomicU8>>,
     container: Arc<QttsContainer>,
     repack: Arc<RepackCache>,
+    c2w_taps: Arc<Code2WavTapCache>,
     shared_ar: Arc<Qwen3ArSharedCache>,
     profile: DeviceProfile,
     voices: Vec<VoiceInfo>,
@@ -348,10 +390,11 @@ impl Qwen3TtsPipeline {
         let repack_cache_hit = repack.was_cache_hit();
 
         // Eagerly validate both engines and retain parsed 45K BPE tokenizer + Prefix KV cache
-        // across all future `synthesize_stream` calls!
+        // + pre-transposed FP16 Code2Wav tap mmap cache across all future `synthesize_stream` calls!
+        let c2w_taps = Arc::new(Code2WavTapCache::open_or_build(&container, cache_dir)?);
         let shared_ar = Arc::new(Qwen3ArSharedCache::from_qtts(&container)?);
         let ar = Qwen3ArEngine::load_with_shared(&container, &repack, profile.isa_tier, &shared_ar)?;
-        let c2w = Code2WavDecoder::load(&container)?;
+        let c2w = Code2WavDecoder::load_with_tap_cache(&container, Some(&c2w_taps))?;
 
         let load_stats = Qwen3LoadStats {
             open_ms,
@@ -367,6 +410,7 @@ impl Qwen3TtsPipeline {
             thermal_status: None,
             container,
             repack,
+            c2w_taps,
             shared_ar,
             profile,
             voices,
@@ -575,6 +619,7 @@ impl VoicePipeline for Qwen3TtsPipeline {
 
         let container = Arc::clone(&self.container);
         let repack = Arc::clone(&self.repack);
+        let c2w_taps = Arc::clone(&self.c2w_taps);
         let shared_ar = Arc::clone(&self.shared_ar);
         let profile = self.profile.clone();
         let status = self
@@ -593,6 +638,7 @@ impl VoicePipeline for Qwen3TtsPipeline {
                 run_stream_worker(
                     &container,
                     &repack,
+                    &c2w_taps,
                     &shared_ar,
                     &profile,
                     status,
@@ -636,6 +682,7 @@ pub(crate) fn send_stream_item_cancellable(
 fn run_stream_worker(
     container: &QttsContainer,
     repack: &RepackCache,
+    c2w_taps: &Code2WavTapCache,
     shared_ar: &Qwen3ArSharedCache,
     profile: &DeviceProfile,
     status: Arc<AtomicU8>,
@@ -647,7 +694,7 @@ fn run_stream_worker(
     tx: &SyncSender<StreamItem>,
 ) {
     let res = synthesize_streaming_inner(
-        container, repack, shared_ar, profile, status, text, speaker, language, rate, cancel, tx,
+        container, repack, c2w_taps, shared_ar, profile, status, text, speaker, language, rate, cancel, tx,
     );
     let terminal = match res {
         Ok(()) => StreamItem::Done,
@@ -804,6 +851,7 @@ fn send_vocoder_job_cancellable(
 fn synthesize_streaming_inner(
     container: &QttsContainer,
     repack: &RepackCache,
+    c2w_taps: &Code2WavTapCache,
     shared_ar: &Qwen3ArSharedCache,
     profile: &DeviceProfile,
     status: Arc<AtomicU8>,
@@ -820,7 +868,7 @@ fn synthesize_streaming_inner(
 
     let mut ar = Qwen3ArEngine::load_with_shared(container, repack, profile.isa_tier, shared_ar)?;
     ar.thermal_status = Some(status.clone());
-    let c2w = Code2WavDecoder::load(container)?;
+    let c2w = Code2WavDecoder::load_with_tap_cache(container, Some(c2w_taps))?;
 
     let opts = ParagraphSynthOptions {
         text: text.to_string(),
@@ -946,12 +994,16 @@ where
     let (job_tx, job_rx) = mpsc::sync_channel::<VocoderChunkJob>(VOCODER_JOB_QUEUE_CAPACITY);
     let abort_flag = AtomicBool::new(false);
     let ar_done_flag = AtomicBool::new(false);
+    let emitted_samples_atomic = AtomicU64::new(0);
+    let first_pcm_ms_atomic = AtomicU64::new(0);
 
     let (ar_stats, voc_stats) = std::thread::scope(|scope| -> Result<_, TtsError> {
         // Keep the sender inside the scope so unwinding AR closes the vocoder queue.
         let job_tx = job_tx;
         let abort_ref = &abort_flag;
         let ar_done_ref = &ar_done_flag;
+        let emitted_samples_ref = &emitted_samples_atomic;
+        let first_pcm_ms_ref = &first_pcm_ms_atomic;
 
         let voc_handle = scope.spawn(move || -> Result<(f64, Option<f64>, usize), TtsError> {
             // Pin vocoder driver thread to the first Prime/Vocoder core while AR runs on Perf cores.
@@ -1027,6 +1079,7 @@ where
                                 return Err(e);
                             }
                             total_samples += tail.len();
+                            emitted_samples_ref.store(total_samples as u64, Ordering::Release);
                         }
                     }
                     let s_len = job.prepend_silence_samples.min(silence_buf.len());
@@ -1036,6 +1089,7 @@ where
                             return Err(e);
                         }
                         total_samples += s_len;
+                        emitted_samples_ref.store(total_samples as u64, Ordering::Release);
                     }
                 }
 
@@ -1053,8 +1107,11 @@ where
                         return Err(e);
                     }
                     total_samples += final_pcm.len();
+                    emitted_samples_ref.store(total_samples as u64, Ordering::Release);
                     if ttfa_ms.is_none() {
-                        ttfa_ms = Some(t_wall.elapsed().as_secs_f64() * 1000.0);
+                        let ms = t_wall.elapsed().as_secs_f64() * 1000.0;
+                        ttfa_ms = Some(ms);
+                        first_pcm_ms_ref.store((ms as u64) + 1, Ordering::Release);
                     }
                 }
             }
@@ -1135,7 +1192,7 @@ where
                 |frame| {
                     s1_all_frames.push(frame);
                     let pending = s1_all_frames.len() - s1_emitted;
-                    let threshold = stream_chunk_threshold(s1_emitted, true, rate);
+                    let threshold = stream_chunk_threshold(s1_emitted, true, false, rate);
                     if pending >= threshold {
                         dispatch_stream_chunk(&s1_all_frames, &mut s1_emitted, 0)?;
                     }
@@ -1166,7 +1223,7 @@ where
                 let out = ar.generate_codes_cancellable(pool_ref, &cfg, Some(cancel), |frame| {
                     all_f.push(frame);
                     let pending = all_f.len() - emitted;
-                    let threshold = stream_chunk_threshold(emitted, false, rate);
+                    let threshold = stream_chunk_threshold(emitted, false, false, rate);
                     if pending >= threshold {
                         let p = if !sent_pause {
                             sent_pause = true;
@@ -1191,13 +1248,45 @@ where
             if sentences.len() > 1 {
                 let t_phase2 = Instant::now();
                 let mut sent_offset = 1usize;
+                let mut ar_lead_frames = s1_frames;
+                let mut extra_b1_used = 0usize;
+                let max_extra_b1 = max_extra_b1_lead_in(rate);
+                let target_frames = target_lead_in_ar_frames(rate);
+                let target_cushion = target_batch_cushion_sec(rate);
                 while sent_offset < sentences.len() {
                     if cancel.is_cancelled() {
                         return Err(TtsError::Cancelled);
                     }
                     let level = live_level();
                     let remaining = sentences.len() - sent_offset;
-                    let eff_batch = batch_limit(level, remaining);
+                    let mut eff_batch = batch_limit(level, remaining);
+                    // Bounded Adaptive Lead-In:
+                    // Batch=4 produces lane 0 at ~10.5 f/s (< 12.5 @ 1x, < 15.6 @ 1.25x, < 18.75 @ 1.5x).
+                    // If S1 was short AND live playback cushion is still thin, run at most 1 extra
+                    // sentence (S2) at fast B=1 (~28 f/s) before switching to Batch=4 so we ALWAYS
+                    // get both a clean lead-in runway AND Batch=4 paragraph throughput!
+                    if opts.batch_size_override.is_none()
+                        && eff_batch >= 2
+                        && extra_b1_used < max_extra_b1
+                        && remaining >= 2
+                        && ar_lead_frames < target_frames
+                    {
+                        let first_ms = first_pcm_ms_ref.load(Ordering::Acquire);
+                        let played_sec = if first_ms == 0 {
+                            0.0
+                        } else {
+                            let now_ms = t_wall.elapsed().as_millis() as u64;
+                            now_ms.saturating_sub(first_ms - 1) as f64 / 1000.0
+                        };
+                        let buffered_sec =
+                            (emitted_samples_ref.load(Ordering::Acquire) as f64)
+                                / (AUDIO_SAMPLE_RATE as f64);
+                        let live_cushion_sec = buffered_sec - played_sec;
+                        if live_cushion_sec < target_cushion {
+                            eff_batch = 1;
+                            extra_b1_used += 1;
+                        }
+                    }
                     let limit = select_ar_threads_for_batch(profile, level, eff_batch);
                     let requested = if eff_batch == 1 {
                         opts.ar_b1_threads_override
@@ -1236,6 +1325,7 @@ where
                             &mut per_sentence_frames,
                             &mut per_sentence_eos,
                         )?;
+                        ar_lead_frames += n;
                         batch_frames += n;
                     } else {
                         // Emit the current front lane while all active lanes advance.
@@ -1262,7 +1352,7 @@ where
                                         let emitted = lane_emitted[lane_idx];
                                         let pending = lane_bufs[lane_idx].len() - emitted;
                                         let threshold =
-                                            stream_chunk_threshold(emitted, false, rate);
+                                            stream_chunk_threshold(emitted, false, true, rate);
                                         if pending >= threshold {
                                             let p = if !lane_pause_sent[lane_idx] {
                                                 lane_pause_sent[lane_idx] = true;
@@ -1303,8 +1393,12 @@ where
                                     if next_emit < blen {
                                         let cur = next_emit;
                                         let pending = lane_bufs[cur].len() - lane_emitted[cur];
-                                        let threshold =
-                                            stream_chunk_threshold(lane_emitted[cur], false, rate);
+                                        let threshold = stream_chunk_threshold(
+                                            lane_emitted[cur],
+                                            false,
+                                            true,
+                                            rate,
+                                        );
                                         if pending >= threshold {
                                             let p = if !lane_pause_sent[cur] {
                                                 lane_pause_sent[cur] = true;

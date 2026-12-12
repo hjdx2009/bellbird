@@ -23,7 +23,7 @@ use voice_hal::{
     has_arm_kleidiai_kernels, ClusterRole, ClusterThreadPool, CodePredictorConfig,
     CodePredictorRunner, DeviceProfile,
 };
-use voice_models::code2wav::Code2WavDecoder;
+use voice_models::code2wav::{Code2WavDecoder, Code2WavTapCache};
 use voice_models::qtts_format::{ModelArch, QttsContainer};
 use voice_models::qwen3_ar::{write_codes_bin, ArGenerateConfig, Qwen3ArEngine};
 use voice_models::qwen3_tts::{
@@ -680,7 +680,10 @@ fn run_synth(args: &[String]) {
 
     let ar_engine =
         Qwen3ArEngine::load(&container, &repack, profile.isa_tier).expect("load Qwen3ArEngine");
-    let c2w = Code2WavDecoder::load(&container).expect("load Code2WavDecoder");
+    let c2w_taps = Code2WavTapCache::open_or_build(&container, Path::new(&repack_dir))
+        .expect("open/build Code2WavTapCache");
+    let c2w = Code2WavDecoder::load_with_tap_cache(&container, Some(&c2w_taps))
+        .expect("load Code2WavDecoder");
 
     if no_chunk && mode != "paragraph" {
         let ar_threads = ar_b1_threads_override
@@ -905,7 +908,10 @@ fn run_bench_paragraph(args: &[String]) {
 
     let ar_engine =
         Qwen3ArEngine::load(&container, &repack, profile.isa_tier).expect("load Qwen3ArEngine");
-    let c2w = Code2WavDecoder::load(&container).expect("load Code2WavDecoder");
+    let c2w_taps = Code2WavTapCache::open_or_build(&container, Path::new(&repack_dir))
+        .expect("open/build Code2WavTapCache");
+    let c2w = Code2WavDecoder::load_with_tap_cache(&container, Some(&c2w_taps))
+        .expect("load Code2WavDecoder");
 
     let opts = ParagraphSynthOptions {
         text: text.clone(),
@@ -1201,7 +1207,10 @@ fn run_stress(args: &[String]) {
         ModelArch::Qwen3Tts => {
             let ar_engine =
                 Qwen3ArEngine::load(&container, &repack, profile.isa_tier).expect("load Qwen3ArEngine");
-            let c2w = Code2WavDecoder::load(&container).expect("load Code2WavDecoder");
+            let c2w_taps = Code2WavTapCache::open_or_build(&container, Path::new(&repack_dir))
+                .expect("open/build Code2WavTapCache");
+            let c2w = Code2WavDecoder::load_with_tap_cache(&container, Some(&c2w_taps))
+                .expect("load Code2WavDecoder");
             let (resolved_spk, auto_lang) =
                 resolve_voice_and_language(&speaker_arg, STRESS_NOVEL_PARAGRAPHS[0]);
             let speaker = if resolved_spk.is_empty() {

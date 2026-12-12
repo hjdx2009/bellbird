@@ -86,6 +86,14 @@ impl SourceKey {
 }
 
 static GLOBAL_ENGINE: OnceLock<EngineState> = OnceLock::new();
+static GLOBAL_THERMAL: OnceLock<Arc<AtomicU8>> = OnceLock::new();
+static INIT_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn shared_thermal() -> Arc<AtomicU8> {
+    GLOBAL_THERMAL
+        .get_or_init(|| Arc::new(AtomicU8::new(ThermalLevel::None as u8)))
+        .clone()
+}
 
 fn check_source(engine: &EngineState, key: &SourceKey) -> Result<(), TtsError> {
     if engine.source == *key {
@@ -95,14 +103,21 @@ fn check_source(engine: &EngineState, key: &SourceKey) -> Result<(), TtsError> {
     }
 }
 
-/// API #1: Build without holding the publication lock. Concurrent callers compare
-/// against the winning source, leaving active streams and thermal state intact.
+/// API #1: Serialize cold initialization via `INIT_MUTEX` so concurrent first-time callers
+/// never duplicate 1.5 GB model loads, while sharing a persistent `GLOBAL_THERMAL` atomic
+/// that captures OS thermal notifications even before/during initialization.
 pub fn init_engine(source: ModelSource, cache_dir: String) -> Result<(), TtsError> {
     let key = SourceKey::new(&source)?;
     if let Some(engine) = GLOBAL_ENGINE.get() {
         return check_source(engine, &key);
     }
-    let thermal = Arc::new(AtomicU8::new(ThermalLevel::None as u8));
+    let _init_guard = INIT_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(engine) = GLOBAL_ENGINE.get() {
+        return check_source(engine, &key);
+    }
+    let thermal = shared_thermal();
     let profile = DeviceProfile::probe();
 
     #[cfg(all(feature = "mock-backend", not(feature = "kleidiai-backend")))]
@@ -195,9 +210,7 @@ pub fn cancel(token: &CancelToken) {
 
 /// API #6: Forward OS thermal status (0=None .. 4=Critical) for automatic adaptation.
 pub fn notify_thermal_status(level: u8) {
-    if let Ok(eng) = current_engine() {
-        eng.thermal.store(level, Ordering::Release);
-    }
+    shared_thermal().store(level, Ordering::Release);
 }
 
 #[cfg(all(test, any(feature = "mock-backend", feature = "kleidiai-backend")))]

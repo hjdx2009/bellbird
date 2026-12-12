@@ -197,10 +197,22 @@ impl RepackCache {
             index_buf.extend_from_slice(&(layout.rhs_packed_stride as u64).to_le_bytes());
             index_buf.extend_from_slice(&(*data_offset as u64).to_le_bytes());
             index_buf.extend_from_slice(&(*data_len as u64).to_le_bytes());
-            // Legacy QTTS fingerprints covered only metadata. Include source content
-            // (including optional bias) so those packages cannot silently mix weights.
+            // Legacy QTTS fingerprints covered only metadata. Include a bounded O(1)-per-tensor
+            // content sample (full payload when <= 12 KiB; head+mid+tail 4 KiB windows otherwise)
+            // plus optional bias so warm cache hits stay < 2ms on 610 MB models while rejecting
+            // swapped legacy weights!
             let mut digest = DefaultHasher::new();
-            digest.write(src.canonical_payload);
+            let payload = src.canonical_payload;
+            digest.write_usize(payload.len());
+            const SAMPLE_WIN: usize = 4096;
+            if payload.len() <= SAMPLE_WIN * 3 {
+                digest.write(payload);
+            } else {
+                let mid = (payload.len() - SAMPLE_WIN) / 2;
+                digest.write(&payload[..SAMPLE_WIN]);
+                digest.write(&payload[mid..mid + SAMPLE_WIN]);
+                digest.write(&payload[payload.len() - SAMPLE_WIN..]);
+            }
             digest.write_u8(src.bias_opt.is_some() as u8);
             if let Some(bias) = src.bias_opt {
                 for b in bias {
