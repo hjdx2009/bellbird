@@ -24,6 +24,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   String? lastPreviewVoiceId;
   String? lastPreviewText;
   double? lastPreviewRate;
+  double lastStart = 0;
   int stopCount = 0;
 
   final StreamController<PreviewPlaybackEvent> controller =
@@ -73,6 +74,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
     required double speechRate,
     double startProgress = 0.0,
   }) async {
+    lastStart = startProgress;
     lastPreviewVoiceId = voiceId;
     lastPreviewText = text;
     lastPreviewRate = speechRate;
@@ -102,6 +104,28 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
 }
 
 void main() {
+  testWidgets('Same-language voice switches replay the selected line', (tester) async {
+    tester.view.physicalSize = const Size(784, 1744);
+    tester.view.devicePixelRatio = 2;
+    addTearDown(tester.view.reset);
+    final fake = FakeVoicePlatformBridge(systemDefaultTts: true);
+    await tester.pumpWidget(MaterialApp(home: BraunVoiceHome(bridge: fake)));
+    await tester.pumpAndSettle();
+
+    final passage = SamplePassage.defaultForVoice(fake.defaultVoiceId);
+    await tester.tap(find.text(passage.lines[2]));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('next_voice_btn')));
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(fake.lastPreviewVoiceId, 'zh_narrator_calm');
+    expect(fake.lastPreviewText, passage.fullText);
+    final offset = (fake.lastStart * passage.fullText.length).floor();
+    expect(passage.fullText.substring(offset), startsWith(passage.lines[2]));
+    await tester.tap(find.byKey(const Key('play_pause_btn')));
+    await tester.pumpAndSettle();
+  });
+
+
   testWidgets('Renders Braun Vertical Vernier Home with unenabled TTS bar and switches voices',
       (WidgetTester tester) async {
     tester.view.physicalSize = const Size(1200, 2670);
@@ -192,6 +216,15 @@ void main() {
 
     expect(fake.lastPreviewText, contains('这是我在地铁上自己输入的一段测试小说台词'));
     expect(find.textContaining('自定义试听'), findsOneWidget);
+
+    final scale = find.byKey(const Key('vertical_glass_vernier'));
+    expect(tester.getSize(scale).height, greaterThanOrEqualTo(112));
+    final gesture = await tester.startGesture(tester.getCenter(scale));
+    await gesture.moveBy(const Offset(0, 24));
+    await tester.pump();
+    await gesture.cancel();
+    await tester.pump();
+    expect(fake.stopCount, 0);
 
     // Stop playback before opening next sheet
     await tester.tap(find.byKey(const Key('play_pause_btn')));

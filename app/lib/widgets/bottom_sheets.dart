@@ -13,7 +13,7 @@ const Color _sheetMuted = Color(0xFF766E67);
 Future<void> showVoiceListSheet({
   required BuildContext context,
   required List<VoiceItem> voices,
-  required String currentVoiceId,
+  required VoiceItem currentVoice,
   required String defaultVoiceId,
   required bool isSystemDefaultTts,
   required ValueChanged<VoiceItem> onSelectVoice,
@@ -26,6 +26,7 @@ Future<void> showVoiceListSheet({
     isScrollControlled: true,
     builder: (ctx) {
       return _SheetContainer(
+        tint: currentVoice.palette.surfaceFlat,
         title: '选择朗读音色',
         trailingText: '${voices.length} 款离线音色',
         child: Column(
@@ -35,7 +36,7 @@ Future<void> showVoiceListSheet({
             for (final voice in voices) ...[
               _VoiceSheetRow(
                 voice: voice,
-                isCurrent: voice.voiceId == currentVoiceId,
+                isCurrent: voice.voiceId == currentVoice.voiceId,
                 isDefault: voice.voiceId == defaultVoiceId,
                 onTap: () {
                   HapticFeedback.selectionClick();
@@ -48,10 +49,8 @@ Future<void> showVoiceListSheet({
                   Navigator.of(ctx).pop();
                 },
               ),
-              const SizedBox(height: 8),
+              Divider(height: 1, color: _sheetInk.withValues(alpha: 0.10)),
             ],
-            const SizedBox(height: 6),
-            Divider(height: 1, color: _sheetInk.withValues(alpha: 0.08)),
             const SizedBox(height: 10),
             Material(
               color: Colors.transparent,
@@ -65,14 +64,15 @@ Future<void> showVoiceListSheet({
                   onOpenHyperOsGuide();
                 },
                 child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 10),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 10,
+                  ),
                   child: Row(
                     children: [
                       Expanded(
                         child: Text(
-                          isSystemDefaultTts
-                              ? '息屏防杀与系统语音设置'
-                              : '启用系统语音与息屏防杀',
+                          isSystemDefaultTts ? '息屏防杀与系统语音设置' : '启用系统语音与息屏防杀',
                           style: const TextStyle(
                             color: _sheetMuted,
                             fontSize: 13.5,
@@ -124,112 +124,70 @@ class _VoiceSheetRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final pal = voice.palette;
     return Material(
-      color: isCurrent ? pal.surfaceTop.withValues(alpha: 0.42) : _sheetCardBg,
-      borderRadius: BorderRadius.circular(16),
+      color: Colors.transparent,
       child: InkWell(
-        borderRadius: BorderRadius.circular(16),
         onTap: onTap,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(
-              color: isCurrent
-                  ? pal.accent.withValues(alpha: 0.55)
-                  : _sheetInk.withValues(alpha: 0.07),
-              width: isCurrent ? 1.2 : 0.8,
-            ),
-          ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 9),
           child: Row(
             children: [
-              // Signature Morandi swatch circle
               Container(
-                width: 34,
-                height: 34,
+                width: 24,
+                height: 24,
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
-                  gradient: LinearGradient(
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                    colors: [pal.surfaceTop, pal.surfaceBottom],
-                  ),
-                  border: Border.all(
-                    color: pal.accent.withValues(alpha: 0.45),
-                    width: 1.5,
-                  ),
+                  border: isCurrent ? Border.all(color: pal.accent) : null,
                 ),
-                child: isCurrent
-                    ? Center(
-                        child: Container(
-                          width: 9,
-                          height: 9,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: pal.accent,
-                          ),
-                        ),
-                      )
-                    : null,
+                alignment: Alignment.center,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: pal.accent,
+                  ),
+                  child: const SizedBox.square(dimension: 16),
+                ),
               ),
-              const SizedBox(width: 12),
+              const SizedBox(width: 14),
               Expanded(
                 child: Text(
                   voice.title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
+                  style: TextStyle(
                     color: _sheetInk,
-                    fontSize: 15.5,
-                    fontWeight: FontWeight.w600,
+                    fontSize: 16,
+                    fontWeight: isCurrent ? FontWeight.w700 : FontWeight.w500,
                   ),
                 ),
               ),
               const SizedBox(width: 8),
-              if (isDefault)
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                  decoration: BoxDecoration(
-                    color: pal.accent.withValues(alpha: 0.88),
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: const Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(Icons.circle, size: 6, color: Color(0xFFFDFBF8)),
-                      SizedBox(width: 5),
-                      Text(
-                        '已默认',
-                        style: TextStyle(
-                          color: Color(0xFFFDFBF8),
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w600,
+              SizedBox(
+                height: 48,
+                child: isDefault
+                    ? Row(
+                        children: [
+                          Icon(
+                            Icons.check_rounded,
+                            size: 18,
+                            color: pal.accent,
+                          ),
+                          const SizedBox(width: 4),
+                          const Text(
+                            '已默认',
+                            style: TextStyle(fontSize: 13, color: _sheetInk),
+                          ),
+                        ],
+                      )
+                    : TextButton(
+                        onPressed: onSetDefault,
+                        style: TextButton.styleFrom(
+                          foregroundColor: _sheetMuted,
+                          padding: EdgeInsets.zero,
+                        ),
+                        child: const Text(
+                          '设为默认',
+                          style: TextStyle(fontSize: 13),
                         ),
                       ),
-                    ],
-                  ),
-                )
-              else
-                GestureDetector(
-                  onTap: onSetDefault,
-                  child: Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(
-                        color: _sheetInk.withValues(alpha: 0.22),
-                      ),
-                    ),
-                    child: const Text(
-                      '设为默认',
-                      style: TextStyle(
-                        color: _sheetInk,
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w500,
-                      ),
-                    ),
-                  ),
-                ),
+              ),
             ],
           ),
         ),
@@ -284,7 +242,9 @@ class _ExcerptEditorSheetContentState
   void initState() {
     super.initState();
     _controller = TextEditingController(
-      text: widget.currentPassage.isCustom ? widget.currentPassage.fullText : '',
+      text: widget.currentPassage.isCustom
+          ? widget.currentPassage.fullText
+          : '',
     );
   }
 
@@ -307,6 +267,7 @@ class _ExcerptEditorSheetContentState
     return Padding(
       padding: EdgeInsets.only(bottom: bottomInset),
       child: _SheetContainer(
+        tint: widget.palette.surfaceFlat,
         title: '试听文本',
         trailingText: '自定义或选段',
         child: Column(
@@ -363,7 +324,9 @@ class _ExcerptEditorSheetContentState
                             borderRadius: BorderRadius.circular(12),
                           ),
                           textStyle: TextStyle(
-                            fontFamily: DefaultTextStyle.of(context).style.fontFamily,
+                            fontFamily: DefaultTextStyle.of(context)
+                                .style
+                                .fontFamily,
                             fontSize: 13,
                             fontWeight: FontWeight.w600,
                           ),
@@ -390,7 +353,8 @@ class _ExcerptEditorSheetContentState
             for (final passage in SamplePassage.curatedPassages) ...[
               _PassageRow(
                 passage: passage,
-                isSelected: !widget.currentPassage.isCustom &&
+                isSelected:
+                    !widget.currentPassage.isCustom &&
                     widget.currentPassage.id == passage.id,
                 accent: widget.palette.accent,
                 onTap: () {
@@ -423,7 +387,7 @@ class _PassageRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Material(
-      color: isSelected ? accent.withValues(alpha: 0.11) : _sheetCardBg,
+      color: isSelected ? accent.withValues(alpha: 0.11) : Colors.transparent,
       borderRadius: BorderRadius.circular(14),
       child: InkWell(
         borderRadius: BorderRadius.circular(14),
@@ -435,7 +399,7 @@ class _PassageRow extends StatelessWidget {
             border: Border.all(
               color: isSelected
                   ? accent.withValues(alpha: 0.45)
-                  : _sheetInk.withValues(alpha: 0.06),
+                  : Colors.transparent,
             ),
           ),
           child: Row(
@@ -456,8 +420,8 @@ class _PassageRow extends StatelessWidget {
                     Text(
                       passage.lines.length >= 2
                           ? (RegExp(r'[，。！？,.!?]$').hasMatch(passage.lines[0])
-                              ? '${passage.lines[0]} ${passage.lines[1]}'
-                              : '${passage.lines[0]}，${passage.lines[1]}')
+                                ? '${passage.lines[0]} ${passage.lines[1]}'
+                                : '${passage.lines[0]}，${passage.lines[1]}')
                           : passage.lines.first,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
@@ -497,6 +461,7 @@ Future<void> showHyperOsInfoSheet({
     isScrollControlled: true,
     builder: (ctx) {
       return _SheetContainer(
+        tint: palette.surfaceFlat,
         title: '小米 HyperOS 息屏保活',
         trailingText: isSystemDefaultTts ? '系统语音已就绪' : '待启用',
         child: Column(
@@ -634,10 +599,7 @@ class _ActionStepCard extends StatelessWidget {
                     const SizedBox(height: 2),
                     Text(
                       subtitle,
-                      style: const TextStyle(
-                        color: _sheetMuted,
-                        fontSize: 12,
-                      ),
+                      style: const TextStyle(color: _sheetMuted, fontSize: 12),
                     ),
                   ],
                 ),
@@ -657,12 +619,14 @@ class _ActionStepCard extends StatelessWidget {
 
 class _SheetContainer extends StatelessWidget {
   const _SheetContainer({
+    required this.tint,
     required this.title,
     required this.trailingText,
     required this.child,
   });
 
   final String title;
+  final Color tint;
   final String trailingText;
   final Widget child;
 
@@ -670,9 +634,9 @@ class _SheetContainer extends StatelessWidget {
   Widget build(BuildContext context) {
     final bottomSafe = MediaQuery.of(context).padding.bottom;
     return Container(
-      decoration: const BoxDecoration(
-        color: _sheetBg,
-        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      decoration: BoxDecoration(
+        color: Color.lerp(_sheetBg, tint, 0.50),
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
       ),
       padding: EdgeInsets.fromLTRB(20, 10, 20, bottomSafe + 20),
       child: SingleChildScrollView(

@@ -1,4 +1,5 @@
 import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -10,18 +11,9 @@ import '../widgets/braun_play_button.dart';
 import '../widgets/braun_speaker_grille.dart';
 import '../widgets/vertical_glass_vernier.dart';
 
-/// Strict single-page Bellbird Braun Vertical Glass Vernier × Morandi 5-Voice Instrument UI.
-///
-/// Visual hierarchy & architectural discipline:
-/// - Zero extra top navigation bar, zero top-right `···` dots above the 7x7 speaker grille
-/// - Single ultra-fine inset hairline separating the top faceplate from the reading stage
-/// - Visual center of gravity anchored on the active spoken lyric line + crystal-clean glass vernier
-/// - Clear 3-tier bottom transport hierarchy: primary matte Play button > voice skip > utility controls
+/// Single-page voice selection and audition controls.
 class BraunVoiceHome extends StatefulWidget {
-  const BraunVoiceHome({
-    super.key,
-    this.bridge,
-  });
+  const BraunVoiceHome({super.key, this.bridge});
 
   final VoicePlatformBridge? bridge;
 
@@ -46,7 +38,8 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   bool _hasCustomPassage = false;
 
   bool _isPlaying = false;
-  bool _isScrubbing = false;
+  double? _scrubProgress;
+  bool get _isScrubbing => _scrubProgress != null;
   double _progress = 0.0;
   double _amplitude = 0.0;
   int _totalSeconds = 12;
@@ -85,25 +78,28 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   }
 
   void _subscribePlayback() {
-    _playbackSub = _bridge.playbackEvents.listen((event) {
-      if (!mounted) return;
-      setState(() {
-        _isPlaying = event.playing;
-        _amplitude = event.playing ? event.amplitude : 0.0;
-        if (!_isScrubbing && event.progress >= 0.0) {
-          _progress = event.progress.clamp(0.0, 1.0);
-        }
-        if (event.totalMs > 0) {
-          _totalSeconds = (event.totalMs / 1000).round().clamp(1, 3599);
-        }
-        if (event.completed) {
-          _isPlaying = false;
-          _progress = 0.0;
-        }
-      });
-    }, onError: (_) {
-      // Non-Android / widget test environment may not attach native EventChannel.
-    });
+    _playbackSub = _bridge.playbackEvents.listen(
+      (event) {
+        if (!mounted) return;
+        setState(() {
+          _isPlaying = event.playing;
+          _amplitude = event.playing ? event.amplitude : 0.0;
+          if (event.progress >= 0.0) {
+            _progress = event.progress.clamp(0.0, 1.0);
+          }
+          if (event.totalMs > 0) {
+            _totalSeconds = (event.totalMs / 1000).round().clamp(1, 3599);
+          }
+          if (event.completed) {
+            _isPlaying = false;
+            _progress = 0.0;
+          }
+        });
+      },
+      onError: (_) {
+        // Non-Android / widget test environment may not attach native EventChannel.
+      },
+    );
   }
 
   Future<void> _hydrateFromNative() async {
@@ -120,18 +116,21 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     final savedDefaultVoiceId = results[2] as String;
     final savedRate = results[3] as double;
 
-    final voices =
-        loadedVoices.isNotEmpty ? loadedVoices : VoiceItem.fallbackDefaults();
-    final matchedIdx =
-        voices.indexWhere((v) => v.voiceId == savedDefaultVoiceId);
+    final voices = loadedVoices.isNotEmpty
+        ? loadedVoices
+        : VoiceItem.fallbackDefaults();
+    final matchedIdx = voices.indexWhere(
+      (v) => v.voiceId == savedDefaultVoiceId,
+    );
     final initialIdx = matchedIdx >= 0 ? matchedIdx : 0;
     final activeVoice = voices[initialIdx];
 
     setState(() {
       _voices = voices;
       _voiceIndex = initialIdx;
-      _defaultVoiceId =
-          matchedIdx >= 0 ? savedDefaultVoiceId : activeVoice.voiceId;
+      _defaultVoiceId = matchedIdx >= 0
+          ? savedDefaultVoiceId
+          : activeVoice.voiceId;
       _isSystemDefaultTts = isDefaultEngine;
       _speechRate = _snapSpeed(savedRate);
       _fromPalette = activeVoice.palette;
@@ -176,22 +175,28 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   Future<void> _switchVoiceByDelta(int delta) async {
     if (_voices.length <= 1) return;
     final nextIdx = (_voiceIndex + delta + _voices.length) % _voices.length;
-    await _selectVoiceAt(nextIdx, autoAuditionIfPlaying: _isPlaying);
+    await _selectVoiceAt(nextIdx);
   }
 
   Future<void> _selectVoiceAt(
     int newIndex, {
-    bool autoAuditionIfPlaying = false,
+    bool startAudition = false,
   }) async {
     if (newIndex < 0 || newIndex >= _voices.length) return;
     final wasPlaying = _isPlaying;
+    final nextVoice = _voices[newIndex];
+    final keepPassage =
+        _hasCustomPassage || nextVoice.languageTag == _currentVoice.languageTag;
+    final resumeFrom = wasPlaying && keepPassage
+        ? _lineStartProgress(_activeLineIndex())
+        : 0.0;
     final prevPalette = _currentVoice.palette;
 
     if (wasPlaying) {
       await _bridge.stopPreview();
     }
 
-    final nextVoice = _voices[newIndex];
+    if (!mounted) return;
     HapticFeedback.selectionClick();
 
     setState(() {
@@ -199,14 +204,14 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       _voiceIndex = newIndex;
       _isPlaying = false;
       _progress = 0.0;
-      if (!_hasCustomPassage) {
+      if (!keepPassage) {
         _passage = SamplePassage.defaultForVoice(nextVoice.voiceId);
       }
       _recomputeEstimatedSeconds();
     });
 
-    if (autoAuditionIfPlaying || wasPlaying) {
-      await _startPreview(startProgress: 0.0);
+    if (startAudition || wasPlaying) {
+      await _startPreview(startProgress: resumeFrom);
     }
   }
 
@@ -263,30 +268,38 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     await _bridge.stopPreview();
   }
 
+  // PreviewPlayer truncates progress * UTF-16 length to a substring offset.
+  // Aim inside the first code unit so floating-point rounding cannot skip back.
+  double _lineStartProgress(int index) {
+    if (index == 0) return 0;
+    final offset = _passage.lines
+        .take(index)
+        .fold<int>(0, (sum, line) => sum + line.length + 1);
+    return (offset + 0.5) / _passage.fullText.length;
+  }
+
   Future<void> _jumpToLine(int lineIndex) async {
-    final total = _passage.lines.length;
-    final frac = total <= 1 ? 0.0 : (lineIndex / (total - 1)).clamp(0.0, 0.92);
     HapticFeedback.selectionClick();
-    await _startPreview(startProgress: frac);
+    await _startPreview(startProgress: _lineStartProgress(lineIndex));
   }
 
   void _openVoiceSheet() {
     showVoiceListSheet(
       context: context,
       voices: _voices,
-      currentVoiceId: _currentVoice.voiceId,
+      currentVoice: _currentVoice,
       defaultVoiceId: _defaultVoiceId,
       isSystemDefaultTts: _isSystemDefaultTts,
       onSelectVoice: (voice) {
         final idx = _voices.indexWhere((v) => v.voiceId == voice.voiceId);
         if (idx >= 0) {
-          _selectVoiceAt(idx, autoAuditionIfPlaying: true);
+          _selectVoiceAt(idx, startAudition: true);
         }
       },
       onSetDefaultVoice: (voice) {
         final idx = _voices.indexWhere((v) => v.voiceId == voice.voiceId);
         if (idx >= 0 && idx != _voiceIndex) {
-          _selectVoiceAt(idx, autoAuditionIfPlaying: false);
+          _selectVoiceAt(idx);
         }
         _setAsDefaultVoice(voice);
       },
@@ -328,7 +341,14 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     if (!_isPlaying && !_isScrubbing && _progress == 0.0) {
       return _isSystemDefaultTts ? (len > 2 ? 2 : 0) : 0;
     }
-    return (_progress * (len - 1)).round().clamp(0, len - 1);
+    if (_isScrubbing) return (_scrubProgress! * (len - 1)).round();
+    final offset = (_progress * _passage.fullText.length).floor();
+    var end = 0;
+    for (var i = 0; i < len; i++) {
+      end += _passage.lines[i].length + 1;
+      if (offset < end) return i;
+    }
+    return len - 1;
   }
 
   @override
@@ -336,14 +356,9 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     final targetPalette = _currentVoice.palette;
     final isCurrentDefault = _currentVoice.voiceId == _defaultVoiceId;
     final activeLine = _activeLineIndex();
-    final visualProgress = (!_isPlaying &&
-            !_isScrubbing &&
-            _progress == 0.0 &&
-            _isSystemDefaultTts)
-        ? (_passage.lines.length > 1
-            ? activeLine / (_passage.lines.length - 1)
-            : 0.0)
-        : _progress;
+    final lastLine = _passage.lines.length - 1;
+    final visualProgress =
+        _scrubProgress ?? (lastLine == 0 ? _progress : activeLine / lastLine);
 
     return TweenAnimationBuilder<MorandiPalette>(
       tween: MorandiPaletteTween(begin: _fromPalette, end: targetPalette),
@@ -389,50 +404,30 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
                         },
                         child: Padding(
                           padding: const EdgeInsets.fromLTRB(26, 16, 20, 12),
-                          child: Row(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              // Left: Voice Title + Default Pill tightly unified above 7 lyric lines
-                              Expanded(
-                                child: _buildLyricsColumn(
-                                  pal,
-                                  activeLine,
-                                  isCurrentDefault,
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              // Right: 36dp Matte Clay Vernier (20 + 6 = 26dp right clearance,
-                              // symmetrical with left & outside Android's 24dp edge-back strip)
-                              Align(
-                                alignment: Alignment.topCenter,
-                                child: Padding(
-                                  padding: const EdgeInsets.only(top: 108),
-                                  child: SizedBox(
-                                    height: 332,
-                                    child: VerticalGlassVernier(
-                                      key: const Key('vertical_glass_vernier'),
-                                      palette: pal,
-                                      progress: visualProgress,
-                                      totalSeconds: _totalSeconds,
-                                      lineCount: _passage.lines.length,
-                                      onScrubStart: () {
-                                        setState(() => _isScrubbing = true);
-                                      },
-                                      onScrubUpdate: (p) {
-                                        setState(() => _progress = p);
-                                      },
-                                      onScrubEnd: (p) {
-                                        setState(() {
-                                          _isScrubbing = false;
-                                          _progress = p;
-                                        });
-                                        _startPreview(startProgress: p);
-                                      },
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ],
+                          child: _buildLyricsColumn(
+                            pal,
+                            activeLine,
+                            isCurrentDefault,
+                            VerticalGlassVernier(
+                              key: const Key('vertical_glass_vernier'),
+                              palette: pal,
+                              progress: visualProgress,
+                              totalSeconds: _totalSeconds,
+                              lineCount: _passage.lines.length,
+                              onScrubUpdate: (p) =>
+                                  setState(() => _scrubProgress = p),
+                              onScrubCancel: () =>
+                                  setState(() => _scrubProgress = null),
+                              onScrubEnd: (p) {
+                                _scrubProgress = null;
+                                final line = (p * lastLine).round();
+                                _startPreview(
+                                  startProgress: lastLine == 0
+                                      ? p
+                                      : _lineStartProgress(line),
+                                );
+                              },
+                            ),
                           ),
                         ),
                       ),
@@ -532,10 +527,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
           borderRadius: BorderRadius.circular(11),
           border: isCurrentDefault
               ? null
-              : Border.all(
-                  color: pal.ink.withValues(alpha: 0.18),
-                  width: 0.8,
-                ),
+              : Border.all(color: pal.ink.withValues(alpha: 0.18), width: 0.8),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
@@ -578,7 +570,11 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     MorandiPalette pal,
     int activeLine,
     bool isCurrentDefault,
+    Widget vernier,
   ) {
+    const fontSize = 19.0;
+    const lineHeight = 1.36;
+    const verticalPadding = 9.0;
     final lines = _passage.lines;
     final baseFontFamily = Theme.of(context).textTheme.bodyMedium?.fontFamily;
 
@@ -588,22 +584,22 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       final dist = (idx - activeLine).abs();
       final double opacity = !hasHighlight
           ? (idx == 0 ? 0.80 : 0.56)
-          : (isActive ? 0.96 : (dist == 1 ? 0.60 : 0.42));
+          : (isActive ? 0.96 : (dist == 1 ? 0.66 : 0.52));
 
       return GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTap: () => _jumpToLine(idx),
         child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 7.0),
+          padding: const EdgeInsets.symmetric(vertical: verticalPadding),
           child: AnimatedDefaultTextStyle(
             duration: const Duration(milliseconds: 220),
             curve: Curves.easeOutCubic,
             style: TextStyle(
               fontFamily: baseFontFamily,
               color: pal.ink.withValues(alpha: opacity),
-              fontSize: isActive ? 21.0 : 18.5,
-              fontWeight: isActive ? FontWeight.w700 : FontWeight.w400,
-              height: 1.36,
+              fontSize: fontSize,
+              fontWeight: isActive ? FontWeight.w600 : FontWeight.w400,
+              height: lineHeight,
               letterSpacing: 0.1,
             ),
             child: Text(
@@ -617,82 +613,109 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     }
 
     Widget excerptTag() => GestureDetector(
-          key: const Key('excerpt_editor_trigger'),
-          behavior: HitTestBehavior.opaque,
-          onTap: () {
-            HapticFeedback.selectionClick();
-            _openExcerptSheet();
-          },
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-            decoration: BoxDecoration(
-              color: pal.ink.withValues(alpha: 0.055),
-              borderRadius: BorderRadius.circular(10),
+      key: const Key('excerpt_editor_trigger'),
+      behavior: HitTestBehavior.opaque,
+      onTap: () {
+        HapticFeedback.selectionClick();
+        _openExcerptSheet();
+      },
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+        decoration: BoxDecoration(
+          color: pal.ink.withValues(alpha: 0.055),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              _passage.title,
+              style: TextStyle(
+                color: pal.inkSecondary.withValues(alpha: 0.90),
+                fontSize: 12.8,
+                fontWeight: FontWeight.w500,
+              ),
             ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  _passage.title,
-                  style: TextStyle(
-                    color: pal.inkSecondary.withValues(alpha: 0.90),
-                    fontSize: 12.8,
-                    fontWeight: FontWeight.w500,
-                  ),
-                ),
-                const SizedBox(width: 5),
-                Icon(
-                  Icons.edit_outlined,
-                  size: 13,
-                  color: pal.inkSecondary.withValues(alpha: 0.82),
-                ),
-              ],
+            const SizedBox(width: 5),
+            Icon(
+              Icons.edit_outlined,
+              size: 13,
+              color: pal.inkSecondary.withValues(alpha: 0.82),
             ),
-          ),
-        );
+          ],
+        ),
+      ),
+    );
 
+    if (lines.length <= 7) {
+      // The scale spans the centres of the first and last single-line rows.
+      final rowHeight =
+          MediaQuery.textScalerOf(context).scale(fontSize) * lineHeight +
+          2 * verticalPadding;
+      const trackInset = VerticalGlassVernier.trackInset;
+      final inset = (trackInset - rowHeight / 2).clamp(0.0, trackInset);
+      return SingleChildScrollView(
+        physics: const ClampingScrollPhysics(),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const SizedBox(height: 50),
+            _buildVoiceHeaderInline(pal, isCurrentDefault),
+            const SizedBox(height: 33),
+            ConstrainedBox(
+              constraints: const BoxConstraints(
+                minWidth: double.infinity,
+                minHeight: VerticalGlassVernier.minHeight,
+              ),
+              child: Stack(
+                children: [
+                  Padding(
+                    padding: EdgeInsets.fromLTRB(0, inset, 56, inset),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        for (int i = 0; i < lines.length; i++) buildLineItem(i),
+                      ],
+                    ),
+                  ),
+                  Positioned(
+                    right: 0,
+                    top: 0,
+                    bottom: 0,
+                    width: 48,
+                    child: vernier,
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 8),
+            excerptTag(),
+          ],
+        ),
+      );
+    }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
+        _buildVoiceHeaderInline(pal, isCurrentDefault),
+        const SizedBox(height: 16),
         Expanded(
-          child: lines.length <= 7
-              ? LayoutBuilder(
-                  builder: (context, constraints) => SingleChildScrollView(
-                    physics: const ClampingScrollPhysics(),
-                    child: ConstrainedBox(
-                      constraints: BoxConstraints(minHeight: constraints.maxHeight),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisAlignment: MainAxisAlignment.start,
-                        children: [
-                          const SizedBox(height: 40),
-                          _buildVoiceHeaderInline(pal, isCurrentDefault),
-                          const SizedBox(height: 22),
-                          for (int i = 0; i < lines.length; i++) buildLineItem(i),
-                          const SizedBox(height: 18),
-                          excerptTag(),
-                        ],
-                      ),
-                    ),
-                  ),
-                )
-              : Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    _buildVoiceHeaderInline(pal, isCurrentDefault),
-                    const SizedBox(height: 16),
-                    Expanded(
-                      child: ListView.builder(
-                        padding: const EdgeInsets.symmetric(vertical: 6),
-                        itemCount: lines.length,
-                        itemBuilder: (_, i) => buildLineItem(i),
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    excerptTag(),
-                  ],
+          child: Row(
+            children: [
+              Expanded(
+                child: ListView.builder(
+                  padding: const EdgeInsets.symmetric(vertical: 6),
+                  itemCount: lines.length,
+                  itemBuilder: (_, i) => buildLineItem(i),
                 ),
+              ),
+              const SizedBox(width: 8),
+              vernier,
+            ],
+          ),
         ),
+        const SizedBox(height: 8),
+        excerptTag(),
       ],
     );
   }
@@ -752,7 +775,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   Widget _buildBottomControlDeck(MorandiPalette pal) {
     final bottomSafe = MediaQuery.of(context).padding.bottom;
     return Padding(
-      padding: EdgeInsets.fromLTRB(20, 8, 20, bottomSafe + 28),
+      padding: EdgeInsets.fromLTRB(20, 8, 20, bottomSafe + 42),
       child: SizedBox(
         height: 46,
         child: Stack(

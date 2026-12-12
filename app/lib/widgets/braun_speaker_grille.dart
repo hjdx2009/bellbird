@@ -186,7 +186,7 @@ class _FullWidthWaveGrillePainter extends CustomPainter {
             ? Color.lerp(palette.ink, palette.accent, 0.55)!
             : palette.ink;
         final double alpha =
-            (nearLip ? 0.54 : 0.36) * (0.65 + 0.35 * edgeFactor);
+            (nearLip ? 0.46 : 0.31) * (0.65 + 0.35 * edgeFactor);
 
         dotPaint.color = baseColor.withValues(alpha: alpha);
         canvas.drawCircle(

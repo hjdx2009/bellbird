@@ -18,16 +18,18 @@ class VerticalGlassVernier extends StatefulWidget {
     required this.progress,
     required this.totalSeconds,
     required this.lineCount,
-    required this.onScrubStart,
+    required this.onScrubCancel,
     required this.onScrubUpdate,
     required this.onScrubEnd,
   });
 
+  static const double trackInset = 36;
+  static const double minHeight = 2 * trackInset + 40;
   final MorandiPalette palette;
   final double progress;
   final int totalSeconds;
   final int lineCount;
-  final VoidCallback onScrubStart;
+  final VoidCallback onScrubCancel;
   final ValueChanged<double> onScrubUpdate;
   final ValueChanged<double> onScrubEnd;
 
@@ -36,25 +38,30 @@ class VerticalGlassVernier extends StatefulWidget {
 }
 
 class _VerticalGlassVernierState extends State<VerticalGlassVernier> {
-  static const double _topTrackInset = 36.0;
-  static const double _bottomTrackInset = 36.0;
+  static const _inset = VerticalGlassVernier.trackInset;
   int _lastHapticLine = -1;
   bool _dragging = false;
+  double _lastProgress = 0;
 
   double _offsetToProgress(double dy, double totalHeight) {
-    final trackHeight = (totalHeight - _topTrackInset - _bottomTrackInset)
-        .clamp(40.0, double.infinity);
-    return ((dy - _topTrackInset) / trackHeight).clamp(0.0, 1.0);
+    final trackHeight = (totalHeight - _inset - _inset).clamp(
+      40.0,
+      double.infinity,
+    );
+    return ((dy - _inset) / trackHeight).clamp(0.0, 1.0);
   }
 
   void _emitScrub(double dy, double height) {
     final p = _offsetToProgress(dy, height);
-    final lineIdx = ((p * (widget.lineCount - 1)).round())
-        .clamp(0, (widget.lineCount - 1).clamp(0, 999));
+    final lineIdx = ((p * (widget.lineCount - 1)).round()).clamp(
+      0,
+      (widget.lineCount - 1).clamp(0, 999),
+    );
     if (lineIdx != _lastHapticLine) {
       _lastHapticLine = lineIdx;
       HapticFeedback.selectionClick();
     }
+    _lastProgress = p;
     widget.onScrubUpdate(p);
   }
 
@@ -70,9 +77,12 @@ class _VerticalGlassVernierState extends State<VerticalGlassVernier> {
     return LayoutBuilder(
       builder: (context, constraints) {
         final h = constraints.maxHeight;
+        if (h < VerticalGlassVernier.minHeight) {
+          return const SizedBox(width: 48);
+        }
         return GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onTapDown: (details) {
+          onTapUp: (details) {
             final p = _offsetToProgress(details.localPosition.dy, h);
             HapticFeedback.selectionClick();
             widget.onScrubEnd(p);
@@ -80,7 +90,6 @@ class _VerticalGlassVernierState extends State<VerticalGlassVernier> {
           onVerticalDragStart: (details) {
             _lastHapticLine = -1;
             setState(() => _dragging = true);
-            widget.onScrubStart();
             _emitScrub(details.localPosition.dy, h);
           },
           onVerticalDragUpdate: (details) {
@@ -88,9 +97,11 @@ class _VerticalGlassVernierState extends State<VerticalGlassVernier> {
           },
           onVerticalDragEnd: (_) {
             setState(() => _dragging = false);
-            widget.onScrubEnd(widget.progress);
+            widget.onScrubEnd(_lastProgress);
           },
           onVerticalDragCancel: () {
+            if (!_dragging) return;
+            widget.onScrubCancel();
             setState(() => _dragging = false);
           },
           child: SizedBox(
@@ -103,8 +114,8 @@ class _VerticalGlassVernierState extends State<VerticalGlassVernier> {
                 dragging: _dragging,
                 topLabel: '00:00',
                 bottomLabel: _formatDuration(widget.totalSeconds),
-                topInset: _topTrackInset,
-                bottomInset: _bottomTrackInset,
+                topInset: _inset,
+                bottomInset: _inset,
                 fontFamily: Theme.of(context).textTheme.bodyMedium?.fontFamily,
               ),
             ),
@@ -141,8 +152,7 @@ class _MatteClayVernierPainter extends CustomPainter {
     // 1. Slotless pure same-tone matte surface: ZERO glass capsule, ZERO recessed box.
     //    Clean 24-tick Braun silkscreen ruler printed directly onto the matte stoneware body.
     final double trackTop = topInset;
-    final double trackBottom =
-        (size.height - bottomInset).clamp(trackTop + 24, size.height);
+    final double trackBottom = size.height - bottomInset;
     final double trackHeight = trackBottom - trackTop;
     final double centerX = size.width / 2.0;
 
@@ -159,7 +169,7 @@ class _MatteClayVernierPainter extends CustomPainter {
     for (int i = 0; i <= tickCount; i++) {
       final y = trackTop + (trackHeight * i / tickCount);
       final isMajor = i % 4 == 0;
-      final halfLen = isMajor ? 7.0 : 3.4;
+      final halfLen = isMajor ? 8.0 : 3.0;
       canvas.drawLine(
         Offset(centerX - halfLen, y),
         Offset(centerX + halfLen, y),
@@ -183,15 +193,17 @@ class _MatteClayVernierPainter extends CustomPainter {
 
     // 3. Tactile solid matte clay slider thumb gliding cleanly along the bare ticks
     final double needleY = trackTop + trackHeight * progress;
-    final double thumbWidth = dragging ? 40.0 : 38.0;
-    const double thumbHeight = 13.5;
+    final double thumbWidth = dragging ? 38.0 : 32.0;
+    final double thumbHeight = dragging ? 13 : 10;
     final Rect thumbRect = Rect.fromCenter(
       center: Offset(centerX, needleY),
       width: thumbWidth,
       height: thumbHeight,
     );
-    final RRect thumbRRect =
-        RRect.fromRectAndRadius(thumbRect, const Radius.circular(6.75));
+    final RRect thumbRRect = RRect.fromRectAndRadius(
+      thumbRect,
+      const Radius.circular(6.75),
+    );
 
     // Subtle grounded contact shadow (zero muddy bloom)
     canvas.drawRRect(
@@ -209,8 +221,8 @@ class _MatteClayVernierPainter extends CustomPainter {
     // Crisp warm-white index dash stamped cleanly in the center of the clay thumb
     final Rect dashRect = Rect.fromCenter(
       center: Offset(centerX, needleY),
-      width: 14.0,
-      height: 2.0,
+      width: 12.0,
+      height: 1.5,
     );
     canvas.drawRRect(
       RRect.fromRectAndRadius(dashRect, const Radius.circular(1.0)),
@@ -219,14 +231,18 @@ class _MatteClayVernierPainter extends CustomPainter {
   }
 
   void _drawCenteredText(
-      Canvas canvas, String text, Offset center, Color color) {
+    Canvas canvas,
+    String text,
+    Offset center,
+    Color color,
+  ) {
     final tp = TextPainter(
       text: TextSpan(
         text: text,
         style: TextStyle(
           color: color,
           fontFamily: fontFamily,
-          fontSize: 9.2,
+          fontSize: 10,
           fontWeight: FontWeight.w600,
           letterSpacing: 0.2,
           fontFeatures: const [FontFeature.tabularFigures()],
@@ -235,7 +251,9 @@ class _MatteClayVernierPainter extends CustomPainter {
       textDirection: TextDirection.ltr,
     )..layout();
     tp.paint(
-        canvas, Offset(center.dx - tp.width / 2, center.dy - tp.height / 2));
+      canvas,
+      Offset(center.dx - tp.width / 2, center.dy - tp.height / 2),
+    );
   }
 
   @override
