@@ -1368,6 +1368,19 @@ fn run_stream_sim(args: &[String]) {
         pipeline.pipeline_name(), qtts_path, init_ms, voice_id, rate, rounds
     );
 
+    // Optional simulated sink. Unlike throughput mode, limit delivery to this
+    // much unread audio, then drain at real time before starting another request.
+    let pace_ms = parse_usize_flag(args, "--pace-ms", 0);
+    let wait_until = |origin: Instant, end_sec: f64| {
+        let delay = end_sec - origin.elapsed().as_secs_f64();
+        if delay > 0.0 {
+            std::thread::sleep(std::time::Duration::from_secs_f64(delay));
+        }
+    };
+    if pace_ms > 0 {
+        println!("  paced_sink_ms={pace_ms} (wall and RTF include consumer waits)");
+    }
+
     let mut all_pcm_f32: Vec<f32> = Vec::new();
     let bytes_per_sec = (AUDIO_SAMPLE_RATE as f64) * (AUDIO_BYTES_PER_SAMPLE as f64);
 
@@ -1433,11 +1446,21 @@ fn run_stream_sim(args: &[String]) {
                     }
                 }
             }
+            if pace_ms > 0 {
+                if let Some(origin) = play_origin {
+                    wait_until(origin, playhead_end_sec - pace_ms as f64 / 1000.0);
+                }
+            }
             if meta.is_final {
                 break;
             }
         }
 
+        if pace_ms > 0 {
+            if let Some(origin) = play_origin {
+                wait_until(origin, playhead_end_sec);
+            }
+        }
         let wall_sec = t_req.elapsed().as_secs_f64();
         let audio_sec = (total_bytes as f64) / bytes_per_sec;
         let rtf = wall_sec / audio_sec.max(1e-6);

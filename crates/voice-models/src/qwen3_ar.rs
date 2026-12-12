@@ -393,9 +393,38 @@ impl Qwen3ArSharedCache {
     }
 }
 
+/// One idle B=1 slot per bound model. Keep short utterances only. Keys and
+/// values are cleared before reuse even when the next request has a different
+/// stride. No lock is held during inference, cancellation or a PCM callback.
+#[derive(Default)]
+struct TalkerWorkspace {
+    keys: Vec<Vec<f32>>,
+    values: Vec<Vec<f32>>,
+}
+
+impl TalkerWorkspace {
+    const LIMIT: usize = 32 * 1024 * 1024;
+
+    fn reset(&mut self, layers: usize, elements: usize) {
+        for tables in [&mut self.keys, &mut self.values] {
+            tables.resize_with(layers, Vec::new);
+            for layer in tables {
+                layer.clear();
+                layer.reserve_exact(elements);
+                layer.resize(elements, 0.0);
+            }
+        }
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.keys.iter().chain(&self.values).map(|v| v.capacity() * std::mem::size_of::<f32>()).sum()
+    }
+}
+
 /// Zero-copy `Qwen3-TTS-12Hz-1.7B-CustomVoice` AR engine borrowing weights directly from
 /// `QttsContainer` (`mmap`) and `RepackCache` (`mmap`).
 pub struct Qwen3ArEngine<'a> {
+    idle_talker: Mutex<Option<TalkerWorkspace>>,
     pub(crate) thermal_status: Option<Arc<std::sync::atomic::AtomicU8>>,
     pub dims: Qwen3ArDims,
     pub tokenizer: Arc<Qwen3Tokenizer>,
@@ -625,6 +654,7 @@ impl<'a> Qwen3ArEngine<'a> {
         };
 
         Ok(Self {
+            idle_talker: Mutex::new(None),
             thermal_status: None,
             dims,
             tokenizer,
@@ -1125,6 +1155,7 @@ impl<'a> Qwen3ArEngine<'a> {
         let q_dim = self.dims.talker_heads * self.dims.talker_head_dim;
         let kv_dim = self.dims.talker_kv_heads * self.dims.talker_head_dim;
         let codec_vocab = self.dims.talker_codec_vocab;
+        let mut sampling = SamplingScratch::new(codec_vocab);
 
         let arena = StaticArena::new(4 * 1024 * 1024);
         let (tts_pad_embed, tts_bos_embed, tts_eos_embed) =
@@ -1277,6 +1308,7 @@ impl<'a> Qwen3ArEngine<'a> {
             pos[b] = prefill_tokens;
 
             cb0[b] = sample_talker_cb0(
+                &mut sampling,
                 &mut talker_logits_batch[..codec_vocab],
                 &generated_cb0[b],
                 0,
@@ -1443,6 +1475,7 @@ impl<'a> Qwen3ArEngine<'a> {
                 talker_decode_ms[b] += talk_share;
                 past_hidden[b].copy_from_slice(&t_normed[ti * h..(ti + 1) * h]);
                 let next_cb0 = sample_talker_cb0(
+                    &mut sampling,
                     &mut talker_logits_batch[ti * codec_vocab..(ti + 1) * codec_vocab],
                     &generated_cb0[b],
                     frames[b].len(),
@@ -1481,6 +1514,7 @@ impl<'a> Qwen3ArEngine<'a> {
                 },
             });
         }
+        crate::diagnostics::ar(&outputs);
         Ok(outputs)
     }
 
@@ -1508,6 +1542,7 @@ impl<'a> Qwen3ArEngine<'a> {
         let q_dim = self.dims.talker_heads * self.dims.talker_head_dim;
         let kv_dim = self.dims.talker_kv_heads * self.dims.talker_head_dim;
         let codec_vocab = self.dims.talker_codec_vocab;
+        let mut sampling = SamplingScratch::new(codec_vocab);
 
         // 4 MiB arena handles batched prefill LHS packing up to PREFILL_CHUNK * 6144 effortlessly.
         let arena = StaticArena::new(4 * 1024 * 1024);
@@ -1535,8 +1570,10 @@ impl<'a> Qwen3ArEngine<'a> {
 
         // Allocate Talker head-major KV cache: [layer][kv_head * max_seq * head_dim]
         let kv_layer_elems = self.dims.talker_kv_heads * max_talker_seq * self.dims.talker_head_dim;
-        let mut talker_k_cache = vec![vec![0.0f32; kv_layer_elems]; self.dims.talker_layers];
-        let mut talker_v_cache = vec![vec![0.0f32; kv_layer_elems]; self.dims.talker_layers];
+        let mut workspace = self.idle_talker.lock().unwrap_or_else(|e| e.into_inner())
+            .take().unwrap_or_default();
+        workspace.reset(self.dims.talker_layers, kv_layer_elems);
+        let TalkerWorkspace { keys: talker_k_cache, values: talker_v_cache } = &mut workspace;
 
         // Talker scratch buffers (reused across prefill chunks and all decode steps)
         let max_m = prefill_tokens.min(PREFILL_CHUNK).max(1);
@@ -1570,8 +1607,8 @@ impl<'a> Qwen3ArEngine<'a> {
             &mut t_proj_out,
             &mut t_gate,
             &mut t_up,
-            &mut talker_k_cache,
-            &mut talker_v_cache,
+            talker_k_cache,
+            talker_v_cache,
         )?;
         let mut last_chunk_m = pos_offset;
         while pos_offset < prefill_tokens {
@@ -1595,8 +1632,8 @@ impl<'a> Qwen3ArEngine<'a> {
                 &mut t_proj_out[..chunk_m * h],
                 &mut t_gate[..chunk_m * inter],
                 &mut t_up[..chunk_m * inter],
-                &mut talker_k_cache,
-                &mut talker_v_cache,
+                talker_k_cache,
+                talker_v_cache,
             )?;
             pos_offset += chunk_m;
             last_chunk_m = chunk_m;
@@ -1632,6 +1669,7 @@ impl<'a> Qwen3ArEngine<'a> {
 
         // Sample initial `cb0` from prefill logits
         let mut cb0 = sample_talker_cb0(
+            &mut sampling,
             &mut talker_logits,
             &generated_cb0,
             frames.len(),
@@ -1720,8 +1758,8 @@ impl<'a> Qwen3ArEngine<'a> {
                 &mut t_proj_out[..h],
                 &mut t_gate[..inter],
                 &mut t_up[..inter],
-                &mut talker_k_cache,
-                &mut talker_v_cache,
+                talker_k_cache,
+                talker_v_cache,
             )?;
             rmsnorm(
                 &t_hidden[..h],
@@ -1738,6 +1776,7 @@ impl<'a> Qwen3ArEngine<'a> {
                 &mut talker_logits,
             );
             cb0 = sample_talker_cb0(
+                &mut sampling,
                 &mut talker_logits,
                 &generated_cb0,
                 frames.len(),
@@ -1755,7 +1794,16 @@ impl<'a> Qwen3ArEngine<'a> {
         let total_ms = t_all.elapsed().as_secs_f64() * 1000.0;
         let frames_generated = frames.len();
         let text_token_count = text_tokens.len();
-        Ok(ArGenerateOutput {
+        // Error and cancellation paths simply drop the workspace.
+        if workspace.retained_bytes() <= TalkerWorkspace::LIMIT
+            && !cancel.is_some_and(|c| c.is_cancelled())
+        {
+            let mut idle = self.idle_talker.lock().unwrap_or_else(|e| e.into_inner());
+            if idle.is_none() {
+                *idle = Some(workspace);
+            }
+        }
+        let output = ArGenerateOutput {
             frames,
             stopped_by_eos,
             text_tokens,
@@ -1770,7 +1818,9 @@ impl<'a> Qwen3ArEngine<'a> {
                 cp_total_ms,
                 total_ms,
             },
-        })
+        };
+        crate::diagnostics::ar(std::slice::from_ref(&output));
+        Ok(output)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2156,7 +2206,7 @@ impl<'a> Qwen3ArEngine<'a> {
             &mut sc.normed_1,
         );
         cp.lm_heads[0].matmul(&self.backend, pool, arena, 1, &sc.normed_1, &mut sc.logits);
-        let mut prev_cb = sample_subtalker(&mut sc.logits, cfg, rng);
+        let mut prev_cb = sample_subtalker(&mut sc.sampling, &mut sc.logits, cfg, rng);
         frame_out[1] = prev_cb as u16;
 
         // Step B: Autoregressive CP steps `g = 1 .. cp.num_steps` (generating `cb2..cb15`)
@@ -2259,7 +2309,7 @@ impl<'a> Qwen3ArEngine<'a> {
 
             rmsnorm(&sc.hidden_1, &cp.final_norm, DEFAULT_RMS_EPS, &mut sc.normed_1);
             cp.lm_heads[g].matmul(&self.backend, pool, arena, 1, &sc.normed_1, &mut sc.logits);
-            prev_cb = sample_subtalker(&mut sc.logits, cfg, rng);
+            prev_cb = sample_subtalker(&mut sc.sampling, &mut sc.logits, cfg, rng);
             frame_out[g + 1] = prev_cb as u16;
         }
 
@@ -2465,6 +2515,7 @@ impl<'a> Qwen3ArEngine<'a> {
         for a in 0..m {
             let b = active_lanes[a];
             let c = sample_subtalker(
+                &mut sc.sampling,
                 &mut sc.logits[a * vocab..(a + 1) * vocab],
                 &requests[b],
                 &mut rngs[b],
@@ -2643,6 +2694,7 @@ impl<'a> Qwen3ArEngine<'a> {
             for a in 0..m {
                 let b = active_lanes[a];
                 let c = sample_subtalker(
+                    &mut sc.sampling,
                     &mut sc.logits[a * vocab..(a + 1) * vocab],
                     &requests[b],
                     &mut rngs[b],
@@ -2700,6 +2752,7 @@ struct BuiltPrompt {
 
 /// Reusable zero-allocation scratchpad for the 5L Code Predictor (`L <= 16`).
 struct CpScratch {
+    sampling: SamplingScratch,
     mtp_in_2: Vec<f32>,
     hidden_2: Vec<f32>,
     normed_2: Vec<f32>,
@@ -2737,6 +2790,7 @@ impl CpScratch {
         let inter = cp.intermediate_size;
         let emb_dim = cp.codec_embeddings[0].dim();
         Self {
+            sampling: SamplingScratch::new(cp.vocab_size),
             mtp_in_2: vec![0.0f32; 2 * emb_dim],
             hidden_2: vec![0.0f32; 2 * h],
             normed_2: vec![0.0f32; 2 * h],
@@ -2770,6 +2824,7 @@ impl CpScratch {
 
 /// Reusable zero-allocation scratchpad for batched 5L Code Predictor (`B = 1..=4`, `L <= 16` per lane).
 struct CpBatchScratch {
+    sampling: SamplingScratch,
     mtp_in_2: Vec<f32>,
     hidden_2: Vec<f32>,
     normed_2: Vec<f32>,
@@ -2809,6 +2864,7 @@ impl CpBatchScratch {
         let emb_dim = cp.codec_embeddings[0].dim();
         let m2 = 2 * max_batch;
         Self {
+            sampling: SamplingScratch::new(cp.vocab_size),
             mtp_in_2: vec![0.0f32; m2 * emb_dim],
             hidden_2: vec![0.0f32; m2 * h],
             normed_2: vec![0.0f32; m2 * h],
@@ -2840,6 +2896,23 @@ impl CpBatchScratch {
     }
 }
 
+// Each worker reuses its own stack slice across heads/queries. Longer
+// contexts spill to a temporary allocation that is never retained.
+const STACK_SCORES: usize = 1024;
+
+fn attention_scores<'a>(
+    len: usize,
+    stack: &'a mut [f32; STACK_SCORES],
+    spill: &'a mut Vec<f32>,
+) -> &'a mut [f32] {
+    if len <= stack.len() {
+        &mut stack[..len]
+    } else {
+        spill.resize(len, 0.0);
+        spill
+    }
+}
+
 /// Parallel head-major causal GQA attention across `m` batched active sentences where each lane `ti`
 /// attends over its own `[0..=lane_pos[ti]]` slice of its per-lane KV cache.
 #[allow(clippy::too_many_arguments)]
@@ -2866,7 +2939,9 @@ fn gqa_causal_attn_head_major_batched(
     let out_addr = out.as_mut_ptr() as usize;
 
     pool.parallel_for(m * num_heads, 2, |item_start, item_end| {
-        let mut scores = vec![0.0f32; max_seq_len];
+        let mut stack = [0.0; STACK_SCORES];
+        let mut spill = Vec::new();
+        let scores = attention_scores(max_seq_len, &mut stack, &mut spill);
         let q_ptr = q_addr as *const f32;
         let o_ptr = out_addr as *mut f32;
 
@@ -2953,7 +3028,9 @@ fn gqa_causal_attn_head_major(
 
     pool.parallel_for(num_heads, 2, |h_start, h_end| {
         let max_len = pos_start + m;
-        let mut scores = vec![0.0f32; max_len];
+        let mut stack = [0.0; STACK_SCORES];
+        let mut spill = Vec::new();
+        let scores = attention_scores(max_len, &mut stack, &mut spill);
         let q_ptr = q_addr as *const f32;
         let k_ptr = k_addr as *const f32;
         let v_ptr = v_addr as *const f32;
@@ -3090,9 +3167,27 @@ fn load_decoder_layer<'a>(
     })
 }
 
+// One workspace per generation and decoder, shared serially by active lanes.
+// Both vocabulary sizes are checked at bind time. No state enters the shared cache.
+struct SamplingScratch {
+    candidates: Vec<(usize, f32)>,
+    seen: Vec<bool>,
+}
+
+impl SamplingScratch {
+    fn new(vocab: usize) -> Self {
+        assert!(vocab <= u16::MAX as usize + 1);
+        Self {
+            candidates: Vec::with_capacity(vocab),
+            seen: Vec::new(),
+        }
+    }
+}
+
 /// Apply official Qwen3-TTS Talker suppression mask, repetition penalty, min_new_tokens,
 /// and top-k/top-p/temperature sampling (or greedy argmax).
 fn sample_talker_cb0(
+    scratch: &mut SamplingScratch,
     logits: &mut [f32],
     history: &[u32],
     frames_generated: usize,
@@ -3116,7 +3211,9 @@ fn sample_talker_cb0(
     if cfg.repetition_penalty > 1.0 && !history.is_empty() {
         let pen = cfg.repetition_penalty;
         // Deduplicate by scanning history (short sequence, <= max_frames)
-        let mut seen = vec![false; vocab];
+        let seen = &mut scratch.seen;
+        seen.clear();
+        seen.resize(vocab, false);
         for &tok in history {
             let idx = tok as usize;
             if idx < vocab && !seen[idx] {
@@ -3128,11 +3225,25 @@ fn sample_talker_cb0(
             }
         }
     }
-    sample_logits(logits, cfg.do_sample, cfg.temperature, cfg.top_k, cfg.top_p, rng)
+    sample_logits(
+        &mut scratch.candidates,
+        logits,
+        cfg.do_sample,
+        cfg.temperature,
+        cfg.top_k,
+        cfg.top_p,
+        rng,
+    )
 }
 
-fn sample_subtalker(logits: &mut [f32], cfg: &ArGenerateConfig, rng: &mut SplitMix64) -> u32 {
+fn sample_subtalker(
+    scratch: &mut SamplingScratch,
+    logits: &mut [f32],
+    cfg: &ArGenerateConfig,
+    rng: &mut SplitMix64,
+) -> u32 {
     sample_logits(
+        &mut scratch.candidates,
         logits,
         cfg.subtalker_do_sample,
         cfg.subtalker_temperature,
@@ -3143,7 +3254,8 @@ fn sample_subtalker(logits: &mut [f32], cfg: &ArGenerateConfig, rng: &mut SplitM
 }
 
 fn sample_logits(
-    logits: &mut [f32],
+    candidates: &mut Vec<(usize, f32)>,
+    logits: &[f32],
     do_sample: bool,
     temperature: f32,
     top_k: usize,
@@ -3154,42 +3266,72 @@ fn sample_logits(
         return argmax(logits);
     }
 
-    let inv_t = 1.0 / temperature;
-    let mut candidates: Vec<(usize, f32)> = logits
-        .iter()
-        .enumerate()
-        .filter(|(_, &v)| v.is_finite())
-        .map(|(i, &v)| (i, v * inv_t))
-        .collect();
+    rank_candidates(candidates, logits, temperature, top_k);
     if candidates.is_empty() {
         return 0;
     }
+    draw_candidate(candidates, top_p, rng)
+}
 
-    let k = if top_k > 0 && top_k < candidates.len() {
-        top_k
-    } else {
-        candidates.len()
+fn rank_candidates(
+    candidates: &mut Vec<(usize, f32)>,
+    logits: &[f32],
+    temperature: f32,
+    top_k: usize,
+) {
+    let inv_t = 1.0 / temperature;
+    let refill = |dst: &mut Vec<(usize, f32)>| {
+        dst.clear();
+        for (id, &v) in logits.iter().enumerate() {
+            if v.is_finite() {
+                dst.push((id, v * inv_t));
+            }
+        }
     };
-    candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-    candidates.truncate(k);
+    refill(candidates);
+    let descending = |a: &(usize, f32), b: &(usize, f32)| b.1.total_cmp(&a.1);
+    if top_k > 0 && top_k < candidates.len() {
+        // The pivot is the best excluded score. Ties below it cannot affect
+        // the selected prefix. Compare scaled scores, including signed zero.
+        let (prefix, pivot, _) = candidates.select_nth_unstable_by(top_k, descending);
+        prefix.sort_unstable_by(descending);
+        if !prefix.windows(2).any(|w| descending(&w[0], &w[1]).is_eq())
+            && !descending(&prefix[top_k - 1], pivot).is_eq()
+        {
+            candidates.truncate(top_k);
+            return;
+        }
+        // Unstable sort's tie order depends on the original input permutation.
+        refill(candidates);
+    }
+    candidates.sort_unstable_by(descending);
+    if top_k > 0 {
+        candidates.truncate(top_k);
+    }
+}
 
+fn draw_candidate(
+    candidates: &mut Vec<(usize, f32)>,
+    top_p: f32,
+    rng: &mut SplitMix64,
+) -> u32 {
     let max_l = candidates[0].1;
     let mut sum = 0.0f32;
-    for (_, v) in &mut candidates {
+    for (_, v) in candidates.iter_mut() {
         *v = (*v - max_l).exp();
         sum += *v;
     }
     if sum <= 0.0 || !sum.is_finite() {
         return candidates[0].0 as u32;
     }
-    for (_, v) in &mut candidates {
+    for (_, v) in candidates.iter_mut() {
         *v /= sum;
     }
 
     if top_p < 1.0 && top_p > 0.0 {
         let mut cum = 0.0f32;
         let mut keep = 0usize;
-        for (_, p) in &candidates {
+        for (_, p) in candidates.iter() {
             cum += *p;
             keep += 1;
             if cum >= top_p {
@@ -3199,7 +3341,7 @@ fn sample_logits(
         candidates.truncate(keep.max(1));
         let renorm: f32 = candidates.iter().map(|(_, p)| *p).sum();
         if renorm > 0.0 {
-            for (_, p) in &mut candidates {
+            for (_, p) in candidates.iter_mut() {
                 *p /= renorm;
             }
         }
@@ -3207,7 +3349,7 @@ fn sample_logits(
 
     let r = rng.next_f32();
     let mut acc = 0.0f32;
-    for &(idx, p) in &candidates {
+    for &(idx, p) in candidates.iter() {
         acc += p;
         if r <= acc {
             return idx as u32;
@@ -3314,6 +3456,105 @@ mod tests {
     use voice_hal::arena::align_up;
     use voice_hal::quant::{f16_from_f32, CanonicalQ4G32, CanonicalQ8G32};
     use voice_hal::{ClusterRole, DeviceProfile};
+
+    #[test]
+    fn talker_workspace_reuses_capacity_but_never_prior_samples() {
+        let mut workspace = TalkerWorkspace::default();
+        workspace.reset(2, 120);
+        let bytes = workspace.retained_bytes();
+        workspace.keys[0].fill(42.0);
+        workspace.values[1].fill(-1.0);
+        for len in [17, 120] {
+            workspace.reset(2, len);
+            assert_eq!(workspace.retained_bytes(), bytes);
+            for layer in workspace.keys.iter().chain(&workspace.values) {
+                assert_eq!(layer.len(), len);
+                assert!(layer.iter().all(|&v| v == 0.0));
+            }
+        }
+    }
+
+    #[test]
+    fn partial_selection_matches_full_sort_and_seeded_top_p() {
+        let mut data = SplitMix64::new(123);
+        let cases = [
+            (0..2048).map(|_| data.next_f32()).collect::<Vec<_>>(),
+            (0..257).map(|i| ((i * 31) % 17) as f32).collect(),
+            vec![1.0; 128],
+            vec![3.0, 1.0, 2.0, 2.0, 0.0],
+            vec![3.0, 3.0, 2.0, 1.0, 0.0],
+            vec![f32::NAN, -0.0, 0.0, f32::INFINITY, 1.0, f32::NEG_INFINITY],
+            vec![f32::MAX, f32::MAX, 0.0],
+            vec![f32::NEG_INFINITY, f32::NAN],
+        ];
+        let mut scratch = SamplingScratch::new(2048);
+        let ptr = scratch.candidates.as_ptr();
+        for logits in cases {
+            for temp in [0.4_f32, 0.6, 1.0] {
+                for k in [0, 1, 2, 3, 16, 24, logits.len() - 1, logits.len(), usize::MAX] {
+                    // Original full sort in token order, before softmax/Top-P.
+                    let inv_t = 1.0 / temp;
+                    let mut full: Vec<_> = logits.iter().enumerate()
+                        .filter(|(_, &v)| v.is_finite())
+                        .map(|(id, &v)| (id, v * inv_t))
+                        .collect();
+                    full.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+                    if k > 0 {
+                        full.truncate(k);
+                    }
+                    rank_candidates(&mut scratch.candidates, &logits, temp, k);
+                    assert_eq!(scratch.candidates, full);
+                    for seed in [0, 42, u64::MAX] {
+                        let mut expected = SplitMix64::new(seed);
+                        let mut actual = SplitMix64::new(seed);
+                        for p in [0.0, 0.01, 0.8, 0.82, 1.0] {
+                            let want = if full.is_empty() {
+                                0
+                            } else {
+                                draw_candidate(&mut full.clone(), p, &mut expected)
+                            };
+                            let got = sample_logits(
+                                &mut scratch.candidates, &logits, true, temp, k, p, &mut actual,
+                            );
+                            assert_eq!(got, want, "seed={seed}, temp={temp}, k={k}, p={p}");
+                            assert_eq!(actual.state, expected.state);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(scratch.candidates.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn talker_scratch_resets_repetition_mask_between_lanes() {
+        let mut scratch = SamplingScratch::new(2048);
+        let cfg = ArGenerateConfig {
+            do_sample: false,
+            repetition_penalty: 2.0,
+            ..Default::default()
+        };
+        let mut rng = SplitMix64::new(42);
+        for id in [0, 1, 0, 0] {
+            let mut logits = vec![0.0; 2048];
+            logits[..2].fill(1.0);
+            let got = sample_talker_cb0(&mut scratch, &mut logits, &[id, id], 2, &cfg, &mut rng);
+            assert_eq!(got, 1 - id);
+            assert_eq!(logits[id as usize], 0.5);
+        }
+    }
+
+    #[test]
+    fn attention_scores_spill_only_above_stack_limit() {
+        let mut stack = [0.0; STACK_SCORES];
+        let mut spill = Vec::new();
+        for len in [1, STACK_SCORES, STACK_SCORES + 1] {
+            let scores = attention_scores(len, &mut stack, &mut spill);
+            assert_eq!(scores.len(), len);
+            scores[len - 1] = 1.0;
+            assert_eq!(spill.is_empty(), len <= STACK_SCORES);
+        }
+    }
 
     /// Build a compact synthetic `.qtts` container with real Talker (2L) + Code Predictor (2L, 15 heads)
     /// dimensions (`H=64, I=128, CP_H=32, CP_I=64, head_dim=16, heads=4, kv=2, codec_vocab=2200, cp_vocab=64`)

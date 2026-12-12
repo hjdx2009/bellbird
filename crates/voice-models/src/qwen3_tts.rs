@@ -54,7 +54,7 @@ fn stream_chunk_threshold(emitted: usize, is_first_sentence: bool, is_batch_lane
         } else if rate > 1.05 {
             14 // 1.12s raw -> 896ms @ 1.25x cushion
         } else {
-            FIRST_CHUNK_FRAMES // 800ms @ 1.0x
+            FIRST_CHUNK_FRAMES // 960ms @ 1.0x
         }
     } else if is_batch_lane && emitted == 0 {
         // Front lane of a Batch=2..4 wave: emit first 6 frames ASAP (~600ms instead of 1.3s)
@@ -65,10 +65,44 @@ fn stream_chunk_threshold(emitted: usize, is_first_sentence: bool, is_batch_lane
     }
 }
 
-/// Minimum live unplayed audio cushion (seconds of scaled playback) required before switching
-/// from high-cadence `B=1` (~28 f/s) into `Batch=2..4` (~10.5 f/s per lane).
-/// Bounded by `max_extra_b1_lead_in(rate)` so AR ALWAYS enters `Batch=4` on the paragraph body
-/// (even under Dozing clock caps) and frees all Perf cores for ultra-fast `Code2Wav`.
+/// Producer-side estimate only. Model uninterrupted drain from first PCM delivery.
+/// Neither a successful callback nor a pull tells us the device playback position.
+/// Samples already include Sonic scaling, so do not divide by speech rate again.
+fn estimated_lead_sec(samples: u64, first_ms_plus_one: u64, now_ms: u64) -> Option<f64> {
+    let first_ms = first_ms_plus_one.checked_sub(1)?;
+    let elapsed_ms = now_ms.checked_sub(first_ms)?;
+    let produced = samples as f64 / AUDIO_SAMPLE_RATE as f64;
+    Some((produced - elapsed_ms as f64 / 1000.0).max(0.0))
+}
+
+/// Opt-in S1 second dispatch only. Keep the cold first chunk, then try 8..11
+/// frames (10..11 at higher rates) before resuming the usual 12. Never wait
+/// for feedback. A missing first delivery, high heat or >1.5x keeps baseline.
+fn early_second_chunk(
+    pending: usize,
+    rate: f32,
+    level: ThermalLevel,
+    since_dispatch: Duration,
+    delivered_samples: u64,
+) -> bool {
+    let min_frames = if rate > 1.05 { 10 } else { 8 };
+    if !(min_frames..STREAM_CHUNK_FRAMES).contains(&pending)
+        || !(0.5..=1.5).contains(&rate)
+        || level >= ThermalLevel::Moderate
+        || since_dispatch.is_zero()
+    {
+        return false;
+    }
+    // The first callback has returned and AR has generated pending frames in
+    // parallel. Their shared elapsed time bounds both costs. Require 20% slack
+    // against the scaled duration of the shorter span at the observed AR pace.
+    let first_frames = stream_chunk_threshold(0, true, false, rate);
+    let first_sec = delivered_samples as f64 / AUDIO_SAMPLE_RATE as f64;
+    since_dispatch.as_secs_f64() <= 0.8 * first_sec * pending as f64 / first_frames as f64
+}
+
+/// Target estimated lead before switching from B=1 to batched AR.
+/// The number of extra B=1 sentences is bounded even without PCM feedback.
 #[inline]
 fn target_batch_cushion_sec(rate: f32) -> f64 {
     if rate > 1.35 {
@@ -338,8 +372,23 @@ pub struct Qwen3LoadStats {
     pub code2wav_dims: Code2WavDims,
 }
 
+// Bind once against stable owners. No stream or decoder history lives in the cell.
+struct QwenWeights<'a> {
+    ar: Qwen3ArEngine<'a>,
+    decoder: Code2WavDecoder<'a>,
+}
+
+self_cell::self_cell! {
+    struct PreparedQwen {
+        owner: (Arc<QttsContainer>, Arc<RepackCache>, Arc<Code2WavTapCache>),
+        #[covariant]
+        dependent: QwenWeights,
+    }
+}
+
 /// Production `Qwen3-TTS-12Hz` end-to-end synthesis pipeline backed by zero-copy `.qtts` + `.repack`.
 pub struct Qwen3TtsPipeline {
+    prepared: Arc<std::sync::Mutex<PreparedQwen>>,
     thermal_status: Option<Arc<AtomicU8>>,
     container: Arc<QttsContainer>,
     repack: Arc<RepackCache>,
@@ -393,20 +442,28 @@ impl Qwen3TtsPipeline {
         // + pre-transposed FP16 Code2Wav tap mmap cache across all future `synthesize_stream` calls!
         let c2w_taps = Arc::new(Code2WavTapCache::open_or_build(&container, cache_dir)?);
         let shared_ar = Arc::new(Qwen3ArSharedCache::from_qtts(&container)?);
-        let ar = Qwen3ArEngine::load_with_shared(&container, &repack, profile.isa_tier, &shared_ar)?;
-        let c2w = Code2WavDecoder::load_with_tap_cache(&container, Some(&c2w_taps))?;
-
+        let prepared = PreparedQwen::try_new(
+            (container.clone(), repack.clone(), c2w_taps.clone()),
+            |(model, cache, taps)| -> Result<_, TtsError> {
+                Ok(QwenWeights {
+                    ar: Qwen3ArEngine::load_with_shared(model, cache, profile.isa_tier, &shared_ar)?,
+                    decoder: Code2WavDecoder::load_with_tap_cache(model, Some(taps))?,
+                })
+            },
+        )?;
+        let weights = prepared.borrow_dependent();
         let load_stats = Qwen3LoadStats {
             open_ms,
             repack_ms,
             repack_cache_hit,
-            ar_dims: ar.dims,
-            code2wav_dims: c2w.dims,
+            ar_dims: weights.ar.dims.clone(),
+            code2wav_dims: weights.decoder.dims.clone(),
         };
 
         let voices = curated_voices();
 
         Ok(Self {
+            prepared: Arc::new(std::sync::Mutex::new(prepared)),
             thermal_status: None,
             container,
             repack,
@@ -484,6 +541,70 @@ pub(crate) enum StreamItem {
     Done,
 }
 
+/// Bytes ready inside Rust, including the partially consumed block. Android's
+/// playback position is unknown. Permit one oversized block on an empty queue.
+#[derive(Default)]
+pub(crate) struct PcmBudget {
+    bytes: std::sync::Mutex<usize>,
+    changed: std::sync::Condvar,
+}
+
+impl PcmBudget {
+    const MAX: usize = 3 * AUDIO_SAMPLE_RATE as usize * AUDIO_BYTES_PER_SAMPLE;
+
+    fn reserve(&self, n: usize, cancel: &CancelToken) -> Result<(), TtsError> {
+        let mut queued = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
+        while *queued > 0 && queued.saturating_add(n) > Self::MAX {
+            if cancel.is_cancelled() {
+                return Err(TtsError::Cancelled);
+            }
+            // External C cancellation is atomic and does not take this mutex.
+            queued = self.changed.wait_timeout(queued, Duration::from_millis(10))
+                .unwrap_or_else(|e| e.into_inner()).0;
+        }
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        *queued += n;
+        Ok(())
+    }
+
+    fn release(&self, n: usize) {
+        let mut queued = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
+        *queued = queued.saturating_sub(n);
+        self.changed.notify_one();
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct StreamSender {
+    tx: SyncSender<StreamItem>,
+    budget: Arc<PcmBudget>,
+}
+
+impl StreamSender {
+    pub(crate) fn new(tx: SyncSender<StreamItem>) -> Self {
+        Self { tx, budget: Arc::default() }
+    }
+
+    pub(crate) fn budget(&self) -> Arc<PcmBudget> {
+        self.budget.clone()
+    }
+
+    pub(crate) fn send(&self, item: StreamItem, cancel: &CancelToken) -> Result<(), TtsError> {
+        let n = match &item {
+            StreamItem::PcmBytes(bytes) => bytes.len(),
+            _ => return send_stream_item_cancellable(&self.tx, item, cancel),
+        };
+        self.budget.reserve(n, cancel)?;
+        let result = send_stream_item_cancellable(&self.tx, item, cancel);
+        if result.is_err() {
+            self.budget.release(n);
+        }
+        result
+    }
+}
+
 enum ReadState {
     Data,
     PendingError(TtsError),
@@ -493,6 +614,7 @@ enum ReadState {
 
 /// Shared pull protocol for both model workers. Only Done is a successful EOF.
 pub(crate) struct WorkerPcmStream {
+    budget: Arc<PcmBudget>,
     rx: Option<Receiver<StreamItem>>,
     cancel: CancelToken,
     pending: Vec<u8>,
@@ -506,6 +628,7 @@ impl Drop for WorkerPcmStream {
         // Cancel AND disconnect the receiver BEFORE joining the worker thread so a full
         // bounded sync_channel can NEVER deadlock `voice_stream_free`.
         self.cancel.cancel();
+        self.budget.changed.notify_all();
         drop(self.rx.take());
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
@@ -520,6 +643,7 @@ impl WorkerPcmStream {
         worker: JoinHandle<()>,
     ) -> Self {
         Self {
+            budget: Arc::default(),
             rx: Some(rx),
             cancel,
             pending: Vec::new(),
@@ -527,6 +651,11 @@ impl WorkerPcmStream {
             state: ReadState::Data,
             worker: Some(worker),
         }
+    }
+
+    pub(crate) fn with_budget(mut self, budget: Arc<PcmBudget>) -> Self {
+        self.budget = budget;
+        self
     }
 
     fn receive(&mut self, timeout: Duration) {
@@ -582,6 +711,7 @@ impl PcmStream for WorkerPcmStream {
         let n = max_bytes.min(self.pending.len() - self.pending_pos);
         out_buf[..n].copy_from_slice(&self.pending[self.pending_pos..self.pending_pos + n]);
         self.pending_pos += n;
+        self.budget.release(n);
         if self.pending_pos == self.pending.len() {
             // Preserve a peeked error across the successful delivery of these bytes.
             self.receive(Duration::ZERO);
@@ -617,6 +747,7 @@ impl VoicePipeline for Qwen3TtsPipeline {
         let (speaker, language) = self.resolve_validated_voice(&req.voice_id, &req.text)?;
         let rate = req.clamped_rate();
 
+        let prepared = self.prepared.clone();
         let container = Arc::clone(&self.container);
         let repack = Arc::clone(&self.repack);
         let c2w_taps = Arc::clone(&self.c2w_taps);
@@ -628,6 +759,8 @@ impl VoicePipeline for Qwen3TtsPipeline {
             .unwrap_or_else(|| Arc::new(AtomicU8::new(thermal as u8)));
         let permit = WorkerPermit::acquire(&status)?;
         let (tx, rx) = mpsc::sync_channel::<StreamItem>(STREAM_CHANNEL_CAPACITY);
+        let tx = StreamSender::new(tx);
+        let budget = tx.budget();
         let worker_cancel = cancel.clone();
         let text = req.text;
 
@@ -635,24 +768,41 @@ impl VoicePipeline for Qwen3TtsPipeline {
             .name("qwen3-tts-stream".into())
             .spawn(move || {
                 let _permit = permit;
-                run_stream_worker(
-                    &container,
-                    &repack,
-                    &c2w_taps,
-                    &shared_ar,
-                    &profile,
-                    status,
-                    &text,
-                    &speaker,
-                    &language,
-                    rate,
-                    &worker_cancel,
-                    &tx,
-                );
+                let binding = Instant::now();
+                let run = |ar: &mut Qwen3ArEngine<'_>, decoder: &Code2WavDecoder<'_>, reused: bool| {
+                    let bind_us = binding.elapsed().as_micros();
+                    crate::diagnostics::log(|| format!("stage=qwen_bind reused={reused} bind_us={bind_us}"));
+                    ar.thermal_status = Some(status.clone());
+                    let result = synthesize_streaming_inner(
+                        ar, decoder, &profile, status.clone(), &text, &speaker, &language,
+                        rate, &worker_cancel, &tx,
+                    );
+                    ar.thermal_status = None;
+                    result
+                };
+                let result = if worker_cancel.is_cancelled() {
+                    Err(TtsError::Cancelled)
+                } else if let Ok(mut cached) = prepared.try_lock() {
+                    cached.with_dependent_mut(|_, weights| run(&mut weights.ar, &weights.decoder, true))
+                } else {
+                    // Do not block another admitted stream behind a stalled PCM consumer.
+                    (|| {
+                        let mut ar = Qwen3ArEngine::load_with_shared(
+                            &container, &repack, profile.isa_tier, &shared_ar,
+                        )?;
+                        let decoder = Code2WavDecoder::load_with_tap_cache(&container, Some(&c2w_taps))?;
+                        run(&mut ar, &decoder, false)
+                    })()
+                };
+                let terminal = match result {
+                    Ok(()) => StreamItem::Done,
+                    Err(err) => StreamItem::Error(err),
+                };
+                let _ = tx.send(terminal, &worker_cancel);
             })
             .map_err(|e| TtsError::Internal(format!("failed to spawn synthesis worker: {e}")))?;
 
-        Ok(Box::new(WorkerPcmStream::new(rx, cancel, worker)))
+        Ok(Box::new(WorkerPcmStream::new(rx, cancel, worker).with_budget(budget)))
     }
 }
 
@@ -676,31 +826,6 @@ pub(crate) fn send_stream_item_cancellable(
             }
         }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_stream_worker(
-    container: &QttsContainer,
-    repack: &RepackCache,
-    c2w_taps: &Code2WavTapCache,
-    shared_ar: &Qwen3ArSharedCache,
-    profile: &DeviceProfile,
-    status: Arc<AtomicU8>,
-    text: &str,
-    speaker: &str,
-    language: &str,
-    rate: f32,
-    cancel: &CancelToken,
-    tx: &SyncSender<StreamItem>,
-) {
-    let res = synthesize_streaming_inner(
-        container, repack, c2w_taps, shared_ar, profile, status, text, speaker, language, rate, cancel, tx,
-    );
-    let terminal = match res {
-        Ok(()) => StreamItem::Done,
-        Err(err) => StreamItem::Error(err),
-    };
-    let _ = send_stream_item_cancellable(tx, terminal, cancel);
 }
 
 /// Configuration options for dual-cluster audiobook paragraph synthesis.
@@ -849,10 +974,8 @@ fn send_vocoder_job_cancellable(
 
 #[allow(clippy::too_many_arguments)]
 fn synthesize_streaming_inner(
-    container: &QttsContainer,
-    repack: &RepackCache,
-    c2w_taps: &Code2WavTapCache,
-    shared_ar: &Qwen3ArSharedCache,
+    ar: &Qwen3ArEngine<'_>,
+    c2w: &Code2WavDecoder<'_>,
     profile: &DeviceProfile,
     status: Arc<AtomicU8>,
     text: &str,
@@ -860,15 +983,11 @@ fn synthesize_streaming_inner(
     language: &str,
     rate: f32,
     cancel: &CancelToken,
-    tx: &SyncSender<StreamItem>,
+    tx: &StreamSender,
 ) -> Result<(), TtsError> {
     if cancel.is_cancelled() {
         return Err(TtsError::Cancelled);
     }
-
-    let mut ar = Qwen3ArEngine::load_with_shared(container, repack, profile.isa_tier, shared_ar)?;
-    ar.thermal_status = Some(status.clone());
-    let c2w = Code2WavDecoder::load_with_tap_cache(container, Some(c2w_taps))?;
 
     let opts = ParagraphSynthOptions {
         text: text.to_string(),
@@ -879,7 +998,7 @@ fn synthesize_streaming_inner(
         ..Default::default()
     };
 
-    execute_dual_cluster_audiobook(&ar, &c2w, profile, &opts, cancel, |pcm_chunk| {
+    let stats = execute_dual_cluster_audiobook(ar, c2w, profile, &opts, cancel, |pcm_chunk| {
         if pcm_chunk.is_empty() {
             return Ok(());
         }
@@ -889,8 +1008,12 @@ fn synthesize_streaming_inner(
         if cancel.is_cancelled() {
             return Err(TtsError::Cancelled);
         }
-        send_stream_item_cancellable(tx, StreamItem::PcmBytes(pcm_bytes), cancel)
+        tx.send(StreamItem::PcmBytes(pcm_bytes), cancel)
     })?;
+    crate::diagnostics::log(|| format!(
+        "stage=qwen sentences={} vocoder_ms={:.2} wall_ms={:.2} first_pcm_ms={:.2}",
+        stats.sentences, stats.code2wav_ms, stats.wall_ms, stats.ttfa_ms
+    ));
     Ok(())
 }
 
@@ -1185,6 +1308,10 @@ where
                 Ok(())
             };
 
+            // Snapshot once per paragraph. Unset or any value except "1" preserves M8.1.
+            let progressive = std::env::var_os("VOICE_QWEN_PROGRESSIVE_CHUNKS")
+                .is_some_and(|value| value == "1");
+            let mut first_dispatch: Option<Instant> = None;
             let s1_out = ar.generate_codes_cancellable(
                 ar_pool.as_ref().expect("ar_pool"),
                 &s1_cfg,
@@ -1193,7 +1320,19 @@ where
                     s1_all_frames.push(frame);
                     let pending = s1_all_frames.len() - s1_emitted;
                     let threshold = stream_chunk_threshold(s1_emitted, true, false, rate);
-                    if pending >= threshold {
+                    if pending >= threshold
+                        || first_dispatch.is_some_and(|start| {
+                            let samples = emitted_samples_ref.load(Ordering::Acquire);
+                            early_second_chunk(
+                                pending,
+                                rate,
+                                live_level(),
+                                start.elapsed(),
+                                samples,
+                            )
+                        })
+                    {
+                        first_dispatch = (progressive && s1_emitted == 0).then(Instant::now);
                         dispatch_stream_chunk(&s1_all_frames, &mut s1_emitted, 0)?;
                     }
                     Ok(())
@@ -1262,9 +1401,8 @@ where
                     let mut eff_batch = batch_limit(level, remaining);
                     // Bounded Adaptive Lead-In:
                     // Batch=4 produces lane 0 at ~10.5 f/s (< 12.5 @ 1x, < 15.6 @ 1.25x, < 18.75 @ 1.5x).
-                    // If S1 was short AND live playback cushion is still thin, run at most 1 extra
-                    // sentence (S2) at fast B=1 (~28 f/s) before switching to Batch=4 so we ALWAYS
-                    // get both a clean lead-in runway AND Batch=4 paragraph throughput!
+                    // If the AR lead is short and PCM lead is low or unknown, allow
+                    // at most one extra B=1 sentence before batching the body.
                     if opts.batch_size_override.is_none()
                         && eff_batch >= 2
                         && extra_b1_used < max_extra_b1
@@ -1272,17 +1410,12 @@ where
                         && ar_lead_frames < target_frames
                     {
                         let first_ms = first_pcm_ms_ref.load(Ordering::Acquire);
-                        let played_sec = if first_ms == 0 {
-                            0.0
-                        } else {
-                            let now_ms = t_wall.elapsed().as_millis() as u64;
-                            now_ms.saturating_sub(first_ms - 1) as f64 / 1000.0
-                        };
-                        let buffered_sec =
-                            (emitted_samples_ref.load(Ordering::Acquire) as f64)
-                                / (AUDIO_SAMPLE_RATE as f64);
-                        let live_cushion_sec = buffered_sec - played_sec;
-                        if live_cushion_sec < target_cushion {
+                        let lead = estimated_lead_sec(
+                            emitted_samples_ref.load(Ordering::Acquire),
+                            first_ms,
+                            t_wall.elapsed().as_millis() as u64,
+                        );
+                        if lead.is_none_or(|sec| sec < target_cushion) {
                             eff_batch = 1;
                             extra_b1_used += 1;
                         }
@@ -1493,74 +1626,75 @@ where
     })
 }
 
-/// Clean raw `\r`/`\n` inside a sentence (so role-delimiter `\n` never leaks into Qwen3 text
-/// tokens) and terminate bare CJK lyric lines with `。` to prevent premature EOS cutoff.
-fn normalize_sentence_for_tts(raw: &str) -> String {
-    let mut cleaned = String::with_capacity(raw.len() + 4);
-    let mut prev_cjk = false;
-    let mut pending_nl = false;
-    for ch in raw.trim().chars() {
-        if ch == '\r' || ch == '\n' {
-            if !cleaned.is_empty() {
-                pending_nl = true;
-            }
-            continue;
-        }
-        if pending_nl {
-            pending_nl = false;
-            let cur_cjk = ('\u{4E00}'..='\u{9FFF}').contains(&ch);
-            if prev_cjk || cur_cjk {
-                if !matches!(
-                    cleaned.chars().last(),
-                    Some('，' | '。' | '！' | '？' | '；' | '：' | ',' | '.' | '!' | '?')
-                ) {
-                    cleaned.push('，');
-                }
-            } else if !cleaned.ends_with(' ') {
-                cleaned.push(' ');
-            }
-        }
-        cleaned.push(ch);
-        prev_cjk = ('\u{4E00}'..='\u{9FFF}').contains(&ch);
-    }
-    let trimmed = cleaned.trim();
-    let mut out = trimmed.to_string();
-    if let Some(last) = out.chars().last() {
-        if ('\u{4E00}'..='\u{9FFF}').contains(&last) {
-            out.push('。');
-        }
-    }
-    out
-}
-
-/// Split an incoming paragraph (e.g. 150~500 chars from Legado) into balanced clauses
-/// suitable for S1 streaming + S2..S5 intra-paragraph Batch=4 decoding.
+/// Both pipelines use the same boundaries and conservative spoken forms.
 pub fn split_balanced_sentences(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    for ch in text.chars() {
-        cur.push(ch);
-        let is_hard_punct = matches!(ch, '。' | '！' | '？' | '；' | '.' | '!' | '?' | '\n');
-        let is_soft_punct = matches!(ch, '，' | ',' | '：' | ':');
-        let len = cur.chars().count();
-        if (is_hard_punct && len >= 10) || (is_soft_punct && len >= 42) || len >= 64 {
-            let norm = normalize_sentence_for_tts(&cur);
-            if !norm.is_empty() {
-                out.push(norm);
-            }
-            cur.clear();
-        }
-    }
-    let tail = normalize_sentence_for_tts(&cur);
-    if !tail.is_empty() {
-        out.push(tail);
-    }
-    out
+    crate::text_frontend::split_sentences(text)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn byte_budget_allows_large_first_chunk_and_unblocks_on_cancel() {
+        let budget = Arc::new(PcmBudget::default());
+        let token = CancelToken::new();
+        budget.reserve(PcmBudget::MAX + 1, &token).unwrap();
+        let other = budget.clone();
+        let stop = token.clone();
+        let waiter = std::thread::spawn(move || other.reserve(2, &stop));
+        budget.release(1);
+        token.cancel();
+        assert_eq!(waiter.join().unwrap(), Err(TtsError::Cancelled));
+        budget.release(2);
+        budget.reserve(2, &CancelToken::new()).unwrap();
+        assert_eq!(*budget.bytes.lock().unwrap(), PcmBudget::MAX);
+    }
+
+    #[test]
+    fn lead_uses_scaled_samples_once_and_requires_first_delivery() {
+        let second = AUDIO_SAMPLE_RATE as u64;
+        assert_eq!(estimated_lead_sec(second, 0, 500), None);
+        assert_eq!(estimated_lead_sec(second, 502, 500), None);
+        assert_eq!(estimated_lead_sec(second, 1, 250), Some(0.75));
+        assert_eq!(estimated_lead_sec(second, 501, 1750), Some(0.0));
+    }
+
+    #[test]
+    fn progressive_dispatch_preserves_rate_dependent_first_and_batch_sizes() {
+        for (rate, first, earliest) in [(1.0, 12, 8), (1.25, 14, 10), (1.5, 16, 10), (2.0, 16, 12)] {
+            assert_eq!(stream_chunk_threshold(0, true, false, rate), first);
+            assert_eq!(stream_chunk_threshold(first, true, false, rate), 12);
+            assert_eq!(stream_chunk_threshold(0, false, true, rate), 6);
+            assert_eq!(stream_chunk_threshold(6, false, true, rate), 12);
+            let scaled = (first as f32 * 1920.0 / rate) as u64;
+            let dispatch = (1..12)
+                .find(|&pending| {
+                    early_second_chunk(
+                        pending,
+                        rate,
+                        ThermalLevel::None,
+                        Duration::from_millis(300),
+                        scaled,
+                    )
+                })
+                .unwrap_or(12);
+            assert_eq!(dispatch, earliest);
+        }
+    }
+
+    #[test]
+    fn second_chunk_falls_back_without_headroom_or_feedback() {
+        let early = |ms, samples, level| {
+            early_second_chunk(8, 1.0, level, Duration::from_millis(ms), samples)
+        };
+        let samples = 12 * 1920;
+        assert!(!early(0, samples, ThermalLevel::None));
+        assert!(!early(300, 0, ThermalLevel::None));
+        assert!(!early(300, samples, ThermalLevel::Moderate));
+        assert!(!early(513, samples, ThermalLevel::None));
+        assert!(early(511, samples, ThermalLevel::Light));
+    }
 
     #[test]
     fn admission_releases_worker_slot_and_respects_heat() {

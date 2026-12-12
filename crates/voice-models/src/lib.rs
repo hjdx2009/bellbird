@@ -5,11 +5,13 @@
 //! - `qwen3_tts`: Flagship `Qwen3-TTS-12Hz-1.7B-CustomVoice` pipeline (Track A target).
 
 pub mod code2wav;
+mod diagnostics;
 pub mod mock;
 pub mod qtts_format;
 pub mod qwen3_ar;
 pub mod qwen3_tokenizer;
 pub mod qwen3_tts;
+mod text_frontend;
 pub mod voxcpm15;
 
 use voice_contract::{CancelToken, ChunkMeta, SynthesisRequest, ThermalLevel, TtsError, VoiceInfo};
