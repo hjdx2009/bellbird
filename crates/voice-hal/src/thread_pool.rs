@@ -1135,7 +1135,7 @@ mod tests {
         single.parallel_chunks_mut(&mut data, 3, |chunk_start, sub| {
             assert_eq!(chunk_start, 0);
             assert_eq!(sub.len(), 12);
-            for (ci, row) in sub.chunks_exact_mut(3).enumerate() {
+            for (ci, row) in sub.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                 for (j, slot) in row.iter_mut().enumerate() {
                     *slot = (chunk_start + ci) * 10 + j;
                 }

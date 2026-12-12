@@ -99,11 +99,7 @@ impl<'a> FloatWeightView<'a> {
 
     #[inline]
     pub(crate) fn num_elems(&self) -> usize {
-        let mut n = 1usize;
-        for d in 0..self.ndim.min(4) {
-            n *= self.shape[d];
-        }
-        n
+        self.shape[..self.ndim.min(4)].iter().product()
     }
 
     #[inline]
@@ -136,20 +132,20 @@ impl<'a> FloatWeightView<'a> {
         match self.dtype {
             QuantDType::F16 => {
                 let slice = &self.bytes[start * 2..(start + len) * 2];
-                for (i, ch) in slice.chunks_exact(2).enumerate() {
-                    dst[i] = f16_to_f32(u16::from_le_bytes([ch[0], ch[1]]));
+                for (d, &ch) in dst.iter_mut().zip(slice.as_chunks::<2>().0) {
+                    *d = f16_to_f32(u16::from_le_bytes(ch));
                 }
             }
             QuantDType::F32 => {
                 let slice = &self.bytes[start * 4..(start + len) * 4];
-                for (i, ch) in slice.chunks_exact(4).enumerate() {
-                    dst[i] = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                for (d, &ch) in dst.iter_mut().zip(slice.as_chunks::<4>().0) {
+                    *d = f32::from_le_bytes(ch);
                 }
             }
             QuantDType::Bf16 => {
                 let slice = &self.bytes[start * 2..(start + len) * 2];
-                for (i, ch) in slice.chunks_exact(2).enumerate() {
-                    dst[i] = bf16_to_f32(u16::from_le_bytes([ch[0], ch[1]]));
+                for (d, &ch) in dst.iter_mut().zip(slice.as_chunks::<2>().0) {
+                    *d = bf16_to_f32(u16::from_le_bytes(ch));
                 }
             }
             _ => unreachable!(),
@@ -324,8 +320,8 @@ impl<'a> EmbeddingTable<'a> {
             Self::F16 { dim, bytes, .. } => {
                 let start = idx * dim * 2;
                 let row_bytes = &bytes[start..start + dim * 2];
-                for (i, chunk) in row_bytes.chunks_exact(2).enumerate() {
-                    dst[i] = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+                for (d, &chunk) in dst.iter_mut().zip(row_bytes.as_chunks::<2>().0) {
+                    *d = f16_to_f32(u16::from_le_bytes(chunk));
                 }
             }
             Self::Q8(v) => v.dequantize_row(idx, dst),
@@ -340,8 +336,8 @@ impl<'a> EmbeddingTable<'a> {
             Self::F16 { dim, bytes, .. } => {
                 let start = idx * dim * 2;
                 let row_bytes = &bytes[start..start + dim * 2];
-                for (i, chunk) in row_bytes.chunks_exact(2).enumerate() {
-                    dst[i] += f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+                for (d, &chunk) in dst.iter_mut().zip(row_bytes.as_chunks::<2>().0) {
+                    *d += f16_to_f32(u16::from_le_bytes(chunk));
                 }
             }
             Self::Q8(v) => v.add_dequantized_row(idx, dst),
@@ -356,8 +352,8 @@ impl<'a> EmbeddingTable<'a> {
             Self::F16 { dim, bytes, .. } => {
                 let start = id * dim * 2;
                 let row = &bytes[start..start + dim * 2];
-                for (i, ch) in row.chunks_exact(2).enumerate() {
-                    dst[i] = f16_to_f32(u16::from_le_bytes([ch[0], ch[1]])) * scale;
+                for (d, &ch) in dst.iter_mut().zip(row.as_chunks::<2>().0) {
+                    *d = f16_to_f32(u16::from_le_bytes(ch)) * scale;
                 }
             }
             Self::Q8(v) => {

@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from qtts_packer.cli import build_synthetic_qwen3_checkpoint
+from qtts_packer.cli import _detect_arch, build_synthetic_qwen3_checkpoint
 from qtts_packer.format import (
     QTTS_FLAG_ENCODER_STRIPPED,
     QTTS_FLAG_HAS_PREFIX_KV,
@@ -433,3 +433,38 @@ def test_g32_group_size_and_float_exemptions() -> None:
         "base_lm.embed_tokens.weight", (8, 33), VoxCpm15PackConfig()
     )
     assert conv == embedding == (QuantDType.F16, 0)
+
+
+def test_detect_arch_supports_voxcpm15_and_voxcpm2_and_rejects_unknown(tmp_path: Path) -> None:
+    import json
+
+    for idx, ok_cfg in enumerate((
+        {"architecture": "voxcpm", "audio_vae_config": {"sample_rate": 44100}},
+        {"architecture": "voxcpm1.5", "audio_vae_config": {"sample_rate": 44100}},
+        {"architecture": "voxcpm15", "audio_vae_config": {"sample_rate": 44100}},
+        {"architecture": "voxcpm2", "audio_vae_config": {"out_sample_rate": 48000}},
+        {"model_type": "voxcpm2"},
+        {"architecture": "voxcpm", "audio_vae_config": {"out_sample_rate": 48000}},
+    )):
+        d = tmp_path / f"ok_{idx}"
+        d.mkdir()
+        (d / "config.json").write_text(json.dumps(ok_cfg), encoding="utf-8")
+        assert _detect_arch(d) == "voxcpm15"
+
+    for idx, bad_cfg in enumerate((
+        {"architecture": "voxcpm3"},
+        {"model_type": "voxcpm3"},
+        {"architecture": "voxcpm", "audio_vae_config": {"sample_rate": 16000}},
+    )):
+        d = tmp_path / f"bad_{idx}"
+        d.mkdir()
+        (d / "config.json").write_text(json.dumps(bad_cfg), encoding="utf-8")
+        # Even if audiovae.pth is present, unsupported config must fail instead of falling back.
+        (d / "audiovae.pth").write_bytes(b"")
+        with pytest.raises(ValueError, match="Unsupported VoxCPM"):
+            _detect_arch(d)
+
+    qwen_dir = tmp_path / "qwen3"
+    qwen_dir.mkdir()
+    (qwen_dir / "config.json").write_text(json.dumps({"model_type": "qwen3_tts"}), encoding="utf-8")
+    assert _detect_arch(qwen_dir) == "qwen3_tts"

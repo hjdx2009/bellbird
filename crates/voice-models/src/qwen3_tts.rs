@@ -299,7 +299,7 @@ impl Qwen3TtsPipeline {
             open_ms,
             repack_ms,
             repack_cache_hit,
-            ar_dims: weights.ar.dims.clone(),
+            ar_dims: weights.ar.dims,
             code2wav_dims: weights.decoder.dims.clone(),
         };
 

@@ -72,9 +72,23 @@ def _detect_arch(model_dir: Path) -> str:
     cfg_path = model_dir / "config.json"
     if cfg_path.exists():
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-        arch = str(cfg.get("architecture", "")).lower()
-        if arch.startswith("voxcpm"):
+        arch = str(cfg.get("architecture") or cfg.get("model_type") or "").strip().lower()
+        if arch in ("voxcpm15", "voxcpm1.5", "voxcpm2"):
             return "voxcpm15"
+        if arch == "voxcpm":
+            vae_cfg = cfg.get("audio_vae_config") or {}
+            sample_rate = vae_cfg.get("out_sample_rate", vae_cfg.get("sample_rate"))
+            if sample_rate not in (None, 44100, 48000):
+                raise ValueError(
+                    f"Unsupported VoxCPM config in {cfg_path}: sample_rate={sample_rate} "
+                    "(only VoxCPM 1.5 at 44100 Hz and VoxCPM2 at 48000 Hz are supported)."
+                )
+            return "voxcpm15"
+        if arch.startswith("voxcpm"):
+            raise ValueError(
+                f"Unsupported VoxCPM architecture '{arch}' in {cfg_path}; "
+                "only VoxCPM 1.5 ('voxcpm', 'voxcpm1.5', 'voxcpm15') and VoxCPM2 ('voxcpm2') are supported."
+            )
     if (model_dir / "audiovae.pth").exists() or (model_dir / "audiovae.safetensors").exists():
         return "voxcpm15"
     return "qwen3_tts"
@@ -89,7 +103,7 @@ def main(argv: list[str] | None = None) -> int:
     p_pack.add_argument("--output", type=Path, required=True, help="Destination .qtts file")
     p_pack.add_argument(
         "--arch",
-        choices=["auto", "qwen3_tts", "voxcpm15"],
+        choices=["auto", "qwen3_tts", "voxcpm15", "voxcpm2"],
         default="auto",
         help="Model architecture (default: auto-detect from config.json)",
     )
@@ -112,7 +126,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "pack":
         arch = _detect_arch(args.input) if args.arch == "auto" else args.arch
-        if arch == "voxcpm15":
+        if arch in ("voxcpm15", "voxcpm2"):
             vcfg = VoxCpm15PackConfig(strip_vae_encoder=not args.keep_encoder)
             rep = pack_voxcpm15(args.input, args.output, vcfg)
         else:

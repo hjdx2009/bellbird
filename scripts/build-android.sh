@@ -73,7 +73,7 @@ echo "==> Building voice-cli (${TARGET}, API ${ANDROID_API}, profile=${BUILD_PRO
         -p voice-cli
 )
 
-OUT_DIR="${ROOT_DIR}/target/${TARGET}/${PROFILE_DIR}"
+OUT_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/target}/${TARGET}/${PROFILE_DIR}"
 SO_PATH="${OUT_DIR}/libvoice_engine.so"
 CLI_PATH="${OUT_DIR}/voice-cli"
 DIST_DIR="${ROOT_DIR}/target/android-dist/arm64-v8a"

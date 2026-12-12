@@ -15,8 +15,8 @@ Options:
   -h, --help          Show this help message
 
 Environment overrides:
-  FLUTTER_BIN         Flutter bin dir or flutter binary path
-  ANDROID_HOME        Android SDK root directory
+  FLUTTER_BIN         Flutter bin dir or flutter binary path (default: flutter on PATH)
+  ANDROID_HOME        Android SDK root directory (or ANDROID_SDK_ROOT)
   CARGO_TARGET_DIR    Rust cross-compile target dir (default: /tmp/bellbird-android-target)
 EOF
 }
@@ -56,11 +56,12 @@ case "$TARGET" in
         ;;
 esac
 
-# Resolve toolchains (respecting FLUTTER_BIN / ANDROID_HOME env overrides)
-DEFAULT_FLUTTER_DIR="/mnt/data2/kenji/qwen-tts-toolchains/flutter/bin"
-DEFAULT_ANDROID_SDK="/mnt/data2/kenji/qwen-tts-toolchains/android-sdk"
-
-ANDROID_HOME="${ANDROID_HOME:-$DEFAULT_ANDROID_SDK}"
+# Resolve toolchains (respecting FLUTTER_BIN / ANDROID_HOME / ANDROID_SDK_ROOT overrides)
+ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+if [[ -z "$ANDROID_HOME" ]]; then
+    echo "ERROR: ANDROID_HOME (or ANDROID_SDK_ROOT) is not set. Set it to your Android SDK root directory." >&2
+    exit 1
+fi
 ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
 export ANDROID_HOME ANDROID_SDK_ROOT
 
@@ -73,12 +74,11 @@ if [[ -n "${FLUTTER_BIN:-}" ]]; then
         export PATH="$(dirname "$FLUTTER_BIN"):$PATH"
     fi
 else
-    FLUTTER_CMD="$DEFAULT_FLUTTER_DIR/flutter"
-    export PATH="$DEFAULT_FLUTTER_DIR:$PATH"
+    FLUTTER_CMD="$(command -v flutter 2>/dev/null || true)"
 fi
 
-if [[ ! -x "$FLUTTER_CMD" ]]; then
-    echo "ERROR: Flutter executable not found at $FLUTTER_CMD" >&2
+if [[ -z "$FLUTTER_CMD" || ! -x "$FLUTTER_CMD" ]]; then
+    echo "ERROR: Flutter executable not found. Add 'flutter' to PATH or set FLUTTER_BIN." >&2
     exit 1
 fi
 
@@ -102,8 +102,13 @@ OUT_DIR="$REPO_ROOT/dist/release/$VERSION"
 BUILT_APK="$REPO_ROOT/app/build/app/outputs/flutter-apk/app-release.apk"
 BUILD_NAME="${VERSION#v}"
 
+STAGED_ASSET=""
+
 cleanup_assets() {
-    rm -f "$ASSETS_DIR"/*.qtts
+    if [[ -n "$STAGED_ASSET" ]]; then
+        rm -f "$STAGED_ASSET"
+        STAGED_ASSET=""
+    fi
 }
 trap cleanup_assets EXIT
 
@@ -133,14 +138,29 @@ build_apk_variant() {
 
     cleanup_assets
 
+    local existing_assets=()
+    shopt -s nullglob
+    existing_assets=("$ASSETS_DIR"/*.qtts)
+    shopt -u nullglob
+    if [[ ${#existing_assets[@]} -gt 0 ]]; then
+        echo "ERROR: Pre-existing .qtts asset(s) found in $ASSETS_DIR: ${existing_assets[*]}. Move or remove them before running release.sh." >&2
+        exit 1
+    fi
+
     if [[ -n "$src_model" ]]; then
         if [[ ! -f "$src_model" ]]; then
             echo "ERROR: Required model file not found for '$variant_label': $src_model" >&2
             exit 1
         fi
+        local target_asset="$ASSETS_DIR/$asset_name"
+        if [[ -e "$target_asset" ]]; then
+            echo "ERROR: Refusing to overwrite existing asset: $target_asset" >&2
+            exit 1
+        fi
         echo ""
         echo "==> Staging model for [$variant_label]: $(basename "$src_model") -> assets/$asset_name"
-        ln "$src_model" "$ASSETS_DIR/$asset_name" 2>/dev/null || cp -f "$src_model" "$ASSETS_DIR/$asset_name"
+        STAGED_ASSET="$target_asset"
+        ln "$src_model" "$target_asset" 2>/dev/null || cp "$src_model" "$target_asset"
     else
         echo ""
         echo "==> Building empty-shell APK [$variant_label] (no bundled .qtts)..."

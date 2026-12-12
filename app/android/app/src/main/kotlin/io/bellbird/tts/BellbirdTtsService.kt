@@ -11,6 +11,7 @@ import android.speech.tts.Voice
 import android.util.Log
 import java.nio.ByteBuffer
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Pure-native Android System TTS Service (~180 lines).
@@ -26,6 +27,7 @@ class BellbirdTtsService : TextToSpeechService() {
     }
 
     private val cancelLock = Any()
+    private val generation = AtomicInteger(0)
 
     @Volatile
     private var activeCancelToken: Long = 0L
@@ -100,6 +102,7 @@ class BellbirdTtsService : TextToSpeechService() {
 
     override fun onSynthesizeText(request: SynthesisRequest?, callback: SynthesisCallback?) {
         if (request == null || callback == null) return
+        val myGen = generation.incrementAndGet()
         val profile = Log.isLoggable("BellbirdPerf", Log.DEBUG)
         val started = if (profile) System.nanoTime() else 0L
         val text = spokenText(request.charSequenceText?.toString().orEmpty())
@@ -113,13 +116,33 @@ class BellbirdTtsService : TextToSpeechService() {
             callback.error()
             return
         }
+        if (generation.get() != myGen) {
+            callback.done()
+            return
+        }
 
         val voiceId = resolveVoiceId(request)
         val speechRate = (request.speechRate / 100f).coerceIn(0.5f, 2.5f)
+        if (generation.get() != myGen) {
+            callback.done()
+            return
+        }
         val cancelToken = EngineBridge.nativeCancelTokenNew()
 
+        var stoppedEarly = false
         synchronized(cancelLock) {
-            activeCancelToken = cancelToken
+            if (generation.get() != myGen) {
+                stoppedEarly = true
+            } else {
+                activeCancelToken = cancelToken
+            }
+        }
+        if (stoppedEarly) {
+            if (cancelToken != 0L) {
+                EngineBridge.nativeCancelTokenFree(cancelToken)
+            }
+            callback.done()
+            return
         }
 
         var streamHandle = 0L
@@ -132,6 +155,11 @@ class BellbirdTtsService : TextToSpeechService() {
         var outcome = "incomplete"
         val wakeLock = acquireSynthesisWakeLock()
         try {
+            if (generation.get() != myGen) {
+                outcome = "cancel"
+                callback.done()
+                return
+            }
             streamHandle = EngineBridge.nativeSynthesizeStream(
                 text,
                 voiceId,
@@ -140,6 +168,11 @@ class BellbirdTtsService : TextToSpeechService() {
                 statusBuf,
             )
             if (profile) openedUs = (System.nanoTime() - started) / 1000
+            if (statusBuf[0] == EngineBridge.STATUS_ERR_CANCELLED) {
+                outcome = "cancel"
+                callback.done()
+                return
+            }
             if (streamHandle == 0L || statusBuf[0] != EngineBridge.STATUS_OK) {
                 Log.w(TAG, "synthesize_stream failed: status=${statusBuf[0]} voice=$voiceId")
                 callback.error()
@@ -231,6 +264,7 @@ class BellbirdTtsService : TextToSpeechService() {
 
     override fun onStop() {
         synchronized(cancelLock) {
+            generation.incrementAndGet()
             // Keep the raw handle borrowed until the atomic native cancel returns.
             val token = activeCancelToken
             if (token != 0L) EngineBridge.nativeCancel(token)
