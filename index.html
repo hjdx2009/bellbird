@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="description"
+      content="Bellbird 是免费开源的 Android 离线 AI 朗读引擎。试听手机本地合成的小说片段。"
+    />
+    <title>Bellbird · 让每一本书，都娓娓道来。</title>
+    <link rel="icon" href="bellbird_logo.svg" />
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body class="screen gallery">
+    <svg class="symbols" xmlns="http://www.w3.org/2000/svg">
+      <symbol id="play" viewBox="0 0 24 24">
+        <path d="M6 4Q6 2 8 3L21 11Q22 12 21 13L8 21Q6 22 6 20Z" />
+      </symbol>
+      <symbol id="pause" viewBox="0 0 24 24">
+        <rect x="5" y="3" width="5" height="18" rx="2" />
+        <rect x="14" y="3" width="5" height="18" rx="2" />
+      </symbol>
+      <symbol id="next" viewBox="0 0 24 24">
+        <path d="M5 6Q5 5 6 5.5L16 12 6 18.5Q5 19 5 18Z" />
+        <rect x="17" y="5" width="2" height="14" rx="1" />
+      </symbol>
+      <symbol id="list" viewBox="0 0 24 24">
+        <path
+          d="M3 6H21M3 12H21M3 18H21"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.8"
+          stroke-linecap="round"
+        />
+      </symbol>
+    </svg>
+    <canvas id="land" aria-hidden="true"></canvas>
+    <header>
+      <button id="back">
+        <svg viewBox="0 0 24 24">
+          <path
+            d="M20 12H4m7-7-7 7 7 7"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+          /></svg
+        >返回首页
+      </button>
+      <nav>
+        <a
+          aria-label="GitHub"
+          href="https://github.com/keanji-x/bellbird"
+          target="_blank"
+          rel="noopener"
+        >
+          <svg viewBox="0 0 24 24">
+            <path
+              d="M12 .4a12 12 0 0 0-3.8 23.4c.6.1.8-.3.8-.6v-2.3c-3.4.7-4.1-1.4-4.1-1.4-.5-1.4-1.3-1.8-1.3-1.8-1.1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1.1 1.9 2.8 1.3 3.5 1 .1-.8.4-1.3.8-1.6-2.7-.3-5.5-1.4-5.5-6a4.6 4.6 0 0 1 1.2-3.2 4.3 4.3 0 0 1 .1-3.2s1-.3 3.3 1.2a11 11 0 0 1 6 0c2.3-1.5 3.3-1.2 3.3-1.2.7 1.6.3 2.8.1 3.2a4.6 4.6 0 0 1 1.2 3.2c0 4.6-2.8 5.7-5.5 6 .5.4.9 1.1.9 2.2v3.4c0 .3.2.7.8.6A12 12 0 0 0 12 .4"
+            /></svg
+          >GitHub</a
+        >
+        <button class="setup">
+          <svg viewBox="0 0 24 24">
+            <path
+              d="M12 3V15M7 10l5 5 5-5M4 15v5h16v-5"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linejoin="round"
+              stroke-linecap="round"
+            /></svg
+          >获取 Android 版
+        </button>
+      </nav>
+    </header>
+    <a id="locale" href="?lang=en" lang="en" hreflang="en">English</a>
+    <section id="home" aria-labelledby="slogan">
+      <span class="brand"
+        ><img
+          src="bellbird_logo.svg"
+          width="40"
+          height="40"
+          alt=""
+        />Bellbird</span
+      >
+      <h1 id="slogan">让每一本书，<br />都娓娓道来。</h1>
+      <p>免费开源的 Android 离线 AI 朗读引擎</p>
+      <div class="actions">
+        <a
+          aria-label="GitHub"
+          href="https://github.com/keanji-x/bellbird"
+          target="_blank"
+          rel="noopener"
+        >
+          <svg viewBox="0 0 24 24">
+            <path
+              d="M12 .4a12 12 0 0 0-3.8 23.4c.6.1.8-.3.8-.6v-2.3c-3.4.7-4.1-1.4-4.1-1.4-.5-1.4-1.3-1.8-1.3-1.8-1.1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1.1 1.9 2.8 1.3 3.5 1 .1-.8.4-1.3.8-1.6-2.7-.3-5.5-1.4-5.5-6a4.6 4.6 0 0 1 1.2-3.2 4.3 4.3 0 0 1 .1-3.2s1-.3 3.3 1.2a11 11 0 0 1 6 0c2.3-1.5 3.3-1.2 3.3-1.2.7 1.6.3 2.8.1 3.2a4.6 4.6 0 0 1 1.2 3.2c0 4.6-2.8 5.7-5.5 6 .5.4.9 1.1.9 2.2v3.4c0 .3.2.7.8.6A12 12 0 0 0 12 .4"
+            /></svg
+          >GitHub</a
+        >
+        <button class="setup">
+          <svg viewBox="0 0 24 24">
+            <path
+              d="M12 3V15M7 10l5 5 5-5M4 15v5h16v-5"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linejoin="round"
+              stroke-linecap="round"
+            /></svg
+          >获取<span> Android 版</span>
+        </button>
+        <button id="listen" aria-label="试听秋风旧信">
+          <svg><use href="#play" /></svg><span>试听《秋风旧信》</span>
+        </button>
+      </div>
+    </section>
+    <main aria-label="Bellbird 朗读试听">
+      <div class="top">
+        <button class="voices" aria-haspopup="dialog">
+          <span id="title"></span><span id="name"></span
+          ><svg viewBox="0 0 16 16">
+            <path
+              d="M3 6L8 11L13 6"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.6"
+            />
+          </svg>
+        </button>
+        <button class="setup" id="after" hidden>让它读你自己的书 ↗</button>
+      </div>
+      <div id="lines" lang="zh-CN"></div>
+      <footer>
+        <div class="clock">
+          <span id="elapsed">00:00</span>
+          <div class="scale">
+            <div id="wave" aria-hidden="true"></div>
+            <input
+              type="range"
+              aria-label="试听进度"
+              min="0"
+              max="1000"
+              value="0"
+            />
+          </div>
+          <span id="duration"></span>
+        </div>
+        <div class="deck">
+          <button id="speed" aria-label="切换倍速">1.0×</button>
+          <button id="prev" aria-label="上个音色">
+            <svg><use href="#next" /></svg>
+          </button>
+          <button class="toggle" aria-label="播放">
+            <svg><use href="#play" /></svg>
+          </button>
+          <button id="forward" aria-label="下个音色">
+            <svg><use href="#next" /></svg>
+          </button>
+          <button class="voices" aria-label="选择音色">
+            <svg><use href="#list" /></svg>
+          </button>
+        </div>
+      </footer>
+      <dialog id="picker" aria-label="选择音色">
+        <section>
+          <button class="close" aria-label="关闭">×</button
+          ><strong>选择音色</strong>
+          <div id="choices"></div>
+        </section>
+      </dialog>
+      <div id="error" role="alert"></div>
+    </main>
+    <dialog id="download" aria-labelledby="install">
+      <form method="dialog">
+        <button class="close" aria-label="关闭">×</button>
+      </form>
+      <h2 id="install">让 Bellbird 读你自己的书</h2>
+      <p>Android · ARM64　首个公开安装包待发布</p>
+      <ol>
+        <li>
+          <b>下载带模型的安装包</b><br />多音色版选 qwen3-1.7b，轻量版选
+          voxcpm15。shell 版不含模型。
+        </li>
+        <li>
+          <b>启用系统朗读</b><br />安装后打开
+          Bellbird，按提示进入安卓系统设置，选择 Bellbird 作为首选语音引擎。
+        </li>
+        <li>
+          <b>回到阅读软件</b
+          ><br />在支持系统朗读的阅读器里打开一本书，选择系统语音，点朗读。
+        </li>
+      </ol>
+      <a
+        class="primary"
+        href="https://github.com/keanji-x/bellbird/releases"
+        target="_blank"
+        rel="noopener"
+        >在 GitHub 查看发布进度 ↗</a
+      >
+      <small>网页试听使用预先合成的音频。</small>
+    </dialog>
+    <audio preload="metadata"></audio>
+    <script src="player.js"></script>
+    <script src="landscape.js"></script>
+  </body>
+</html>

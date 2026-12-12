@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <mask id="cut-bars">
+      <rect width="1024" height="1024" fill="white"/>
+      <path d="M 164 512 C 228 512, 266 382, 338 382 C 412 382, 444 512, 512 512 C 580 512, 612 642, 686 642 C 758 642, 796 512, 860 512" fill="none" stroke="black" stroke-width="46" stroke-linecap="round"/>
+      <path d="M 164 512 C 228 512, 266 642, 338 642 C 412 642, 444 512, 512 512 C 580 512, 612 382, 686 382 C 758 382, 796 512, 860 512" fill="none" stroke="black" stroke-width="48" stroke-linecap="round"/>
+      <circle cx="164.0" cy="512.0" r="38.0" fill="black"/>
+      <circle cx="338.0" cy="382.0" r="36.0" fill="black"/>
+      <circle cx="338.0" cy="642.0" r="36.0" fill="black"/>
+      <circle cx="686.0" cy="382.0" r="36.0" fill="black"/>
+      <circle cx="686.0" cy="642.0" r="36.0" fill="black"/>
+      <circle cx="860.0" cy="512.0" r="38.0" fill="black"/>
+      <circle cx="512" cy="512" r="54" fill="black"/>
+    </mask>
+    <mask id="cut-c1">
+      <rect width="1024" height="1024" fill="white"/>
+      <path d="M 164 512 C 228 512, 266 642, 338 642 C 412 642, 444 512, 512 512 C 580 512, 612 382, 686 382 C 758 382, 796 512, 860 512" fill="none" stroke="black" stroke-width="48" stroke-linecap="round"/>
+      <circle cx="164.0" cy="512.0" r="38.0" fill="black"/>
+      <circle cx="338.0" cy="382.0" r="36.0" fill="black"/>
+      <circle cx="338.0" cy="642.0" r="36.0" fill="black"/>
+      <circle cx="686.0" cy="382.0" r="36.0" fill="black"/>
+      <circle cx="686.0" cy="642.0" r="36.0" fill="black"/>
+      <circle cx="860.0" cy="512.0" r="38.0" fill="black"/>
+      <circle cx="512" cy="512" r="54" fill="black"/>
+    </mask>
+    <mask id="cut-c2">
+      <rect width="1024" height="1024" fill="white"/>
+      <circle cx="164.0" cy="512.0" r="38.0" fill="black"/>
+      <circle cx="338.0" cy="382.0" r="36.0" fill="black"/>
+      <circle cx="338.0" cy="642.0" r="36.0" fill="black"/>
+      <circle cx="686.0" cy="382.0" r="36.0" fill="black"/>
+      <circle cx="686.0" cy="642.0" r="36.0" fill="black"/>
+      <circle cx="860.0" cy="512.0" r="38.0" fill="black"/>
+      <circle cx="512" cy="512" r="54" fill="black"/>
+    </mask>
+    <mask id="core-ring">
+      <rect width="1024" height="1024" fill="white"/>
+      <circle cx="512" cy="512" r="14" fill="black"/>
+    </mask>
+  </defs>
+  <rect width="1024" height="1024" fill="#4F6B84"/>
+  <g mask="url(#cut-bars)">
+    <line x1="164.0" y1="402.0" x2="164.0" y2="622.0" stroke="#F4F6F8" stroke-width="44" stroke-linecap="round"/>
+    <line x1="338.0" y1="276.0" x2="338.0" y2="748.0" stroke="#F4F6F8" stroke-width="44" stroke-linecap="round"/>
+    <line x1="512.0" y1="180.0" x2="512.0" y2="844.0" stroke="#F4F6F8" stroke-width="44" stroke-linecap="round"/>
+    <line x1="686.0" y1="276.0" x2="686.0" y2="748.0" stroke="#F4F6F8" stroke-width="44" stroke-linecap="round"/>
+    <line x1="860.0" y1="402.0" x2="860.0" y2="622.0" stroke="#F4F6F8" stroke-width="44" stroke-linecap="round"/>
+  </g>
+  <path d="M 164 512 C 228 512, 266 382, 338 382 C 412 382, 444 512, 512 512 C 580 512, 612 642, 686 642 C 758 642, 796 512, 860 512" fill="none" stroke="#F4F6F8" stroke-width="21" stroke-linecap="round" mask="url(#cut-c1)"/>
+  <path d="M 164 512 C 228 512, 266 642, 338 642 C 412 642, 444 512, 512 512 C 580 512, 612 382, 686 382 C 758 382, 796 512, 860 512" fill="none" stroke="#F4F6F8" stroke-width="21" stroke-linecap="round" mask="url(#cut-c2)"/>
+  <circle cx="164.0" cy="512.0" r="28.0" fill="#F4F6F8"/>
+  <circle cx="338.0" cy="382.0" r="26.0" fill="#F4F6F8"/>
+  <circle cx="338.0" cy="642.0" r="26.0" fill="#F4F6F8"/>
+  <circle cx="686.0" cy="382.0" r="26.0" fill="#F4F6F8"/>
+  <circle cx="686.0" cy="642.0" r="26.0" fill="#F4F6F8"/>
+  <circle cx="860.0" cy="512.0" r="28.0" fill="#F4F6F8"/>
+  <circle cx="512" cy="512" r="38" fill="#F4F6F8" mask="url(#core-ring)"/>
+</svg>
