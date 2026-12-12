@@ -54,6 +54,19 @@ Rust 调用方可在加载流水线后、开始请求前调用 `with_decoder_fac
 
 每条命令输出一条 JSON。first_call_ms 包含第一次实际执行，first_ms 取预热后的首轮。P50 和 P95 采用最近秩。计时排除模型加载、建池、解码器 reset 和校验和计算。每轮独立重置解码器，因此测的是固定的初始块，不代表连续解码的平均块。AR 重用模型级缓存。相同输入的输出计数和校验和用于发现漂移，不能代替跨后端音质检查。比较多次运行时应固定输入长度、权重、线程、缓存和设备状态。
 
+## Qwen3 声码器的可选 INT8 卷积
+
+默认使用已有的 FP16 路径。在支持 i8mm 和 DotProd 的 ARM64 设备上，可以单独为 Code2Wav 开启 W8A8 卷积。此开关不改变 Talker、Code Predictor、模型文件或 PCM 输出格式。权重按输出通道和卷积位置量化，激活按行量化。每个进程首次加载缓存时读取一次开关，请用不同进程做对照。
+
+```sh
+VOICE_C2W_INT8=0 ./voice-cli bench-stage --stage code2wav --qtts "$QWEN" --repack-dir ./cache --frames 12 --threads 4 --warmup 2 --rounds 10
+VOICE_C2W_INT8=1 ./voice-cli bench-stage --stage code2wav --qtts "$QWEN" --repack-dir ./cache --frames 12 --threads 4 --warmup 2 --rounds 10
+```
+
+检查 JSON 中的 `threads` 和 `int8_tensors`。后者是实际可用的 INT8 卷积权重张量数。未指定缓存目录、设备不支持、开关关闭或可选缓存构建失败时为 0。启用时仍需原 FP16 缓存，另建独立的 `*_c2w_i8p_v1.bin` 文件。关闭开关不会删除已有文件。若可选缓存无法打开或建立，仍可使用原 FP16 路径，开启 `VOICE_PROFILE=1` 可以看到 `i8_cache_error=1` 记录。
+
+两条路径的浮点输出可能不同。除阶段耗时外，需在相同文本、音色、语速和设备状态下验证逐块连续性、削波、盲转写与听感。阶段回放不包含首次建缓存耗时。
+
 ## 端到端分析
 
 ```sh

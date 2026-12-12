@@ -292,6 +292,7 @@ pub fn run(args: &[String]) -> Result<Value> {
                     let mut report =
                         opts.decoder(Code2WavStage::new(&decoder), codes.as_slice(), "rvq_frames")?;
                     report["tap_cache"] = json!(taps.is_some());
+                    report["int8_tensors"] = json!(taps.as_ref().map_or(0, |t| t.int8_tensor_count()));
                     Ok(report)
                 }
                 ("audiovae", ModelArch::VoxCpm15) => {
