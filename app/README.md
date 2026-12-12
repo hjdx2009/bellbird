@@ -20,6 +20,12 @@ flutter test
 flutter build apk --debug --target-platform android-arm64
 ```
 
+## Android 朗读文本
+
+系统 TTS 与应用试听在进入 JNI 前共用 [spokenText](android/app/src/main/kotlin/io/bellbird/tts/SpokenText.kt)。只过滤朗读副本里的 emoji，原文仍用于显示和确定 UTF-16 起点。若起点落在组合字符内部，跳到下一个完整字符。纯 emoji 请求直接结束，不生成音频。普通数字、井号、星号与键帽表情按不同规则处理。可识别的 emoji 取决于系统 ICU 版本。
+
+[设备回归用例](../tools/resident/DeviceSpokenText.kt) 与 Android 壳的 Kotlin 源文件一起编译，用 `app_process` 和独立的 mock 引擎验证过滤、空请求回调和 JNI。该用例不播放声音。请勿将测试用的 mock 动态库打入发布包。
+
 ## 维护试听页
 
 - [BraunVoiceHome](lib/screens/braun_voice_home.dart) 管理平台事件、前后台切换、音色和播放状态。[VoiceHeader](lib/widgets/voice_header.dart) 与 [PlayerControls](lib/widgets/player_controls.dart) 通过回调传递操作。切换音色沿用原有 Android 存储键，不改变系统朗读引擎。

@@ -55,7 +55,12 @@ class PreviewPlayer(
 
         val clampedStart = startProgress.coerceIn(0.0, 0.92)
         val startIndex = ((cleanText.length * clampedStart).toInt()).coerceIn(0, (cleanText.length - 1).coerceAtLeast(0))
-        val sliceText = cleanText.substring(startIndex).ifBlank { cleanText }
+        val sliceText = spokenText(cleanText, startIndex)
+        if (sliceText.isEmpty()) {
+            emitState(myGen, requestId, playing = false, progress = 1.0,
+                elapsedMs = 0, totalMs = 0, completed = true)
+            return
+        }
 
         // Estimate full duration matching Bellbird speech cadence (~180ms/char / rate)
         val nonWsFull = cleanText.count { !it.isWhitespace() }.coerceAtLeast(1)

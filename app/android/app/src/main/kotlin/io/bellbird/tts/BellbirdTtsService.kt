@@ -102,15 +102,15 @@ class BellbirdTtsService : TextToSpeechService() {
         if (request == null || callback == null) return
         val profile = Log.isLoggable("BellbirdPerf", Log.DEBUG)
         val started = if (profile) System.nanoTime() else 0L
-        if (!EngineBridge.ensureInitialized(applicationContext)) {
-            callback.error()
-            return
-        }
-
-        val text = request.charSequenceText?.toString()?.trim().orEmpty()
+        val text = spokenText(request.charSequenceText?.toString().orEmpty())
         if (text.isEmpty()) {
             callback.start(EngineBridge.SAMPLE_RATE, AudioFormat.ENCODING_PCM_16BIT, EngineBridge.CHANNELS)
             callback.done()
+            return
+        }
+
+        if (!EngineBridge.ensureInitialized(applicationContext)) {
+            callback.error()
             return
         }
 
