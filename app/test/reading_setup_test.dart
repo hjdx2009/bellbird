@@ -40,19 +40,21 @@ void main() {
       await _tap(tester, '设为手机朗读引擎');
       await _tap(tester, '前往系统设置');
       expect(fake.openedTtsSettings, isTrue);
-      expect(find.text('手机已选用 Bellbird'), findsNothing);
+      expect(find.text('已设置'), findsNothing);
       await _resume(tester);
       fake.openedTtsSettings = false;
       await _tap(tester, '继续设置朗读引擎');
       expect(fake.openedTtsSettings, isTrue);
       fake.systemDefaultTts = true;
       await _resume(tester);
-      expect(find.text('手机已选用 Bellbird'), findsOneWidget);
-      await tester.pump(const Duration(seconds: 4));
+      expect(find.text('已设置'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 2));
+      expect(find.text('已设置'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 1));
       await tester.pumpAndSettle();
-      expect(find.text('手机已选用 Bellbird'), findsNothing);
+      expect(find.text('已设置'), findsNothing);
       await _resume(tester);
-      expect(find.text('手机已选用 Bellbird'), findsNothing);
+      expect(find.text('已设置'), findsNothing);
       fake.systemDefaultTts = false;
       await _resume(tester);
       expect(find.text('设为手机朗读引擎'), findsOneWidget);
@@ -78,7 +80,7 @@ void main() {
       expect(fake.openedGeneral, isFalse);
       fake.systemDefaultTts = true;
       await _resume(tester);
-      expect(find.text('手机已选用 Bellbird'), findsOneWidget);
+      expect(find.text('已设置'), findsOneWidget);
       await tester.pump(const Duration(seconds: 4));
       await tester.pumpAndSettle();
     },
@@ -96,7 +98,7 @@ void main() {
       fake.systemDefaultTts = true;
       fake.engineStatus = const EngineStatus(ready: false);
       await _tap(tester, '未能确认 · 重新检测');
-      expect(find.text('手机已选用 Bellbird'), findsNothing);
+      expect(find.text('已设置'), findsNothing);
       expect(find.byKey(const Key('missing_model_notice_bar')), findsOneWidget);
     },
   );
@@ -117,7 +119,7 @@ void main() {
       await _tap(tester, '查看设置步骤');
       await _tap(tester, '前往系统设置');
       await _resume(tester);
-      expect(find.text('手机已选用 Bellbird'), findsNothing);
+      expect(find.text('已设置'), findsNothing);
     },
   );
   testWidgets(
@@ -131,10 +133,10 @@ void main() {
       fake.destination = SettingsDestination.general;
       await _tap(tester, '打开系统设置首页');
       expect(fake.openedGeneral, isTrue);
-      expect(find.text('手机已选用 Bellbird'), findsNothing);
+      expect(find.text('已设置'), findsNothing);
       fake.systemDefaultTts = true;
       await _resume(tester);
-      expect(find.text('手机已选用 Bellbird'), findsOneWidget);
+      expect(find.text('已设置'), findsOneWidget);
       await tester.pump(const Duration(seconds: 4));
       await tester.pumpAndSettle();
     },

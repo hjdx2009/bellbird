@@ -75,28 +75,19 @@ class PlayerControls extends StatelessWidget {
         liveRegion: true,
         child: FittedBox(
           fit: BoxFit.scaleDown,
-          child: Column(
+          child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(Icons.check_rounded, size: 17, color: palette.accent),
-                  const SizedBox(width: 4),
-                  Text(
-                    '手机已选用 Bellbird',
-                    style: TextStyle(
-                      color: palette.ink,
-                      fontSize: 14,
-                      fontWeight: FontWeight.w500,
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 4),
+              Icon(Icons.check_rounded, size: 17, color: palette.accent),
+              const SizedBox(width: 4),
               Text(
-                '在阅读应用中选择系统语音',
-                style: TextStyle(color: palette.inkSecondary, fontSize: 12),
+                '已设置',
+                semanticsLabel: '已将 Bellbird 设为手机朗读引擎',
+                style: TextStyle(
+                  color: palette.ink,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w500,
+                ),
               ),
             ],
           ),
