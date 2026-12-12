@@ -1,5 +1,6 @@
 //! Independent stage replay. Only the call producing each owned output is timed.
 use std::error::Error;
+use std::path::Path;
 use std::time::Instant;
 
 use serde_json::{json, Value};
@@ -10,16 +11,24 @@ use voice_models::qtts_format::{ModelArch, QttsContainer};
 use voice_models::qwen3_ar::{ArGenerateConfig, Qwen3ArEngine};
 use voice_models::qwen3_tts::split_balanced_sentences;
 use voice_models::runtime::decoder::{AudioVaeStage, Code2WavStage, StreamingDecoder};
-use voice_models::voxcpm15::{AudioVaeDecoder, VoxCpm15Dims};
-use voice_models::voxcpm15::{StreamingResampler, VoxCpm15Engine, VoxCpmGenerateConfig};
+use voice_models::runtime::subgraph::{
+    resolve_voxcpm_profile, PatchSolveInput, PerfHint, TensorView,
+};
+use voice_models::voxcpm15::{
+    fill_deterministic_gaussian, voxcpm_locdit_subgraph_id, AudioVaeDecoder, StreamingResampler,
+    VoxCpm15Dims, VoxCpm15Engine, VoxCpmGenerateConfig, VoxCpmSharedCache,
+};
 
-pub const USAGE: &str = "voice-cli bench-stage --stage frontend|qwen-ar|vox-ar|code2wav|audiovae|resample|sonic [--qtts PATH] [--repack-dir DIR (required for AR)] [--warmup 0..100] [--rounds 1..1000] [--frames 1..256] [--threads 1..64]";
+pub const USAGE: &str = "voice-cli bench-stage --stage frontend|qwen-ar|vox-ar|locdit|code2wav|audiovae|resample|sonic [--qtts PATH] [--repack-dir DIR (required for AR/locdit)] [--plugin-dir DIR] [--htp-perf burst|sustained|balanced|eco] [--timesteps 1..64] [--warmup 0..100] [--rounds 1..1000] [--frames 1..256] [--threads 1..64]";
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 struct Options<'a> {
     stage: &'a str,
     qtts: Option<&'a str>,
     repack: Option<&'a str>,
+    plugin_dir: Option<&'a str>,
+    htp_perf: PerfHint,
+    timesteps: usize,
     warmup: usize,
     rounds: usize,
     frames: usize,
@@ -31,6 +40,9 @@ fn parse(args: &[String]) -> Result<Options<'_>> {
         stage: "",
         qtts: None,
         repack: None,
+        plugin_dir: None,
+        htp_perf: PerfHint::Sustained,
+        timesteps: 6,
         warmup: 1,
         rounds: 5,
         frames: 12,
@@ -48,6 +60,12 @@ fn parse(args: &[String]) -> Result<Options<'_>> {
             "--stage" => opts.stage = value,
             "--repack-dir" => opts.repack = Some(value),
             "--qtts" => opts.qtts = Some(value),
+            "--plugin-dir" => opts.plugin_dir = Some(value),
+            "--htp-perf" => {
+                opts.htp_perf = PerfHint::from_str_name(value)
+                    .ok_or("invalid --htp-perf (expected burst|sustained|balanced|eco)")?;
+            }
+            "--timesteps" => opts.timesteps = value.parse()?,
             "--warmup" => opts.warmup = value.parse()?,
             "--rounds" => opts.rounds = value.parse()?,
             "--frames" => opts.frames = value.parse()?,
@@ -59,17 +77,17 @@ fn parse(args: &[String]) -> Result<Options<'_>> {
         || !(1..=1000).contains(&opts.rounds)
         || !(1..=256).contains(&opts.frames)
         || !(1..=64).contains(&opts.threads)
+        || !(1..=64).contains(&opts.timesteps)
     {
         return Err("benchmark parameter out of range".into());
     }
     match opts.stage {
-        "qwen-ar" | "vox-ar" if opts.repack.is_none() || opts.qtts.is_none() => {
-            Err("AR requires --qtts and --repack-dir".into())
+        "qwen-ar" | "vox-ar" | "locdit" if opts.repack.is_none() || opts.qtts.is_none() => {
+            Err("AR/locdit requires --qtts and --repack-dir".into())
         }
         "code2wav" | "audiovae" if opts.qtts.is_none() => Err("decoder requires --qtts".into()),
-        "code2wav" | "audiovae" | "frontend" | "sonic" | "resample" | "qwen-ar" | "vox-ar" => {
-            Ok(opts)
-        }
+        "code2wav" | "audiovae" | "frontend" | "sonic" | "resample" | "qwen-ar" | "vox-ar"
+        | "locdit" => Ok(opts),
         _ => Err("missing or unsupported stage".into()),
     }
 }
@@ -274,6 +292,84 @@ pub fn run(args: &[String]) -> Result<Value> {
                         )
                     }
                 }
+                ("locdit", ModelArch::VoxCpm15) => {
+                    let profile = DeviceProfile::probe();
+                    let cache_dir = Path::new(opts.repack.ok_or("missing --repack-dir")?);
+                    let cache = container.open_or_build_repack_cache(cache_dir, profile.isa_tier)?;
+                    let dims = VoxCpm15Dims::from_qtts(&container)?;
+                    let subgraph_id = voxcpm_locdit_subgraph_id(dims.is_v2);
+                    let (exec_profile, external_solver) = resolve_voxcpm_profile(
+                        &profile,
+                        opts.plugin_dir.map(Path::new),
+                        cache_dir,
+                        container.model_fingerprint,
+                        subgraph_id,
+                    );
+                    let shared = VoxCpmSharedCache::from_qtts(&container)?;
+                    let engine = VoxCpm15Engine::load_with_solver(
+                        &container,
+                        &cache,
+                        profile.isa_tier,
+                        &shared,
+                        external_solver,
+                    )?;
+                    let pool = ClusterThreadPool::for_role(
+                        &profile,
+                        ClusterRole::AllNonLittle,
+                        Some(opts.threads),
+                    );
+                    let cancel = CancelToken::new();
+
+                    let p = engine.dims.patch_size;
+                    let d = engine.dims.feat_dim;
+                    let pd = p * d;
+                    let mu_dim = if engine.dims.is_v2 {
+                        2 * engine.dims.dit_hidden_size
+                    } else {
+                        engine.dims.dit_hidden_size
+                    };
+                    let mu: Vec<f32> = (0..mu_dim)
+                        .map(|i| (((i * 31) % 251) as f32 - 125.0) / 125.0)
+                        .collect();
+                    let prefix_cond: Vec<f32> = (0..pd)
+                        .map(|i| (((i * 17) % 199) as f32 - 99.0) / 99.0)
+                        .collect();
+                    let mut init_noise = vec![0.0f32; pd];
+                    fill_deterministic_gaussian(42, 1.0, &mut init_noise);
+
+                    let solve_in = PatchSolveInput {
+                        batch_size: 1,
+                        patch_size: p,
+                        feat_dim: d,
+                        mu: TensorView::HostF32(&mu),
+                        prefix_cond: &prefix_cond,
+                        init_noise: &init_noise,
+                        steps: opts.timesteps,
+                        cfg_scale: engine.dims.default_cfg_value,
+                        use_cfg_zero_star: true,
+                        perf_hint: opts.htp_perf,
+                    };
+
+                    let mut report = opts.measure(
+                        engine.loc_dit_backend_name(),
+                        pool.num_threads(),
+                        "patch",
+                        "latent_values",
+                        || {
+                            let mut out = vec![0.0f32; pd];
+                            let t0 = Instant::now();
+                            engine.solve_loc_dit_patch(&pool, &solve_in, &mut out, &cancel)?;
+                            Ok((t0, out))
+                        },
+                        float_checksum,
+                    )?;
+                    report["execution_profile"] = json!(exec_profile.to_string());
+                    report["timesteps"] = json!(opts.timesteps);
+                    report["htp_perf"] = json!(opts.htp_perf.to_string());
+                    report["cpu_loc_dit_loaded"] = json!(engine.has_cpu_loc_dit());
+                    report["peak_rss_mb"] = json!(super::read_peak_rss_mb());
+                    Ok(report)
+                }
                 ("code2wav", ModelArch::Qwen3Tts) => {
                     let taps = opts
                         .repack
@@ -341,9 +437,22 @@ mod tests {
             "--stage sonic --rounds 1001",
             "--stage frontend --text private",
             "--stage sonic --stage frontend",
+            "--stage locdit --qtts file",
+            "--stage locdit --repack-dir cache",
+            "--stage locdit --qtts f --repack-dir c --htp-perf turbo",
+            "--stage locdit --qtts f --repack-dir c --timesteps 0",
+            "--stage locdit --qtts f --repack-dir c --timesteps 65",
         ] {
             assert!(parse(&args(input)).is_err(), "{input}");
         }
+        let locdit_args = args(
+            "--stage locdit --qtts f.qtts --repack-dir /tmp/c --plugin-dir /tmp/p --htp-perf balanced --timesteps 8 --rounds 3",
+        );
+        let ok = parse(&locdit_args).unwrap();
+        assert_eq!(ok.stage, "locdit");
+        assert_eq!(ok.plugin_dir, Some("/tmp/p"));
+        assert_eq!(ok.htp_perf, PerfHint::Balanced);
+        assert_eq!(ok.timesteps, 8);
     }
 
     #[test]

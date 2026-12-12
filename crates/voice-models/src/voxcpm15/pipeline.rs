@@ -1,6 +1,7 @@
 //! Vox streaming orchestration. AR and AudioVAE own independent thread pools.
 //! The bounded patch channel preserves ordering across sentence boundaries.
 use super::*;
+use crate::runtime::subgraph::{resolve_voxcpm_htp_bundle, AccelBackendHealth};
 
 /// Load-time telemetry for `VoxCpm15Pipeline`.
 #[derive(Debug, Clone)]
@@ -28,6 +29,7 @@ self_cell::self_cell! {
 pub struct VoxCpm15Pipeline {
     decoder_factory: Option<DecoderFactory<[f32]>>,
     prepared: Arc<Mutex<PreparedVox>>,
+    htp_health: Arc<AccelBackendHealth>,
     thermal_status: Option<Arc<AtomicU8>>,
     container: Arc<QttsContainer>,
     repack: Arc<RepackCache>,
@@ -81,24 +83,59 @@ impl VoxCpm15Pipeline {
         let repack_ms = t_repack.elapsed().as_secs_f64() * 1000.0;
         let repack_cache_hit = repack.was_cache_hit();
 
-        // Eagerly parse 73K-vocab tokenizer ONCE and validate all 579 tensors so broken bundles fail fast
+        // Eagerly parse 73K-vocab tokenizer ONCE and validate all tensors so broken bundles fail fast.
         let shared = Arc::new(VoxCpmSharedCache::from_qtts(&container)?);
+
+        // Opt-in pure B=1 HTP plugin path (`VOICE_ACCEL_PLUGIN_DIR`), strictly HAL-authoritative
+        // and defaulting cleanly to `CpuOnly` when unset or incompatible.
+        let dims_preview = VoxCpm15Dims::from_qtts(&container)?;
+        let opt_in_plugin_dir = std::env::var("VOICE_ACCEL_PLUGIN_DIR")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from);
+        let htp_bundle = if dims_preview.is_v2 {
+            resolve_voxcpm_htp_bundle(
+                &profile,
+                opt_in_plugin_dir.as_deref(),
+                cache_dir,
+                container.model_fingerprint,
+                true,
+                true,  // B=1 LocEnc offload
+                false, // Pure B=1 (no B=4 overhead)
+            )
+        } else {
+            VoxCpmHtpBundle::cpu_only()
+        };
+        let htp_health = Arc::clone(&htp_bundle.health);
         let prepared =
             PreparedVox::try_new((container.clone(), repack.clone()), |(model, cache)| {
-                VoxCpm15Engine::load_with_shared(model, cache, profile.isa_tier, &shared)
+                VoxCpm15Engine::load_with_bundle(
+                    model,
+                    cache,
+                    profile.isa_tier,
+                    &shared,
+                    &htp_bundle,
+                )
             })?;
+        let dims = prepared.borrow_dependent().dims.clone();
         let load_stats = VoxCpmLoadStats {
             open_ms,
             repack_ms,
             repack_cache_hit,
-            dims: prepared.borrow_dependent().dims.clone(),
+            dims: dims.clone(),
         };
 
         let mut voices = container.voices();
         if voices.is_empty() {
+            let display_name = if dims.is_v2 {
+                "VoxCPM2 默认音色 (48kHz)"
+            } else {
+                "VoxCPM 1.5 默认音色 (44.1kHz)"
+            };
             voices.push(VoiceInfo {
                 voice_id: "voxcpm_default".into(),
-                display_name: "VoxCPM 1.5 默认音色 (44.1kHz)".into(),
+                display_name: display_name.into(),
                 language_tag: "zh-CN".into(),
                 preview_text: "夜色如墨，风穿过青石长街，远处的灯笼在雨雾里轻轻摇晃。".into(),
             });
@@ -107,6 +144,7 @@ impl VoxCpm15Pipeline {
         Ok(Self {
             decoder_factory: None,
             prepared: Arc::new(Mutex::new(prepared)),
+            htp_health,
             thermal_status: None,
             container,
             repack,
@@ -152,6 +190,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
         }
         let decoder_factory = self.decoder_factory.clone();
         let prepared = self.prepared.clone();
+        let htp_health = Arc::clone(&self.htp_health);
         let container = Arc::clone(&self.container);
         let repack = Arc::clone(&self.repack);
         let shared = Arc::clone(&self.shared);
@@ -431,6 +470,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
                                 retry_badcase: false, // Streaming mode yields immediately
                                 seed: 42u64.wrapping_add(s_idx as u64),
                                 prompt: active_prompt.clone(),
+                                perf_hint: PerfHint::from_thermal(level()),
                                 ..Default::default()
                             };
                             let mut captured_patches: Vec<Vec<f32>> = Vec::new();
@@ -512,6 +552,39 @@ impl VoicePipeline for VoxCpm15Pipeline {
                     }
                 };
                 if let Ok(mut cached) = prepared.try_lock() {
+                    // If a prior stream poisoned the external HTP backend, transparently rebuild
+                    // the resident binding on CPU so subsequent requests never retry a failing NPU.
+                    let needs_cpu_recovery = htp_health.is_poisoned()
+                        && cached
+                            .borrow_dependent()
+                            .execution_profile()
+                            .offloads_loc_dit();
+                    if needs_cpu_recovery {
+                        eprintln!(
+                            "[voice-hetero] HTP backend poisoned on prior request; recovering resident engine onto CpuOnly"
+                        );
+                        match PreparedVox::try_new(
+                            (container.clone(), repack.clone()),
+                            |(model, cache)| {
+                                VoxCpm15Engine::load_with_shared(
+                                    model,
+                                    cache,
+                                    profile.isa_tier,
+                                    &shared,
+                                )
+                            },
+                        ) {
+                            Ok(cpu_resident) => *cached = cpu_resident,
+                            Err(e) => {
+                                let _ = send_item_cancellable(
+                                    &tx,
+                                    StreamItem::Error(e),
+                                    &cancel_worker,
+                                );
+                                return;
+                            }
+                        }
+                    }
                     cached.with_dependent_mut(|_, eng| {
                         run(eng, true);
                         eng.thermal_status = None;
