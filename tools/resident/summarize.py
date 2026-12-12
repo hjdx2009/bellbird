@@ -1,5 +1,6 @@
 """Summarize BellbirdPerf records without persisting logcat or echoing other lines."""
 import math
+import re
 import sys
 from collections import defaultdict
 
@@ -10,6 +11,9 @@ stages = {
     "qwen": "sentences vocoder_ms wall_ms first_pcm_ms",
     "qwen_bind": "bind_us",
     "vox": "sentences bind_us",
+    "vox_ar": "prefill_ms ar_inclusive_ms",
+    **dict.fromkeys(("frontend", "code2wav", "audiovae", "locdit", "resample", "sonic", "pcm_send"),
+                    "calls total_us max_us"),
 }
 native = defaultdict(list)
 for line in sys.stdin:
@@ -21,7 +25,9 @@ for line in sys.stdin:
         except (KeyError, ValueError):
             continue
         if all(math.isfinite(v) and v >= 0 for v in values.values()):
-            native[stage].append(values)
+            backend = row.get("backend", "cpu")
+            if re.fullmatch(r"[A-Za-z0-9_-]{1,32}", backend):
+                native[stage, backend].append(values)
         continue
     if row.get('outcome') not in {'done', 'cancel', 'rejected', 'incomplete'}:
         continue
@@ -44,8 +50,8 @@ for (rate, outcome), rows in sorted(groups.items()):
             print(f'{field} n={n} p50={values[(n-1)//2]} p95={values[math.ceil(.95*n)-1]}')
 
 # Native events can overlap. Never associate them by proximity in logcat.
-for stage, rows in sorted(native.items()):
-    print(f'stage={stage} events={len(rows)}')
+for (stage, backend), rows in sorted(native.items()):
+    print(f'stage={stage} backend={backend} events={len(rows)}')
     for field in stages[stage].split():
         values = sorted(r[field] for r in rows)
         n = len(values)
