@@ -633,13 +633,24 @@ fn find_inline_closer(rest: &str, delim: &str, forbid_edge_space: bool) -> Optio
 }
 
 /// Normalize whitespace & single newlines inside a single sentence chunk.
+///
+/// Distinguishes fixed-width TXT hard wraps (long unpunctuated line >= 28 chars followed by CJK,
+/// joined directly at L0) from short unpunctuated lines (poems/titles/lists, joined with `，` at L1).
 fn clean_whitespace_and_newlines(raw: &str) -> String {
+    const HARD_WRAP_LINE_CHARS: usize = 28;
+
     let mut out = String::with_capacity(raw.len() + 3);
     let mut pending_space = false;
     let mut pending_newline = false;
+    let mut line_chars = 0usize;
+    let mut prev_line_chars = 0usize;
 
     for c in raw.trim().chars() {
         if c == '\n' {
+            if !pending_newline {
+                prev_line_chars = line_chars;
+            }
+            line_chars = 0;
             pending_newline = true;
             pending_space = false;
             continue;
@@ -654,10 +665,18 @@ fn clean_whitespace_and_newlines(raw: &str) -> String {
         if pending_newline {
             pending_newline = false;
             pending_space = false;
-            if is_cjk(c) || out.ends_with(is_cjk) {
+            let hard_wrap = prev_line_chars >= HARD_WRAP_LINE_CHARS
+                && out.ends_with(is_cjk)
+                && is_cjk(c);
+            if hard_wrap {
+                // L0: fixed-width hard line wrap inside a Chinese phrase -> glue without comma.
+            } else if is_cjk(c)
+                || is_cjk_punctuation(c)
+                || out.ends_with(|p| is_cjk(p) || is_cjk_punctuation(p))
+            {
                 if !out.ends_with([
                     '，', '。', '！', '？', '；', '：', '、', ',', '.', '!', '?', ';', ':', '—',
-                    '…', '”', '’', '」', '』', '》', '）',
+                    '―', '…', '”', '’', '」', '』', '》', '）', '】',
                 ]) {
                     out.push('，');
                 }
@@ -676,6 +695,7 @@ fn clean_whitespace_and_newlines(raw: &str) -> String {
         }
 
         out.push(c);
+        line_chars += 1;
     }
 
     out
@@ -685,8 +705,80 @@ fn is_exclam_or_quest(c: char) -> bool {
     matches!(c, '！' | '!' | '？' | '?')
 }
 
-/// Fold compatibility punctuation, repeated punctuation bursts (`！！！`, `？！？！`, `。。。`, `————`),
-/// and adjacent pause-punctuation collisions left after URL/emoji stripping.
+fn is_sentence_closer(c: char) -> bool {
+    matches!(c, '”' | '’' | '」' | '』' | '》' | '）' | '】' | '"' | '\'' | ')')
+}
+
+/// Checks if the remaining slice after a pause-prone symbol (`……`, `——`, `～`) has no more
+/// speakable content (only closing quotes/brackets or whitespace), meaning it sits at sentence end.
+fn is_at_sentence_end(rest: &[char]) -> bool {
+    rest.iter().all(|&c| c.is_whitespace() || is_sentence_closer(c))
+}
+
+/// Checks if `out` has no speakable content yet (e.g. start of sentence or right after opening quote).
+fn is_at_sentence_start(out: &str) -> bool {
+    !has_speakable_char(out)
+}
+
+/// Unwrap web-novel square brackets `【系统提示】任务完成` -> `系统提示，任务完成`
+/// (adding a light pause only when `【...】` introduces a sentence before more content).
+fn unwrap_lenticular_brackets(s: &str) -> String {
+    if !s.contains('【') {
+        return s.to_string();
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '【' {
+            if let Some(rel_close) = chars[i + 1..].iter().position(|&c| c == '】') {
+                let close = i + 1 + rel_close;
+                let inner: String = chars[i + 1..close].iter().collect();
+                let inner_trimmed = inner.trim();
+                let at_start = is_at_sentence_start(&out);
+                if !inner_trimmed.is_empty() {
+                    out.push_str(inner_trimmed);
+                    let next = chars.get(close + 1).copied();
+                    let next_is_particle_or_punct = next.is_none()
+                        || next.is_some_and(|n| {
+                            matches!(
+                                n,
+                                '的' | '地'
+                                    | '得'
+                                    | '，'
+                                    | '。'
+                                    | '！'
+                                    | '？'
+                                    | '；'
+                                    | '：'
+                                    | '、'
+                                    | ','
+                                    | '.'
+                                    | '!'
+                                    | '?'
+                            ) || is_sentence_closer(n)
+                        });
+                    if at_start
+                        && !next_is_particle_or_punct
+                        && !inner_trimmed.ends_with(['，', '。', '！', '？', '；', '：', '、'])
+                    {
+                        out.push('，');
+                    }
+                }
+                i = close + 1;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Fold compatibility punctuation, repeated punctuation bursts, and audiobook long-pause symbols:
+/// - L0: leading `——` stripped; numeric range `3~5` / `10～20` -> `3到5` / `10到20`
+/// - L1: mid-sentence `……` / `——` / `～` -> `，` (smooth breath, prevents 1–2s neural TTS silence)
+/// - L2: sentence-final `……` / `——` / `～` -> `。` (unless already preceded by terminal punctuation)
 fn normalize_punctuation(s: &str, chinese: bool) -> String {
     // Step 1: expand compatibility punctuation into canonical characters.
     let mut expanded = String::with_capacity(s.len());
@@ -700,14 +792,28 @@ fn normalize_punctuation(s: &str, chinese: bool) -> String {
             '﹐' => expanded.push('，'),
             '｡' => expanded.push('。'),
             '､' => expanded.push('、'),
+            '―' => expanded.push('—'),
             _ => expanded.push(c),
         }
     }
 
-    // Step 2: fold repeated runs.
+    // Step 2: fold repeated runs and downgrade long-pause symbols in Chinese audiobooks.
     let chars: Vec<char> = expanded.chars().collect();
     let mut out = String::with_capacity(expanded.len());
     let mut i = 0usize;
+
+    let push_downgraded_pause = |out: &mut String, rest: &[char]| {
+        if is_at_sentence_start(out) {
+            // L0: leading `——` / `……` before any speech -> drop to avoid dead air at start.
+        } else if is_at_sentence_end(rest) {
+            if !out.ends_with(['。', '！', '？', '!', '?']) {
+                out.push('。');
+            }
+        } else if !out.ends_with(['，', '。', '！', '？', '；', '：', '、', ',', '.', '!', '?']) {
+            out.push('，');
+        }
+    };
+
     while i < chars.len() {
         let c = chars[i];
 
@@ -748,34 +854,34 @@ fn normalize_punctuation(s: &str, chinese: bool) -> String {
             continue;
         }
 
-        // Ellipsis runs: `…` (1+) -> `……` (Chinese) or `…` (English).
+        // Ellipsis runs: `…` (1+) -> downgraded L1/L2 in Chinese, `…` in English.
         if c == '…' {
             while i < chars.len() && chars[i] == '…' {
                 i += 1;
             }
             if chinese {
-                out.push_str("……");
+                push_downgraded_pause(&mut out, &chars[i..]);
             } else {
                 out.push('…');
             }
             continue;
         }
 
-        // Repeated fullwidth periods `。。` / `。。。` -> `……`.
+        // Repeated fullwidth periods `。。` / `。。。` -> downgraded L1/L2 in Chinese.
         if c == '。' {
             let start = i;
             while i < chars.len() && chars[i] == '。' {
                 i += 1;
             }
-            if i - start >= 2 {
-                out.push_str("……");
+            if i - start >= 2 && chinese {
+                push_downgraded_pause(&mut out, &chars[i..]);
             } else {
                 out.push('。');
             }
             continue;
         }
 
-        // Repeated ASCII dots `...` / `......` -> `……` (Chinese) or `...` (English).
+        // Repeated ASCII dots `...` / `......` -> downgraded L1/L2 in Chinese, `...` in English.
         if c == '.' {
             let start = i;
             while i < chars.len() && chars[i] == '.' {
@@ -784,7 +890,7 @@ fn normalize_punctuation(s: &str, chinese: bool) -> String {
             let count = i - start;
             if count >= 3 {
                 if chinese {
-                    out.push_str("……");
+                    push_downgraded_pause(&mut out, &chars[i..]);
                 } else {
                     out.push_str("...");
                 }
@@ -796,13 +902,15 @@ fn normalize_punctuation(s: &str, chinese: bool) -> String {
             continue;
         }
 
-        // Em-dash runs `————` -> `——`.
+        // Em-dash runs `——` / `————` -> downgraded L0/L1/L2 in Chinese.
         if c == '—' {
             let start = i;
             while i < chars.len() && chars[i] == '—' {
                 i += 1;
             }
-            if i - start >= 2 {
+            if chinese {
+                push_downgraded_pause(&mut out, &chars[i..]);
+            } else if i - start >= 2 {
                 out.push_str("——");
             } else {
                 out.push('—');
@@ -810,16 +918,22 @@ fn normalize_punctuation(s: &str, chinese: bool) -> String {
             continue;
         }
 
-        // Tilde runs `~~~` / `～～～` -> single `～` (Chinese) or `~`.
+        // Tilde runs `～` / `~`: numeric range `3~5` -> `3到5`; otherwise L1/L2 in Chinese.
         if matches!(c, '~' | '～') {
-            let mut has_full = false;
+            let prev_digit = out.chars().next_back().is_some_and(|p| p.is_ascii_digit());
             while i < chars.len() && matches!(chars[i], '~' | '～') {
-                if chars[i] == '～' {
-                    has_full = true;
-                }
                 i += 1;
             }
-            out.push(if has_full || chinese { '～' } else { '~' });
+            let next_digit = chars.get(i).is_some_and(|n| n.is_ascii_digit());
+            if chinese {
+                if prev_digit && next_digit {
+                    out.push('到');
+                } else {
+                    push_downgraded_pause(&mut out, &chars[i..]);
+                }
+            } else {
+                out.push('~');
+            }
             continue;
         }
 
@@ -926,7 +1040,12 @@ pub(crate) fn finalize_spoken(raw: &str) -> String {
     }
     let chinese = compact.chars().any(is_cjk);
     let shells = strip_empty_pairs(&compact);
-    let punct = normalize_punctuation(&shells, chinese);
+    let unbracketed = if chinese {
+        unwrap_lenticular_brackets(&shells)
+    } else {
+        shells
+    };
+    let punct = normalize_punctuation(&unbracketed, chinese);
     let shells = strip_empty_pairs(&punct);
     // Clean any space/pause left behind by stripped empty shells.
     let trimmed = shells

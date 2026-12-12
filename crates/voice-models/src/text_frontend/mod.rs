@@ -192,17 +192,48 @@ fn percentage(s: &str) -> Option<(usize, String)> {
     Some((s.len() - tail.len(), format!("{sign}百分之{value}")))
 }
 
+fn is_chinese_numeral(c: char) -> bool {
+    matches!(
+        c,
+        '零' | '〇' | '一' | '二' | '两' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十'
+            | '百' | '千'
+    )
+}
+
 fn chapter(s: &str) -> Option<(usize, String)> {
     let tail = s.strip_prefix('第')?;
     let n = digits(tail);
-    let unit = tail[n.len()..].chars().next()?;
-    if n.is_empty() || n.len() > 4 || !matches!(unit, '章' | '节' | '回' | '卷') {
+    let (num_bytes, spoken_num) = if !n.is_empty() && n.len() <= 4 {
+        (n.len(), number(n.parse().ok()?))
+    } else {
+        let cn_bytes: usize = tail
+            .chars()
+            .take(5)
+            .take_while(|&c| is_chinese_numeral(c))
+            .map(char::len_utf8)
+            .sum();
+        if cn_bytes == 0 {
+            return None;
+        }
+        (cn_bytes, tail[..cn_bytes].to_string())
+    };
+    let after_num = &tail[num_bytes..];
+    let unit = after_num.chars().next()?;
+    if !matches!(unit, '章' | '节' | '回' | '卷') {
         return None;
     }
-    Some((
-        '第'.len_utf8() + n.len() + unit.len_utf8(),
-        format!("第{}{unit}", number(n.parse().ok()?)),
-    ))
+    let after_unit = &after_num[unit.len_utf8()..];
+    let spaces = after_unit.bytes().take_while(|&b| b == b' ').count();
+    let title_starts_cjk = spaces > 0 && after_unit[spaces..].chars().next().is_some_and(is_cjk);
+
+    // Only rewrite Chinese-numeral chapters when a title breath comma is needed (`第一章 初遇`).
+    if n.is_empty() && !title_starts_cjk {
+        return None;
+    }
+
+    let consumed = '第'.len_utf8() + num_bytes + unit.len_utf8() + if title_starts_cjk { spaces } else { 0 };
+    let comma = if title_starts_cjk { "，" } else { "" };
+    Some((consumed, format!("第{spoken_num}{unit}{comma}")))
 }
 
 /// Protect dotted versions (`v1.2.3`), decimals (`3.1415`), and dotted identifiers (`Node.js`,
@@ -255,14 +286,6 @@ fn is_closing_punct(c: char) -> bool {
     )
 }
 
-/// Checks if the current buffer ended with sentence-terminal punctuation (optionally followed
-/// by closing quotes/brackets), e.g. `“嗯。”` or `真的吗？`.
-fn ends_with_terminal_punct(buf: &str) -> bool {
-    let trimmed = buf.trim_end_matches(' ');
-    let inner = trimmed.trim_end_matches(['”', '’', '」', '』', '》', '）', '】', '"', '\'', ')']);
-    inner.ends_with(['。', '！', '？', '；', '.', '!', '?'])
-}
-
 /// If `s` (starting at `'\n'`) contains a blank line (`\n[spaces]*\n+`), returns the byte length
 /// of the entire blank-line run.
 fn match_blank_line_run(s: &str) -> Option<usize> {
@@ -295,11 +318,13 @@ fn match_blank_line_run(s: &str) -> Option<usize> {
 }
 
 pub(crate) fn split_with_ranges(raw_text: &str) -> Vec<Sentence> {
+    const HARD_WRAP_LINE_CHARS: usize = 28;
+
     let mapped = preclean(raw_text);
     let text = mapped.text.as_str();
     let mut out = Vec::new();
     let mut buf = String::new();
-    let (mut start, mut pos, mut count) = (0usize, 0usize, 0usize);
+    let (mut start, mut pos, mut count, mut line_chars) = (0usize, 0usize, 0usize, 0usize);
     let chinese = text.chars().any(is_cjk);
 
     let emit = |out: &mut Vec<Sentence>, buf: &mut String, mapped_start: usize, mapped_end: usize| {
@@ -322,29 +347,19 @@ pub(crate) fn split_with_ranges(raw_text: &str) -> Vec<Sentence> {
     while pos < text.len() {
         let s = &text[pos..];
 
-        // Explicit blank-line paragraph break: always emit current chunk regardless of length.
+        // L3: explicit blank-line paragraph break always emits current chunk regardless of length.
         if let Some(blank_len) = match_blank_line_run(s) {
             pos += blank_len;
             if !buf.is_empty() {
                 emit(&mut out, &mut buf, start, pos);
                 count = 0;
             }
+            line_chars = 0;
             start = pos;
             continue;
         }
 
         let c = s.chars().next().unwrap();
-
-        // Single newline right after terminal punctuation (e.g. short dialogue turn `"“嗯。”\n"`):
-        // split cleanly so consecutive dialogue lines get natural inter-sentence pauses.
-        if c == '\n' && ends_with_terminal_punct(&buf) {
-            pos += 1;
-            emit(&mut out, &mut buf, start, pos);
-            start = pos;
-            count = 0;
-            continue;
-        }
-
         let prev = text[..pos].chars().next_back();
         let boundary = !prev.is_some_and(|p| {
             p.is_ascii_alphanumeric()
@@ -384,7 +399,16 @@ pub(crate) fn split_with_ranges(raw_text: &str) -> Vec<Sentence> {
             emit(&mut out, &mut buf, start, pos);
             start = pos;
             count = 0;
+            line_chars = 0;
         }
+        let is_hard_wrap_nl = c == '\n'
+            && line_chars >= HARD_WRAP_LINE_CHARS
+            && buf.ends_with(is_cjk)
+            && text[pos + len..]
+                .trim_start_matches(' ')
+                .chars()
+                .next()
+                .is_some_and(is_cjk);
         if let Some((_, spoken)) = reading {
             buf.push_str(&spoken);
         } else {
@@ -392,8 +416,15 @@ pub(crate) fn split_with_ranges(raw_text: &str) -> Vec<Sentence> {
         }
         count += width;
         pos += len;
+        if c == '\n' {
+            line_chars = 0;
+        } else {
+            line_chars += width;
+        }
+        let split_on_nl = c == '\n' && !is_hard_wrap_nl;
         if count >= 64
-            || (count >= 10 && matches!(c, '。' | '！' | '？' | '；' | '.' | '!' | '?' | '\n'))
+            || (count >= 10
+                && (matches!(c, '。' | '！' | '？' | '；' | '.' | '!' | '?') || split_on_nl))
             || (count >= 42 && matches!(c, '，' | ',' | '：' | ':'))
         {
             while let Some(close) = text[pos..].chars().next().filter(|&ch| is_closing_punct(ch)) {
@@ -403,6 +434,7 @@ pub(crate) fn split_with_ranges(raw_text: &str) -> Vec<Sentence> {
             emit(&mut out, &mut buf, start, pos);
             start = pos;
             count = 0;
+            line_chars = 0;
         }
     }
     emit(&mut out, &mut buf, start, pos);

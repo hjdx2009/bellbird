@@ -145,7 +145,7 @@ fn strips_invisible_control_and_decorative_symbols() {
     let novel = "第一章 初遇\n\n========\n\n✦✧夜色如墨✦✧\n\n┌────┐\n雨下了一整夜。";
     assert_eq!(
         split_sentences(novel),
-        ["第一章初遇。", "夜色如墨。", "雨下了一整夜。"]
+        ["第一章，初遇。", "夜色如墨。", "雨下了一整夜。"]
     );
 
     // Inline repeated decorative runs stripped.
@@ -176,13 +176,19 @@ fn normalizes_spaces_and_newlines_for_audiobooks() {
         split_sentences("序幕\n   \u{3000} \n雨下了一整夜。"),
         ["序幕。", "雨下了一整夜。"]
     );
-    // Short dialogue lines ending with terminal punctuation split cleanly on newline.
+    // Short dialogue lines do not get over-chopped into 2-char utterances (< 10 chars).
     assert_eq!(
         split_sentences("“你去吗？”\n“去。”\n他转身离去。"),
-        ["“你去吗？”", "“去。”", "他转身离去。"]
+        ["“你去吗？”“去。”", "他转身离去。"]
     );
-    // Em-dash before newline does not gain a redundant comma.
-    assert_eq!(split_sentences("他说——\n你先走。"), ["他说——你先走。"]);
+    // Long fixed-width TXT hard wrap (>= 28 chars, unpunctuated) glues cleanly without a phantom comma.
+    let hard_wrap = "他缓缓走到老宅门前的青石板路上停下脚步抬头望着天空飘落的细\n雨，轻轻叹了一口气。";
+    assert_eq!(
+        split_sentences(hard_wrap),
+        ["他缓缓走到老宅门前的青石板路上停下脚步抬头望着天空飘落的细雨，轻轻叹了一口气。"]
+    );
+    // Em-dash before newline downgrades smoothly without a double comma.
+    assert_eq!(split_sentences("他说——\n你先走。"), ["他说，你先走。"]);
     // NFC canonical composition (decomposed `e + U+0301` -> `é`) & Unicode line/paragraph separators.
     assert_eq!(
         split_sentences("Cafe\u{0301}\u{2028}第一行\u{2029}\u{2029}第二段。"),
@@ -196,9 +202,18 @@ fn folds_repeated_punctuation_and_drops_unpronounceable_chunks() {
     assert_eq!(split_sentences("真的吗？？？？？"), ["真的吗？"]);
     assert_eq!(split_sentences("你疯了？！？！"), ["你疯了？！"]);
     assert_eq!(split_sentences("怎么可能！？！？"), ["怎么可能！？"]);
-    assert_eq!(split_sentences("这……怎么可能。。。。"), ["这……怎么可能……"]);
-    assert_eq!(split_sentences("等一下......马上来。"), ["等一下……马上来。"]);
-    assert_eq!(split_sentences("————————他走了。"), ["——他走了。"]);
+    // 4-tier pause normalization: ellipsis / em-dash / tilde downgraded cleanly in Chinese.
+    assert_eq!(split_sentences("这……怎么可能。。。。"), ["这，怎么可能。"]);
+    assert_eq!(split_sentences("等一下......马上来。"), ["等一下，马上来。"]);
+    assert_eq!(split_sentences("————————他走了。"), ["他走了。"]);
+    assert_eq!(split_sentences("这把剑——名为青霜。"), ["这把剑，名为青霜。"]);
+    assert_eq!(split_sentences("“你竟敢——”"), ["“你竟敢。”"]);
+    assert_eq!(split_sentences("讨厌啦～～快过来～"), ["讨厌啦，快过来。"]);
+    assert_eq!(split_sentences("大约3~5天，长10～20米。"), ["大约3到5天，长10到20米。"]);
+    // Lenticular web-novel brackets unwrapped smoothly.
+    assert_eq!(split_sentences("【系统提示】任务完成。"), ["系统提示，任务完成。"]);
+    assert_eq!(split_sentences("耳边响起【叮】的一声。"), ["耳边响起叮的一声。"]);
+    // English ellipsis stays idiomatic.
     assert_eq!(split_sentences("Wait... really???"), ["Wait... really?"]);
 
     // Empty paired shells stripped, real content inside brackets kept.
@@ -218,7 +233,7 @@ fn unwraps_markdown_conservatively() {
     assert_eq!(
         split_sentences(md),
         [
-            "第十二章归途。",
+            "第十二章，归途。",
             "他轻声说：“一定要回来，看看这封旧信。”",
             "记住 Rust 和旧梦。",
             "算式2 * 3 * 4与变量foo__bar保持原样。",
@@ -243,7 +258,7 @@ fn original_byte_ranges_survive_expansion_and_cleaning() {
     let parts = split_with_ranges(messy);
     assert_eq!(
         parts.iter().map(|s| s.spoken.as_str()).collect::<Vec<_>>(),
-        ["第一章初遇。", "“你来了？”", "“嗯。”"]
+        ["第一章，初遇。", "“你来了？”“嗯。”"]
     );
     let mut prev_end = 0usize;
     for s in &parts {

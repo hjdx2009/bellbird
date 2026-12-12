@@ -22,9 +22,9 @@ flutter build apk --debug --target-platform android-arm64
 
 ## Android 朗读文本
 
-系统 TTS 与应用试听在进入 JNI 前共用 [spokenText](android/app/src/main/kotlin/io/bellbird/tts/SpokenText.kt)。只过滤朗读副本里的 emoji，原文仍用于显示和确定 UTF-16 起点。若起点落在组合字符内部，跳到下一个完整字符。纯 emoji 请求直接结束，不生成音频。普通数字、井号、星号与键帽表情按不同规则处理。可识别的 emoji 取决于系统 ICU 版本。
+系统 TTS 与应用试听在进入 JNI 前共用 [spokenText](android/app/src/main/kotlin/io/bellbird/tts/SpokenText.kt)。Android 侧只负责按 UTF-16 字素簇边界安全切片（若起点落在组合字符或代理对内部则跳到下一个完整字符）与纯符号/纯表情快速短路（不触发 1.5 GB 模型初始化）；所有文本预处理（Emoji、不可见字符、网址、Markdown、四级停顿规范化与口语化）统一收敛在 Rust `voice-models::text_frontend`，JNI 桥接层通过 UTF-16 转标准 UTF-8 确保辅助平面字符安全透传。
 
-[设备回归用例](../tools/resident/DeviceSpokenText.kt) 与 Android 壳的 Kotlin 源文件一起编译，用 `app_process` 和独立的 mock 引擎验证过滤、空请求回调和 JNI。该用例不播放声音。请勿将测试用的 mock 动态库打入发布包。
+[设备回归用例](../tools/resident/DeviceSpokenText.kt) 与 Android 壳的 Kotlin 源文件一起编译，用 `app_process` 和独立的 mock 引擎验证切片偏移、空请求回调和标准 UTF-8 JNI 透传。该用例不播放声音。请勿将测试用的 mock 动态库打入发布包。
 
 ## 维护试听页
 
