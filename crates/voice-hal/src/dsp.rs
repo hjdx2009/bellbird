@@ -171,12 +171,17 @@ impl SonicStreamScaler {
             }
             out.extend_from_slice(&rem[self.overlap_len..]);
         } else if !self.tail_overlap.is_empty() {
-            // Blend `tail_overlap` smoothly with the short final tail
+            // Preserve the unblended prefix of `tail_overlap` before smoothly blending the short final tail
+            // (eliminates the length discontinuity when `rem.len()` crosses 16 samples).
             let blend_n = rem.len();
             if blend_n >= 16 {
+                let prefix_len = self.overlap_len - blend_n;
+                if prefix_len > 0 {
+                    out.extend_from_slice(&self.tail_overlap[..prefix_len]);
+                }
                 for i in 0..blend_n {
                     let w = 0.5 * (1.0 - (PI * (i as f32) / (blend_n as f32)).cos());
-                    let base = self.tail_overlap[self.overlap_len - blend_n + i];
+                    let base = self.tail_overlap[prefix_len + i];
                     out.push(base * (1.0 - w) + rem[i] * w);
                 }
             } else {
@@ -344,5 +349,15 @@ mod tests {
         );
         let ratio = streamed.len() as f32 / input.len() as f32;
         assert!((ratio - 0.80).abs() < 0.04, "1.25x ratio off: {ratio}");
+
+        // Regression test (GPT-6.3-Astra P1 #2): no length cliff when `rem.len()` crosses 16 samples
+        let out_735 = scaler.process(&input[..735], 2.0);
+        let out_736 = scaler.process(&input[..736], 2.0);
+        assert!(
+            (out_735.len() as isize - out_736.len() as isize).abs() <= 4,
+            "unexpected flush length cliff: len(735)={} vs len(736)={}",
+            out_735.len(),
+            out_736.len()
+        );
     }
 }

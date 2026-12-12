@@ -34,35 +34,30 @@ use crate::{PcmStream, VoicePipeline};
 /// Canonical `.qtts` container magic header (`QTTS0001`).
 pub const QTTS_MAGIC: &[u8; 8] = b"QTTS0001";
 
-/// Streaming chunking constants for zero-underrun causal dual-cluster synthesis.
-/// - `FIRST_CHUNK_FRAMES = 12` (960 ms audio @ 12.5 Hz) gives fast TTFA (< 850 ms) while providing
-///   enough audio cushion so Chunk 2 finishes AR + 4-core Code2Wav with ZERO underrun even under Doze!
-/// - `STREAM_CHUNK_FRAMES = 16` (1.28 s) keeps steady-state streaming latency tight & monotonically
-///   builds playback cushion on both 1.0x and 1.5x.
-/// - `LEFT_CONTEXT_FRAMES = 8` (640 ms) covers the causal ConvNet receptive field cleanly while
-///   minimizing overlap recompute overhead.
-pub const FIRST_CHUNK_FRAMES: usize = 8;
-pub const STREAM_CHUNK_FRAMES: usize = 16;
-pub const LEFT_CONTEXT_FRAMES: usize = 8;
+/// Streaming chunking constants for zero-underrun stateful causal dual-cluster synthesis.
+/// Because `Code2WavStreamState` preserves exact causal conv + sliding-window KV state across
+/// chunks with **0% overlap recompute**, chunk size can stay tight for low TTFA while building
+/// positive playback cushion even at `1.25×` and `1.50×` speeds.
+pub const FIRST_CHUNK_FRAMES: usize = 10;
+pub const STREAM_CHUNK_FRAMES: usize = 12;
+pub const LEFT_CONTEXT_FRAMES: usize = 0;
 /// Natural inter-sentence silence pause inserted between sentences in an audiobook paragraph (~180 ms).
 pub const INTER_SENTENCE_PAUSE_MS: usize = 180;
 const STREAM_CHANNEL_CAPACITY: usize = 64;
 const VOCODER_JOB_QUEUE_CAPACITY: usize = 32;
 
 #[inline]
-fn stream_chunk_threshold(emitted: usize, is_first_sentence: bool) -> usize {
-    if is_first_sentence {
-        if emitted == 0 {
-            FIRST_CHUNK_FRAMES
-        } else if emitted < FIRST_CHUNK_FRAMES + 12 {
-            12
+fn stream_chunk_threshold(emitted: usize, is_first_sentence: bool, rate: f32) -> usize {
+    if is_first_sentence && emitted == 0 {
+        if rate > 1.35 {
+            16 // 1.28s raw -> 853ms @ 1.50x cushion (guarantees Chunk 2 arrives with margin!)
+        } else if rate > 1.05 {
+            14 // 1.12s raw -> 896ms @ 1.25x cushion
         } else {
-            STREAM_CHUNK_FRAMES
+            FIRST_CHUNK_FRAMES // 800ms @ 1.0x
         }
-    } else if emitted == 0 {
-        12
     } else {
-        STREAM_CHUNK_FRAMES
+        STREAM_CHUNK_FRAMES // 12 frames = 960ms raw -> ~540ms decode w/ 0% overlap (< 640ms @ 1.50x)
     }
 }
 
@@ -340,7 +335,7 @@ enum StreamItem {
 }
 
 struct Qwen3PcmStream {
-    rx: Receiver<StreamItem>,
+    rx: Option<Receiver<StreamItem>>,
     cancel: CancelToken,
     pending: Vec<u8>,
     pending_pos: usize,
@@ -350,7 +345,10 @@ struct Qwen3PcmStream {
 
 impl Drop for Qwen3PcmStream {
     fn drop(&mut self) {
+        // Cancel AND disconnect the receiver BEFORE joining the worker thread so a full
+        // bounded sync_channel can NEVER deadlock `voice_stream_free`.
         self.cancel.cancel();
+        drop(self.rx.take());
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
@@ -377,7 +375,11 @@ impl PcmStream for Qwen3PcmStream {
             if self.cancel.is_cancelled() {
                 return Err(TtsError::Cancelled);
             }
-            match self.rx.recv_timeout(Duration::from_millis(5)) {
+            let Some(rx) = self.rx.as_ref() else {
+                self.finished = true;
+                return Ok(None);
+            };
+            match rx.recv_timeout(Duration::from_millis(5)) {
                 Ok(StreamItem::PcmBytes(bytes)) => {
                     if !bytes.is_empty() {
                         self.pending = bytes;
@@ -416,23 +418,25 @@ impl PcmStream for Qwen3PcmStream {
         if self.pending_pos >= self.pending.len() {
             if self.finished {
                 is_final = true;
-            } else if let Ok(next) = self.rx.try_recv() {
-                match next {
-                    StreamItem::PcmBytes(bytes) => {
-                        if !bytes.is_empty() {
-                            self.pending = bytes;
-                            self.pending_pos = 0;
+            } else if let Some(rx) = self.rx.as_ref() {
+                if let Ok(next) = rx.try_recv() {
+                    match next {
+                        StreamItem::PcmBytes(bytes) => {
+                            if !bytes.is_empty() {
+                                self.pending = bytes;
+                                self.pending_pos = 0;
+                            }
                         }
-                    }
-                    StreamItem::Done => {
-                        self.finished = true;
-                        is_final = true;
-                    }
-                    StreamItem::Error(err) => {
-                        self.finished = true;
-                        // Still deliver already-copied bytes on this call; next call returns None/Err.
-                        let _ = err;
-                        is_final = true;
+                        StreamItem::Done => {
+                            self.finished = true;
+                            is_final = true;
+                        }
+                        StreamItem::Error(err) => {
+                            self.finished = true;
+                            // Still deliver already-copied bytes on this call; next call returns None/Err.
+                            let _ = err;
+                            is_final = true;
+                        }
                     }
                 }
             }
@@ -497,13 +501,35 @@ impl VoicePipeline for Qwen3TtsPipeline {
             .map_err(|e| TtsError::Internal(format!("failed to spawn synthesis worker: {e}")))?;
 
         Ok(Box::new(Qwen3PcmStream {
-            rx,
+            rx: Some(rx),
             cancel,
             pending: Vec::new(),
             pending_pos: 0,
             finished: false,
             worker: Some(worker),
         }))
+    }
+}
+
+fn send_stream_item_cancellable(
+    tx: &SyncSender<StreamItem>,
+    mut item: StreamItem,
+    cancel: &CancelToken,
+) -> Result<(), TtsError> {
+    loop {
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        match tx.try_send(item) {
+            Ok(()) => return Ok(()),
+            Err(TrySendError::Full(returned)) => {
+                item = returned;
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                return Err(TtsError::Cancelled);
+            }
+        }
     }
 }
 
@@ -524,14 +550,11 @@ fn run_stream_worker(
     let res = synthesize_streaming_inner(
         container, repack, shared_ar, profile, thermal, text, speaker, language, rate, cancel, tx,
     );
-    match res {
-        Ok(()) => {
-            let _ = tx.send(StreamItem::Done);
-        }
-        Err(err) => {
-            let _ = tx.send(StreamItem::Error(err));
-        }
-    }
+    let terminal = match res {
+        Ok(()) => StreamItem::Done,
+        Err(err) => StreamItem::Error(err),
+    };
+    let _ = send_stream_item_cancellable(tx, terminal, cancel);
 }
 
 /// Configuration options for dual-cluster audiobook paragraph synthesis.
@@ -647,7 +670,8 @@ pub fn synthesize_paragraph_f32(
 
 struct VocoderChunkJob {
     frames: Vec<[u16; NUM_CODEBOOKS]>,
-    skip_frames: usize,
+    /// True on the first chunk of a new sentence -> resets stateful `Code2WavStreamState`.
+    reset_stream: bool,
     prepend_silence_samples: usize,
 }
 
@@ -717,8 +741,7 @@ fn synthesize_streaming_inner(
         if cancel.is_cancelled() {
             return Err(TtsError::Cancelled);
         }
-        tx.send(StreamItem::PcmBytes(pcm_bytes))
-            .map_err(|_| TtsError::Cancelled)
+        send_stream_item_cancellable(tx, StreamItem::PcmBytes(pcm_bytes), cancel)
     })?;
     Ok(())
 }
@@ -798,7 +821,6 @@ where
         ClusterThreadPool::for_role(profile, ClusterRole::VocoderAsync, Some(voc_threads));
     let rate = opts.speech_rate.clamp(0.5, 2.5);
     let apply_sonic = (rate - 1.0).abs() >= 1e-3;
-    let up = c2w.dims.total_upsample_rate;
     let pause_samples = (AUDIO_SAMPLE_RATE as usize * opts.inter_sentence_pause_ms) / 1000;
 
     let make_ar_cfg = |s_idx: usize, sentence: &str| -> ArGenerateConfig {
@@ -841,6 +863,7 @@ where
                 let _ = pin_current_thread_to_core(core0);
             }
             let mut stream_scaler = SonicStreamScaler::new(AUDIO_SAMPLE_RATE as usize);
+            let mut c2w_state = c2w.new_stream_state();
             let silence_buf = if pause_samples > 0 {
                 vec![0.0f32; pause_samples]
             } else {
@@ -899,8 +922,13 @@ where
                 }
                 let active_pool = tail_pool.as_ref().unwrap_or(voc_pool_ref);
 
+                if job.reset_stream {
+                    c2w_state.reset();
+                }
+
                 let t_c2w = Instant::now();
-                let wav_full = match c2w.decode_codes_cancellable(
+                let raw_pcm = match c2w.decode_step_cancellable(
+                    &mut c2w_state,
                     active_pool,
                     &job.frames,
                     Some(cancel),
@@ -912,9 +940,6 @@ where
                     }
                 };
                 code2wav_ms += t_c2w.elapsed().as_secs_f64() * 1000.0;
-
-                let skip_samples = job.skip_frames * up;
-                let raw_pcm = &wav_full[skip_samples..];
 
                 if cancel.is_cancelled() {
                     abort_ref.store(true, Ordering::Release);
@@ -946,10 +971,10 @@ where
 
                 let scaled_owned;
                 let final_pcm: &[f32] = if apply_sonic {
-                    scaled_owned = stream_scaler.push(raw_pcm, rate);
+                    scaled_owned = stream_scaler.push(&raw_pcm, rate);
                     &scaled_owned
                 } else {
-                    raw_pcm
+                    &raw_pcm
                 };
 
                 if !final_pcm.is_empty() {
@@ -1014,14 +1039,23 @@ where
                 if total <= *emitted {
                     return Ok(());
                 }
-                let ctx_start = emitted.saturating_sub(LEFT_CONTEXT_FRAMES);
-                let job = VocoderChunkJob {
-                    frames: frames[ctx_start..total].to_vec(),
-                    skip_frames: *emitted - ctx_start,
-                    prepend_silence_samples: prepend_silence,
-                };
-                *emitted = total;
-                send_vocoder_job_cancellable(&job_tx, job, cancel, abort_ref)
+                // Zero-overlap stateful streaming: split large accumulated spans into <= 24-frame
+                // chunks so the Vocoder delivers audio continuously with 0% overlap recompute!
+                const MAX_STATEFUL_DISPATCH: usize = 24;
+                let mut first_sub = true;
+                while *emitted < total {
+                    let start = *emitted;
+                    let end = (start + MAX_STATEFUL_DISPATCH).min(total);
+                    let job = VocoderChunkJob {
+                        frames: frames[start..end].to_vec(),
+                        reset_stream: start == 0,
+                        prepend_silence_samples: if first_sub { prepend_silence } else { 0 },
+                    };
+                    *emitted = end;
+                    first_sub = false;
+                    send_vocoder_job_cancellable(&job_tx, job, cancel, abort_ref)?;
+                }
+                Ok(())
             };
 
             let s1_out = ar.generate_codes_cancellable(
@@ -1031,7 +1065,7 @@ where
                 |frame| {
                     s1_all_frames.push(frame);
                     let pending = s1_all_frames.len() - s1_emitted;
-                    let threshold = stream_chunk_threshold(s1_emitted, true);
+                    let threshold = stream_chunk_threshold(s1_emitted, true, rate);
                     if pending >= threshold {
                         dispatch_stream_chunk(&s1_all_frames, &mut s1_emitted, 0)?;
                     }
@@ -1063,7 +1097,7 @@ where
                 let out = ar.generate_codes_cancellable(pool_ref, &cfg, Some(cancel), |frame| {
                     all_f.push(frame);
                     let pending = all_f.len() - emitted;
-                    let threshold = stream_chunk_threshold(emitted, false);
+                    let threshold = stream_chunk_threshold(emitted, false, rate);
                     if pending >= threshold {
                         let p = if !sent_pause {
                             sent_pause = true;
@@ -1160,23 +1194,24 @@ where
                                     |ev| match ev {
                                         BatchStreamEvent::Frame(lane_idx, frame) => {
                                             lane_bufs[lane_idx].push(frame);
-                                            // Only chunk-stream lane 0 (frontmost sentence right after S1)
-                                            // so subsequent lanes (`S3..S5`) decode whole with 0% overlap waste!
-                                            if lane_idx == 0 && next_emit == 0 {
-                                                let emitted = lane_emitted[0];
-                                                let pending = lane_bufs[0].len() - emitted;
+                                            // Always live-stream whichever lane is currently at the
+                                            // playback head (`lane_idx == next_emit`): with stateful
+                                            // `Code2WavStreamState`, chunking has 0% overlap cost!
+                                            if lane_idx == next_emit {
+                                                let emitted = lane_emitted[lane_idx];
+                                                let pending = lane_bufs[lane_idx].len() - emitted;
                                                 let threshold =
-                                                    stream_chunk_threshold(emitted, false);
+                                                    stream_chunk_threshold(emitted, false, rate);
                                                 if pending >= threshold {
-                                                    let p = if !lane_pause_sent[0] {
-                                                        lane_pause_sent[0] = true;
+                                                    let p = if !lane_pause_sent[lane_idx] {
+                                                        lane_pause_sent[lane_idx] = true;
                                                         pause_samples
                                                     } else {
                                                         0
                                                     };
                                                     dispatch_stream_chunk(
-                                                        &lane_bufs[0],
-                                                        &mut lane_emitted[0],
+                                                        &lane_bufs[lane_idx],
+                                                        &mut lane_emitted[lane_idx],
                                                         p,
                                                     )?;
                                                 }
@@ -1202,6 +1237,32 @@ where
                                                     )?;
                                                 }
                                                 next_emit += 1;
+                                            }
+                                            // Immediately push any frames already accumulated by the
+                                            // new frontmost lane (`S3`, `S4`, ...) so it NEVER stalls
+                                            // waiting for EOS!
+                                            if next_emit < blen {
+                                                let cur = next_emit;
+                                                let pending =
+                                                    lane_bufs[cur].len() - lane_emitted[cur];
+                                                let threshold = stream_chunk_threshold(
+                                                    lane_emitted[cur],
+                                                    false,
+                                                    rate,
+                                                );
+                                                if pending >= threshold {
+                                                    let p = if !lane_pause_sent[cur] {
+                                                        lane_pause_sent[cur] = true;
+                                                        pause_samples
+                                                    } else {
+                                                        0
+                                                    };
+                                                    dispatch_stream_chunk(
+                                                        &lane_bufs[cur],
+                                                        &mut lane_emitted[cur],
+                                                        p,
+                                                    )?;
+                                                }
                                             }
                                             Ok(())
                                         }

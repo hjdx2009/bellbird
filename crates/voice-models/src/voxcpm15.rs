@@ -2642,7 +2642,12 @@ impl FinalAudioConv1d {
             let inp = unsafe { std::slice::from_raw_parts(in_addr as *const f32, t_len * c) };
             let hst = unsafe { std::slice::from_raw_parts(hist_addr as *const f32, pad * c) };
             let w_kc = unsafe { std::slice::from_raw_parts(w_addr as *const f32, k_size * c) };
-            let dst = unsafe { std::slice::from_raw_parts_mut(out_addr as *mut f32, t_len) };
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(
+                    (out_addr as *mut f32).add(t_start),
+                    t_end - t_start,
+                )
+            };
             for t in t_start..t_end {
                 let mut acc = bias;
                 for k in 0..k_size {
@@ -2658,7 +2663,7 @@ impl FinalAudioConv1d {
                         acc += src_row[ic] * w_row[ic];
                     }
                 }
-                dst[t] = acc.tanh();
+                dst[t - t_start] = acc.tanh();
             }
         });
 

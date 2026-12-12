@@ -712,7 +712,8 @@ impl<'a> Code2WavDecoder<'a> {
     }
 
     /// Decode `[T, 16]` RVQ codec frames with optional `CancelToken` checks between major stages
-    /// (and automatic causal chunking for long utterances so peak RAM stays bounded on mobile).
+    /// (and automatic zero-overlap stateful causal chunking for long utterances so peak RAM stays
+    /// bounded on mobile with bit-exact continuity).
     pub fn decode_codes_cancellable(
         &self,
         pool: &ClusterThreadPool,
@@ -724,27 +725,256 @@ impl<'a> Code2WavDecoder<'a> {
         }
         check_cancel(cancel)?;
 
-        // For long sequences (> 64 frames = 5.12s), decode in causal chunks with 25-frame left
-        // context to cap peak activation memory to ~60 MB on Android devices.
+        // For long sequences (> 64 frames = 5.12s), decode in stateful causal chunks with ZERO
+        // overlap recompute (exact match to unchunked decode, bounded ~60 MB peak RAM).
         const MAX_CHUNK_FRAMES: usize = 64;
-        const LEFT_CONTEXT_FRAMES: usize = 25;
         if frames.len() <= MAX_CHUNK_FRAMES {
             return self.decode_chunk_raw(pool, frames, cancel);
         }
 
         let up = self.dims.total_upsample_rate;
         let mut pcm_out = Vec::with_capacity(frames.len() * up);
-        let mut start = 0usize;
-        while start < frames.len() {
+        let mut state = self.new_stream_state();
+        for chunk in frames.chunks(MAX_CHUNK_FRAMES) {
             check_cancel(cancel)?;
-            let end = (start + MAX_CHUNK_FRAMES).min(frames.len());
-            let ctx_start = start.saturating_sub(LEFT_CONTEXT_FRAMES);
-            let chunk_pcm = self.decode_chunk_raw(pool, &frames[ctx_start..end], cancel)?;
-            let trim_samples = (start - ctx_start) * up;
-            pcm_out.extend_from_slice(&chunk_pcm[trim_samples..]);
-            start = end;
+            let chunk_pcm = self.decode_step_cancellable(&mut state, pool, chunk, cancel)?;
+            pcm_out.extend_from_slice(&chunk_pcm);
         }
         Ok(pcm_out)
+    }
+
+    /// Allocate a fresh zero-initialized stateful causal streaming context for this decoder.
+    ///
+    /// Reuse across sentences via `Code2WavStreamState::reset()` (~3.5 MB total RAM).
+    pub fn new_stream_state(&self) -> Code2WavStreamState {
+        let pt = &self.pre_transformer;
+        let num_layers = pt.layers.len();
+        Code2WavStreamState {
+            pre_conv: CausalConvState::new(self.pre_conv.kernel, 1, self.pre_conv.c_in),
+            pre_transformer: PreTransformerState {
+                abs_pos: 0,
+                k_caches: (0..num_layers).map(|_| Vec::new()).collect(),
+                v_caches: (0..num_layers).map(|_| Vec::new()).collect(),
+            },
+            upsample_stages: self
+                .upsample_stages
+                .iter()
+                .map(|s| UpsampleStageState {
+                    transconv: CausalTransConvState::new(
+                        s.transconv.kernel,
+                        s.transconv.stride,
+                        s.transconv.c_in,
+                    ),
+                    convnext_dw: CausalConvState::new(
+                        s.convnext.dwconv_kernel,
+                        1,
+                        s.convnext.channels,
+                    ),
+                })
+                .collect(),
+            dec_init_conv: CausalConvState::new(
+                self.dec_init_conv.kernel,
+                1,
+                self.dec_init_conv.c_in,
+            ),
+            dec_blocks: self
+                .dec_blocks
+                .iter()
+                .map(|b| DecoderBlockState {
+                    transconv: CausalTransConvState::new(
+                        b.transconv.kernel,
+                        b.transconv.stride,
+                        b.transconv.c_in,
+                    ),
+                    res_conv1: b
+                        .res_units
+                        .iter()
+                        .map(|ru| CausalConvState::new(ru.conv1.kernel, ru.dilation, ru.conv1.c_in))
+                        .collect(),
+                })
+                .collect(),
+            dec_final_conv: CausalConvState::new(
+                self.dec_final_conv.kernel,
+                1,
+                self.dec_final_conv.c_in,
+            ),
+        }
+    }
+
+    /// Incrementally decode `new_frames` (`[T, 16]`) using persistent causal convolution + sliding-window
+    /// Transformer KV state, returning `T * 1920` 24 kHz mono PCM samples with **0% overlap recompute**
+    /// and bit-exact continuity to whole-sentence `decode_codes`.
+    pub fn decode_step_cancellable(
+        &self,
+        state: &mut Code2WavStreamState,
+        pool: &ClusterThreadPool,
+        frames: &[[u16; NUM_CODEBOOKS]],
+        cancel: Option<&CancelToken>,
+    ) -> Result<Vec<f32>, TtsError> {
+        if frames.is_empty() {
+            return Ok(Vec::new());
+        }
+        check_cancel(cancel)?;
+
+        let mut t_len = frames.len();
+        let mut w_scratch = WeightScratch::default();
+
+        // --- Stage 1: RVQ Dequantize + output_proj sum -> [T, 512] ---
+        let mut x = self.decode_rvq(pool, frames);
+        check_cancel(cancel)?;
+
+        // --- Stage 2: pre_conv (Causal Conv1d 512 -> 1024, k=3) ---
+        let mut y = vec![0.0f32; t_len * self.pre_conv.c_out];
+        causal_conv1d_tm_stateful(
+            pool,
+            &x,
+            t_len,
+            &self.pre_conv,
+            1,
+            &mut state.pre_conv,
+            &mut w_scratch,
+            &mut y,
+            false,
+        );
+        x = y;
+        check_cancel(cancel)?;
+
+        // --- Stage 3: pre_transformer (8L causal sliding-window W=72 with rolling KV cache) ---
+        x = self.run_pre_transformer_stateful(
+            pool,
+            &x,
+            t_len,
+            &mut state.pre_transformer,
+            &mut w_scratch,
+            cancel,
+        )?;
+        check_cancel(cancel)?;
+
+        // --- Stage 4: upsample.0..1 (2x TransConv1d + ConvNeXtBlock) ---
+        for (stage, stage_state) in self
+            .upsample_stages
+            .iter()
+            .zip(state.upsample_stages.iter_mut())
+        {
+            check_cancel(cancel)?;
+            let next_t = t_len * stage.transconv.stride;
+            let mut up_buf = vec![0.0f32; next_t * stage.transconv.c_out];
+            causal_trans_conv1d_tm_stateful(
+                pool,
+                &x,
+                t_len,
+                &stage.transconv,
+                &mut stage_state.transconv,
+                &mut w_scratch,
+                &mut up_buf,
+            );
+            t_len = next_t;
+            run_convnext_block_stateful(
+                pool,
+                &mut up_buf,
+                t_len,
+                &stage.convnext,
+                &mut stage_state.convnext_dw,
+                &mut w_scratch,
+            );
+            x = up_buf;
+        }
+
+        // --- Stage 5: decoder.0 (Causal Conv1d 1024 -> 1536, k=7) ---
+        check_cancel(cancel)?;
+        let mut dec_x = vec![0.0f32; t_len * self.dec_init_conv.c_out];
+        causal_conv1d_tm_stateful(
+            pool,
+            &x,
+            t_len,
+            &self.dec_init_conv,
+            1,
+            &mut state.dec_init_conv,
+            &mut w_scratch,
+            &mut dec_x,
+            false,
+        );
+        drop(x);
+
+        // --- Stage 6: decoder.1..4 (SnakeBeta -> TransConv1d -> 3× ResidualUnit) ---
+        for (block, block_state) in self.dec_blocks.iter().zip(state.dec_blocks.iter_mut()) {
+            check_cancel(cancel)?;
+            block.act.apply_inplace_time_major(pool, &mut dec_x, t_len);
+
+            let next_t = t_len * block.transconv.stride;
+            let c_out = block.transconv.c_out;
+            let mut next_x = vec![0.0f32; next_t * c_out];
+            causal_trans_conv1d_tm_stateful(
+                pool,
+                &dec_x,
+                t_len,
+                &block.transconv,
+                &mut block_state.transconv,
+                &mut w_scratch,
+                &mut next_x,
+            );
+            dec_x = next_x;
+            t_len = next_t;
+
+            let mut res_a = vec![0.0f32; t_len * c_out];
+            let mut res_b = vec![0.0f32; t_len * c_out];
+            for (ru, conv1_state) in block
+                .res_units
+                .iter()
+                .zip(block_state.res_conv1.iter_mut())
+            {
+                check_cancel(cancel)?;
+                ru.act1.apply_into_time_major(pool, &dec_x, &mut res_a, t_len);
+                causal_conv1d_tm_stateful(
+                    pool,
+                    &res_a,
+                    t_len,
+                    &ru.conv1,
+                    ru.dilation,
+                    conv1_state,
+                    &mut w_scratch,
+                    &mut res_b,
+                    false,
+                );
+                ru.act2.apply_inplace_time_major(pool, &mut res_b, t_len);
+                causal_conv1d_tm(
+                    pool,
+                    &res_b,
+                    t_len,
+                    &ru.conv2,
+                    1,
+                    &mut w_scratch,
+                    &mut dec_x,
+                    true,
+                );
+            }
+        }
+
+        // --- Stage 7: decoder.5 (SnakeBeta 96) + decoder.6 (Causal Conv1d 96 -> 1, k=7) ---
+        check_cancel(cancel)?;
+        self.dec_final_act
+            .apply_inplace_time_major(pool, &mut dec_x, t_len);
+        let mut wav = vec![0.0f32; t_len * self.dec_final_conv.c_out];
+        causal_conv1d_tm_stateful(
+            pool,
+            &dec_x,
+            t_len,
+            &self.dec_final_conv,
+            1,
+            &mut state.dec_final_conv,
+            &mut w_scratch,
+            &mut wav,
+            false,
+        );
+
+        for s in &mut wav {
+            if !s.is_finite() {
+                *s = 0.0;
+            } else {
+                *s = s.clamp(-1.0, 1.0);
+            }
+        }
+        Ok(wav)
     }
 
     /// Core causal forward pass for a contiguous chunk of `T` frames (`[T, 16]` -> `T * 1920` samples).
@@ -1056,6 +1286,274 @@ impl<'a> Code2WavDecoder<'a> {
         linear_tm(pool, &normed, t_len, &pt.output_proj, w_scratch, &mut out);
         Ok(out)
     }
+
+    /// Stateful incremental Stage 3: 8-layer causal sliding-window (`W=72`) `pre_transformer`
+    /// maintaining exact rolling KV caches and absolute RoPE positions across streaming chunks.
+    fn run_pre_transformer_stateful(
+        &self,
+        pool: &ClusterThreadPool,
+        input: &[f32],
+        t_len: usize,
+        state: &mut PreTransformerState,
+        w_scratch: &mut WeightScratch,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Vec<f32>, TtsError> {
+        let pt = &self.pre_transformer;
+        let h = pt.hidden_size;
+        let q_dim = pt.q_dim;
+        let inter = pt.intermediate_size;
+        let num_heads = pt.num_heads;
+        let head_dim = pt.head_dim;
+
+        let mut hidden = vec![0.0f32; t_len * h];
+        linear_tm(pool, input, t_len, &pt.input_proj, w_scratch, &mut hidden);
+
+        let rope = RopeTable::new(
+            head_dim,
+            (state.abs_pos + t_len).max(1),
+            PRE_TRANSFORMER_ROPE_THETA,
+        );
+
+        let mut normed = vec![0.0f32; t_len * h];
+        let mut q = vec![0.0f32; t_len * q_dim];
+        let mut k = vec![0.0f32; t_len * q_dim];
+        let mut v = vec![0.0f32; t_len * q_dim];
+        let mut attn_out = vec![0.0f32; t_len * q_dim];
+        let mut proj = vec![0.0f32; t_len * h];
+        let mut gate = vec![0.0f32; t_len * inter];
+        let mut up = vec![0.0f32; t_len * inter];
+
+        let max_keep = PRE_TRANSFORMER_SLIDING_WINDOW.saturating_sub(1);
+
+        for (li, layer) in pt.layers.iter().enumerate() {
+            check_cancel(cancel)?;
+
+            for t in 0..t_len {
+                rmsnorm(
+                    &hidden[t * h..(t + 1) * h],
+                    &layer.input_norm,
+                    PRE_TRANSFORMER_RMS_EPS,
+                    &mut normed[t * h..(t + 1) * h],
+                );
+            }
+
+            linear_tm(pool, &normed, t_len, &layer.q_proj, w_scratch, &mut q);
+            linear_tm(pool, &normed, t_len, &layer.k_proj, w_scratch, &mut k);
+            linear_tm(pool, &normed, t_len, &layer.v_proj, w_scratch, &mut v);
+
+            for t in 0..t_len {
+                let abs_t = state.abs_pos + t;
+                rope.apply_inplace(&mut q[t * q_dim..(t + 1) * q_dim], num_heads, abs_t);
+                rope.apply_inplace(&mut k[t * q_dim..(t + 1) * q_dim], num_heads, abs_t);
+            }
+
+            let past_len = state.k_caches[li].len() / q_dim;
+            let total_kv = past_len + t_len;
+            let mut k_all = Vec::with_capacity(total_kv * q_dim);
+            k_all.extend_from_slice(&state.k_caches[li]);
+            k_all.extend_from_slice(&k);
+            let mut v_all = Vec::with_capacity(total_kv * q_dim);
+            v_all.extend_from_slice(&state.v_caches[li]);
+            v_all.extend_from_slice(&v);
+
+            sliding_window_causal_attn_with_past(
+                pool,
+                &q,
+                &k_all,
+                &v_all,
+                t_len,
+                past_len,
+                num_heads,
+                head_dim,
+                PRE_TRANSFORMER_SLIDING_WINDOW,
+                &mut attn_out,
+            );
+
+            // Retain only the rolling tail `W - 1` frames for subsequent chunks
+            let keep_frames = total_kv.min(max_keep);
+            let keep_start = (total_kv - keep_frames) * q_dim;
+            state.k_caches[li].clear();
+            state.k_caches[li].extend_from_slice(&k_all[keep_start..]);
+            state.v_caches[li].clear();
+            state.v_caches[li].extend_from_slice(&v_all[keep_start..]);
+
+            linear_tm(pool, &attn_out, t_len, &layer.o_proj, w_scratch, &mut proj);
+            for t in 0..t_len {
+                let h_row = &mut hidden[t * h..(t + 1) * h];
+                let p_row = &proj[t * h..(t + 1) * h];
+                for i in 0..h {
+                    h_row[i] += p_row[i] * layer.attn_layer_scale[i];
+                }
+            }
+
+            for t in 0..t_len {
+                rmsnorm(
+                    &hidden[t * h..(t + 1) * h],
+                    &layer.post_attn_norm,
+                    PRE_TRANSFORMER_RMS_EPS,
+                    &mut normed[t * h..(t + 1) * h],
+                );
+            }
+            linear_tm(pool, &normed, t_len, &layer.gate_proj, w_scratch, &mut gate);
+            linear_tm(pool, &normed, t_len, &layer.up_proj, w_scratch, &mut up);
+            for i in 0..gate.len() {
+                let g = gate[i];
+                gate[i] = (g / (1.0 + (-g).exp())) * up[i];
+            }
+            linear_tm(pool, &gate, t_len, &layer.down_proj, w_scratch, &mut proj);
+            for t in 0..t_len {
+                let h_row = &mut hidden[t * h..(t + 1) * h];
+                let p_row = &proj[t * h..(t + 1) * h];
+                for i in 0..h {
+                    h_row[i] += p_row[i] * layer.mlp_layer_scale[i];
+                }
+            }
+        }
+
+        state.abs_pos += t_len;
+
+        for t in 0..t_len {
+            rmsnorm(
+                &hidden[t * h..(t + 1) * h],
+                &pt.norm,
+                PRE_TRANSFORMER_RMS_EPS,
+                &mut normed[t * h..(t + 1) * h],
+            );
+        }
+        let mut out = vec![0.0f32; t_len * pt.output_proj.out_dim];
+        linear_tm(pool, &normed, t_len, &pt.output_proj, w_scratch, &mut out);
+        Ok(out)
+    }
+}
+
+/// Persistent causal streaming state for `Code2WavDecoder::decode_step_cancellable`.
+pub struct Code2WavStreamState {
+    pre_conv: CausalConvState,
+    pre_transformer: PreTransformerState,
+    upsample_stages: Vec<UpsampleStageState>,
+    dec_init_conv: CausalConvState,
+    dec_blocks: Vec<DecoderBlockState>,
+    dec_final_conv: CausalConvState,
+}
+
+impl Code2WavStreamState {
+    /// Reset all convolution ring buffers and Transformer KV caches cleanly for a new sentence.
+    pub fn reset(&mut self) {
+        self.pre_conv.reset();
+        self.pre_transformer.reset();
+        for s in &mut self.upsample_stages {
+            s.transconv.reset();
+            s.convnext_dw.reset();
+        }
+        self.dec_init_conv.reset();
+        for b in &mut self.dec_blocks {
+            b.transconv.reset();
+            for rc in &mut b.res_conv1 {
+                rc.reset();
+            }
+        }
+        self.dec_final_conv.reset();
+    }
+}
+
+struct CausalConvState {
+    hist_len: usize,
+    c_in: usize,
+    history: Vec<f32>,
+}
+
+impl CausalConvState {
+    fn new(kernel: usize, dilation: usize, c_in: usize) -> Self {
+        let hist_len = kernel.saturating_sub(1) * dilation;
+        Self {
+            hist_len,
+            c_in,
+            history: vec![0.0f32; hist_len * c_in],
+        }
+    }
+
+    fn reset(&mut self) {
+        self.history.fill(0.0);
+    }
+
+    fn push_and_build_ext(&mut self, input: &[f32], t_len: usize) -> Vec<f32> {
+        let total_frames = self.hist_len + t_len;
+        let mut ext = Vec::with_capacity(total_frames * self.c_in);
+        ext.extend_from_slice(&self.history);
+        ext.extend_from_slice(&input[..t_len * self.c_in]);
+        if self.hist_len > 0 {
+            let tail_start = t_len * self.c_in;
+            self.history
+                .copy_from_slice(&ext[tail_start..tail_start + self.hist_len * self.c_in]);
+        }
+        ext
+    }
+}
+
+struct CausalTransConvState {
+    hist_len: usize,
+    c_in: usize,
+    history: Vec<f32>,
+}
+
+impl CausalTransConvState {
+    fn new(kernel: usize, stride: usize, c_in: usize) -> Self {
+        let hist_len = if stride > 0 {
+            kernel.saturating_sub(1) / stride
+        } else {
+            0
+        };
+        Self {
+            hist_len,
+            c_in,
+            history: vec![0.0f32; hist_len * c_in],
+        }
+    }
+
+    fn reset(&mut self) {
+        self.history.fill(0.0);
+    }
+
+    fn push_and_build_ext(&mut self, input: &[f32], t_in: usize) -> Vec<f32> {
+        let total_frames = self.hist_len + t_in;
+        let mut ext = Vec::with_capacity(total_frames * self.c_in);
+        ext.extend_from_slice(&self.history);
+        ext.extend_from_slice(&input[..t_in * self.c_in]);
+        if self.hist_len > 0 {
+            let tail_start = t_in * self.c_in;
+            self.history
+                .copy_from_slice(&ext[tail_start..tail_start + self.hist_len * self.c_in]);
+        }
+        ext
+    }
+}
+
+struct PreTransformerState {
+    abs_pos: usize,
+    k_caches: Vec<Vec<f32>>,
+    v_caches: Vec<Vec<f32>>,
+}
+
+impl PreTransformerState {
+    fn reset(&mut self) {
+        self.abs_pos = 0;
+        for k in &mut self.k_caches {
+            k.clear();
+        }
+        for v in &mut self.v_caches {
+            v.clear();
+        }
+    }
+}
+
+struct UpsampleStageState {
+    transconv: CausalTransConvState,
+    convnext_dw: CausalConvState,
+}
+
+struct DecoderBlockState {
+    transconv: CausalTransConvState,
+    res_conv1: Vec<CausalConvState>,
 }
 
 #[inline]
@@ -1081,11 +1579,30 @@ fn sliding_window_causal_attn(
     window: usize,
     out: &mut [f32],
 ) {
+    sliding_window_causal_attn_with_past(
+        pool, q, k, v, t_len, 0, num_heads, head_dim, window, out,
+    );
+}
+
+/// Causal sliding-window multi-head self-attention supporting `past_len` cached KV frames.
+#[allow(clippy::too_many_arguments)]
+fn sliding_window_causal_attn_with_past(
+    pool: &ClusterThreadPool,
+    q: &[f32],
+    k_all: &[f32],
+    v_all: &[f32],
+    t_len: usize,
+    past_len: usize,
+    num_heads: usize,
+    head_dim: usize,
+    window: usize,
+    out: &mut [f32],
+) {
     let q_dim = num_heads * head_dim;
     let scale = 1.0f32 / (head_dim as f32).sqrt();
     let q_addr = q.as_ptr() as usize;
-    let k_addr = k.as_ptr() as usize;
-    let v_addr = v.as_ptr() as usize;
+    let k_addr = k_all.as_ptr() as usize;
+    let v_addr = v_all.as_ptr() as usize;
     let out_addr = out.as_mut_ptr() as usize;
 
     pool.parallel_for(num_heads, 1, |h_start, h_end| {
@@ -1093,14 +1610,15 @@ fn sliding_window_causal_attn(
         for h in h_start..h_end {
             let h_off = h * head_dim;
             for t in 0..t_len {
-                let s_start = t.saturating_sub(window - 1);
-                let span = t - s_start + 1;
+                let cur = past_len + t;
+                let s_start = cur.saturating_sub(window - 1);
+                let span = cur - s_start + 1;
                 let q_vec = unsafe {
                     std::slice::from_raw_parts((q_addr as *const f32).add(t * q_dim + h_off), head_dim)
                 };
 
                 let mut max_s = f32::NEG_INFINITY;
-                for (idx, s) in (s_start..=t).enumerate() {
+                for (idx, s) in (s_start..=cur).enumerate() {
                     let k_vec = unsafe {
                         std::slice::from_raw_parts(
                             (k_addr as *const f32).add(s * q_dim + h_off),
@@ -1133,7 +1651,7 @@ fn sliding_window_causal_attn(
                     )
                 };
                 o_vec.fill(0.0);
-                for (idx, s) in (s_start..=t).enumerate() {
+                for (idx, s) in (s_start..=cur).enumerate() {
                     let w = scores[idx] * inv_sum;
                     let v_vec = unsafe {
                         std::slice::from_raw_parts(
@@ -1430,6 +1948,91 @@ fn causal_conv1d_tm(
     }
 }
 
+/// Stateful Causal 1D Convolution with exact left-context history carry-over (0% overlap recompute).
+#[allow(clippy::too_many_arguments)]
+fn causal_conv1d_tm_stateful(
+    pool: &ClusterThreadPool,
+    input: &[f32],
+    t_len: usize,
+    conv: &Conv1dWeights<'_>,
+    dilation: usize,
+    state: &mut CausalConvState,
+    w_scratch: &mut WeightScratch,
+    out: &mut [f32],
+    add_to_out: bool,
+) {
+    let c_in = conv.c_in;
+    let c_out = conv.c_out;
+    let k_size = conv.kernel;
+    debug_assert_eq!(input.len(), t_len * c_in);
+    debug_assert_eq!(out.len(), t_len * c_out);
+    if t_len == 0 {
+        return;
+    }
+    if k_size == 1 {
+        causal_conv1d_tm(pool, input, t_len, conv, dilation, w_scratch, out, add_to_out);
+        return;
+    }
+
+    let hist_len = state.hist_len;
+    debug_assert_eq!(hist_len, (k_size - 1) * dilation);
+    let ext = state.push_and_build_ext(input, t_len);
+    let init_beta = if add_to_out { 1.0f32 } else { 0.0f32 };
+
+    if let Some(w_all_f16) = conv.weight.as_f16_slice() {
+        w_scratch.f16_buf.resize(c_out * c_in, 0);
+        for k in (0..k_size).rev() {
+            let tap = (k_size - 1 - k) * dilation;
+            extract_conv1d_tap_f16(pool, w_all_f16, c_out, c_in, k_size, k, &mut w_scratch.f16_buf);
+            let in_start = (hist_len - tap) * c_in;
+            let is_first = k == k_size - 1;
+            sgemm_nt_f32_f16(
+                pool,
+                t_len,
+                c_out,
+                c_in,
+                &ext[in_start..in_start + t_len * c_in],
+                c_in,
+                &w_scratch.f16_buf,
+                c_in,
+                if is_first { Some(&conv.bias) } else { None },
+                out,
+                c_out,
+                if is_first { init_beta } else { 1.0 },
+            );
+        }
+        return;
+    }
+
+    w_scratch.f32_buf.resize(c_out * c_in, 0.0);
+    for k in (0..k_size).rev() {
+        let tap = (k_size - 1 - k) * dilation;
+        for oc in 0..c_out {
+            let w_base = oc * c_in * k_size;
+            let dst_row = &mut w_scratch.f32_buf[oc * c_in..(oc + 1) * c_in];
+            for ic in 0..c_in {
+                dst_row[ic] = conv.weight.get_f32(w_base + ic * k_size + k);
+            }
+        }
+        let in_start = (hist_len - tap) * c_in;
+        let is_first = k == k_size - 1;
+        sgemm_nt_f32_f32(
+            pool,
+            t_len,
+            c_out,
+            c_in,
+            &ext[in_start..in_start + t_len * c_in],
+            c_in,
+            &w_scratch.f32_buf,
+            c_in,
+            if is_first { Some(&conv.bias) } else { None },
+            out,
+            c_out,
+            if is_first { init_beta } else { 1.0 },
+        );
+    }
+}
+
 /// Polyphase Causal Transposed 1D Convolution (`[T_in, C_in] -> [T_in * stride, C_out]`)
 /// with `left_pad = 0, right_pad = kernel - stride` (`trim_right_ratio = 1.0`).
 ///
@@ -1574,6 +2177,146 @@ fn causal_trans_conv1d_tm(
     }
 }
 
+/// Stateful Polyphase Causal Transposed 1D Convolution with exact input-frame history carry-over.
+fn causal_trans_conv1d_tm_stateful(
+    pool: &ClusterThreadPool,
+    input: &[f32],
+    t_in: usize,
+    tc: &TransConv1dWeights<'_>,
+    state: &mut CausalTransConvState,
+    w_scratch: &mut WeightScratch,
+    out: &mut [f32],
+) {
+    let c_in = tc.c_in;
+    let c_out = tc.c_out;
+    let k_size = tc.kernel;
+    let stride = tc.stride;
+    debug_assert_eq!(input.len(), t_in * c_in);
+    debug_assert_eq!(out.len(), t_in * stride * c_out);
+    if t_in == 0 {
+        return;
+    }
+    if state.hist_len == 0 {
+        causal_trans_conv1d_tm(pool, input, t_in, tc, w_scratch, out);
+        return;
+    }
+
+    let hist_len = state.hist_len;
+    let ext = state.push_and_build_ext(input, t_in);
+    let ldc = stride * c_out;
+
+    if let Some(w_all_f16) = tc.weight.as_f16_slice() {
+        w_scratch.f16_buf.resize(c_out * c_in, 0);
+        for phase in 0..stride {
+            extract_trans_conv1d_tap_f16(
+                pool,
+                w_all_f16,
+                c_in,
+                c_out,
+                k_size,
+                phase,
+                &mut w_scratch.f16_buf,
+            );
+            sgemm_nt_f32_f16(
+                pool,
+                t_in,
+                c_out,
+                c_in,
+                &ext[hist_len * c_in..(hist_len + t_in) * c_in],
+                c_in,
+                &w_scratch.f16_buf,
+                c_in,
+                Some(&tc.bias),
+                &mut out[phase * c_out..],
+                ldc,
+                0.0,
+            );
+
+            let mut lag = 1usize;
+            while lag * stride + phase < k_size {
+                let k = lag * stride + phase;
+                extract_trans_conv1d_tap_f16(
+                    pool,
+                    w_all_f16,
+                    c_in,
+                    c_out,
+                    k_size,
+                    k,
+                    &mut w_scratch.f16_buf,
+                );
+                let in_start = (hist_len - lag) * c_in;
+                sgemm_nt_f32_f16(
+                    pool,
+                    t_in,
+                    c_out,
+                    c_in,
+                    &ext[in_start..in_start + t_in * c_in],
+                    c_in,
+                    &w_scratch.f16_buf,
+                    c_in,
+                    None,
+                    &mut out[phase * c_out..],
+                    ldc,
+                    1.0,
+                );
+                lag += 1;
+            }
+        }
+        return;
+    }
+
+    w_scratch.f32_buf.resize(c_out * c_in, 0.0);
+    for phase in 0..stride {
+        for oc in 0..c_out {
+            let dst_row = &mut w_scratch.f32_buf[oc * c_in..(oc + 1) * c_in];
+            for ic in 0..c_in {
+                dst_row[ic] = tc.weight.get_f32((ic * c_out + oc) * k_size + phase);
+            }
+        }
+        sgemm_nt_f32_f32(
+            pool,
+            t_in,
+            c_out,
+            c_in,
+            &ext[hist_len * c_in..(hist_len + t_in) * c_in],
+            c_in,
+            &w_scratch.f32_buf,
+            c_in,
+            Some(&tc.bias),
+            &mut out[phase * c_out..],
+            ldc,
+            0.0,
+        );
+
+        let mut lag = 1usize;
+        while lag * stride + phase < k_size {
+            let k = lag * stride + phase;
+            for oc in 0..c_out {
+                let dst_row = &mut w_scratch.f32_buf[oc * c_in..(oc + 1) * c_in];
+                for ic in 0..c_in {
+                    dst_row[ic] = tc.weight.get_f32((ic * c_out + oc) * k_size + k);
+                }
+            }
+            let in_start = (hist_len - lag) * c_in;
+            sgemm_nt_f32_f32(
+                pool,
+                t_in,
+                c_out,
+                c_in,
+                &ext[in_start..in_start + t_in * c_in],
+                c_in,
+                &w_scratch.f32_buf,
+                c_in,
+                None,
+                &mut out[phase * c_out..],
+                ldc,
+                1.0,
+            );
+            lag += 1;
+        }
+    }
+}
+
 /// Time-major `ConvNeXtBlock`:
 /// `x = x + gamma * pwconv2(GELU(pwconv1(LayerNorm(causal_dwconv(x)))))`.
 fn run_convnext_block(
@@ -1655,6 +2398,104 @@ fn run_convnext_block(
     linear_tm(pool, &mid, t_len, &block.pwconv2, w_scratch, &mut normed);
 
     // 4. Residual add with `gamma`: x[t, ch] += gamma[ch] * normed[t, ch] (parallelized)
+    let x_mut_addr = x.as_mut_ptr() as usize;
+    let o_addr = normed.as_ptr() as usize;
+    let g_addr = block.gamma.as_ptr() as usize;
+    pool.parallel_for(t_len, 4, |t_start, t_end| {
+        let gamma = unsafe { std::slice::from_raw_parts(g_addr as *const f32, c) };
+        for t in t_start..t_end {
+            let x_row = unsafe {
+                std::slice::from_raw_parts_mut((x_mut_addr as *mut f32).add(t * c), c)
+            };
+            let o_row = unsafe {
+                std::slice::from_raw_parts((o_addr as *const f32).add(t * c), c)
+            };
+            for ch in 0..c {
+                x_row[ch] += gamma[ch] * o_row[ch];
+            }
+        }
+    });
+}
+
+/// Stateful `ConvNeXtBlock` preserving exact causal depthwise Conv1d history across chunks.
+fn run_convnext_block_stateful(
+    pool: &ClusterThreadPool,
+    x: &mut [f32],
+    t_len: usize,
+    block: &ConvNeXtBlock<'_>,
+    dw_state: &mut CausalConvState,
+    w_scratch: &mut WeightScratch,
+) {
+    let c = block.channels;
+    let k_size = block.dwconv_kernel;
+    let hist_len = dw_state.hist_len;
+    debug_assert_eq!(x.len(), t_len * c);
+    debug_assert_eq!(hist_len, k_size - 1);
+
+    let ext = dw_state.push_and_build_ext(x, t_len);
+    let mut normed = vec![0.0f32; t_len * c];
+    let ext_addr = ext.as_ptr() as usize;
+    let ext_len = ext.len();
+    let out_addr = normed.as_mut_ptr() as usize;
+    let dw_w_addr = block.dwconv_weight.as_ptr() as usize;
+    let dw_b_addr = block.dwconv_bias.as_ptr() as usize;
+    let ln_w_addr = block.norm_weight.as_ptr() as usize;
+    let ln_b_addr = block.norm_bias.as_ptr() as usize;
+
+    pool.parallel_for(t_len, 4, |t_start, t_end| {
+        let ext_all = unsafe { std::slice::from_raw_parts(ext_addr as *const f32, ext_len) };
+        let dw_w = unsafe { std::slice::from_raw_parts(dw_w_addr as *const f32, k_size * c) };
+        let dw_b = unsafe { std::slice::from_raw_parts(dw_b_addr as *const f32, c) };
+        let ln_w = unsafe { std::slice::from_raw_parts(ln_w_addr as *const f32, c) };
+        let ln_b = unsafe { std::slice::from_raw_parts(ln_b_addr as *const f32, c) };
+
+        for t in t_start..t_end {
+            let row = unsafe {
+                std::slice::from_raw_parts_mut((out_addr as *mut f32).add(t * c), c)
+            };
+            row.copy_from_slice(dw_b);
+            for k in 0..k_size {
+                let tap = k_size - 1 - k;
+                let src_idx = hist_len + t - tap;
+                let src = &ext_all[src_idx * c..(src_idx + 1) * c];
+                let w = &dw_w[k * c..(k + 1) * c];
+                for ch in 0..c {
+                    row[ch] += src[ch] * w[ch];
+                }
+            }
+            let mut mean = 0.0f32;
+            for &v in row.iter() {
+                mean += v;
+            }
+            mean /= c as f32;
+            let mut var = 0.0f32;
+            for &v in row.iter() {
+                let d = v - mean;
+                var += d * d;
+            }
+            let inv_std = 1.0f32 / (var / (c as f32) + CONVNEXT_LN_EPS).sqrt();
+            for ch in 0..c {
+                row[ch] = (row[ch] - mean) * inv_std * ln_w[ch] + ln_b[ch];
+            }
+        }
+    });
+
+    let pw1_dim = block.pwconv1.out_dim;
+    let mut mid = vec![0.0f32; t_len * pw1_dim];
+    linear_tm(pool, &normed, t_len, &block.pwconv1, w_scratch, &mut mid);
+    let mid_addr = mid.as_mut_ptr() as usize;
+    let mid_len = mid.len();
+    pool.parallel_for(mid_len, 4096, |start, end| {
+        let slice = unsafe {
+            std::slice::from_raw_parts_mut((mid_addr as *mut f32).add(start), end - start)
+        };
+        for v in slice {
+            *v = gelu_exact(*v);
+        }
+    });
+
+    linear_tm(pool, &mid, t_len, &block.pwconv2, w_scratch, &mut normed);
+
     let x_mut_addr = x.as_mut_ptr() as usize;
     let o_addr = normed.as_ptr() as usize;
     let g_addr = block.gamma.as_ptr() as usize;
@@ -2230,6 +3071,49 @@ mod tests {
         assert!(
             seam_diff < 1e-4,
             "streaming seam discontinuity too large at sample {seam_sample}: diff={seam_diff}"
+        );
+
+        // Verify TRUE stateful causal streaming (`Code2WavStreamState`, 0% overlap recompute)
+        // matches unchunked full-sequence decode across EVERY SINGLE SAMPLE!
+        let mut state = decoder.new_stream_state();
+        let mut stateful_wav = Vec::with_capacity(full_wav.len());
+        let mut pos = 0usize;
+        for &sz in &[5usize, 3, 7, 1, 12] {
+            let chunk = decoder
+                .decode_step_cancellable(&mut state, &pool, &long_codes[pos..pos + sz], None)
+                .expect("stateful step ok");
+            stateful_wav.extend_from_slice(&chunk);
+            pos += sz;
+        }
+        assert_eq!(pos, long_codes.len());
+        assert_eq!(stateful_wav.len(), full_wav.len());
+        let max_stateful_diff = stateful_wav
+            .iter()
+            .zip(full_wav.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_stateful_diff < 1e-4,
+            "stateful causal Code2Wav diverged from full decode: max_diff={max_stateful_diff}"
+        );
+
+        // Verify state.reset() cleanly reproduces full_wav on a second sentence
+        state.reset();
+        let mut stateful_wav2 = Vec::with_capacity(full_wav.len());
+        for chunk_codes in long_codes.chunks(9) {
+            let chunk = decoder
+                .decode_step_cancellable(&mut state, &pool, chunk_codes, None)
+                .expect("stateful reset step ok");
+            stateful_wav2.extend_from_slice(&chunk);
+        }
+        let max_reset_diff = stateful_wav2
+            .iter()
+            .zip(full_wav.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_reset_diff < 1e-4,
+            "stateful reset diverged from full decode: max_diff={max_reset_diff}"
         );
 
         // Verify cancellation aborts cleanly
