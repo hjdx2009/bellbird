@@ -169,8 +169,11 @@ impl NpuCapability {
     /// Read-only probe for local NPU hardware and FastRPC accessibility.
     /// Never loads vendor SDKs, never opens device nodes with ioctls, and never panics.
     pub fn probe() -> Self {
-        let fast_rpc_accessible = is_path_readable("/dev/adsprpc-smd")
-            && is_path_readable("/vendor/lib64/libcdsprpc.so");
+        let fast_rpc_node = is_path_readable("/dev/adsprpc-smd")
+            || is_path_readable("/dev/fastrpc-cdsp")
+            || is_path_readable("/dev/fastrpc-cdsp-secure");
+        let fast_rpc_accessible =
+            fast_rpc_node && is_path_readable("/vendor/lib64/libcdsprpc.so");
         let arch = probe_qualcomm_hexagon_arch();
         let vendor = match arch {
             Some(a) => NpuVendor::QualcommHexagon { arch: a },

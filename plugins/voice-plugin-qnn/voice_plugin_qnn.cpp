@@ -316,8 +316,11 @@ int32_t probe_internal(const char* runtime_dir, VoiceAccelInfo* out_info, std::s
         return VOICE_ACCEL_ERR_UNSUP;
     }
 
-    if (::access("/dev/adsprpc-smd", R_OK) != 0) {
-        if (err_out) *err_out = "/dev/adsprpc-smd is not accessible (R) on this device";
+    const bool fast_rpc_ok = (::access("/dev/adsprpc-smd", R_OK) == 0) ||
+                             (::access("/dev/fastrpc-cdsp", R_OK) == 0) ||
+                             (::access("/dev/fastrpc-cdsp-secure", R_OK) == 0);
+    if (!fast_rpc_ok) {
+        if (err_out) *err_out = "FastRPC node (/dev/adsprpc-smd or /dev/fastrpc-cdsp) is not accessible (R) on this device";
         return VOICE_ACCEL_ERR_UNSUP;
     }
 
