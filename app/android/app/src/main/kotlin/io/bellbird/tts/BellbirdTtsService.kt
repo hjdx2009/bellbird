@@ -199,9 +199,10 @@ class BellbirdTtsService : TextToSpeechService() {
     }
 
     override fun onStop() {
-        val token = synchronized(cancelLock) { activeCancelToken }
-        if (token != 0L) {
-            EngineBridge.nativeCancel(token)
+        synchronized(cancelLock) {
+            // Keep the raw handle borrowed until the atomic native cancel returns.
+            val token = activeCancelToken
+            if (token != 0L) EngineBridge.nativeCancel(token)
         }
     }
 

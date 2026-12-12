@@ -237,16 +237,14 @@ class PreviewPlayer(
 
     fun stop(emitIdle: Boolean = true) {
         generation.incrementAndGet()
-        val token: Long
         val track: AudioTrack?
         synchronized(stateLock) {
-            token = activeCancelToken
+            // The worker detaches under this same lock before freeing the handle.
+            val token = activeCancelToken
+            if (token != 0L) EngineBridge.nativeCancel(token)
             track = activeTrack
             activeCancelToken = 0L
             activeTrack = null
-        }
-        if (token != 0L) {
-            EngineBridge.nativeCancel(token)
         }
         try {
             track?.pause()
