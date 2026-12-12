@@ -144,10 +144,10 @@ class _FullWidthWaveGrillePainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    const double marginH = 22.0;
-    const double marginTop = 14.0;
-    const double marginBottom = 6.0;
-    const double pitch = 5.8;
+    const double marginH = 26.0;
+    const double marginTop = 10.0;
+    const double marginBottom = 4.0;
+    const double pitch = 5.4;
 
     final double fieldLeft = marginH;
     final double fieldRight = size.width - marginH;
@@ -161,7 +161,7 @@ class _FullWidthWaveGrillePainter extends CustomPainter {
     final int rows = (fieldH / pitch).floor().clamp(8, 30);
     final double stepX = fieldW / (cols - 1);
     final double stepY = fieldH / (rows - 1);
-    const double dotRadius = 1.10;
+    const double dotRadius = 1.05;
 
     final dotPaint = Paint()
       ..style = PaintingStyle.fill

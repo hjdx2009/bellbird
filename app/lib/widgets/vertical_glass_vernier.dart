@@ -3,12 +3,13 @@ import 'package:material_ui/material_ui.dart';
 
 import '../theme/morandi_palettes.dart';
 
-/// Crystal-clean right-edge Vertical Translucent Glass Vernier Timeline Scale.
+/// Right-edge Vertical Matte Clay Vernier Timeline Scale (v1.4).
 ///
-/// Architectural purity:
-/// - Slim 34dp translucent glass pill with crisp hairline bezel (zero muddy blur halos)
-/// - 24 clean precision horizontal ruler ticks (zero noisy cross-spine or shadow double-lines)
-/// - Razor-sharp 2.8dp Morandi accent hairline needle with subtle precision drop shadow
+/// Honest unglazed stoneware craft (zero fake glass gradients, zero outlines):
+/// - 36dp recessed same-tone matte clay slot carved directly into the chassis
+/// - 24 crisp horizontal ruler ticks + tabular timestamps (00:00 .. total)
+/// - Tactile solid Morandi accent clay slider thumb with a crisp warm-white index dash
+///   echoing the active default pill & bottom 3-key transport capsule
 /// - Co-axially synchronized 1:1 with vertical lyrics; supports thumb scrubbing & tapping
 class VerticalGlassVernier extends StatefulWidget {
   const VerticalGlassVernier({
@@ -35,9 +36,10 @@ class VerticalGlassVernier extends StatefulWidget {
 }
 
 class _VerticalGlassVernierState extends State<VerticalGlassVernier> {
-  static const double _topTrackInset = 34.0;
-  static const double _bottomTrackInset = 34.0;
+  static const double _topTrackInset = 36.0;
+  static const double _bottomTrackInset = 36.0;
   int _lastHapticLine = -1;
+  bool _dragging = false;
 
   double _offsetToProgress(double dy, double totalHeight) {
     final trackHeight = (totalHeight - _topTrackInset - _bottomTrackInset)
@@ -77,6 +79,7 @@ class _VerticalGlassVernierState extends State<VerticalGlassVernier> {
           },
           onVerticalDragStart: (details) {
             _lastHapticLine = -1;
+            setState(() => _dragging = true);
             widget.onScrubStart();
             _emitScrub(details.localPosition.dy, h);
           },
@@ -84,15 +87,20 @@ class _VerticalGlassVernierState extends State<VerticalGlassVernier> {
             _emitScrub(details.localPosition.dy, h);
           },
           onVerticalDragEnd: (_) {
+            setState(() => _dragging = false);
             widget.onScrubEnd(widget.progress);
+          },
+          onVerticalDragCancel: () {
+            setState(() => _dragging = false);
           },
           child: SizedBox(
             width: 48,
             height: h,
             child: CustomPaint(
-              painter: _VerticalGlassVernierPainter(
+              painter: _MatteClayVernierPainter(
                 palette: widget.palette,
                 progress: widget.progress.clamp(0.0, 1.0),
+                dragging: _dragging,
                 topLabel: '00:00',
                 bottomLabel: _formatDuration(widget.totalSeconds),
                 topInset: _topTrackInset,
@@ -107,10 +115,11 @@ class _VerticalGlassVernierState extends State<VerticalGlassVernier> {
   }
 }
 
-class _VerticalGlassVernierPainter extends CustomPainter {
-  _VerticalGlassVernierPainter({
+class _MatteClayVernierPainter extends CustomPainter {
+  _MatteClayVernierPainter({
     required this.palette,
     required this.progress,
+    required this.dragging,
     required this.topLabel,
     required this.bottomLabel,
     required this.topInset,
@@ -120,6 +129,7 @@ class _VerticalGlassVernierPainter extends CustomPainter {
 
   final MorandiPalette palette;
   final double progress;
+  final bool dragging;
   final String topLabel;
   final String bottomLabel;
   final double topInset;
@@ -128,35 +138,8 @@ class _VerticalGlassVernierPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    const double capsuleWidth = 34.0;
-    final double capsuleLeft = (size.width - capsuleWidth) / 2.0;
-    final Rect capsuleRect =
-        Rect.fromLTWH(capsuleLeft, 0, capsuleWidth, size.height);
-    final RRect capsuleRRect =
-        RRect.fromRectAndRadius(capsuleRect, const Radius.circular(17));
-
-    // 1. Pure translucent frosted glass capsule (clean, crisp, zero muddy outer blur)
-    final glassFill = Paint()
-      ..shader = LinearGradient(
-        begin: Alignment.centerLeft,
-        end: Alignment.centerRight,
-        colors: [
-          Colors.white.withValues(alpha: 0.36),
-          palette.glassTint.withValues(alpha: 0.22),
-          Colors.white.withValues(alpha: 0.30),
-        ],
-        stops: const [0.0, 0.5, 1.0],
-      ).createShader(capsuleRect);
-    canvas.drawRRect(capsuleRRect, glassFill);
-
-    // 2. Whisper-thin crisp glass rim (0.8px)
-    final borderPaint = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 0.8
-      ..color = Colors.white.withValues(alpha: 0.58);
-    canvas.drawRRect(capsuleRRect, borderPaint);
-
-    // 3. Clean 24-tick precision ruler (no center cross-spine, no fuzzy white double-strokes)
+    // 1. Slotless pure same-tone matte surface: ZERO glass capsule, ZERO recessed box.
+    //    Clean 24-tick Braun silkscreen ruler printed directly onto the matte stoneware body.
     final double trackTop = topInset;
     final double trackBottom =
         (size.height - bottomInset).clamp(trackTop + 24, size.height);
@@ -165,18 +148,18 @@ class _VerticalGlassVernierPainter extends CustomPainter {
 
     const int tickCount = 24;
     final majorTickPaint = Paint()
-      ..color = palette.ink.withValues(alpha: 0.26)
-      ..strokeWidth = 0.9
+      ..color = palette.ink.withValues(alpha: 0.28)
+      ..strokeWidth = 1.05
       ..strokeCap = StrokeCap.round;
     final minorTickPaint = Paint()
       ..color = palette.ink.withValues(alpha: 0.14)
-      ..strokeWidth = 0.75
+      ..strokeWidth = 0.8
       ..strokeCap = StrokeCap.round;
 
     for (int i = 0; i <= tickCount; i++) {
       final y = trackTop + (trackHeight * i / tickCount);
       final isMajor = i % 4 == 0;
-      final halfLen = isMajor ? 6.5 : 3.2;
+      final halfLen = isMajor ? 7.0 : 3.4;
       canvas.drawLine(
         Offset(centerX - halfLen, y),
         Offset(centerX + halfLen, y),
@@ -184,43 +167,54 @@ class _VerticalGlassVernierPainter extends CustomPainter {
       );
     }
 
-    // 4. Clean tabular timestamps with comfortable margin away from needle endpoints
+    // 2. Clean tabular timestamps
     _drawCenteredText(
       canvas,
       topLabel,
-      Offset(centerX, 15.0),
-      palette.ink.withValues(alpha: 0.46),
+      Offset(centerX, 16.0),
+      palette.ink.withValues(alpha: 0.48),
     );
     _drawCenteredText(
       canvas,
       bottomLabel,
-      Offset(centerX, size.height - 15.0),
-      palette.ink.withValues(alpha: 0.46),
+      Offset(centerX, size.height - 16.0),
+      palette.ink.withValues(alpha: 0.48),
     );
 
-    // 5. Razor-sharp 2.8dp Morandi accent precision needle (extends cleanly 5dp past glass rail)
+    // 3. Tactile solid matte clay slider thumb gliding cleanly along the bare ticks
     final double needleY = trackTop + trackHeight * progress;
-    const double needleWidth = 44.0;
-    const double needleHeight = 2.8;
-    final Rect needleRect = Rect.fromCenter(
+    final double thumbWidth = dragging ? 40.0 : 38.0;
+    const double thumbHeight = 13.5;
+    final Rect thumbRect = Rect.fromCenter(
       center: Offset(centerX, needleY),
-      width: needleWidth,
-      height: needleHeight,
+      width: thumbWidth,
+      height: thumbHeight,
     );
-    final RRect needleRRect =
-        RRect.fromRectAndRadius(needleRect, const Radius.circular(1.4));
+    final RRect thumbRRect =
+        RRect.fromRectAndRadius(thumbRect, const Radius.circular(6.75));
 
-    // Crisp minimal hairline drop shadow (no dirty bloom)
+    // Subtle grounded contact shadow (zero muddy bloom)
     canvas.drawRRect(
-      needleRRect.shift(const Offset(0, 1.2)),
+      thumbRRect.shift(const Offset(0, 2.0)),
       Paint()
         ..color = palette.ink.withValues(alpha: 0.14)
-        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 1.4),
+        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 2.5),
     );
 
+    final Color thumbColor = dragging
+        ? Color.lerp(palette.accent, palette.ink, 0.10)!
+        : palette.accent;
+    canvas.drawRRect(thumbRRect, Paint()..color = thumbColor);
+
+    // Crisp warm-white index dash stamped cleanly in the center of the clay thumb
+    final Rect dashRect = Rect.fromCenter(
+      center: Offset(centerX, needleY),
+      width: 14.0,
+      height: 2.0,
+    );
     canvas.drawRRect(
-      needleRRect,
-      Paint()..color = palette.accent,
+      RRect.fromRectAndRadius(dashRect, const Radius.circular(1.0)),
+      Paint()..color = const Color(0xFFFBF7F2),
     );
   }
 
@@ -233,7 +227,7 @@ class _VerticalGlassVernierPainter extends CustomPainter {
           color: color,
           fontFamily: fontFamily,
           fontSize: 9.2,
-          fontWeight: FontWeight.w500,
+          fontWeight: FontWeight.w600,
           letterSpacing: 0.2,
           fontFeatures: const [FontFeature.tabularFigures()],
         ),
@@ -245,9 +239,10 @@ class _VerticalGlassVernierPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant _VerticalGlassVernierPainter oldDelegate) {
+  bool shouldRepaint(covariant _MatteClayVernierPainter oldDelegate) {
     return oldDelegate.palette != palette ||
         oldDelegate.progress != progress ||
+        oldDelegate.dragging != dragging ||
         oldDelegate.bottomLabel != bottomLabel;
   }
 }

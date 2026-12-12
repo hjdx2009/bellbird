@@ -24,6 +24,9 @@ class MorandiPalette {
   final Color buttonCap;
   final Color glassTint;
 
+  /// Pure uniform unglazed stoneware/clay body color (zero digital gradient).
+  Color get surfaceFlat => Color.lerp(surfaceTop, surfaceBottom, 0.36)!;
+
   static const MorandiPalette dustyRose = MorandiPalette(
     name: '烟粉陶灰',
     surfaceTop: Color(0xFFE4D6CE),

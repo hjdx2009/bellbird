@@ -358,26 +358,20 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
             systemNavigationBarIconBrightness: Brightness.dark,
           ),
           child: Scaffold(
-            backgroundColor: pal.surfaceTop,
-            body: Container(
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  colors: [pal.surfaceTop, pal.surfaceBottom],
-                ),
-              ),
+            backgroundColor: pal.surfaceFlat,
+            body: ColoredBox(
+              color: pal.surfaceFlat,
               child: SafeArea(
                 bottom: false,
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    // 1. Full-Width Pure Braun Acoustic-Wave Perforated Speaker Grille
+                    // 1. Compact Full-Width Braun Acoustic-Wave Perforated Speaker Grille
                     BraunTopSpeakerGrille(
                       palette: pal,
                       isPlaying: _isPlaying,
                       amplitude: _amplitude,
-                      height: 134,
+                      height: 92,
                     ),
 
                     // 2. Cohesive Main Stage: Voice Title + Lyrics tightly anchored right below
@@ -394,7 +388,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
                           }
                         },
                         child: Padding(
-                          padding: const EdgeInsets.fromLTRB(26, 16, 18, 12),
+                          padding: const EdgeInsets.fromLTRB(26, 16, 20, 12),
                           child: Row(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
@@ -406,15 +400,13 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
                                   isCurrentDefault,
                                 ),
                               ),
-                              const SizedBox(width: 10),
-                              // Right: Slim Crystal-Clean Vertical Glass Vernier mathematically
-                              // locked 1:1 to the 7-line lyrics block (Line 1 == 00:00, Line 7 == 00:11)
+                              const SizedBox(width: 8),
+                              // Right: 36dp Matte Clay Vernier (20 + 6 = 26dp right clearance,
+                              // symmetrical with left & outside Android's 24dp edge-back strip)
                               Align(
                                 alignment: Alignment.topCenter,
                                 child: Padding(
-                                  padding: EdgeInsets.only(
-                                    top: _isSystemDefaultTts ? 82 : 74,
-                                  ),
+                                  padding: const EdgeInsets.only(top: 108),
                                   child: SizedBox(
                                     height: 332,
                                     child: VerticalGlassVernier(
@@ -535,7 +527,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3.5),
         decoration: BoxDecoration(
           color: isCurrentDefault
-              ? pal.accent.withValues(alpha: 0.80)
+              ? pal.accent
               : pal.ink.withValues(alpha: 0.05),
           borderRadius: BorderRadius.circular(11),
           border: isCurrentDefault
@@ -673,7 +665,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
                         crossAxisAlignment: CrossAxisAlignment.start,
                         mainAxisAlignment: MainAxisAlignment.start,
                         children: [
-                          SizedBox(height: _isSystemDefaultTts ? 14 : 6),
+                          const SizedBox(height: 40),
                           _buildVoiceHeaderInline(pal, isCurrentDefault),
                           const SizedBox(height: 22),
                           for (int i = 0; i < lines.length; i++) buildLineItem(i),
@@ -707,7 +699,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
 
   Widget _buildEnableTtsPromptBar(MorandiPalette pal) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(22, 0, 22, 12),
+      padding: const EdgeInsets.fromLTRB(26, 0, 26, 14),
       child: Container(
         key: const Key('enable_system_tts_bar'),
         padding: const EdgeInsets.fromLTRB(16, 9, 9, 9),
@@ -760,85 +752,46 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   Widget _buildBottomControlDeck(MorandiPalette pal) {
     final bottomSafe = MediaQuery.of(context).padding.bottom;
     return Padding(
-      padding: EdgeInsets.fromLTRB(20, 10, 20, bottomSafe + 24),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        crossAxisAlignment: CrossAxisAlignment.center,
-        children: [
-          // Tertiary utility: Speed control (calm 0.58 opacity)
-          _DeckTextButton(
-            key: const Key('speed_cycle_btn'),
-            label: _formatSpeed(_speechRate),
-            color: pal.ink.withValues(alpha: 0.58),
-            onTap: _cycleSpeed,
-          ),
-          // Secondary transport: Previous Voice (0.82 opacity)
-          _DeckIconButton(
-            key: const Key('prev_voice_btn'),
-            tooltip: '上一个音色',
-            icon: Icons.skip_previous_rounded,
-            color: pal.ink.withValues(alpha: 0.82),
-            onTap: () => _switchVoiceByDelta(-1),
-          ),
-          // Primary focal anchor: Pure matte alabaster Play/Pause disc
-          BraunPlayButton(
-            key: const Key('play_pause_btn'),
-            palette: pal,
-            isPlaying: _isPlaying,
-            onTap: _togglePlayPause,
-            size: 60,
-          ),
-          // Secondary transport: Next Voice (0.82 opacity)
-          _DeckIconButton(
-            key: const Key('next_voice_btn'),
-            tooltip: '下一个音色',
-            icon: Icons.skip_next_rounded,
-            color: pal.ink.withValues(alpha: 0.82),
-            onTap: () => _switchVoiceByDelta(1),
-          ),
-          // Tertiary utility: Pure geometric 3-line voice channel list (ZERO musical note!)
-          _VoiceListDeckButton(
-            key: const Key('voice_list_btn'),
-            color: pal.ink.withValues(alpha: 0.58),
-            onTap: () {
-              HapticFeedback.selectionClick();
-              _openVoiceSheet();
-            },
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _DeckIconButton extends StatelessWidget {
-  const _DeckIconButton({
-    super.key,
-    required this.tooltip,
-    required this.icon,
-    required this.color,
-    required this.onTap,
-  });
-
-  final String tooltip;
-  final IconData icon;
-  final Color color;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return Semantics(
-      button: true,
-      label: tooltip,
-      child: InkWell(
-        borderRadius: BorderRadius.circular(22),
-        onTap: onTap,
-        child: SizedBox(
-          width: 44,
-          height: 44,
-          child: Center(
-            child: Icon(icon, size: 24, color: color),
-          ),
+      padding: EdgeInsets.fromLTRB(20, 8, 20, bottomSafe + 28),
+      child: SizedBox(
+        height: 46,
+        child: Stack(
+          alignment: Alignment.center,
+          children: [
+            // Left utility: Speed control aligned flush with 26dp left text margin
+            Align(
+              alignment: Alignment.centerLeft,
+              child: _DeckTextButton(
+                key: const Key('speed_cycle_btn'),
+                label: _formatSpeed(_speechRate),
+                color: pal.ink.withValues(alpha: 0.62),
+                onTap: _cycleSpeed,
+              ),
+            ),
+            // Dead-center focal anchor: Braun horizontal monochrome matte clay 3-key capsule
+            BraunTransportPill(
+              palette: pal,
+              isPlaying: _isPlaying,
+              prevKey: const Key('prev_voice_btn'),
+              playKey: const Key('play_pause_btn'),
+              nextKey: const Key('next_voice_btn'),
+              onPrev: () => _switchVoiceByDelta(-1),
+              onTogglePlay: _togglePlayPause,
+              onNext: () => _switchVoiceByDelta(1),
+            ),
+            // Right utility: Solid 3-bar voice channel list aligned straight under the right vernier axis
+            Align(
+              alignment: Alignment.centerRight,
+              child: _VoiceListDeckButton(
+                key: const Key('voice_list_btn'),
+                color: pal.ink.withValues(alpha: 0.62),
+                onTap: () {
+                  HapticFeedback.selectionClick();
+                  _openVoiceSheet();
+                },
+              ),
+            ),
+          ],
         ),
       ),
     );
@@ -866,10 +819,12 @@ class _DeckTextButton extends StatelessWidget {
         borderRadius: BorderRadius.circular(14),
         onTap: onTap,
         child: ConstrainedBox(
-          constraints: const BoxConstraints(minWidth: 56, minHeight: 44),
+          constraints: const BoxConstraints(minWidth: 58, minHeight: 44),
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 4),
-            child: Center(
+            padding: const EdgeInsets.only(left: 6, right: 4),
+            child: Align(
+              alignment: Alignment.centerLeft,
+              widthFactor: 1.0,
               child: FittedBox(
                 fit: BoxFit.scaleDown,
                 child: Text(
@@ -878,8 +833,8 @@ class _DeckTextButton extends StatelessWidget {
                   softWrap: false,
                   style: TextStyle(
                     color: color,
-                    fontSize: 13.8,
-                    fontWeight: FontWeight.w500,
+                    fontSize: 15.0,
+                    fontWeight: FontWeight.w600,
                     fontFeatures: const [FontFeature.tabularFigures()],
                   ),
                 ),
@@ -892,7 +847,7 @@ class _DeckTextButton extends StatelessWidget {
   }
 }
 
-/// Custom pure geometric 3-line voice channel selector icon (replaces music-note queue icon).
+/// Custom solid-bar 3-tier voice channel selector icon aligned underneath the right vernier.
 class _VoiceListDeckButton extends StatelessWidget {
   const _VoiceListDeckButton({
     super.key,
@@ -912,12 +867,12 @@ class _VoiceListDeckButton extends StatelessWidget {
         borderRadius: BorderRadius.circular(22),
         onTap: onTap,
         child: SizedBox(
-          width: 56,
+          width: 48,
           height: 44,
           child: Center(
             child: CustomPaint(
-              size: const Size(18, 13),
-              painter: _ThreeLineChannelIconPainter(color: color),
+              size: const Size(18, 15),
+              painter: _SolidListBarsPainter(color: color),
             ),
           ),
         ),
@@ -926,8 +881,8 @@ class _VoiceListDeckButton extends StatelessWidget {
   }
 }
 
-class _ThreeLineChannelIconPainter extends CustomPainter {
-  const _ThreeLineChannelIconPainter({required this.color});
+class _SolidListBarsPainter extends CustomPainter {
+  const _SolidListBarsPainter({required this.color});
 
   final Color color;
 
@@ -935,17 +890,20 @@ class _ThreeLineChannelIconPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final paint = Paint()
       ..color = color
-      ..strokeWidth = 1.8
-      ..strokeCap = StrokeCap.round;
-
-    canvas.drawLine(Offset(0, 1.5), Offset(size.width, 1.5), paint);
-    canvas.drawLine(
-        Offset(0, size.height / 2), Offset(size.width * 0.78, size.height / 2), paint);
-    canvas.drawLine(
-        Offset(0, size.height - 1.5), Offset(size.width * 0.56, size.height - 1.5), paint);
+      ..style = PaintingStyle.fill;
+    const double barH = 2.5;
+    const Radius r = Radius.circular(1.25);
+    final widths = [size.width, size.width * 0.78, size.width * 0.54];
+    final ys = [2.5, size.height / 2 - barH / 2, size.height - 2.5 - barH];
+    for (int i = 0; i < 3; i++) {
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(Rect.fromLTWH(0, ys[i], widths[i], barH), r),
+        paint,
+      );
+    }
   }
 
   @override
-  bool shouldRepaint(covariant _ThreeLineChannelIconPainter oldDelegate) =>
+  bool shouldRepaint(covariant _SolidListBarsPainter oldDelegate) =>
       oldDelegate.color != color;
 }
