@@ -29,5 +29,6 @@ pub use thread_pool::{
     pin_current_thread_to_mask, ClusterRole, ClusterThreadPool, WorkerCapGuard,
 };
 pub use topology::{
-    ClusterKind, CpuCluster, DeviceProfile, IsaFeatures, IsaTier, NpuCapability, NpuVendor,
+    ClusterKind, CpuCluster, DeviceProfile, HexagonCapabilities, IsaFeatures, IsaTier,
+    NpuCapability, NpuVendor,
 };

@@ -157,6 +157,18 @@ pub enum NpuVendor {
     QualcommHexagon { arch: u16 },
 }
 
+/// Declarative capability descriptor for a Qualcomm Hexagon HTP ISA generation.
+/// Single source of truth for multi-device maintenance: new SoCs only map to a Hexagon arch,
+/// while models and plugins query capabilities here rather than branching on phone/chip names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HexagonCapabilities {
+    pub arch: u16,
+    /// True when the HTP generation natively accelerates 4-bit weight x 16-bit activation (W4A16).
+    pub native_w4a16: bool,
+    /// Preferred quantized weight bit-width for static HTP subgraphs on this ISA generation.
+    pub preferred_weight_bits: u8,
+}
+
 /// Read-only NPU capability discovered on startup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct NpuCapability {
@@ -166,6 +178,18 @@ pub struct NpuCapability {
 }
 
 impl NpuCapability {
+    /// Return declarative HTP capabilities for the detected Hexagon generation, if any.
+    pub const fn hexagon_capabilities(&self) -> Option<HexagonCapabilities> {
+        let Some(arch) = self.qualcomm_arch() else {
+            return None;
+        };
+        let native_w4a16 = arch >= 73;
+        Some(HexagonCapabilities {
+            arch,
+            native_w4a16,
+            preferred_weight_bits: if native_w4a16 { 4 } else { 8 },
+        })
+    }
     /// Read-only probe for local NPU hardware and FastRPC accessibility.
     /// Never loads vendor SDKs, never opens device nodes with ioctls, and never panics.
     pub fn probe() -> Self {
@@ -1181,5 +1205,32 @@ mod tests {
         assert_eq!(k60.cooperative_mask_with_allowed(true, &[0, 1, 2]), vec![0, 1, 2]);
         assert!(is_known_little_midr(0x410f_d463));
         assert!(!is_known_little_midr(0x514f_0014));
+    }
+
+    #[test]
+    fn hexagon_capabilities_derive_cleanly_from_arch_without_device_names() {
+        let none = NpuCapability::default();
+        assert_eq!(none.hexagon_capabilities(), None);
+
+        let v69 = NpuCapability {
+            vendor: NpuVendor::QualcommHexagon { arch: 69 },
+            fast_rpc_accessible: true,
+        }
+        .hexagon_capabilities()
+        .unwrap();
+        assert_eq!(v69.arch, 69);
+        assert!(!v69.native_w4a16);
+        assert_eq!(v69.preferred_weight_bits, 8);
+
+        for arch in [73u16, 75, 79, 81] {
+            let cap = NpuCapability {
+                vendor: NpuVendor::QualcommHexagon { arch },
+                fast_rpc_accessible: true,
+            }
+            .hexagon_capabilities()
+            .unwrap();
+            assert!(cap.native_w4a16);
+            assert_eq!(cap.preferred_weight_bits, 4);
+        }
     }
 }

@@ -270,9 +270,10 @@ impl VoicePipeline for VoxCpm15Pipeline {
                     ClusterRole::PerfSteady,
                     Some(ar_threads),
                 );
-                // Keep caller thread (worker 0) on the same sustained Perf cluster mask so the OS
-                // does not schedule AR worker 0 onto high-watt Prime cores.
-                let _ = voice_hal::pin_current_thread_to_mask(ar_pool.core_ids());
+                // Pin caller thread (worker 0) to its exclusive slot `mask[0]` symmetrically with
+                // workers `1..N-1` on `mask[1..N-1]`, preventing EAS from colliding worker 0 onto
+                // a spinning worker core or migrating it onto high-watt Prime cores.
+                let _ = ar_pool.pin_caller_slot();
 
                 let mut voc_pool = if htp_offloaded {
                     // Keep AudioVAE on the sustained Perf cluster as well (single dedicated Perf
@@ -329,7 +330,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
                     let profile_ref = &profile;
                     let ar_done_ref = &ar_done_flag;
                     let voc_handle = s.spawn(move || -> Result<(), TtsError> {
-                        let _ = voice_hal::pin_current_thread_to_mask(voc_pool.core_ids());
+                        let _ = voc_pool.pin_caller_slot();
                         let mut decoder = DecoderSession::new(
                             factory,
                             || Box::new(AudioVaeStage::new(audio_vae)),
@@ -487,7 +488,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
                                 ClusterRole::PerfSteady,
                                 Some(threads),
                             );
-                            let _ = voice_hal::pin_current_thread_to_mask(ar_pool.core_ids());
+                            let _ = ar_pool.pin_caller_slot();
                         }
                         if active_prompt.is_none() {
                             active_prompt = shared

@@ -473,6 +473,20 @@ impl ClusterThreadPool {
         self.shared.spin_iters.store(spin_iters, Ordering::Release);
     }
 
+    /// Pin the calling thread (worker 0) to its reserved exclusive slot `mask[0]`
+    /// (falling back to the full cooperative cluster mask if slot 0 is temporarily unschedulable),
+    /// matching background workers `1..N-1` on `mask[1..N-1]` so Android EAS cannot pack worker 0
+    /// onto the same core as a spinning worker.
+    pub fn pin_caller_slot(&self) -> bool {
+        let mask = self
+            .shared
+            .affinity_mask
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        pin_worker_slot_in_mask(0, &mask)
+    }
+
     /// Temporarily cap the number of active workers used by `parallel_for` (e.g., cap `Batch=4`
     /// Q4 TinyGEMM to 4 workers on a single 6–8 core unified pool without respawning threads).
     pub fn scoped_worker_cap(&self, max_workers: usize) -> WorkerCapGuard<'_> {
