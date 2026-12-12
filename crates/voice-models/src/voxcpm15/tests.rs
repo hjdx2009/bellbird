@@ -1,0 +1,440 @@
+use super::*;
+
+#[test]
+fn float_views_reject_dimension_and_byte_overflow() {
+    for shape in [
+        [usize::MAX, 2, 0, 0],
+        [usize::MAX / 2 + 1, 1, 0, 0],
+        [4, 4, 0, 0],
+    ] {
+        let mut view = FloatWeightView {
+            dtype: QuantDType::F16,
+            bytes: &[0; 8],
+            shape,
+            ndim: 2,
+        };
+        assert!(view.as_f16_slice().is_none());
+        view.dtype = QuantDType::F32;
+        assert!(view.as_f32_slice().is_none());
+    }
+}
+
+#[test]
+fn concurrent_prompt_publication_is_voice_local_and_first_writer_wins() {
+    let tok = VoxCpmTokenizer::from_json_bytes(
+        br#"{"model":{"type":"BPE","vocab":{"<unk>":0},"merges":[]}}"#,
+    )
+    .unwrap();
+    let cache = VoxCpmSharedCache {
+        tokenizer: Arc::new(tok),
+        prompts: Mutex::new(HashMap::new()),
+    };
+    let candidate = |id: &str| VoxCpmVoicePrompt {
+        prompt_text: id.into(),
+        prompt_patches: vec![vec![1.0]],
+        cached_feat_embeds: None,
+    };
+    std::thread::scope(|scope| {
+        let a = scope.spawn(|| cache.publish_prompt("voice1", candidate("a")));
+        let b = scope.spawn(|| cache.publish_prompt("voice1", candidate("b")));
+        assert_eq!(a.join().unwrap().prompt_text, b.join().unwrap().prompt_text);
+    });
+    assert_eq!(
+        cache
+            .publish_prompt("voice2", candidate("other"))
+            .prompt_text,
+        "other"
+    );
+}
+
+#[test]
+fn tokenizer_bpe_and_multichar_chinese_mask_work() {
+    // Minimal Llama BPE JSON with ▁ normalizer, byte fallback, and multichar Chinese token
+    let json = r#"{
+        "added_tokens": [
+            {"id": 0, "content": "<unk>", "special": true},
+            {"id": 1, "content": "<s>", "special": true}
+        ],
+        "model": {
+            "type": "BPE",
+            "unk_token": "<unk>",
+            "byte_fallback": true,
+            "fuse_unk": true,
+            "vocab": {
+                "<unk>": 0, "<s>": 1,
+                "▁": 10, "你": 11, "好": 12, "你好": 13, "▁你好": 14,
+                "世": 15, "界": 16, "世界": 17,
+                "H": 20, "i": 21, "▁H": 22, "▁Hi": 23
+            },
+            "merges": [
+                "你 好",
+                "▁ 你好",
+                "世 界",
+                "▁ H",
+                "▁H i"
+            ]
+        }
+    }"#;
+    let tok = VoxCpmTokenizer::from_json_bytes(json.as_bytes()).expect("parse tokenizer");
+
+    // Base BPE merges "▁你好" (14) and "世界" (17)
+    assert_eq!(tok.encode_base("你好世界"), vec![14, 17]);
+    // mask_multichar_chinese_tokens splits BOTH "▁你好" -> [你, 好] and "世界" -> [世, 界]
+    // (dropping the leading ▁ on "▁你好", matching official utils.py!)
+    assert_eq!(tok.encode("你好世界"), vec![11, 12, 15, 16]);
+    // Non-Chinese tokens remain intact with ▁ prefix
+    assert_eq!(tok.encode("Hi"), vec![23]);
+    // TTS prompt appends <|audio_start|> = 101 and does NOT prepend BOS <s> = 1
+    let (prompt, text_len) = tok.encode_tts_prompt("Hi\n\t  你好");
+    assert_eq!(text_len, 3); // [▁Hi, 你, 好]
+    assert_eq!(prompt, vec![23, 11, 12, VOXCPM15_AUDIO_START_TOKEN]);
+}
+
+#[test]
+fn fsq_quantize_matches_pytorch_round_ties_even() {
+    let mut v = vec![0.0f32, 10.0, -10.0, 0.25];
+    fsq_quantize_inplace(&mut v, 9.0);
+    assert_eq!(v[0], 0.0);
+    assert!((v[1] - 1.0).abs() < 1e-6);
+    assert!((v[2] + 1.0).abs() < 1e-6);
+    let expected = (0.25f32.tanh() * 9.0).round_ties_even() / 9.0;
+    assert!((v[3] - expected).abs() < 1e-6);
+}
+
+#[test]
+fn cfm_sway_schedule_and_cfg_zero_star_math_are_exact() {
+    let t_span = cfm_sway_t_span(10, 1.0);
+    assert_eq!(t_span.len(), 11);
+    assert!((t_span[0] - 1.0).abs() < 1e-6);
+    assert!(t_span[10].abs() < 1e-6);
+    // Strictly monotonically decreasing
+    for i in 0..10 {
+        assert!(t_span[i] > t_span[i + 1], "not decreasing at {i}");
+    }
+    // Check midpoint u=0.5: 0.5 + (cos(pi/4) - 1 + 0.5) = cos(pi/4) = sqrt(2)/2
+    assert!((t_span[5] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
+
+    // Sinusoidal pos emb at t = 0.0 must be [0..0 (half), 1..1 (half)]!
+    let mut emb0 = vec![0.0f32; 16];
+    sinusoidal_pos_emb(0.0, 16, 1000.0, &mut emb0);
+    for i in 0..8 {
+        assert!(emb0[i].abs() < 1e-6);
+        assert!((emb0[8 + i] - 1.0).abs() < 1e-6);
+    }
+
+    // CFG-Zero* scale: pos = 2 * neg -> st_star = 2.0
+    let neg = [1.0f32, -2.0, 3.0, 4.0];
+    let pos = [2.0f32, -4.0, 6.0, 8.0];
+    let st = cfg_zero_star_scale(&pos, &neg);
+    assert!((st - 2.0).abs() < 1e-6);
+}
+
+#[test]
+fn streaming_resampler_44100_to_24000_preserves_sine_and_length() {
+    let in_sr = 44_100u32;
+    let out_sr = 24_000u32;
+    let freq = 440.0f32;
+    let n_in = in_sr as usize; // 1.0 second
+    let sig: Vec<f32> = (0..n_in)
+        .map(|i| 0.5 * (2.0 * PI * freq * (i as f32) / (in_sr as f32)).sin())
+        .collect();
+
+    // Stream in 7056-sample patches (160ms VoxCPM patches)
+    let mut r = StreamingResampler::new(in_sr, out_sr);
+    let mut out = Vec::new();
+    for chunk in sig.chunks(VOXCPM15_DEFAULT_PATCH_SAMPLES) {
+        out.extend_from_slice(&r.push(chunk, false));
+    }
+    out.extend_from_slice(&r.push(&[], true));
+
+    let ratio = (out.len() as f64) / (out_sr as f64);
+    assert!((ratio - 1.0).abs() < 0.005, "unexpected resampled duration {ratio}");
+    // Verify interior signal energy and zero NaNs
+    let interior = &out[500..out.len() - 500];
+    let rms = (interior.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>()
+        / interior.len() as f64)
+        .sqrt();
+    // Sine wave of amplitude 0.5 has RMS = 0.5 / sqrt(2) ~= 0.3535
+    assert!((rms - 0.3535).abs() < 0.02, "unexpected resampled RMS {rms}");
+}
+
+#[test]
+fn stateful_depthwise_conv_matches_full_sequence_exact() {
+    let profile = DeviceProfile::probe();
+    let pool = ClusterThreadPool::for_role(&profile, ClusterRole::PerfSteady, Some(2));
+    let channels = 8usize;
+    let kernel = 7usize;
+    let dilation = 3usize;
+    let dw = DepthwiseConv1d {
+        weight_kc: (0..kernel * channels)
+            .map(|i| ((i as f32) * 0.17).sin() * 0.3)
+            .collect(),
+        bias: (0..channels).map(|c| (c as f32) * 0.05 - 0.1).collect(),
+        channels,
+        kernel,
+        dilation,
+    };
+
+    let t_total = 36usize;
+    let inp: Vec<f32> = (0..t_total * channels)
+        .map(|i| ((i as f32) * 0.13).cos())
+        .collect();
+
+    // Full sequence in one call
+    let mut hist_full = vec![0.0f32; dw.left_pad() * channels];
+    let mut out_full = vec![0.0f32; t_total * channels];
+    dw.forward_stateful(&pool, &inp, t_total, &mut hist_full, &mut out_full);
+
+    // Streamed 4 frames at a time
+    let mut hist_stream = vec![0.0f32; dw.left_pad() * channels];
+    let mut out_stream = vec![0.0f32; t_total * channels];
+    for chunk_idx in 0..(t_total / 4) {
+        let s = chunk_idx * 4 * channels;
+        let e = (chunk_idx + 1) * 4 * channels;
+        dw.forward_stateful(
+            &pool,
+            &inp[s..e],
+            4,
+            &mut hist_stream,
+            &mut out_stream[s..e],
+        );
+    }
+
+    let max_err = out_full
+        .iter()
+        .zip(out_stream.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_err < 1e-6, "stateful depthwise conv diverged: {max_err}");
+}
+
+#[test]
+fn stateful_transconv_and_final_conv_match_full_sequence_exact() {
+    let profile = DeviceProfile::probe();
+    let pool = ClusterThreadPool::for_role(&profile, ClusterRole::PerfSteady, Some(2));
+
+    // 1. CausalTransConv1d (c_in=6, c_out=4, stride=3, kernel=6)
+    let c_in = 6usize;
+    let c_out = 4usize;
+    let stride = 3usize;
+    let kernel = 2 * stride;
+    let w_f32: Vec<f32> = (0..c_in * c_out * kernel)
+        .map(|i| ((i as f32) * 0.19).sin() * 0.25)
+        .collect();
+    let w_bytes: Vec<u8> = w_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let bias: Vec<f32> = (0..c_out).map(|c| (c as f32) * 0.07 - 0.1).collect();
+    let tc = CausalTransConv1d {
+        weight: Some(FloatWeightView {
+            dtype: QuantDType::F32,
+            bytes: &w_bytes,
+            shape: [c_in, c_out, kernel, 0],
+            ndim: 3,
+        }),
+        taps_mmap_f16: None,
+        taps_f16: None,
+        bias,
+        c_in,
+        c_out,
+        kernel,
+        stride,
+    };
+
+    let t_in = 12usize;
+    let inp: Vec<f32> = (0..t_in * c_in)
+        .map(|i| ((i as f32) * 0.11).cos())
+        .collect();
+
+    let mut prev_full = vec![0.0f32; c_in];
+    let mut has_prev_full = false;
+    let mut wf16 = Vec::new();
+    let mut wf32 = Vec::new();
+    let mut out_full = vec![0.0f32; t_in * stride * c_out];
+    tc.forward_stateful(
+        &pool,
+        &inp,
+        t_in,
+        &mut prev_full,
+        &mut has_prev_full,
+        &mut wf16,
+        &mut wf32,
+        &mut out_full,
+    );
+
+    let mut prev_stream = vec![0.0f32; c_in];
+    let mut has_prev_stream = false;
+    let mut out_stream = vec![0.0f32; t_in * stride * c_out];
+    for chunk_idx in 0..(t_in / 4) {
+        let in_s = chunk_idx * 4 * c_in;
+        let in_e = (chunk_idx + 1) * 4 * c_in;
+        let out_s = chunk_idx * 4 * stride * c_out;
+        let out_e = (chunk_idx + 1) * 4 * stride * c_out;
+        tc.forward_stateful(
+            &pool,
+            &inp[in_s..in_e],
+            4,
+            &mut prev_stream,
+            &mut has_prev_stream,
+            &mut wf16,
+            &mut wf32,
+            &mut out_stream[out_s..out_e],
+        );
+    }
+
+    let max_err_tc = out_full
+        .iter()
+        .zip(out_stream.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_err_tc < 1e-5, "stateful transconv diverged: {max_err_tc}");
+
+    // 2. FinalAudioConv1d + tanh (c_in=4, kernel=7)
+    let fc = FinalAudioConv1d {
+        weight_kc: (0..7 * c_out)
+            .map(|i| ((i as f32) * 0.23).cos() * 0.2)
+            .collect(),
+        bias: 0.05,
+        c_in: c_out,
+        kernel: 7,
+    };
+    let t_out = t_in * stride;
+    let mut h_full = vec![0.0f32; fc.left_pad() * c_out];
+    let mut a_full = vec![0.0f32; t_out];
+    fc.forward_stateful_tanh(&pool, &out_full, t_out, &mut h_full, &mut a_full);
+
+    let mut h_stream = vec![0.0f32; fc.left_pad() * c_out];
+    let mut a_stream = vec![0.0f32; t_out];
+    for chunk_idx in 0..(t_out / 12) {
+        let s = chunk_idx * 12;
+        let e = s + 12;
+        fc.forward_stateful_tanh(
+            &pool,
+            &out_full[s * c_out..e * c_out],
+            12,
+            &mut h_stream,
+            &mut a_stream[s..e],
+        );
+    }
+
+    let max_err_fc = a_full
+        .iter()
+        .zip(a_stream.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_err_fc < 1e-6, "stateful final conv diverged: {max_err_fc}");
+
+    // 3. Multi-threaded FinalAudioConv1d regression with t_len = 257 (> grain 256, closes P0-2 test gap)
+    let t_par = 257usize;
+    let inp_par: Vec<f32> = (0..t_par * c_out)
+        .map(|i| ((i as f32) * 0.07).sin() * 0.5)
+        .collect();
+    let single_pool = ClusterThreadPool::for_role(&profile, ClusterRole::PerfSteady, Some(1));
+    let mut h_single = vec![0.0f32; fc.left_pad() * c_out];
+    let mut out_single = vec![0.0f32; t_par];
+    fc.forward_stateful_tanh(&single_pool, &inp_par, t_par, &mut h_single, &mut out_single);
+
+    let mut h_par = vec![0.0f32; fc.left_pad() * c_out];
+    let mut out_par = vec![0.0f32; t_par];
+    fc.forward_stateful_tanh(&pool, &inp_par, t_par, &mut h_par, &mut out_par);
+
+    let max_err_par = out_single
+        .iter()
+        .zip(out_par.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_err_par < 1e-6, "parallel final conv (t=257) diverged: {max_err_par}");
+    assert_eq!(h_single, h_par);
+}
+
+#[test]
+fn audio_vae_decode_chunk_stateful_rejects_mismatched_inputs_and_state() {
+    let profile = DeviceProfile::probe();
+    let pool = ClusterThreadPool::for_role(&profile, ClusterRole::PerfSteady, Some(1));
+    let cancel = CancelToken::new();
+
+    let latent_dim = 4usize;
+    let pw_w: Vec<f32> = vec![0.1f32; latent_dim * latent_dim];
+    let pw_bytes: Vec<u8> = pw_w.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let decoder = AudioVaeDecoder {
+        sample_rate: 44_100,
+        latent_dim,
+        hop_length: 1,
+        decoder_rates: Vec::new(),
+        init_dw: DepthwiseConv1d {
+            weight_kc: vec![0.1f32; latent_dim * 3],
+            bias: vec![0.0f32; latent_dim],
+            channels: latent_dim,
+            kernel: 3,
+            dilation: 1,
+        },
+        init_pw: PointwiseConv1d {
+            weight: FloatWeightView {
+                dtype: QuantDType::F32,
+                bytes: &pw_bytes,
+                shape: [latent_dim, latent_dim, 1, 0],
+                ndim: 3,
+            },
+            bias: vec![0.0f32; latent_dim],
+            c_in: latent_dim,
+            c_out: latent_dim,
+        },
+        blocks: Vec::new(),
+        final_act: Snake1dParams {
+            alpha: vec![1.0f32; latent_dim],
+            inv_alpha: vec![1.0f32; latent_dim],
+        },
+        final_conv: FinalAudioConv1d {
+            weight_kc: vec![0.1f32; 3 * latent_dim],
+            bias: 0.0,
+            c_in: latent_dim,
+            kernel: 3,
+        },
+    };
+
+    let mut state = decoder.new_stream_state();
+
+    // Empty t_frames=0 with empty slice is valid no-op
+    assert!(decoder
+        .decode_chunk_stateful(&pool, &mut state, &[], 0, &cancel)
+        .expect("empty chunk ok")
+        .is_empty());
+
+    // Mismatched latents length must return InvalidArgument in Release builds too (P0-3)
+    let err_short = decoder
+        .decode_chunk_stateful(&pool, &mut state, &[0.0f32; 3], 1, &cancel)
+        .unwrap_err();
+    assert!(matches!(err_short, TtsError::InvalidArgument(_)));
+
+    let err_overflow = decoder
+        .decode_chunk_stateful(&pool, &mut state, &[], usize::MAX, &cancel)
+        .unwrap_err();
+    assert!(matches!(err_overflow, TtsError::InvalidArgument(_)));
+
+    // Corrupted / foreign AudioVaeStreamState must return InvalidArgument
+    state.init_dw_hist.pop();
+    let err_state = decoder
+        .decode_chunk_stateful(&pool, &mut state, &[0.0f32; 4], 1, &cancel)
+        .unwrap_err();
+    assert!(matches!(err_state, TtsError::InvalidArgument(_)));
+}
+
+#[test]
+fn long_rope_table_applies_ext_factors_and_preserves_norm() {
+    let head_dim = 64usize;
+    let factors: Vec<f32> = (0..32).map(|i| 1.0 + (i as f32) * 0.5).collect();
+    let rope = LongRopeTable::new(head_dim, 16, 10_000.0, 32768, 32768, &factors);
+    let orig: Vec<f32> = (0..2 * head_dim).map(|i| ((i as f32) * 0.13).sin()).collect();
+    let norm_before: f32 = orig.iter().map(|v| v * v).sum::<f32>().sqrt();
+    let mut rot = orig.clone();
+    rope.apply_inplace(&mut rot, 2, 7);
+    let norm_after: f32 = rot.iter().map(|v| v * v).sum::<f32>().sqrt();
+    assert!((norm_before - norm_after).abs() < 1e-4);
+    // Position 0 must be identity
+    let mut rot0 = orig.clone();
+    rope.apply_inplace(&mut rot0, 2, 0);
+    let err0 = orig
+        .iter()
+        .zip(rot0.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(err0 < 1e-6);
+}

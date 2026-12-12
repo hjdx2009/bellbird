@@ -25,6 +25,14 @@ mod android {
     }
 }
 
+pub(crate) fn enabled() -> bool {
+    #[cfg(target_os = "android")]
+    if android::enabled() {
+        return true;
+    }
+    std::env::var_os("VOICE_PROFILE").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
 pub(crate) fn log(make: impl FnOnce() -> String) {
     if std::env::var_os("VOICE_PROFILE").as_deref() == Some(std::ffi::OsStr::new("1")) {
         eprintln!("{}", make());
