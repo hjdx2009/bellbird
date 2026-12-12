@@ -1,6 +1,12 @@
 // Native Qualcomm QNN HTP Accelerator Plugin for Bellbird Voice Engine.
 // Implements the frozen 6-function C-ABI declared in `voice_accel_plugin.h`
 // using ONNX Runtime QNN EP with strict `session.disable_cpu_ep_fallback = 1`.
+//
+// Supported subgraphs (max_batch = 4):
+//   1. "voxcpm2.locdit.b1"  (batch_size == 1)
+//   2. "voxcpm2.locdit.b4"  (batch_size in 1..=4, zero-padded unused lanes, per-lane CFG-Zero* & Euler)
+//   3. "voxcpm2.locenc.b1"  (batch_size == 1)
+//   4. "voxcpm2.locenc.b4"  (batch_size in 1..=4, zero-padded unused lanes)
 
 #include "voice_accel_plugin.h"
 
@@ -35,20 +41,64 @@ constexpr size_t kPatchSize = 4;
 constexpr size_t kFeatDim = 64;
 constexpr size_t kPatchElems = kPatchSize * kFeatDim;  // 256
 constexpr size_t kHiddenDim = 1024;
+constexpr size_t kLmHiddenDim = 2048;
 constexpr size_t kMuElems = 2 * kHiddenDim;            // 2048
-constexpr size_t kVelElems = 2 * kPatchElems;          // 512
+constexpr size_t kVelElems = 2 * kPatchElems;          // 512 (pos[256], neg[256])
+constexpr uint32_t kMaxBatch = 4u;
 constexpr double kPi = 3.14159265358979323846;
 
-constexpr const char* kInputNames[5] = {
+constexpr const char* kLocDiTInputNames[5] = {
     "x_in",
     "mu_in",
     "cond_in",
     "sin_t",
     "sin_dt",
 };
-constexpr const char* kOutputNames[1] = {
+constexpr const char* kLocDiTOutputNames[1] = {
     "vel_out",
 };
+
+constexpr const char* kLocEncInputNames[1] = {
+    "patch_feat",
+};
+constexpr const char* kLocEncOutputNames[1] = {
+    "lm_embed",
+};
+
+enum class SubgraphKind {
+    LocDiTB1,
+    LocDiTB4,
+    LocEncB1,
+    LocEncB4,
+};
+
+bool parse_subgraph_kind(const std::string& sg, SubgraphKind* out_kind) {
+    if (sg == "voxcpm2.locdit.b1") {
+        *out_kind = SubgraphKind::LocDiTB1;
+        return true;
+    }
+    if (sg == "voxcpm2.locdit.b4") {
+        *out_kind = SubgraphKind::LocDiTB4;
+        return true;
+    }
+    if (sg == "voxcpm2.locenc.b1") {
+        *out_kind = SubgraphKind::LocEncB1;
+        return true;
+    }
+    if (sg == "voxcpm2.locenc.b4") {
+        *out_kind = SubgraphKind::LocEncB4;
+        return true;
+    }
+    return false;
+}
+
+bool is_locdit_kind(SubgraphKind k) {
+    return k == SubgraphKind::LocDiTB1 || k == SubgraphKind::LocDiTB4;
+}
+
+uint32_t kind_max_batch(SubgraphKind k) {
+    return (k == SubgraphKind::LocDiTB4 || k == SubgraphKind::LocEncB4) ? kMaxBatch : 1u;
+}
 
 thread_local std::string g_last_error;
 
@@ -184,12 +234,27 @@ size_t tensor_numel(uint32_t rank, const uint32_t dims[4]) {
     size_t n = 1;
     for (uint32_t i = 0; i < rank; ++i) {
         if (dims[i] == 0) return 0;
-        n *= static_cast<size_t>(dims[i]);
+        const size_t d = static_cast<size_t>(dims[i]);
+        if (n > (static_cast<size_t>(-1) / d)) return 0;
+        n *= d;
+    }
+    return n;
+}
+
+int64_t ort_shape_numel(const std::vector<int64_t>& shape) {
+    if (shape.empty()) return 0;
+    int64_t n = 1;
+    for (int64_t d : shape) {
+        if (d <= 0) return -1;
+        n *= d;
     }
     return n;
 }
 
 struct QnnPluginHandle {
+    SubgraphKind kind = SubgraphKind::LocDiTB1;
+    uint32_t static_batch = 1u;
+    std::string subgraph_id;
     std::string runtime_dir;
     std::string model_path;
     std::string last_error;
@@ -199,18 +264,23 @@ struct QnnPluginHandle {
     std::unique_ptr<Ort::Session> session;
     Ort::MemoryInfo mem_info{nullptr};
 
-    // Pre-allocated static scratch buffers (zero heap allocation in voice_accel_run!)
-    std::array<float, kPatchElems> x_buf{};      // [4, 64]
-    std::array<float, kMuElems> mu_buf{};        // [2, 1024]
-    std::array<float, kPatchElems> cond_buf{};   // [4, 64]
-    std::array<float, kHiddenDim> sin_t_buf{};   // [1, 1024]
-    std::array<float, kHiddenDim> sin_dt_buf{};  // [1, 1024] (precomputed at dt = 0.0)
-    std::array<float, kVelElems> vel_buf{};      // [8, 64]
+    // Pre-allocated LocDiT scratch buffers (zero heap allocation in voice_accel_run!)
+    std::vector<float> x_buf;       // B * 256
+    std::vector<float> mu_buf;      // B * 2048
+    std::vector<float> cond_buf;    // B * 256
+    std::vector<float> sin_t_buf;   // 1024
+    std::vector<float> sin_dt_buf;  // 1024 (precomputed at dt = 0.0)
+    std::vector<float> vel_buf;     // B * 512
 
-    std::array<Ort::Value, 5> in_tensors{
+    // Pre-allocated LocEnc scratch buffers
+    std::vector<float> enc_in_buf;   // B * 256
+    std::vector<float> enc_out_buf;  // B * 2048
+
+    std::array<Ort::Value, 5> dit_in_tensors{
         Ort::Value{nullptr}, Ort::Value{nullptr}, Ort::Value{nullptr},
         Ort::Value{nullptr}, Ort::Value{nullptr},
     };
+    Ort::Value enc_in_tensor{nullptr};
     Ort::Value out_tensor{nullptr};
 };
 
@@ -257,7 +327,7 @@ int32_t probe_internal(const char* runtime_dir, VoiceAccelInfo* out_info, std::s
     }
 
     out_info->abi_version = VOICE_ACCEL_ABI_VERSION;
-    out_info->max_batch = 1u;
+    out_info->max_batch = kMaxBatch;
     out_info->flags = flags;
     out_info->hexagon_arch = arch;
     out_info->reserved = 0u;
@@ -273,6 +343,225 @@ bool ensure_parent_dir(const std::string& file_path) {
     struct stat st {};
     if (::stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) return true;
     return ::mkdir(dir.c_str(), 0755) == 0;
+}
+
+int32_t run_locdit(
+    QnnPluginHandle*           h,
+    const VoiceAccelRunParams* params,
+    const VoiceTensorIn*       inputs,  uint32_t n_in,
+    const VoiceTensorOut*      outputs, uint32_t n_out
+) {
+    const uint32_t B = params->batch_size;
+    if (B == 0u || B > h->static_batch) {
+        return set_handle_error(
+            h, VOICE_ACCEL_ERR_UNSUP,
+            "voice_accel_run(" + h->subgraph_id + "): batch_size=" + std::to_string(B) +
+                " unsupported (allowed 1.." + std::to_string(h->static_batch) + ")");
+    }
+    if (params->steps == 0u || params->steps > 100u) {
+        return set_handle_error(h, VOICE_ACCEL_ERR_INVALID,
+                                "voice_accel_run: steps must be in [1, 100]");
+    }
+
+    const VoiceTensorIn* t_mu = nullptr;
+    const VoiceTensorIn* t_cond = nullptr;
+    const VoiceTensorIn* t_noise = nullptr;
+    for (uint32_t i = 0; i < n_in; ++i) {
+        if (inputs[i].name == nullptr || inputs[i].data == nullptr) continue;
+        if (std::strcmp(inputs[i].name, "mu") == 0) t_mu = &inputs[i];
+        else if (std::strcmp(inputs[i].name, "prefix_cond") == 0) t_cond = &inputs[i];
+        else if (std::strcmp(inputs[i].name, "init_noise") == 0) t_noise = &inputs[i];
+    }
+
+    const VoiceTensorOut* t_out = nullptr;
+    for (uint32_t i = 0; i < n_out; ++i) {
+        if (outputs[i].name == nullptr || outputs[i].data == nullptr) continue;
+        if (std::strcmp(outputs[i].name, "out_patch") == 0) t_out = &outputs[i];
+    }
+
+    if (t_mu == nullptr || t_cond == nullptr || t_noise == nullptr || t_out == nullptr) {
+        return set_handle_error(h, VOICE_ACCEL_ERR_INVALID,
+                                "voice_accel_run: missing required LocDiT tensor (need mu, prefix_cond, init_noise, out_patch)");
+    }
+
+    const size_t active_mu = static_cast<size_t>(B) * kMuElems;
+    const size_t active_patch = static_cast<size_t>(B) * kPatchElems;
+    if (tensor_numel(t_mu->rank, t_mu->dims) != active_mu ||
+        tensor_numel(t_cond->rank, t_cond->dims) != active_patch ||
+        tensor_numel(t_noise->rank, t_noise->dims) != active_patch ||
+        tensor_numel(t_out->rank, t_out->dims) != active_patch) {
+        return set_handle_error(
+            h, VOICE_ACCEL_ERR_INVALID,
+            "voice_accel_run(" + h->subgraph_id + "): tensor shape mismatch for batch_size=" +
+                std::to_string(B));
+    }
+
+    std::lock_guard<std::mutex> lock(h->run_mu);
+
+    // Copy active lanes [0..B) and cleanly zero-pad unused lanes [B..static_batch).
+    std::memcpy(h->mu_buf.data(), t_mu->data, active_mu * sizeof(float));
+    std::memcpy(h->cond_buf.data(), t_cond->data, active_patch * sizeof(float));
+    std::memcpy(h->x_buf.data(), t_noise->data, active_patch * sizeof(float));
+    if (B < h->static_batch) {
+        std::fill(h->mu_buf.begin() + static_cast<std::ptrdiff_t>(active_mu), h->mu_buf.end(), 0.0f);
+        std::fill(h->cond_buf.begin() + static_cast<std::ptrdiff_t>(active_patch), h->cond_buf.end(), 0.0f);
+        std::fill(h->x_buf.begin() + static_cast<std::ptrdiff_t>(active_patch), h->x_buf.end(), 0.0f);
+    }
+
+    const uint32_t steps = params->steps;
+    const bool use_cfg_zero = (params->use_cfg_zero_star != 0u);
+    const float cfg_scale = params->cfg_scale;
+
+    // Exact VoxCPM2 Sway time schedule matching crates/voice-models/src/voxcpm15.rs:cfm_sway_t_span
+    float t_span[101];
+    for (uint32_t k = 0; k <= steps; ++k) {
+        const float u = 1.0f - static_cast<float>(k) / static_cast<float>(steps);
+        t_span[k] = u + 1.0f * (std::cos(static_cast<float>(kPi * 0.5) * u) - 1.0f + u);
+    }
+    const uint32_t zero_init_steps = std::max<uint32_t>(
+        1u, static_cast<uint32_t>(static_cast<float>(steps + 1u) * 0.04f));
+
+    try {
+        Ort::RunOptions run_opts;
+        std::string perf_env;
+        const char* perf_mode = resolve_perf_mode(params->perf_hint, &perf_env);
+        if (perf_mode != nullptr && perf_mode[0] != '\0') {
+            run_opts.AddConfigEntry(kOrtRunOptionsConfigQnnPerfMode, perf_mode);
+        }
+
+        float t = t_span[0];
+        float dt = t_span[0] - t_span[1];
+
+        for (uint32_t step = 1; step <= steps; ++step) {
+            if (!(use_cfg_zero && step <= zero_init_steps)) {
+                sinusoidal_pos_emb(t, kHiddenDim, 1000.0f, h->sin_t_buf.data());
+
+                h->session->Run(
+                    run_opts,
+                    kLocDiTInputNames,
+                    h->dit_in_tensors.data(),
+                    5,
+                    kLocDiTOutputNames,
+                    &h->out_tensor,
+                    1);
+
+                // Per-lane independent CFG-Zero* scaling & Euler step:
+                // vel_buf layout is [B_static, 8, 64] -> lane b has pos=[b*512..+256), neg=[b*512+256..+256).
+                for (uint32_t b = 0; b < B; ++b) {
+                    const float* pos = h->vel_buf.data() + static_cast<size_t>(b) * kVelElems;
+                    const float* neg = pos + kPatchElems;
+                    float* x_lane = h->x_buf.data() + static_cast<size_t>(b) * kPatchElems;
+
+                    float st_star = 1.0f;
+                    if (use_cfg_zero) {
+                        double dot = 0.0;
+                        double norm2 = 0.0;
+                        for (size_t j = 0; j < kPatchElems; ++j) {
+                            const double p = static_cast<double>(pos[j]);
+                            const double n = static_cast<double>(neg[j]);
+                            dot += p * n;
+                            norm2 += n * n;
+                        }
+                        st_star = static_cast<float>(dot / (norm2 + 1e-8));
+                    }
+
+                    for (size_t j = 0; j < kPatchElems; ++j) {
+                        const float neg_s = neg[j] * st_star;
+                        const float dphi = neg_s + cfg_scale * (pos[j] - neg_s);
+                        x_lane[j] -= dt * dphi;
+                    }
+                }
+            }
+
+            t -= dt;
+            if (step < steps) {
+                dt = t - t_span[step + 1];
+            }
+        }
+
+        // Copy back only active lanes [0..B).
+        std::memcpy(t_out->data, h->x_buf.data(), active_patch * sizeof(float));
+        h->last_error.clear();
+        return VOICE_ACCEL_OK;
+    } catch (const std::exception& e) {
+        return set_handle_error(h, VOICE_ACCEL_ERR_RUNTIME,
+                                std::string("voice_accel_run(") + h->subgraph_id + "): " + e.what());
+    }
+}
+
+int32_t run_locenc(
+    QnnPluginHandle*           h,
+    const VoiceAccelRunParams* params,
+    const VoiceTensorIn*       inputs,  uint32_t n_in,
+    const VoiceTensorOut*      outputs, uint32_t n_out
+) {
+    const uint32_t B = params->batch_size;
+    if (B == 0u || B > h->static_batch) {
+        return set_handle_error(
+            h, VOICE_ACCEL_ERR_UNSUP,
+            "voice_accel_run(" + h->subgraph_id + "): batch_size=" + std::to_string(B) +
+                " unsupported (allowed 1.." + std::to_string(h->static_batch) + ")");
+    }
+
+    const VoiceTensorIn* t_patch = nullptr;
+    for (uint32_t i = 0; i < n_in; ++i) {
+        if (inputs[i].name == nullptr || inputs[i].data == nullptr) continue;
+        if (std::strcmp(inputs[i].name, "patch_feat") == 0) t_patch = &inputs[i];
+    }
+
+    const VoiceTensorOut* t_embed = nullptr;
+    for (uint32_t i = 0; i < n_out; ++i) {
+        if (outputs[i].name == nullptr || outputs[i].data == nullptr) continue;
+        if (std::strcmp(outputs[i].name, "lm_embed") == 0) t_embed = &outputs[i];
+    }
+
+    if (t_patch == nullptr || t_embed == nullptr) {
+        return set_handle_error(
+            h, VOICE_ACCEL_ERR_INVALID,
+            "voice_accel_run: missing required LocEnc tensor (need patch_feat, lm_embed)");
+    }
+
+    const size_t active_in = static_cast<size_t>(B) * kPatchElems;
+    const size_t active_out = static_cast<size_t>(B) * kLmHiddenDim;
+    if (tensor_numel(t_patch->rank, t_patch->dims) != active_in ||
+        tensor_numel(t_embed->rank, t_embed->dims) != active_out) {
+        return set_handle_error(
+            h, VOICE_ACCEL_ERR_INVALID,
+            "voice_accel_run(" + h->subgraph_id + "): LocEnc tensor shape mismatch for batch_size=" +
+                std::to_string(B));
+    }
+
+    std::lock_guard<std::mutex> lock(h->run_mu);
+
+    std::memcpy(h->enc_in_buf.data(), t_patch->data, active_in * sizeof(float));
+    if (B < h->static_batch) {
+        std::fill(h->enc_in_buf.begin() + static_cast<std::ptrdiff_t>(active_in), h->enc_in_buf.end(), 0.0f);
+    }
+
+    try {
+        Ort::RunOptions run_opts;
+        std::string perf_env;
+        const char* perf_mode = resolve_perf_mode(params->perf_hint, &perf_env);
+        if (perf_mode != nullptr && perf_mode[0] != '\0') {
+            run_opts.AddConfigEntry(kOrtRunOptionsConfigQnnPerfMode, perf_mode);
+        }
+
+        h->session->Run(
+            run_opts,
+            kLocEncInputNames,
+            &h->enc_in_tensor,
+            1,
+            kLocEncOutputNames,
+            &h->out_tensor,
+            1);
+
+        std::memcpy(t_embed->data, h->enc_out_buf.data(), active_out * sizeof(float));
+        h->last_error.clear();
+        return VOICE_ACCEL_OK;
+    } catch (const std::exception& e) {
+        return set_handle_error(h, VOICE_ACCEL_ERR_RUNTIME,
+                                std::string("voice_accel_run(") + h->subgraph_id + "): " + e.what());
+    }
 }
 
 }  // namespace
@@ -384,6 +673,14 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open(
     }
     *out_handle = nullptr;
 
+    const std::string sg(subgraph_id);
+    SubgraphKind kind = SubgraphKind::LocDiTB1;
+    if (!parse_subgraph_kind(sg, &kind)) {
+        set_global_error("voice_accel_open: unsupported subgraph_id '" + sg +
+                         "' (supported: voxcpm2.locdit.b1, voxcpm2.locdit.b4, voxcpm2.locenc.b1, voxcpm2.locenc.b4)");
+        return VOICE_ACCEL_ERR_UNSUP;
+    }
+
     VoiceAccelInfo info{};
     std::string probe_err;
     int32_t prc = probe_internal(runtime_dir, &info, &probe_err);
@@ -394,7 +691,6 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open(
 
     const std::string rdir(runtime_dir);
     const std::string cdir = (cache_dir != nullptr) ? std::string(cache_dir) : std::string();
-    const std::string sg(subgraph_id);
     const std::string fp_hex = hex_fingerprint(model_fp);
 
     configure_adsp_env(rdir);
@@ -449,6 +745,9 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open(
 
     try {
         auto h = std::make_unique<QnnPluginHandle>();
+        h->kind = kind;
+        h->static_batch = kind_max_batch(kind);
+        h->subgraph_id = sg;
         h->runtime_dir = rdir;
         h->model_path = load_path;
         h->hexagon_arch = info.hexagon_arch;
@@ -471,36 +770,93 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open(
         opts.AppendExecutionProvider("QNN", qnn_opts);
 
         h->session = std::make_unique<Ort::Session>(get_ort_env(), load_path.c_str(), opts);
-
-        // Validate graph signature (5 expected inputs + 1 expected output).
-        if (h->session->GetInputCount() != 5 || h->session->GetOutputCount() != 1) {
-            set_global_error("voice_accel_open: unexpected graph I/O count (expected 5 inputs, 1 output)");
-            return VOICE_ACCEL_ERR_INVALID;
-        }
-
-        // Precompute sin_dt once for dt = 0.0 (mean_mode = false).
-        sinusoidal_pos_emb(0.0f, kHiddenDim, 1000.0f, h->sin_dt_buf.data());
-
-        // Pre-bind Ort::Value tensors to fixed handle scratch buffers.
         h->mem_info = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-        const std::array<int64_t, 2> shape_x{4, 64};
-        const std::array<int64_t, 2> shape_mu{2, 1024};
-        const std::array<int64_t, 2> shape_cond{4, 64};
-        const std::array<int64_t, 2> shape_sin{1, 1024};
-        const std::array<int64_t, 2> shape_vel{8, 64};
 
-        h->in_tensors[0] = Ort::Value::CreateTensor<float>(
-            h->mem_info, h->x_buf.data(), h->x_buf.size(), shape_x.data(), shape_x.size());
-        h->in_tensors[1] = Ort::Value::CreateTensor<float>(
-            h->mem_info, h->mu_buf.data(), h->mu_buf.size(), shape_mu.data(), shape_mu.size());
-        h->in_tensors[2] = Ort::Value::CreateTensor<float>(
-            h->mem_info, h->cond_buf.data(), h->cond_buf.size(), shape_cond.data(), shape_cond.size());
-        h->in_tensors[3] = Ort::Value::CreateTensor<float>(
-            h->mem_info, h->sin_t_buf.data(), h->sin_t_buf.size(), shape_sin.data(), shape_sin.size());
-        h->in_tensors[4] = Ort::Value::CreateTensor<float>(
-            h->mem_info, h->sin_dt_buf.data(), h->sin_dt_buf.size(), shape_sin.data(), shape_sin.size());
-        h->out_tensor = Ort::Value::CreateTensor<float>(
-            h->mem_info, h->vel_buf.data(), h->vel_buf.size(), shape_vel.data(), shape_vel.size());
+        const size_t B = static_cast<size_t>(h->static_batch);
+        const int64_t expected_in0 = static_cast<int64_t>(B * kPatchElems);
+
+        if (is_locdit_kind(kind)) {
+            if (h->session->GetInputCount() != 5 || h->session->GetOutputCount() != 1) {
+                set_global_error("voice_accel_open(" + sg + "): unexpected graph I/O count (expected 5 inputs, 1 output)");
+                return VOICE_ACCEL_ERR_INVALID;
+            }
+            const auto in0_shape = h->session->GetInputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
+            if (ort_shape_numel(in0_shape) != expected_in0) {
+                set_global_error("voice_accel_open(" + sg + "): x_in element count mismatch for static_batch=" +
+                                 std::to_string(B));
+                return VOICE_ACCEL_ERR_INVALID;
+            }
+
+            h->x_buf.assign(B * kPatchElems, 0.0f);
+            h->mu_buf.assign(B * kMuElems, 0.0f);
+            h->cond_buf.assign(B * kPatchElems, 0.0f);
+            h->sin_t_buf.assign(kHiddenDim, 0.0f);
+            h->sin_dt_buf.assign(kHiddenDim, 0.0f);
+            h->vel_buf.assign(B * kVelElems, 0.0f);
+
+            // Precompute sin_dt once for dt = 0.0 (mean_mode = false).
+            sinusoidal_pos_emb(0.0f, kHiddenDim, 1000.0f, h->sin_dt_buf.data());
+
+            const std::array<int64_t, 2> shape_sin{1, 1024};
+            if (kind == SubgraphKind::LocDiTB1) {
+                const std::array<int64_t, 2> shape_x{4, 64};
+                const std::array<int64_t, 2> shape_mu{2, 1024};
+                const std::array<int64_t, 2> shape_cond{4, 64};
+                const std::array<int64_t, 2> shape_vel{8, 64};
+
+                h->dit_in_tensors[0] = Ort::Value::CreateTensor<float>(
+                    h->mem_info, h->x_buf.data(), h->x_buf.size(), shape_x.data(), shape_x.size());
+                h->dit_in_tensors[1] = Ort::Value::CreateTensor<float>(
+                    h->mem_info, h->mu_buf.data(), h->mu_buf.size(), shape_mu.data(), shape_mu.size());
+                h->dit_in_tensors[2] = Ort::Value::CreateTensor<float>(
+                    h->mem_info, h->cond_buf.data(), h->cond_buf.size(), shape_cond.data(), shape_cond.size());
+                h->dit_in_tensors[3] = Ort::Value::CreateTensor<float>(
+                    h->mem_info, h->sin_t_buf.data(), h->sin_t_buf.size(), shape_sin.data(), shape_sin.size());
+                h->dit_in_tensors[4] = Ort::Value::CreateTensor<float>(
+                    h->mem_info, h->sin_dt_buf.data(), h->sin_dt_buf.size(), shape_sin.data(), shape_sin.size());
+                h->out_tensor = Ort::Value::CreateTensor<float>(
+                    h->mem_info, h->vel_buf.data(), h->vel_buf.size(), shape_vel.data(), shape_vel.size());
+            } else {
+                const std::array<int64_t, 3> shape_x{static_cast<int64_t>(B), 4, 64};
+                const std::array<int64_t, 3> shape_mu{static_cast<int64_t>(B), 2, 1024};
+                const std::array<int64_t, 3> shape_cond{static_cast<int64_t>(B), 4, 64};
+                const std::array<int64_t, 3> shape_vel{static_cast<int64_t>(B), 8, 64};
+
+                h->dit_in_tensors[0] = Ort::Value::CreateTensor<float>(
+                    h->mem_info, h->x_buf.data(), h->x_buf.size(), shape_x.data(), shape_x.size());
+                h->dit_in_tensors[1] = Ort::Value::CreateTensor<float>(
+                    h->mem_info, h->mu_buf.data(), h->mu_buf.size(), shape_mu.data(), shape_mu.size());
+                h->dit_in_tensors[2] = Ort::Value::CreateTensor<float>(
+                    h->mem_info, h->cond_buf.data(), h->cond_buf.size(), shape_cond.data(), shape_cond.size());
+                h->dit_in_tensors[3] = Ort::Value::CreateTensor<float>(
+                    h->mem_info, h->sin_t_buf.data(), h->sin_t_buf.size(), shape_sin.data(), shape_sin.size());
+                h->dit_in_tensors[4] = Ort::Value::CreateTensor<float>(
+                    h->mem_info, h->sin_dt_buf.data(), h->sin_dt_buf.size(), shape_sin.data(), shape_sin.size());
+                h->out_tensor = Ort::Value::CreateTensor<float>(
+                    h->mem_info, h->vel_buf.data(), h->vel_buf.size(), shape_vel.data(), shape_vel.size());
+            }
+        } else {
+            if (h->session->GetInputCount() != 1 || h->session->GetOutputCount() != 1) {
+                set_global_error("voice_accel_open(" + sg + "): unexpected graph I/O count (expected 1 input, 1 output)");
+                return VOICE_ACCEL_ERR_INVALID;
+            }
+            const auto in0_shape = h->session->GetInputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
+            if (ort_shape_numel(in0_shape) != expected_in0) {
+                set_global_error("voice_accel_open(" + sg + "): patch_feat element count mismatch for static_batch=" +
+                                 std::to_string(B));
+                return VOICE_ACCEL_ERR_INVALID;
+            }
+
+            h->enc_in_buf.assign(B * kPatchElems, 0.0f);
+            h->enc_out_buf.assign(B * kLmHiddenDim, 0.0f);
+
+            const std::array<int64_t, 3> shape_in{static_cast<int64_t>(B), 4, 64};
+            const std::array<int64_t, 2> shape_out{static_cast<int64_t>(B), static_cast<int64_t>(kLmHiddenDim)};
+            h->enc_in_tensor = Ort::Value::CreateTensor<float>(
+                h->mem_info, h->enc_in_buf.data(), h->enc_in_buf.size(), shape_in.data(), shape_in.size());
+            h->out_tensor = Ort::Value::CreateTensor<float>(
+                h->mem_info, h->enc_out_buf.data(), h->enc_out_buf.size(), shape_out.data(), shape_out.size());
+        }
 
         *out_handle = h.release();
         set_global_error("");
@@ -522,123 +878,10 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_run(
         return VOICE_ACCEL_ERR_INVALID;
     }
     auto* h = static_cast<QnnPluginHandle*>(handle);
-
-    if (params->batch_size != 1u) {
-        return set_handle_error(h, VOICE_ACCEL_ERR_UNSUP,
-                                "voice_accel_run: only batch_size=1 is supported by this static HTP graph");
+    if (is_locdit_kind(h->kind)) {
+        return run_locdit(h, params, inputs, n_in, outputs, n_out);
     }
-    if (params->steps == 0u || params->steps > 100u) {
-        return set_handle_error(h, VOICE_ACCEL_ERR_INVALID,
-                                "voice_accel_run: steps must be in [1, 100]");
-    }
-
-    const VoiceTensorIn* t_mu = nullptr;
-    const VoiceTensorIn* t_cond = nullptr;
-    const VoiceTensorIn* t_noise = nullptr;
-    for (uint32_t i = 0; i < n_in; ++i) {
-        if (inputs[i].name == nullptr || inputs[i].data == nullptr) continue;
-        if (std::strcmp(inputs[i].name, "mu") == 0) t_mu = &inputs[i];
-        else if (std::strcmp(inputs[i].name, "prefix_cond") == 0) t_cond = &inputs[i];
-        else if (std::strcmp(inputs[i].name, "init_noise") == 0) t_noise = &inputs[i];
-    }
-
-    const VoiceTensorOut* t_out = nullptr;
-    for (uint32_t i = 0; i < n_out; ++i) {
-        if (outputs[i].name == nullptr || outputs[i].data == nullptr) continue;
-        if (std::strcmp(outputs[i].name, "out_patch") == 0) t_out = &outputs[i];
-    }
-
-    if (t_mu == nullptr || t_cond == nullptr || t_noise == nullptr || t_out == nullptr) {
-        return set_handle_error(h, VOICE_ACCEL_ERR_INVALID,
-                                "voice_accel_run: missing required tensor (need mu, prefix_cond, init_noise, out_patch)");
-    }
-    if (tensor_numel(t_mu->rank, t_mu->dims) != kMuElems ||
-        tensor_numel(t_cond->rank, t_cond->dims) != kPatchElems ||
-        tensor_numel(t_noise->rank, t_noise->dims) != kPatchElems ||
-        tensor_numel(t_out->rank, t_out->dims) != kPatchElems) {
-        return set_handle_error(h, VOICE_ACCEL_ERR_INVALID,
-                                "voice_accel_run: tensor shape mismatch (expected mu=2048, cond=256, noise=256, out=256)");
-    }
-
-    std::lock_guard<std::mutex> lock(h->run_mu);
-
-    std::memcpy(h->mu_buf.data(), t_mu->data, kMuElems * sizeof(float));
-    std::memcpy(h->cond_buf.data(), t_cond->data, kPatchElems * sizeof(float));
-    std::memcpy(h->x_buf.data(), t_noise->data, kPatchElems * sizeof(float));
-
-    const uint32_t steps = params->steps;
-    const bool use_cfg_zero = (params->use_cfg_zero_star != 0u);
-    const float cfg_scale = params->cfg_scale;
-
-    // Exact VoxCPM2 Sway time schedule matching crates/voice-models/src/voxcpm15.rs:cfm_sway_t_span
-    float t_span[101];
-    for (uint32_t k = 0; k <= steps; ++k) {
-        const float u = 1.0f - static_cast<float>(k) / static_cast<float>(steps);
-        t_span[k] = u + 1.0f * (std::cos(static_cast<float>(kPi * 0.5) * u) - 1.0f + u);
-    }
-    const uint32_t zero_init_steps = std::max<uint32_t>(
-        1u, static_cast<uint32_t>(static_cast<float>(steps + 1u) * 0.04f));
-
-    try {
-        Ort::RunOptions run_opts;
-        std::string perf_env;
-        const char* perf_mode = resolve_perf_mode(params->perf_hint, &perf_env);
-        if (perf_mode != nullptr && perf_mode[0] != '\0') {
-            run_opts.AddConfigEntry(kOrtRunOptionsConfigQnnPerfMode, perf_mode);
-        }
-
-        float t = t_span[0];
-        float dt = t_span[0] - t_span[1];
-
-        for (uint32_t step = 1; step <= steps; ++step) {
-            if (!(use_cfg_zero && step <= zero_init_steps)) {
-                sinusoidal_pos_emb(t, kHiddenDim, 1000.0f, h->sin_t_buf.data());
-
-                h->session->Run(
-                    run_opts,
-                    kInputNames,
-                    h->in_tensors.data(),
-                    5,
-                    kOutputNames,
-                    &h->out_tensor,
-                    1);
-
-                const float* pos = h->vel_buf.data();
-                const float* neg = h->vel_buf.data() + kPatchElems;
-
-                float st_star = 1.0f;
-                if (use_cfg_zero) {
-                    double dot = 0.0;
-                    double norm2 = 0.0;
-                    for (size_t j = 0; j < kPatchElems; ++j) {
-                        const double p = static_cast<double>(pos[j]);
-                        const double n = static_cast<double>(neg[j]);
-                        dot += p * n;
-                        norm2 += n * n;
-                    }
-                    st_star = static_cast<float>(dot / (norm2 + 1e-8));
-                }
-
-                for (size_t j = 0; j < kPatchElems; ++j) {
-                    const float neg_s = neg[j] * st_star;
-                    const float dphi = neg_s + cfg_scale * (pos[j] - neg_s);
-                    h->x_buf[j] -= dt * dphi;
-                }
-            }
-
-            t -= dt;
-            if (step < steps) {
-                dt = t - t_span[step + 1];
-            }
-        }
-
-        std::memcpy(t_out->data, h->x_buf.data(), kPatchElems * sizeof(float));
-        h->last_error.clear();
-        return VOICE_ACCEL_OK;
-    } catch (const std::exception& e) {
-        return set_handle_error(h, VOICE_ACCEL_ERR_RUNTIME,
-                                std::string("voice_accel_run: ") + e.what());
-    }
+    return run_locenc(h, params, inputs, n_in, outputs, n_out);
 }
 
 VOICE_PLUGIN_EXPORT void voice_accel_close(void* handle) {

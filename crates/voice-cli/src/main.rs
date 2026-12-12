@@ -32,14 +32,20 @@ use voice_models::qwen3_tts::{
     resolve_voice_and_language, split_balanced_sentences, synthesize_paragraph_f32,
     ParagraphSynthOptions, Qwen3TtsPipeline, INTER_SENTENCE_PAUSE_MS,
 };
-use voice_models::runtime::subgraph::{resolve_voxcpm_profile, PerfHint};
+use voice_models::runtime::subgraph::{resolve_voxcpm_htp_bundle, PerfHint};
 use voice_models::voxcpm15::{
-    voxcpm_locdit_subgraph_id, VoxCpm15Dims, VoxCpm15Engine, VoxCpm15Pipeline,
-    VoxCpmGenerateConfig, VoxCpmSharedCache,
+    VoxCpm15Dims, VoxCpm15Engine, VoxCpm15Pipeline, VoxCpmGenerateConfig, VoxCpmSharedCache,
 };
 use voice_models::VoicePipeline;
 
 const DEFAULT_AUDIOBOOK_PARAGRAPH: &str = "夜色如墨，风穿过青石长街，远处的灯笼在雨雾里轻轻摇晃。他停下脚步，抬头望向黑沉沉的屋檐，心里忽然升起一丝不安。片刻后，一阵急促的马蹄声从巷口传来，打破了整条街的寂静。门扉吱呀一声被推开，微弱的烛光映出一张苍白而沉静的脸。两人对视片刻，谁也没有先开口，只有檐角的雨水滴答作响。";
+
+const DEFAULT_VOX2_BATCH_SENTENCES: &[&str] = &[
+    "夜色如墨，晚风穿过青石长街，檐下的灯笼在细雨里轻轻摇晃。",
+    "他停下脚步，抬头望向黑沉沉的飞檐，心里忽然升起一丝淡淡的不安。",
+    "片刻之后，一阵急促的马蹄声从巷口传来，瞬间打破了整条古街的寂静。",
+    "木门吱呀一声被推开，微弱的烛光映出一张苍白却格外沉静的脸庞。",
+];
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -59,6 +65,7 @@ fn main() {
         "synth-codes" => run_synth_codes(&args[2..]),
         "synth" => run_synth(&args[2..]),
         "bench-paragraph" => run_bench_paragraph(&args[2..]),
+        "bench-vox2-batch" => run_bench_vox2_batch(&args[2..]),
         "stress" => run_stress(&args[2..]),
         "stream-sim" => run_stream_sim(&args[2..]),
         "profile" => print_profile(&DeviceProfile::probe()),
@@ -71,8 +78,9 @@ fn main() {
             eprintln!("  voice-cli bench-cp [--batch 1|4] [--threads N] [--frames F] [--warmup W]");
             eprintln!("  voice-cli inspect-qtts <file.qtts> [--repack-dir <dir>]");
             eprintln!("  voice-cli synth-codes --qtts <file.qtts> --repack-dir <dir> --text <text> [--speaker uncle_fu] [--language chinese] [--max-frames 80] [--threads N] [--out-codes <file.bin>] [--greedy] [--streaming-text] [--seed 42]");
-            eprintln!("  voice-cli synth --qtts <file.qtts> --repack-dir <dir> --text <text> [--speaker uncle_fu] [--language auto] [--mode auto|single|paragraph] [--batch-size N] [--rate 1.0] [--max-frames 120] [--threads N] [--batch-threads N] [--vocoder-threads N] [--plugin-dir <dir>] [--htp-perf burst|sustained|balanced|eco] --out <file.wav>");
+            eprintln!("  voice-cli synth --qtts <file.qtts> --repack-dir <dir> --text <text> [--speaker uncle_fu] [--language auto] [--mode auto|single|paragraph] [--batch-size N] [--rate 1.0] [--max-frames 120] [--threads N] [--batch-threads N] [--vocoder-threads N] [--plugin-dir <dir>] [--htp-perf burst|sustained|balanced|eco] [--no-locenc-htp] --out <file.wav>");
             eprintln!("  voice-cli bench-paragraph --qtts <file.qtts> --repack-dir <dir> [--text <paragraph>] [--speaker uncle_fu] [--batch-size 4] [--threads N] [--batch-threads 4] [--vocoder-threads N] [--max-frames 120] [--compare-b1] --out <file.wav>");
+            eprintln!("  voice-cli bench-vox2-batch --qtts <voxcpm2.qtts> --repack-dir <dir> [--plugin-dir <dir>] [--htp-perf sustained|balanced|burst|eco] [--no-locenc-htp] [--batch-size 1|2|4] [--timesteps 6] [--threads 4] [--vocoder-threads 1] [--seed 42] [--text <paragraph>] [--out <file.wav>]");
             std::process::exit(2);
         }
     }
@@ -626,24 +634,27 @@ fn run_synth(args: &[String]) {
             .unwrap_or(1.0);
         let max_patches = parse_usize_flag(args, "--max-patches", 2000);
         let no_retry = has_flag(args, "--no-retry");
+        let enable_locenc = !has_flag(args, "--no-locenc-htp");
 
         let t_bind = Instant::now();
         let dims_preview = VoxCpm15Dims::from_qtts(&container).expect("parse VoxCPM dims");
-        let subgraph_id = voxcpm_locdit_subgraph_id(dims_preview.is_v2);
-        let (exec_profile, external_solver) = resolve_voxcpm_profile(
+        let htp_bundle = resolve_voxcpm_htp_bundle(
             &profile,
             plugin_dir.as_deref(),
             &repack_dir,
             container.model_fingerprint,
-            subgraph_id,
+            dims_preview.is_v2,
+            enable_locenc,
+            false,
         );
+        let exec_profile = htp_bundle.profile;
         let shared = VoxCpmSharedCache::from_qtts(&container).expect("load VoxCpmSharedCache");
-        let vox = VoxCpm15Engine::load_with_solver(
+        let vox = VoxCpm15Engine::load_with_bundle(
             &container,
             &repack,
             profile.isa_tier,
             &shared,
-            external_solver,
+            &htp_bundle,
         )
         .expect("load VoxCpm15Engine");
         let bind_ms = t_bind.elapsed().as_secs_f64() * 1000.0;
@@ -686,17 +697,18 @@ fn run_synth(args: &[String]) {
             "VoxCPM 1.5"
         };
         println!(
-            "\n{} E2E Synthesis Complete [backend={} isa={:?} execution_profile={} loc_dit_backend={} htp_perf={}] -> {}\n  \
+            "\n{} E2E Synthesis Complete [backend={} isa={:?} execution_profile={} loc_dit_backend={} loc_enc_backend={} htp_perf={}] -> {}\n  \
              text_tokens={} | patches={} (6.25Hz) | stopped_by_head={} | timesteps={} | cfg={:.2} | rate={:.2}x\n  \
-             threads(ar={}, voc={}) | samples={} ({}Hz PCM16 mono) | non_finite={} | peak={:.4}\n  \
+             cpu_loc_dit_loaded={} | cpu_loc_enc_loaded={} | threads(ar={}, voc={}) | samples={} ({}Hz PCM16 mono) | non_finite={} | peak={:.4}\n  \
              open_ms={:.2} | repack_ms={:.2} (hit={}) | bind_ms={:.2} | ttfa_ms={:.2}\n  \
-             prefill_ms={:.2} | ar_dit_ms={:.2} | vae_ms={:.2} | wall_ms={:.2} | audio_sec={:.3} | rtf={:.4}\n  \
-             peak_rss_mb={:.1} | rms_db={:.2}",
+             prefill_ms={:.2} | lm_ms={:.2} | locdit_ms={:.2} | locenc_ms={:.2} | ar_dit_ms={:.2} | vae_ms={:.2}\n  \
+             wall_ms={:.2} | audio_sec={:.3} | rtf={:.4} | peak_rss_mb={:.1} | rms_db={:.2}",
             model_label,
             vox.backend_name(),
             profile.isa_tier,
             exec_profile,
             vox.loc_dit_backend_name(),
+            stats.loc_enc_backend,
             htp_perf,
             out_wav.display(),
             stats.text_tokens,
@@ -705,6 +717,8 @@ fn run_synth(args: &[String]) {
             timesteps,
             cfg_value,
             rate,
+            vox.has_cpu_loc_dit(),
+            stats.cpu_loc_enc_loaded,
             stats.ar_threads,
             stats.vocoder_threads,
             pcm_f32.len(),
@@ -717,6 +731,9 @@ fn run_synth(args: &[String]) {
             bind_ms,
             stats.ttfa_ms,
             stats.prefill_ms,
+            stats.lm_ms,
+            stats.locdit_ms,
+            stats.locenc_ms,
             stats.ar_dit_ms,
             stats.vae_ms,
             stats.wall_ms,
@@ -949,6 +966,12 @@ fn run_bench_paragraph(args: &[String]) {
     let container =
         QttsContainer::open(&ModelSource::FilePath(qtts_path.clone())).expect("open .qtts");
     let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
+
+    if container.arch() == ModelArch::VoxCpm15 {
+        drop(container);
+        run_bench_vox2_batch(args);
+        return;
+    }
 
     let t_repack = Instant::now();
     let repack = container
@@ -1537,5 +1560,180 @@ fn run_stream_sim(args: &[String]) {
         write_wav_pcm16_mono(&wav_path, AUDIO_SAMPLE_RATE, &all_pcm_f32)
             .expect("write stream-sim WAV");
         println!("  Saved streamed 24kHz WAV -> {}", wav_path.display());
+    }
+}
+
+fn run_bench_vox2_batch(args: &[String]) {
+    let qtts_path = parse_string_flag(args, "--qtts").unwrap_or_else(|| {
+        eprintln!("Missing required --qtts <voxcpm2.qtts>");
+        std::process::exit(2);
+    });
+    let repack_dir = parse_string_flag(args, "--repack-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp/qtts_repack"));
+    let plugin_dir = parse_string_flag(args, "--plugin-dir").map(PathBuf::from);
+    let htp_perf = match parse_string_flag(args, "--htp-perf") {
+        Some(raw) => PerfHint::from_str_name(&raw).unwrap_or_else(|| {
+            eprintln!("Invalid --htp-perf `{raw}` (expected burst|sustained|balanced|eco)");
+            std::process::exit(2);
+        }),
+        None => PerfHint::Sustained,
+    };
+    let enable_locenc = !has_flag(args, "--no-locenc-htp");
+    let batch_size = parse_usize_flag(args, "--batch-size", 4).clamp(1, 4);
+    let timesteps = parse_usize_flag(args, "--timesteps", 6);
+    let cfg_value = parse_string_flag(args, "--cfg")
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(2.0);
+    let temperature = parse_string_flag(args, "--temperature")
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(1.0);
+    let max_patches = parse_usize_flag(args, "--max-patches", 2000);
+    let ar_threads_override = parse_optional_usize_flag(args, "--threads");
+    let voc_threads_override = parse_optional_usize_flag(args, "--vocoder-threads");
+    let seed = parse_string_flag(args, "--seed")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(42);
+    let out_wav = parse_string_flag(args, "--out").map(PathBuf::from);
+    let sentences: Vec<String> = match parse_string_flag(args, "--text") {
+        Some(t) => split_balanced_sentences(&t),
+        None => DEFAULT_VOX2_BATCH_SENTENCES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+    };
+
+    let profile = DeviceProfile::probe();
+    print_profile(&profile);
+
+    let t_open = Instant::now();
+    let container =
+        QttsContainer::open(&ModelSource::FilePath(qtts_path.clone())).expect("open .qtts");
+    let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
+    if container.arch() != ModelArch::VoxCpm15 {
+        eprintln!(
+            "bench-vox2-batch requires a VoxCPM .qtts model, got {:?}",
+            container.arch()
+        );
+        std::process::exit(2);
+    }
+
+    let t_repack = Instant::now();
+    let repack = container
+        .open_or_build_repack_cache(&repack_dir, profile.isa_tier)
+        .expect("open/build repack cache");
+    let repack_ms = t_repack.elapsed().as_secs_f64() * 1000.0;
+
+    let t_bind = Instant::now();
+    let dims_preview = VoxCpm15Dims::from_qtts(&container).expect("parse VoxCPM dims");
+    let htp_bundle = resolve_voxcpm_htp_bundle(
+        &profile,
+        plugin_dir.as_deref(),
+        &repack_dir,
+        container.model_fingerprint,
+        dims_preview.is_v2,
+        enable_locenc,
+        batch_size > 1,
+    );
+    let shared = VoxCpmSharedCache::from_qtts(&container).expect("load VoxCpmSharedCache");
+    let vox = VoxCpm15Engine::load_with_bundle(
+        &container,
+        &repack,
+        profile.isa_tier,
+        &shared,
+        &htp_bundle,
+    )
+    .expect("load VoxCpm15Engine");
+    let bind_ms = t_bind.elapsed().as_secs_f64() * 1000.0;
+
+    let vox_cfg = VoxCpmGenerateConfig {
+        max_len: max_patches,
+        inference_timesteps: timesteps,
+        cfg_value,
+        temperature,
+        retry_badcase: false,
+        seed,
+        perf_hint: htp_perf,
+        ..Default::default()
+    };
+
+    let (pcm_f32, stats) = vox
+        .synthesize_sentences_batch(
+            &sentences,
+            batch_size,
+            &vox_cfg,
+            &profile,
+            ar_threads_override,
+            voc_threads_override,
+            &CancelToken::new(),
+        )
+        .expect("VoxCPM batch synthesis failed");
+
+    let native_sr = vox.dims.sample_rate;
+    let (rms_db, peak, non_finite) = compute_pcm_quality(&pcm_f32);
+    if let Some(wav_path) = out_wav.as_ref() {
+        write_wav_pcm16_mono(wav_path, native_sr, &pcm_f32).expect("write WAV file");
+    }
+
+    let model_label = if vox.dims.is_v2 {
+        "VoxCPM2"
+    } else {
+        "VoxCPM 1.5"
+    };
+    println!(
+        "\n{} Multi-Sentence Batch Benchmark [backend={} isa={:?} batch_size={} execution_profile={} htp_perf={}]",
+        model_label,
+        vox.backend_name(),
+        profile.isa_tier,
+        stats.batch_size,
+        stats.execution_profile,
+        htp_perf,
+    );
+    for (i, s) in sentences.iter().enumerate() {
+        println!(
+            "  [{:02}] patches={:3} text={:?}",
+            i + 1,
+            stats.per_sentence_patches.get(i).copied().unwrap_or(0),
+            s,
+        );
+    }
+    println!(
+        "  loc_dit_backend={} (b4={}, cpu_loaded={}) | loc_enc_backend={} (b4={}, cpu_loaded={})\n  \
+         sentences={} | total_patches={} | timesteps={} | cfg={:.2} | samples={} ({}Hz PCM16 mono) | non_finite={} | peak={:.4}\n  \
+         open_ms={:.2} | repack_ms={:.2} (hit={}) | bind_ms={:.2} | ttfa_ms={:.2}\n  \
+         prefill_ms={:.2} | lm_ms={:.2} | locdit_ms={:.2} | locenc_ms={:.2} | vae_ms={:.2}\n  \
+         wall_ms={:.2} | audio_sec={:.3} | rtf={:.4} | peak_rss_mb={:.1} | rms_db={:.2}",
+        stats.loc_dit_backend,
+        stats.loc_dit_b4_active,
+        stats.cpu_loc_dit_loaded,
+        stats.loc_enc_backend,
+        stats.loc_enc_b4_active,
+        stats.cpu_loc_enc_loaded,
+        stats.sentences,
+        stats.total_patches,
+        timesteps,
+        cfg_value,
+        pcm_f32.len(),
+        native_sr,
+        non_finite,
+        peak,
+        open_ms,
+        repack_ms,
+        repack.was_cache_hit(),
+        bind_ms,
+        stats.ttfa_ms,
+        stats.prefill_ms,
+        stats.lm_ms,
+        stats.locdit_ms,
+        stats.locenc_ms,
+        stats.vae_ms,
+        stats.wall_ms,
+        stats.audio_sec,
+        stats.rtf,
+        stats.peak_rss_mb,
+        rms_db,
+    );
+    if let Some(wav_path) = out_wav.as_ref() {
+        println!("  Saved WAV -> {}", wav_path.display());
     }
 }

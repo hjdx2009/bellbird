@@ -51,7 +51,8 @@ use crate::runtime::decoder::{AudioVaeStage, DecoderFactory, DecoderSession};
 use crate::runtime::profile::{Stage, StageTimer};
 use crate::runtime::stream::{StreamItem, StreamSender, WorkerPcmStream, WorkerPermit, STREAM_CHANNEL_CAPACITY};
 use crate::runtime::subgraph::{
-    solve_patches_checked, PatchDiffusionSolver, PatchSolveInput, PerfHint, TensorView,
+    encode_patches_checked, solve_patches_checked, ExecutionProfile, PatchDiffusionSolver,
+    PatchEncodeInput, PatchEncoder, PatchSolveInput, PerfHint, TensorView, VoxCpmHtpBundle,
 };
 use crate::runtime::INTER_SENTENCE_PAUSE_MS;
 use crate::text_frontend::split_sentences;
@@ -1346,6 +1347,162 @@ impl<'a> MiniCpmBackbone<'a> {
         Ok(())
     }
 
+    /// Batched causal decode step across `batch_size = active_lanes.len()` (`1..=4`) independent
+    /// sentences simultaneously, reading all backbone weights ONCE via KleidiAI `i8mm SMMLA`
+    /// while each lane attends against its own independent `BackboneKvCache` at `kv_cache.len`.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_step_batch(
+        &self,
+        backend: &KleidiCpuBackend,
+        pool: &ClusterThreadPool,
+        arena: &StaticArena,
+        rope: &LongRopeTable,
+        active_lanes: &[usize],
+        inputs: &[f32],
+        kv_caches: &mut [BackboneKvCache],
+        scratch: &mut MiniCpmScratch,
+        out_hidden: &mut [f32],
+        cancel: &CancelToken,
+    ) -> Result<(), TtsError> {
+        let batch_size = active_lanes.len();
+        let h = self.hidden_size;
+        let inter = self.intermediate_size;
+        let q_dim = self.num_heads * self.head_dim;
+        let kv_dim = self.num_kv_heads * self.head_dim;
+        let group_size = self.num_heads / self.num_kv_heads;
+        let scale = 1.0f32 / (self.head_dim as f32).sqrt();
+        let res_scale = self.residual_scale;
+
+        if batch_size == 0 || batch_size > 4 {
+            return Err(TtsError::InvalidArgument(format!(
+                "MiniCpmBackbone::decode_step_batch expects 1..=4 active lanes, got {batch_size}"
+            )));
+        }
+        if inputs.len() != batch_size * h || out_hidden.len() != batch_size * h {
+            return Err(TtsError::InvalidArgument(format!(
+                "decode_step_batch tensor length mismatch: inputs={} out={} expected={}",
+                inputs.len(),
+                out_hidden.len(),
+                batch_size * h
+            )));
+        }
+
+        let mut max_cur_len = 0usize;
+        for (i, &lane) in active_lanes.iter().enumerate() {
+            if lane >= kv_caches.len() {
+                return Err(TtsError::InvalidArgument(format!(
+                    "active lane {lane} out of bounds for {} kv_caches",
+                    kv_caches.len()
+                )));
+            }
+            if active_lanes[..i].contains(&lane) {
+                return Err(TtsError::InvalidArgument(format!(
+                    "duplicate active lane {lane} in decode_step_batch"
+                )));
+            }
+            let pos = kv_caches[lane].len;
+            if self.use_rope && pos >= rope.max_seq {
+                return Err(TtsError::InvalidArgument(format!(
+                    "lane {lane} position {pos} exceeds LongRopeTable max_seq {}",
+                    rope.max_seq
+                )));
+            }
+            let cur_len = pos + 1;
+            kv_caches[lane].ensure_capacity(cur_len);
+            max_cur_len = max_cur_len.max(cur_len);
+        }
+
+        scratch.ensure(batch_size, h, q_dim, kv_dim, inter);
+        if scratch.scores.len() < max_cur_len {
+            scratch.scores.resize(max_cur_len, 0.0);
+        }
+
+        out_hidden.copy_from_slice(inputs);
+
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            if cancel.is_cancelled() {
+                return Err(TtsError::Cancelled);
+            }
+
+            let norm = &mut scratch.norm[..batch_size * h];
+            rmsnorm_batch(out_hidden, &layer.input_norm, h, self.rms_eps, norm);
+
+            let q = &mut scratch.q[..batch_size * q_dim];
+            let k = &mut scratch.k[..batch_size * kv_dim];
+            let v = &mut scratch.v[..batch_size * kv_dim];
+            layer.q_proj.matmul(backend, pool, arena, batch_size, norm, q);
+            layer.k_proj.matmul(backend, pool, arena, batch_size, norm, k);
+            layer.v_proj.matmul(backend, pool, arena, batch_size, norm, v);
+
+            let attn_out = &mut scratch.attn_out[..batch_size * q_dim];
+            for (a, &lane) in active_lanes.iter().enumerate() {
+                let pos = kv_caches[lane].len;
+                let cur_len = pos + 1;
+                let q_row = &mut q[a * q_dim..(a + 1) * q_dim];
+                let k_row = &mut k[a * kv_dim..(a + 1) * kv_dim];
+                let v_row = &v[a * kv_dim..(a + 1) * kv_dim];
+
+                if self.use_rope {
+                    rope.apply_inplace(q_row, self.num_heads, pos);
+                    rope.apply_inplace(k_row, self.num_kv_heads, pos);
+                }
+
+                let (k_cache, v_cache) = kv_caches[lane].layer_mut(layer_idx);
+                k_cache[pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(k_row);
+                v_cache[pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(v_row);
+
+                let o_row = &mut attn_out[a * q_dim..(a + 1) * q_dim];
+                gqa_attend_single(
+                    q_row,
+                    k_cache,
+                    v_cache,
+                    cur_len,
+                    self.num_heads,
+                    group_size,
+                    self.head_dim,
+                    kv_dim,
+                    scale,
+                    &mut scratch.scores[..cur_len],
+                    o_row,
+                );
+            }
+
+            let proj_out = &mut scratch.proj_out[..batch_size * h];
+            layer
+                .o_proj
+                .matmul(backend, pool, arena, batch_size, attn_out, proj_out);
+            for i in 0..batch_size * h {
+                out_hidden[i] += proj_out[i] * res_scale;
+            }
+
+            rmsnorm_batch(out_hidden, &layer.post_attn_norm, h, self.rms_eps, norm);
+            let gate = &mut scratch.gate[..batch_size * inter];
+            let up = &mut scratch.up[..batch_size * inter];
+            layer
+                .gate_proj
+                .matmul(backend, pool, arena, batch_size, norm, gate);
+            layer
+                .up_proj
+                .matmul(backend, pool, arena, batch_size, norm, up);
+            let act = &mut scratch.act[..batch_size * inter];
+            silu_mul(gate, up, act);
+            layer
+                .down_proj
+                .matmul(backend, pool, arena, batch_size, act, proj_out);
+            for i in 0..batch_size * h {
+                out_hidden[i] += proj_out[i] * res_scale;
+            }
+        }
+
+        let norm = &mut scratch.norm[..batch_size * h];
+        rmsnorm_batch(out_hidden, &self.final_norm, h, self.rms_eps, norm);
+        out_hidden.copy_from_slice(norm);
+        for &lane in active_lanes {
+            kv_caches[lane].len += 1;
+        }
+        Ok(())
+    }
+
     /// Batched bidirectional forward pass (`is_causal = false`) for `feat_encoder` (`B=1, S=5`, `m=5`)
     /// and `LocDiT` with CFG=2 (`B=2, S=9`, **`m=18`** — saturates Arm KleidiAI `i8mm SMMLA`!).
     ///
@@ -1646,9 +1803,27 @@ impl<'a> FsqLayer<'a> {
         latent_buf: &mut [f32],
         out: &mut [f32],
     ) {
-        self.in_proj.forward(backend, pool, arena, 1, input, latent_buf);
-        fsq_quantize_inplace(latent_buf, self.scale);
-        self.out_proj.forward(backend, pool, arena, 1, latent_buf, out);
+        self.forward_batch(backend, pool, arena, 1, input, latent_buf, out);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_batch(
+        &self,
+        backend: &KleidiCpuBackend,
+        pool: &ClusterThreadPool,
+        arena: &StaticArena,
+        m: usize,
+        input: &[f32],
+        latent_buf: &mut [f32],
+        out: &mut [f32],
+    ) {
+        let ld = self.in_proj.weight.n();
+        let h = self.out_proj.weight.n();
+        self.in_proj
+            .forward(backend, pool, arena, m, input, &mut latent_buf[..m * ld]);
+        fsq_quantize_inplace(&mut latent_buf[..m * ld], self.scale);
+        self.out_proj
+            .forward(backend, pool, arena, m, &latent_buf[..m * ld], &mut out[..m * h]);
     }
 }
 
@@ -1673,15 +1848,37 @@ impl<'a> StopPredictor<'a> {
         lm_hidden: &[f32],
         tmp: &mut [f32],
     ) -> bool {
-        self.stop_proj.forward(backend, pool, arena, 1, lm_hidden, tmp);
-        for v in tmp.iter_mut() {
+        let mut flags = [false; 1];
+        self.should_stop_batch(backend, pool, arena, 1, lm_hidden, tmp, &mut flags);
+        flags[0]
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn should_stop_batch(
+        &self,
+        backend: &KleidiCpuBackend,
+        pool: &ClusterThreadPool,
+        arena: &StaticArena,
+        m: usize,
+        lm_hidden: &[f32],
+        tmp: &mut [f32],
+        out_flags: &mut [bool],
+    ) {
+        let h = self.stop_proj.weight.n();
+        let tmp_slice = &mut tmp[..m * h];
+        self.stop_proj
+            .forward(backend, pool, arena, m, lm_hidden, tmp_slice);
+        for v in tmp_slice.iter_mut() {
             let x = *v;
             *v = x / (1.0f32 + (-x).exp());
         }
-        let mut logits = [0.0f32; 2];
+        let mut logits = [0.0f32; 8]; // supports m <= 4
+        debug_assert!(m <= 4 && out_flags.len() >= m);
         self.stop_head
-            .matmul(backend, pool, arena, 1, tmp, &mut logits);
-        logits[1] > logits[0]
+            .matmul(backend, pool, arena, m, tmp_slice, &mut logits[..m * 2]);
+        for a in 0..m {
+            out_flags[a] = logits[a * 2 + 1] > logits[a * 2];
+        }
     }
 }
 
@@ -1761,6 +1958,72 @@ impl<'a> VoxCpmLocEnc<'a> {
         // CLS token at position 0 -> enc_to_lm_proj
         self.enc_to_lm_proj
             .forward(backend, pool, arena, 1, &seq_buf[..h], out);
+        Ok(())
+    }
+
+    /// Encode `batch_size` patches `[B, P, D]` -> `curr_embeds [B, H_lm]` in one batched
+    /// bidirectional pass (`m = B * (1 + P)`, e.g. `m = 20` for `B = 4`!).
+    #[allow(clippy::too_many_arguments)]
+    fn encode_patches_batch(
+        &self,
+        backend: &KleidiCpuBackend,
+        pool: &ClusterThreadPool,
+        arena: &StaticArena,
+        rope: &LongRopeTable,
+        batch_size: usize,
+        patches: &[f32],
+        seq_buf: &mut [f32],
+        cls_buf: &mut [f32],
+        scratch: &mut MiniCpmScratch,
+        out: &mut [f32],
+        cancel: &CancelToken,
+    ) -> Result<(), TtsError> {
+        let h = self.encoder.hidden_size;
+        let lm_h = self.enc_to_lm_proj.weight.n();
+        let p = self.patch_size;
+        let pd = p * self.feat_dim;
+        let seq_len = 1 + p;
+        if batch_size == 0
+            || patches.len() != batch_size * pd
+            || seq_buf.len() < batch_size * seq_len * h
+            || cls_buf.len() < batch_size * h
+            || out.len() != batch_size * lm_h
+        {
+            return Err(TtsError::InvalidArgument(
+                "VoxCpmLocEnc::encode_patches_batch shape mismatch".into(),
+            ));
+        }
+        let seq_active = &mut seq_buf[..batch_size * seq_len * h];
+        for b in 0..batch_size {
+            let base = b * seq_len * h;
+            seq_active[base..base + h].copy_from_slice(&self.special_token);
+            self.in_proj.forward(
+                backend,
+                pool,
+                arena,
+                p,
+                &patches[b * pd..(b + 1) * pd],
+                &mut seq_active[base + h..base + seq_len * h],
+            );
+        }
+        self.encoder.forward_bidirectional(
+            backend,
+            pool,
+            arena,
+            rope,
+            seq_active,
+            batch_size,
+            seq_len,
+            scratch,
+            cancel,
+        )?;
+        let cls_active = &mut cls_buf[..batch_size * h];
+        for b in 0..batch_size {
+            let base = b * seq_len * h;
+            cls_active[b * h..(b + 1) * h].copy_from_slice(&seq_active[base..base + h]);
+        }
+        self.enc_to_lm_proj
+            .forward(backend, pool, arena, batch_size, cls_active, out);
         Ok(())
     }
 }
@@ -3747,12 +4010,24 @@ impl Default for VoxCpmGenerateConfig {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct VoxCpmStageBreakdown {
+    pub prefill_ms: f64,
+    pub ar_dit_ms: f64,
+    pub lm_ms: f64,
+    pub locdit_ms: f64,
+    pub locenc_ms: f64,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct VoxCpmSynthStats {
     pub text_tokens: usize,
     pub patches_generated: usize,
     pub stopped_by_head: bool,
     pub prefill_ms: f64,
     pub ar_dit_ms: f64,
+    pub lm_ms: f64,
+    pub locdit_ms: f64,
+    pub locenc_ms: f64,
     pub vae_ms: f64,
     pub ttfa_ms: f64,
     pub wall_ms: f64,
@@ -3760,11 +4035,57 @@ pub struct VoxCpmSynthStats {
     pub rtf: f64,
     pub ar_threads: usize,
     pub vocoder_threads: usize,
+    pub loc_enc_backend: String,
+    pub cpu_loc_enc_loaded: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct VoxCpmBatchStats {
+    pub sentences: usize,
+    pub batch_size: usize,
+    pub total_patches: usize,
+    pub audio_sec: f64,
+    pub prefill_ms: f64,
+    pub lm_ms: f64,
+    pub locdit_ms: f64,
+    pub locenc_ms: f64,
+    pub vae_ms: f64,
+    pub ttfa_ms: f64,
+    pub wall_ms: f64,
+    pub rtf: f64,
+    pub peak_rss_mb: f64,
+    pub execution_profile: String,
+    pub loc_dit_backend: String,
+    pub loc_enc_backend: String,
+    pub cpu_loc_dit_loaded: bool,
+    pub cpu_loc_enc_loaded: bool,
+    pub loc_dit_b4_active: bool,
+    pub loc_enc_b4_active: bool,
+    pub per_sentence_patches: Vec<usize>,
+}
+
+fn read_peak_rss_mb_proc() -> f64 {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("VmHWM:") {
+                    if let Some(kb_str) = rest.split_whitespace().next() {
+                        if let Ok(kb) = kb_str.parse::<f64>() {
+                            return kb / 1024.0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    0.0
 }
 
 /// Zero-copy `VoxCPM 1.5` / `VoxCPM2` inference engine borrowing weights from `QttsContainer` & `RepackCache`.
 pub struct VoxCpm15Engine<'a> {
     thermal_status: Option<Arc<AtomicU8>>,
+    execution_profile: ExecutionProfile,
     pub dims: VoxCpm15Dims,
     pub tokenizer: Arc<VoxCpmTokenizer>,
     backend: KleidiCpuBackend,
@@ -3772,11 +4093,19 @@ pub struct VoxCpm15Engine<'a> {
     embed_tokens: F16Embedding<'a>,
     base_lm: MiniCpmBackbone<'a>,
     residual_lm: MiniCpmBackbone<'a>,
-    feat_encoder: VoxCpmLocEnc<'a>,
+    /// CPU `LocEnc` weights (`feat_encoder.*` + `enc_to_lm_proj`): `None` when `external_loc_enc_b1`
+    /// is active (single-owner residency, saving ~115 MB RSS!).
+    feat_encoder: Option<VoxCpmLocEnc<'a>>,
     /// CPU `LocDiT` weights: `None` when `external_loc_dit` is active (single-owner residency!).
     feat_decoder: Option<VoxCpmLocDiT<'a>>,
-    /// Optional external `PatchDiffusionSolver` (e.g. QNN HTP plugin).
+    /// Optional external B=1 `PatchDiffusionSolver` (e.g. QNN HTP plugin).
     external_loc_dit: Option<Arc<dyn PatchDiffusionSolver>>,
+    /// Optional external B=4 `PatchDiffusionSolver` (e.g. QNN HTP plugin).
+    external_loc_dit_b4: Option<Arc<dyn PatchDiffusionSolver>>,
+    /// Optional external B=1 `PatchEncoder` (e.g. QNN HTP `LocEnc` plugin).
+    external_loc_enc_b1: Option<Arc<dyn PatchEncoder>>,
+    /// Optional external B=4 `PatchEncoder` (e.g. QNN HTP `LocEnc` plugin).
+    external_loc_enc_b4: Option<Arc<dyn PatchEncoder>>,
     fsq_layer: FsqLayer<'a>,
     lm_to_dit_proj: BiasedLinear<'a>,
     res_to_dit_proj: BiasedLinear<'a>,
@@ -3792,7 +4121,7 @@ impl<'a> VoxCpm15Engine<'a> {
         isa: IsaTier,
     ) -> Result<Self, TtsError> {
         let shared = VoxCpmSharedCache::from_qtts(container)?;
-        Self::load_with_solver(container, repack, isa, &shared, None)
+        Self::load_with_bundle(container, repack, isa, &shared, &VoxCpmHtpBundle::cpu_only())
     }
 
     pub fn load_with_shared(
@@ -3801,7 +4130,7 @@ impl<'a> VoxCpm15Engine<'a> {
         isa: IsaTier,
         shared: &VoxCpmSharedCache,
     ) -> Result<Self, TtsError> {
-        Self::load_with_solver(container, repack, isa, shared, None)
+        Self::load_with_bundle(container, repack, isa, shared, &VoxCpmHtpBundle::cpu_only())
     }
 
     /// Load `VoxCpm15Engine` with an optional external `PatchDiffusionSolver`.
@@ -3813,6 +4142,28 @@ impl<'a> VoxCpm15Engine<'a> {
         isa: IsaTier,
         shared: &VoxCpmSharedCache,
         external_loc_dit: Option<Arc<dyn PatchDiffusionSolver>>,
+    ) -> Result<Self, TtsError> {
+        let bundle = VoxCpmHtpBundle {
+            profile: ExecutionProfile::CpuOnly,
+            loc_dit_b1: external_loc_dit,
+            loc_dit_b4: None,
+            loc_enc_b1: None,
+            loc_enc_b4: None,
+        };
+        Self::load_with_bundle(container, repack, isa, shared, &bundle)
+    }
+
+    /// Load `VoxCpm15Engine` with a resolved `VoxCpmHtpBundle` (`LocDiT` B=1/B=4 + optional `LocEnc` B=1/B=4).
+    ///
+    /// Enforces single-owner weight residency:
+    /// - When `bundle.loc_dit_b1.is_some()`, skips loading CPU `feat_decoder.*`.
+    /// - When `bundle.loc_enc_b1.is_some()`, skips loading CPU `feat_encoder.*` & `enc_to_lm_proj`.
+    pub fn load_with_bundle(
+        container: &'a QttsContainer,
+        repack: &'a RepackCache,
+        isa: IsaTier,
+        shared: &VoxCpmSharedCache,
+        bundle: &VoxCpmHtpBundle,
     ) -> Result<Self, TtsError> {
         let dims = VoxCpm15Dims::from_qtts(container)?;
         let tokenizer = Arc::clone(&shared.tokenizer);
@@ -3855,9 +4206,14 @@ impl<'a> VoxCpm15Engine<'a> {
             !dims.residual_lm_no_rope,
             &dims,
         )?;
-        let feat_encoder = VoxCpmLocEnc::load(container, repack, &dims)?;
+        // Single-owner weight residency: skip CPU LocEnc whenever external LocEnc B=1 is active!
+        let feat_encoder = if bundle.loc_enc_b1.is_some() {
+            None
+        } else {
+            Some(VoxCpmLocEnc::load(container, repack, &dims)?)
+        };
         // Single-owner weight residency: skip CPU LocDiT binding whenever external solver is active!
-        let feat_decoder = if external_loc_dit.is_some() {
+        let feat_decoder = if bundle.loc_dit_b1.is_some() {
             None
         } else {
             Some(VoxCpmLocDiT::load(container, repack, &dims, &backend)?)
@@ -3874,9 +4230,16 @@ impl<'a> VoxCpm15Engine<'a> {
         let h = dims.hidden_size;
         let enc_h = dims.enc_hidden_size;
         let dit_h = dims.dit_hidden_size;
-        if !feat_encoder.in_proj.weight.matches(enc_h, dims.feat_dim)
-            || !feat_encoder.enc_to_lm_proj.weight.matches(h, enc_h)
-            || !fsq_layer.in_proj.weight.matches(dims.fsq_latent_dim, h)
+        if let Some(enc) = feat_encoder.as_ref() {
+            if !enc.in_proj.weight.matches(enc_h, dims.feat_dim)
+                || !enc.enc_to_lm_proj.weight.matches(h, enc_h)
+            {
+                return Err(TtsError::InvalidModel(
+                    "inconsistent VoxCPM feat_encoder projection".into(),
+                ));
+            }
+        }
+        if !fsq_layer.in_proj.weight.matches(dims.fsq_latent_dim, h)
             || !fsq_layer.out_proj.weight.matches(h, dims.fsq_latent_dim)
             || !lm_to_dit_proj.weight.matches(dit_h, h)
             || !res_to_dit_proj.weight.matches(dit_h, h)
@@ -3894,6 +4257,7 @@ impl<'a> VoxCpm15Engine<'a> {
 
         Ok(Self {
             thermal_status: None,
+            execution_profile: bundle.profile,
             dims,
             tokenizer,
             backend,
@@ -3903,7 +4267,10 @@ impl<'a> VoxCpm15Engine<'a> {
             residual_lm,
             feat_encoder,
             feat_decoder,
-            external_loc_dit,
+            external_loc_dit: bundle.loc_dit_b1.clone(),
+            external_loc_dit_b4: bundle.loc_dit_b4.clone(),
+            external_loc_enc_b1: bundle.loc_enc_b1.clone(),
+            external_loc_enc_b4: bundle.loc_enc_b4.clone(),
             fsq_layer,
             lm_to_dit_proj,
             res_to_dit_proj,
@@ -3917,6 +4284,10 @@ impl<'a> VoxCpm15Engine<'a> {
         self.backend.name()
     }
 
+    pub fn execution_profile(&self) -> ExecutionProfile {
+        self.execution_profile
+    }
+
     /// Name of the active `LocDiT` diffusion backend (`"cpu"` or plugin backend name e.g. `"qnn-htp-v69"`).
     pub fn loc_dit_backend_name(&self) -> &str {
         self.external_loc_dit
@@ -3925,9 +4296,70 @@ impl<'a> VoxCpm15Engine<'a> {
             .unwrap_or("cpu")
     }
 
+    /// Name of the active `LocEnc` backend (`"cpu"` or plugin backend name e.g. `"qnn-htp-v69"`).
+    pub fn loc_enc_backend_name(&self) -> &str {
+        self.external_loc_enc_b1
+            .as_ref()
+            .map(|e| e.backend_name())
+            .unwrap_or("cpu")
+    }
+
     /// Returns true if CPU `feat_decoder` weights are bound (`false` under single-owner NPU offload).
     pub fn has_cpu_loc_dit(&self) -> bool {
         self.feat_decoder.is_some()
+    }
+
+    /// Returns true if CPU `feat_encoder` weights are bound (`false` under single-owner NPU offload).
+    pub fn has_cpu_loc_enc(&self) -> bool {
+        self.feat_encoder.is_some()
+    }
+
+    pub fn has_loc_dit_b4(&self) -> bool {
+        self.external_loc_dit_b4.is_some()
+    }
+
+    pub fn has_loc_enc_b4(&self) -> bool {
+        self.external_loc_enc_b4.is_some()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_single_patch(
+        &self,
+        pool: &ClusterThreadPool,
+        arena: &StaticArena,
+        patch: &[f32],
+        perf_hint: PerfHint,
+        enc_seq: &mut [f32],
+        scratch: &mut MiniCpmScratch,
+        out_embed: &mut [f32],
+        cancel: &CancelToken,
+    ) -> Result<(), TtsError> {
+        if let Some(ext_enc) = self.external_loc_enc_b1.as_ref() {
+            let enc_in = PatchEncodeInput {
+                batch_size: 1,
+                patch_size: self.dims.patch_size,
+                feat_dim: self.dims.feat_dim,
+                patch_feat: patch,
+                perf_hint,
+            };
+            encode_patches_checked(ext_enc.as_ref(), &enc_in, out_embed, cancel)
+        } else if let Some(cpu_enc) = self.feat_encoder.as_ref() {
+            cpu_enc.encode_patch(
+                &self.backend,
+                pool,
+                arena,
+                &self.rope,
+                patch,
+                enc_seq,
+                scratch,
+                out_embed,
+                cancel,
+            )
+        } else {
+            Err(TtsError::Internal(
+                "VoxCPM engine has neither CPU nor external LocEnc encoder".into(),
+            ))
+        }
     }
 
     /// Solve a single deterministic `PatchSolveInput` through the active LocDiT backend
@@ -4009,12 +4441,11 @@ impl<'a> VoxCpm15Engine<'a> {
                     patch.len()
                 )));
             }
-            self.feat_encoder.encode_patch(
-                &self.backend,
+            self.encode_single_patch(
                 pool,
                 &arena,
-                &self.rope,
                 patch,
+                PerfHint::Sustained,
                 &mut enc_seq,
                 &mut scratch,
                 &mut out[a * h..(a + 1) * h],
@@ -4032,8 +4463,25 @@ impl<'a> VoxCpm15Engine<'a> {
         pool: &ClusterThreadPool,
         cfg: &VoxCpmGenerateConfig,
         cancel: &CancelToken,
-        mut on_patch: F,
+        on_patch: F,
     ) -> Result<(Vec<f32>, bool, usize, f64, f64), TtsError>
+    where
+        F: FnMut(usize, &[f32]) -> Result<(), TtsError>,
+    {
+        let (latents, stopped, tok_n, brk) =
+            self.generate_latents_streaming_detailed(pool, cfg, cancel, on_patch)?;
+        Ok((latents, stopped, tok_n, brk.prefill_ms, brk.ar_dit_ms))
+    }
+
+    /// Same as `generate_latents_streaming`, returning exact per-stage timing breakdown
+    /// (`prefill_ms`, `lm_ms`, `locdit_ms`, `locenc_ms`, `ar_dit_ms`).
+    pub fn generate_latents_streaming_detailed<F>(
+        &self,
+        pool: &ClusterThreadPool,
+        cfg: &VoxCpmGenerateConfig,
+        cancel: &CancelToken,
+        mut on_patch: F,
+    ) -> Result<(Vec<f32>, bool, usize, VoxCpmStageBreakdown), TtsError>
     where
         F: FnMut(usize, &[f32]) -> Result<(), TtsError>,
     {
@@ -4062,7 +4510,7 @@ impl<'a> VoxCpm15Engine<'a> {
         let audio_prompt_len = active_prompt.map_or(0, |pr| pr.prompt_patches.len());
         let prefill_len = text_prefill_len + audio_prompt_len;
         if text_prefill_len == 0 {
-            return Ok((Vec::new(), true, 0, 0.0, 0.0));
+            return Ok((Vec::new(), true, 0, VoxCpmStageBreakdown::default()));
         }
 
         let effective_max_len = {
@@ -4116,12 +4564,11 @@ impl<'a> VoxCpm15Engine<'a> {
                         )));
                     }
                     let feat_dst = &mut prompt_feat_embeds[a * h..(a + 1) * h];
-                    self.feat_encoder.encode_patch(
-                        &self.backend,
+                    self.encode_single_patch(
                         pool,
                         &arena,
-                        &self.rope,
                         patch,
+                        cfg.perf_hint,
                         &mut enc_seq,
                         &mut scratch,
                         feat_dst,
@@ -4232,6 +4679,9 @@ impl<'a> VoxCpm15Engine<'a> {
 
         let mut all_latents = Vec::with_capacity(effective_max_len.min(128) * pd);
         let mut stopped_by_head = false;
+        let mut lm_ms = 0.0f64;
+        let mut locdit_ms = 0.0f64;
+        let mut locenc_ms = 0.0f64;
 
         let mut limited = None;
         for step in 0..effective_max_len {
@@ -4247,6 +4697,7 @@ impl<'a> VoxCpm15Engine<'a> {
 
             // 1. VoxCPM2: cat(lm_to_dit_proj(lm_hidden), res_to_dit_proj(res_hidden)) [2 * dit_h]
             //    VoxCPM1.5: lm_to_dit_proj(lm_hidden) + res_to_dit_proj(res_hidden) [dit_h]
+            let t_proj = Instant::now();
             self.lm_to_dit_proj
                 .forward(&self.backend, pool, &arena, 1, &lm_hidden, &mut dit_h1);
             self.res_to_dit_proj
@@ -4259,8 +4710,10 @@ impl<'a> VoxCpm15Engine<'a> {
                     dit_mu[i] = dit_h1[i] + dit_h2[i];
                 }
             }
+            lm_ms += t_proj.elapsed().as_secs_f64() * 1000.0;
 
             // 2. Deterministic host noise + LocDiT CFG-Zero* Euler CFM -> pred_patch [P, D]
+            let t_dit = Instant::now();
             for v in init_noise.iter_mut() {
                 *v = rng.next_normal() * cfg.temperature;
             }
@@ -4312,6 +4765,7 @@ impl<'a> VoxCpm15Engine<'a> {
                     ))
                 }
             })?;
+            locdit_ms += t_dit.elapsed().as_secs_f64() * 1000.0;
 
             // 3. Emit patch immediately to streaming callback
             all_latents.extend_from_slice(&pred_patch);
@@ -4319,6 +4773,7 @@ impl<'a> VoxCpm15Engine<'a> {
             on_patch(step, &pred_patch)?;
 
             // 4. Stop check uses CURRENT `lm_hidden` BEFORE advancing LMs!
+            let t_stop = Instant::now();
             let stop_flag = self.stop_predictor.should_stop(
                 &self.backend,
                 pool,
@@ -4326,25 +4781,28 @@ impl<'a> VoxCpm15Engine<'a> {
                 &lm_hidden,
                 &mut stop_tmp,
             );
+            lm_ms += t_stop.elapsed().as_secs_f64() * 1000.0;
             if step > cfg.min_len && stop_flag {
                 stopped_by_head = true;
                 break;
             }
 
-            // 5. Encode predicted patch via LocEnc -> enc_to_lm_proj
-            self.feat_encoder.encode_patch(
-                &self.backend,
+            // 5. Encode predicted patch via LocEnc -> enc_to_lm_proj (HTP or CPU)
+            let t_enc = Instant::now();
+            self.encode_single_patch(
                 pool,
                 &arena,
-                &self.rope,
                 &pred_patch,
+                active_perf_hint,
                 &mut enc_seq,
                 &mut scratch,
                 &mut curr_embed,
                 cancel,
             )?;
+            locenc_ms += t_enc.elapsed().as_secs_f64() * 1000.0;
 
             // 6. Advance base_lm -> FSQ -> residual_lm
+            let t_lm = Instant::now();
             self.base_lm.forward_step_causal(
                 &self.backend,
                 pool,
@@ -4388,16 +4846,26 @@ impl<'a> VoxCpm15Engine<'a> {
                 cancel,
             )?;
             res_hidden.copy_from_slice(&next_res);
+            lm_ms += t_lm.elapsed().as_secs_f64() * 1000.0;
         }
 
         let ar_dit_ms = t_ar.elapsed().as_secs_f64() * 1000.0;
-        crate::diagnostics::log(|| format!("stage=vox_ar prefill_ms={prefill_ms:.2} ar_inclusive_ms={ar_dit_ms:.2}"));
+        crate::diagnostics::log(|| {
+            format!(
+                "stage=vox_ar prefill_ms={prefill_ms:.2} lm_ms={lm_ms:.2} locdit_ms={locdit_ms:.2} locenc_ms={locenc_ms:.2} ar_inclusive_ms={ar_dit_ms:.2}"
+            )
+        });
         Ok((
             all_latents,
             stopped_by_head,
             target_text_len,
-            prefill_ms,
-            ar_dit_ms,
+            VoxCpmStageBreakdown {
+                prefill_ms,
+                ar_dit_ms,
+                lm_ms,
+                locdit_ms,
+                locenc_ms,
+            },
         ))
     }
 
@@ -4501,7 +4969,7 @@ impl<'a> VoxCpm15Engine<'a> {
                     Ok((pcm, vae_total_ms, first_audio_ms))
                 });
 
-                let ar_res = self.generate_latents_streaming(
+                let ar_res = self.generate_latents_streaming_detailed(
                     &ar_pool,
                     &attempt_cfg,
                     cancel,
@@ -4517,16 +4985,16 @@ impl<'a> VoxCpm15Engine<'a> {
                 let voc_res = voc_handle
                     .join()
                     .map_err(|_| TtsError::Internal("AudioVAE worker thread panicked".into()))?;
-                let (latents, stopped_by_head, text_tokens, prefill_ms, ar_dit_ms) = ar_res?;
+                let (latents, stopped_by_head, text_tokens, brk) = ar_res?;
                 let (pcm, vae_ms, ttfa_ms) = voc_res?;
                 Ok::<_, TtsError>((
-                    (pcm, latents, stopped_by_head, text_tokens, prefill_ms, ar_dit_ms),
+                    (pcm, latents, stopped_by_head, text_tokens, brk),
                     vae_ms,
                     ttfa_ms,
                 ))
             })?;
 
-            let (pcm, latents, stopped_by_head, text_tokens, prefill_ms, ar_dit_ms) = pcm_result;
+            let (pcm, latents, stopped_by_head, text_tokens, brk) = pcm_result;
             let patches = latents.len() / (self.dims.patch_size * self.dims.feat_dim).max(1);
 
             let is_badcase = cfg.retry_badcase
@@ -4552,8 +5020,11 @@ impl<'a> VoxCpm15Engine<'a> {
                     text_tokens,
                     patches_generated: patches,
                     stopped_by_head,
-                    prefill_ms,
-                    ar_dit_ms,
+                    prefill_ms: brk.prefill_ms,
+                    ar_dit_ms: brk.ar_dit_ms,
+                    lm_ms: brk.lm_ms,
+                    locdit_ms: brk.locdit_ms,
+                    locenc_ms: brk.locenc_ms,
                     vae_ms,
                     ttfa_ms,
                     wall_ms,
@@ -4561,11 +5032,913 @@ impl<'a> VoxCpm15Engine<'a> {
                     rtf,
                     ar_threads,
                     vocoder_threads: voc_threads,
+                    loc_enc_backend: self.loc_enc_backend_name().to_string(),
+                    cpu_loc_enc_loaded: self.has_cpu_loc_enc(),
                 },
             ));
         }
 
         Err(TtsError::Internal("VoxCPM synthesis attempts exhausted".into()))
+    }
+
+    /// Synthesize multiple sentences in waves of up to `batch_size` (`1..=4`) using batched
+    /// `MiniCpmBackbone::decode_step_batch` (amortizing 28L base_lm + 8L residual_lm bandwidth across
+    /// active lanes with active-lane compaction) and batched HTP `LocDiT` / `LocEnc` (when available),
+    /// while streaming lane-0 live and flushing subsequent lanes in strict sentence order onto the
+    /// dedicated `AudioVAE` thread with 180 ms inter-sentence pauses!
+    #[allow(clippy::too_many_arguments)]
+    pub fn synthesize_sentences_batch(
+        &self,
+        sentences: &[String],
+        batch_size: usize,
+        cfg: &VoxCpmGenerateConfig,
+        profile: &DeviceProfile,
+        ar_threads_override: Option<usize>,
+        voc_threads_override: Option<usize>,
+        cancel: &CancelToken,
+    ) -> Result<(Vec<f32>, VoxCpmBatchStats), TtsError> {
+        let batch_size = batch_size.clamp(1, 4);
+        if sentences.is_empty() {
+            return Ok((
+                Vec::new(),
+                VoxCpmBatchStats {
+                    batch_size,
+                    execution_profile: self.execution_profile.to_string(),
+                    loc_dit_backend: self.loc_dit_backend_name().to_string(),
+                    loc_enc_backend: self.loc_enc_backend_name().to_string(),
+                    cpu_loc_dit_loaded: self.has_cpu_loc_dit(),
+                    cpu_loc_enc_loaded: self.has_cpu_loc_enc(),
+                    loc_dit_b4_active: self.has_loc_dit_b4(),
+                    loc_enc_b4_active: self.has_loc_enc_b4(),
+                    peak_rss_mb: read_peak_rss_mb_proc(),
+                    ..Default::default()
+                },
+            ));
+        }
+
+        let ar_threads = ar_threads_override
+            .unwrap_or_else(|| profile.ar_worker_cores_for_batch(batch_size).len().clamp(1, 6));
+        let voc_threads = voc_threads_override
+            .unwrap_or_else(|| profile.vocoder_worker_cores().len().clamp(1, 4));
+        let ar_pool = ClusterThreadPool::for_role(profile, ClusterRole::PerfSteady, Some(ar_threads));
+        let voc_pool =
+            ClusterThreadPool::for_role(profile, ClusterRole::VocoderAsync, Some(voc_threads));
+
+        let t_wall = Instant::now();
+        let h = self.dims.hidden_size;
+        let enc_h = self.dims.enc_hidden_size;
+        let dit_h = self.dims.dit_hidden_size;
+        let mu_dim = if self.dims.is_v2 { 2 * dit_h } else { dit_h };
+        let p = self.dims.patch_size;
+        let d = self.dims.feat_dim;
+        let pd = p * d;
+        let kv_dim = self.dims.num_kv_heads * self.dims.head_dim;
+        let fsq_dim = self.dims.fsq_latent_dim;
+        let native_sr = self.dims.sample_rate;
+        let pause_samples = (native_sr as usize * INTER_SENTENCE_PAUSE_MS) / 1000;
+
+        enum BatchVocMsg {
+            Patch(Vec<f32>),
+            SentenceBreak,
+        }
+
+        let (patch_tx, patch_rx) = mpsc::sync_channel::<BatchVocMsg>(VOCODER_JOB_QUEUE_CAPACITY * 2);
+        let ar_done_flag = AtomicBool::new(false);
+        let ar_failed = AtomicBool::new(false);
+        let can_takeover = voc_threads_override.is_none()
+            && profile.all_non_little_cores().len() > voc_pool.num_threads();
+
+        let (gen_stats, pcm, vae_ms, ttfa_ms) = std::thread::scope(|s| {
+            let audio_vae = &self.audio_vae;
+            let voc_pool_ref = &voc_pool;
+            let ar_done_ref = &ar_done_flag;
+            let ar_failed_ref = &ar_failed;
+            let voc_handle = s.spawn(move || -> Result<(Vec<f32>, f64, f64), TtsError> {
+                let mut state = audio_vae.new_stream_state();
+                let mut pcm = Vec::new();
+                let mut vae_total_ms = 0.0f64;
+                let mut first_audio_ms = 0.0f64;
+                let mut all_cores_pool: Option<ClusterThreadPool> = None;
+                let mut batch_buf: Vec<f32> = Vec::new();
+
+                while let Ok(msg) = patch_rx.recv() {
+                    if cancel.is_cancelled() || ar_failed_ref.load(Ordering::Acquire) {
+                        return Err(TtsError::Cancelled);
+                    }
+                    match msg {
+                        BatchVocMsg::SentenceBreak => {
+                            if pause_samples > 0 {
+                                pcm.resize(pcm.len() + pause_samples, 0.0);
+                            }
+                            state = audio_vae.new_stream_state();
+                        }
+                        BatchVocMsg::Patch(patch) => {
+                            batch_buf.clear();
+                            batch_buf.extend_from_slice(&patch);
+                            let mut batched_patches = 1usize;
+                            let mut hit_break = false;
+                            if first_audio_ms > 0.0 {
+                                while batched_patches < 4 {
+                                    match patch_rx.try_recv() {
+                                        Ok(BatchVocMsg::Patch(next_p)) => {
+                                            batch_buf.extend_from_slice(&next_p);
+                                            batched_patches += 1;
+                                        }
+                                        Ok(BatchVocMsg::SentenceBreak) => {
+                                            hit_break = true;
+                                            break;
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                            }
+                            if can_takeover
+                                && all_cores_pool.is_none()
+                                && ar_done_ref.load(Ordering::Acquire)
+                            {
+                                let tail_role =
+                                    if profile.ar_worker_cores().len() > voc_pool_ref.num_threads() {
+                                        ClusterRole::PerfSteady
+                                    } else {
+                                        ClusterRole::AllNonLittle
+                                    };
+                                all_cores_pool =
+                                    Some(ClusterThreadPool::for_role(profile, tail_role, None));
+                            }
+                            let active_pool = all_cores_pool.as_ref().unwrap_or(voc_pool_ref);
+                            let tv = Instant::now();
+                            let chunk = audio_vae.decode_chunk_stateful(
+                                active_pool,
+                                &mut state,
+                                &batch_buf,
+                                batched_patches * p,
+                                cancel,
+                            )?;
+                            vae_total_ms += tv.elapsed().as_secs_f64() * 1000.0;
+                            if first_audio_ms == 0.0 && !chunk.is_empty() {
+                                first_audio_ms = t_wall.elapsed().as_secs_f64() * 1000.0;
+                            }
+                            pcm.extend_from_slice(&chunk);
+
+                            if hit_break {
+                                if pause_samples > 0 {
+                                    pcm.resize(pcm.len() + pause_samples, 0.0);
+                                }
+                                state = audio_vae.new_stream_state();
+                            }
+                        }
+                    }
+                }
+                Ok((pcm, vae_total_ms, first_audio_ms))
+            });
+
+            // Generation thread (main scoped body)
+            let gen_res: Result<(f64, f64, f64, f64, Vec<usize>), TtsError> = (|| {
+                let arena = StaticArena::new(8 * 1024 * 1024);
+                let mut scratch = MiniCpmScratch::default();
+                let mut dit_bufs = if self.feat_decoder.is_some() {
+                    Some(LocDiTBuffers::new(dit_h, p, d, self.dims.is_v2))
+                } else {
+                    None
+                };
+
+                let active_prompt = cfg
+                    .prompt
+                    .as_ref()
+                    .filter(|pr| !pr.prompt_patches.is_empty() && !pr.prompt_text.trim().is_empty());
+                let scale_emb = if self.dims.use_mup {
+                    self.dims.scale_emb
+                } else {
+                    1.0f32
+                };
+
+                // Reusable per-step batched scratch buffers (sized for max wave width = 4)
+                let mut lm_hiddens_act = vec![0.0f32; 4 * h];
+                let mut res_hiddens_act = vec![0.0f32; 4 * h];
+                let mut dit_h1_act = vec![0.0f32; 4 * dit_h];
+                let mut dit_h2_act = vec![0.0f32; 4 * dit_h];
+                let mut mu_batch = vec![0.0f32; 4 * mu_dim];
+                let mut prefix_batch = vec![0.0f32; 4 * pd];
+                let mut noise_batch = vec![0.0f32; 4 * pd];
+                let mut pred_patches = vec![0.0f32; 4 * pd];
+                let mut pred_patches_next = vec![0.0f32; 4 * pd];
+                let mut stop_tmp = vec![0.0f32; 4 * h];
+                let mut enc_seq_batch = vec![0.0f32; 4 * (1 + p) * enc_h];
+                let mut enc_cls_batch = vec![0.0f32; 4 * enc_h];
+                let mut curr_embeds = vec![0.0f32; 4 * h];
+                let mut next_lm_raw = vec![0.0f32; 4 * h];
+                let mut fsq_latent_batch = vec![0.0f32; 4 * fsq_dim];
+                let mut next_lm_hidden = vec![0.0f32; 4 * h];
+                let mut res_cat_batch = vec![0.0f32; 4 * 2 * h];
+                let mut res_in_batch = vec![0.0f32; 4 * h];
+                let mut next_res_hidden = vec![0.0f32; 4 * h];
+                let mut fsq_single = vec![0.0f32; fsq_dim];
+                let mut enc_seq_single = vec![0.0f32; (1 + p) * enc_h];
+
+                let mut prefill_ms = 0.0f64;
+                let mut lm_ms = 0.0f64;
+                let mut locdit_ms = 0.0f64;
+                let mut locenc_ms = 0.0f64;
+                let mut per_sentence_patches = vec![0usize; sentences.len()];
+                let mut limited = None;
+
+                let mut wave_start = 0usize;
+                while wave_start < sentences.len() {
+                    if cancel.is_cancelled() {
+                        return Err(TtsError::Cancelled);
+                    }
+                    let wave_end = (wave_start + batch_size).min(sentences.len());
+                    let w = wave_end - wave_start;
+
+                    let mut base_kvs: Vec<BackboneKvCache> = Vec::with_capacity(w);
+                    let mut res_kvs: Vec<BackboneKvCache> = Vec::with_capacity(w);
+                    let mut lane_lm_hidden: Vec<Vec<f32>> = vec![vec![0.0f32; h]; w];
+                    let mut lane_res_hidden: Vec<Vec<f32>> = vec![vec![0.0f32; h]; w];
+                    let mut lane_prefix_cond: Vec<Vec<f32>> = vec![vec![0.0f32; pd]; w];
+                    let mut lane_latents: Vec<Vec<f32>> = vec![Vec::new(); w];
+                    let mut lane_rngs: Vec<RngState> = Vec::with_capacity(w);
+                    let mut lane_max_len: Vec<usize> = vec![0usize; w];
+                    let mut lane_finished: Vec<bool> = vec![false; w];
+                    let mut lane_patches_sent: Vec<usize> = vec![0usize; w];
+                    let mut active: Vec<usize> = Vec::with_capacity(w);
+
+                    // Stage 1: Per-sentence Prefill into independent (base_kv[b], res_kv[b])
+                    let t_pre = Instant::now();
+                    for b in 0..w {
+                        let global_idx = wave_start + b;
+                        let sentence = &sentences[global_idx];
+                        lane_rngs.push(RngState::new(cfg.seed.wrapping_add(global_idx as u64)));
+
+                        let (prompt_tokens, target_text_len) = if let Some(pr) = active_prompt {
+                            let mut combined =
+                                String::with_capacity(pr.prompt_text.len() + sentence.len());
+                            combined.push_str(&pr.prompt_text);
+                            combined.push_str(sentence);
+                            let (full_tokens, _) = self.tokenizer.encode_tts_prompt(&combined);
+                            let (_, tgt_len) = self.tokenizer.encode_tts_prompt(sentence);
+                            (full_tokens, tgt_len)
+                        } else {
+                            self.tokenizer.encode_tts_prompt(sentence)
+                        };
+
+                        let text_prefill_len = prompt_tokens.len();
+                        let audio_prompt_len =
+                            active_prompt.map_or(0, |pr| pr.prompt_patches.len());
+                        let prefill_len = text_prefill_len + audio_prompt_len;
+
+                        if text_prefill_len == 0 {
+                            base_kvs.push(BackboneKvCache::new(self.dims.base_lm_layers, kv_dim, 64));
+                            res_kvs.push(BackboneKvCache::new(
+                                self.dims.residual_lm_layers,
+                                kv_dim,
+                                64,
+                            ));
+                            lane_finished[b] = true;
+                            continue;
+                        }
+
+                        let eff_max = {
+                            let cap = ((target_text_len.max(1) as f32)
+                                * cfg.retry_badcase_ratio_threshold
+                                + 10.0) as usize;
+                            cap.min(cfg.max_len).max(cfg.min_len + 1)
+                        };
+                        lane_max_len[b] = eff_max;
+                        let total_max_seq = (prefill_len + eff_max + 2).min(self.rope.max_seq);
+
+                        let mut b_kv = BackboneKvCache::new(
+                            self.dims.base_lm_layers,
+                            kv_dim,
+                            total_max_seq,
+                        );
+                        let mut r_kv = BackboneKvCache::new(
+                            self.dims.residual_lm_layers,
+                            kv_dim,
+                            total_max_seq,
+                        );
+
+                        let mut hidden = vec![0.0f32; prefill_len * h];
+                        for (idx, &tok) in prompt_tokens.iter().enumerate() {
+                            self.embed_tokens.lookup_scaled(
+                                tok as usize,
+                                scale_emb,
+                                &mut hidden[idx * h..(idx + 1) * h],
+                            );
+                        }
+
+                        let mut prompt_feat_embeds = vec![0.0f32; audio_prompt_len * h];
+                        if let Some(pr) = active_prompt {
+                            if let Some(cached) = pr
+                                .cached_feat_embeds
+                                .as_ref()
+                                .filter(|c| c.len() == audio_prompt_len * h)
+                            {
+                                prompt_feat_embeds.copy_from_slice(cached);
+                                hidden[text_prefill_len * h..prefill_len * h]
+                                    .copy_from_slice(cached);
+                            } else {
+                                for (a, patch) in pr.prompt_patches.iter().enumerate() {
+                                    if patch.len() != pd {
+                                        return Err(TtsError::InvalidArgument(format!(
+                                            "VoxCPM prompt patch dim mismatch: got {}, expected {pd}",
+                                            patch.len()
+                                        )));
+                                    }
+                                    let feat_dst = &mut prompt_feat_embeds[a * h..(a + 1) * h];
+                                    self.encode_single_patch(
+                                        &ar_pool,
+                                        &arena,
+                                        patch,
+                                        cfg.perf_hint,
+                                        &mut enc_seq_single,
+                                        &mut scratch,
+                                        feat_dst,
+                                        cancel,
+                                    )?;
+                                    let pos_idx = text_prefill_len + a;
+                                    hidden[pos_idx * h..(pos_idx + 1) * h]
+                                        .copy_from_slice(feat_dst);
+                                }
+                            }
+                            if let Some(last_p) = pr.prompt_patches.last() {
+                                lane_prefix_cond[b].copy_from_slice(last_p);
+                            }
+                        }
+
+                        self.base_lm.forward_prefill_causal(
+                            &self.backend,
+                            &ar_pool,
+                            &arena,
+                            &self.rope,
+                            &mut hidden,
+                            prefill_len,
+                            &mut b_kv,
+                            &mut scratch,
+                            cancel,
+                        )?;
+
+                        if audio_prompt_len > 0 {
+                            let mut fsq_out = vec![0.0f32; h];
+                            for a in 0..audio_prompt_len {
+                                let pos_idx = text_prefill_len + a;
+                                let row = &mut hidden[pos_idx * h..(pos_idx + 1) * h];
+                                self.fsq_layer.forward_one(
+                                    &self.backend,
+                                    &ar_pool,
+                                    &arena,
+                                    row,
+                                    &mut fsq_single,
+                                    &mut fsq_out,
+                                );
+                                row.copy_from_slice(&fsq_out);
+                            }
+                        }
+                        lane_lm_hidden[b]
+                            .copy_from_slice(&hidden[(prefill_len - 1) * h..prefill_len * h]);
+
+                        if let Some(fusion_proj) = self.fusion_concat_proj.as_ref() {
+                            let mut cat_buf = vec![0.0f32; prefill_len * 2 * h];
+                            for pos_idx in 0..prefill_len {
+                                let dst = &mut cat_buf[pos_idx * 2 * h..(pos_idx + 1) * 2 * h];
+                                dst[..h]
+                                    .copy_from_slice(&hidden[pos_idx * h..(pos_idx + 1) * h]);
+                                if pos_idx >= text_prefill_len {
+                                    let a = pos_idx - text_prefill_len;
+                                    dst[h..2 * h].copy_from_slice(
+                                        &prompt_feat_embeds[a * h..(a + 1) * h],
+                                    );
+                                }
+                            }
+                            fusion_proj.forward(
+                                &self.backend,
+                                &ar_pool,
+                                &arena,
+                                prefill_len,
+                                &cat_buf,
+                                &mut hidden,
+                            );
+                        } else if audio_prompt_len > 0 {
+                            for a in 0..audio_prompt_len {
+                                let pos_idx = text_prefill_len + a;
+                                let row = &mut hidden[pos_idx * h..(pos_idx + 1) * h];
+                                let feat = &prompt_feat_embeds[a * h..(a + 1) * h];
+                                for j in 0..h {
+                                    row[j] += feat[j];
+                                }
+                            }
+                        }
+
+                        self.residual_lm.forward_prefill_causal(
+                            &self.backend,
+                            &ar_pool,
+                            &arena,
+                            &self.rope,
+                            &mut hidden,
+                            prefill_len,
+                            &mut r_kv,
+                            &mut scratch,
+                            cancel,
+                        )?;
+                        lane_res_hidden[b]
+                            .copy_from_slice(&hidden[(prefill_len - 1) * h..prefill_len * h]);
+
+                        if b_kv.len < self.rope.max_seq && eff_max > 0 {
+                            active.push(b);
+                        } else {
+                            lane_finished[b] = true;
+                        }
+                        base_kvs.push(b_kv);
+                        res_kvs.push(r_kv);
+                    }
+                    prefill_ms += t_pre.elapsed().as_secs_f64() * 1000.0;
+
+                    let mut current_stream_lane = 0usize;
+                    let flush_stream = |current_stream_lane: &mut usize,
+                                        lane_latents: &[Vec<f32>],
+                                        lane_patches_sent: &mut [usize],
+                                        lane_finished: &[bool]|
+                     -> Result<(), TtsError> {
+                        while *current_stream_lane < w {
+                            let b = *current_stream_lane;
+                            let ready = lane_latents[b].len() / pd;
+                            while lane_patches_sent[b] < ready {
+                                let idx = lane_patches_sent[b];
+                                let slice = &lane_latents[b][idx * pd..(idx + 1) * pd];
+                                if patch_tx.send(BatchVocMsg::Patch(slice.to_vec())).is_err() {
+                                    return Err(TtsError::Cancelled);
+                                }
+                                lane_patches_sent[b] += 1;
+                            }
+                            if lane_finished[b] {
+                                let global_idx = wave_start + b;
+                                if global_idx + 1 < sentences.len()
+                                    && patch_tx.send(BatchVocMsg::SentenceBreak).is_err()
+                                {
+                                    return Err(TtsError::Cancelled);
+                                }
+                                *current_stream_lane += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        Ok(())
+                    };
+
+                    // Flush any empty leading sentences immediately
+                    flush_stream(
+                        &mut current_stream_lane,
+                        &lane_latents,
+                        &mut lane_patches_sent,
+                        &lane_finished,
+                    )?;
+
+                    // Stage 2: Batched Patch Loop with Active-Lane Compaction
+                    let wave_max_steps = lane_max_len.iter().copied().max().unwrap_or(0);
+                    for step in 0..wave_max_steps {
+                        if active.is_empty() {
+                            break;
+                        }
+                        if cancel.is_cancelled() {
+                            return Err(TtsError::Cancelled);
+                        }
+                        let pool = crate::runtime::thermal::frame_pool(
+                            &ar_pool,
+                            &mut limited,
+                            self.thermal_status.as_deref(),
+                        );
+                        let active_perf_hint = match self
+                            .thermal_status
+                            .as_deref()
+                            .map(|st| ThermalLevel::from(st.load(Ordering::Acquire)))
+                        {
+                            Some(t) if t >= ThermalLevel::Moderate => PerfHint::Eco,
+                            _ => cfg.perf_hint,
+                        };
+                        let n_act = active.len();
+
+                        // 1. Batched mu_batch [n_act, mu_dim] via lm_to_dit_proj & res_to_dit_proj
+                        let t_proj = Instant::now();
+                        for (a, &b) in active.iter().enumerate() {
+                            lm_hiddens_act[a * h..(a + 1) * h]
+                                .copy_from_slice(&lane_lm_hidden[b]);
+                            res_hiddens_act[a * h..(a + 1) * h]
+                                .copy_from_slice(&lane_res_hidden[b]);
+                            prefix_batch[a * pd..(a + 1) * pd]
+                                .copy_from_slice(&lane_prefix_cond[b]);
+                        }
+                        self.lm_to_dit_proj.forward(
+                            &self.backend,
+                            pool,
+                            &arena,
+                            n_act,
+                            &lm_hiddens_act[..n_act * h],
+                            &mut dit_h1_act[..n_act * dit_h],
+                        );
+                        self.res_to_dit_proj.forward(
+                            &self.backend,
+                            pool,
+                            &arena,
+                            n_act,
+                            &res_hiddens_act[..n_act * h],
+                            &mut dit_h2_act[..n_act * dit_h],
+                        );
+                        for a in 0..n_act {
+                            let h1 = &dit_h1_act[a * dit_h..(a + 1) * dit_h];
+                            let h2 = &dit_h2_act[a * dit_h..(a + 1) * dit_h];
+                            let dst = &mut mu_batch[a * mu_dim..(a + 1) * mu_dim];
+                            if self.dims.is_v2 {
+                                dst[..dit_h].copy_from_slice(h1);
+                                dst[dit_h..2 * dit_h].copy_from_slice(h2);
+                            } else {
+                                for i in 0..dit_h {
+                                    dst[i] = h1[i] + h2[i];
+                                }
+                            }
+                        }
+                        lm_ms += t_proj.elapsed().as_secs_f64() * 1000.0;
+
+                        // 2. Per-lane deterministic noise + LocDiT (HTP B=4 -> HTP B=1 -> CPU)
+                        let t_dit = Instant::now();
+                        for (a, &b) in active.iter().enumerate() {
+                            for v in noise_batch[a * pd..(a + 1) * pd].iter_mut() {
+                                *v = lane_rngs[b].next_normal() * cfg.temperature;
+                            }
+                        }
+                        if n_act > 1 {
+                            if let Some(solver_b4) = self.external_loc_dit_b4.as_ref() {
+                                let solve_in = PatchSolveInput {
+                                    batch_size: n_act,
+                                    patch_size: p,
+                                    feat_dim: d,
+                                    mu: TensorView::HostF32(&mu_batch[..n_act * mu_dim]),
+                                    prefix_cond: &prefix_batch[..n_act * pd],
+                                    init_noise: &noise_batch[..n_act * pd],
+                                    steps: cfg.inference_timesteps,
+                                    cfg_scale: cfg.cfg_value,
+                                    use_cfg_zero_star: cfg.use_cfg_zero_star,
+                                    perf_hint: active_perf_hint,
+                                };
+                                solve_patches_checked(
+                                    solver_b4.as_ref(),
+                                    &solve_in,
+                                    &mut pred_patches[..n_act * pd],
+                                    pool,
+                                    cancel,
+                                )?;
+                            } else if let Some(solver_b1) = self.external_loc_dit.as_ref() {
+                                for a in 0..n_act {
+                                    let solve_in = PatchSolveInput {
+                                        batch_size: 1,
+                                        patch_size: p,
+                                        feat_dim: d,
+                                        mu: TensorView::HostF32(
+                                            &mu_batch[a * mu_dim..(a + 1) * mu_dim],
+                                        ),
+                                        prefix_cond: &prefix_batch[a * pd..(a + 1) * pd],
+                                        init_noise: &noise_batch[a * pd..(a + 1) * pd],
+                                        steps: cfg.inference_timesteps,
+                                        cfg_scale: cfg.cfg_value,
+                                        use_cfg_zero_star: cfg.use_cfg_zero_star,
+                                        perf_hint: active_perf_hint,
+                                    };
+                                    solve_patches_checked(
+                                        solver_b1.as_ref(),
+                                        &solve_in,
+                                        &mut pred_patches[a * pd..(a + 1) * pd],
+                                        pool,
+                                        cancel,
+                                    )?;
+                                }
+                            } else if let (Some(cpu_dit), Some(bufs)) =
+                                (self.feat_decoder.as_ref(), dit_bufs.as_mut())
+                            {
+                                for a in 0..n_act {
+                                    cpu_dit.sample_patch_with_noise(
+                                        &self.backend,
+                                        pool,
+                                        &arena,
+                                        &self.rope,
+                                        &mu_batch[a * mu_dim..(a + 1) * mu_dim],
+                                        &prefix_batch[a * pd..(a + 1) * pd],
+                                        &noise_batch[a * pd..(a + 1) * pd],
+                                        cfg.inference_timesteps,
+                                        cfg.cfg_value,
+                                        cfg.use_cfg_zero_star,
+                                        bufs,
+                                        &mut scratch,
+                                        &mut pred_patches[a * pd..(a + 1) * pd],
+                                        cancel,
+                                    )?;
+                                }
+                            } else {
+                                return Err(TtsError::Internal(
+                                    "VoxCPM engine has neither CPU nor external LocDiT solver"
+                                        .into(),
+                                ));
+                            }
+                        } else if let Some(solver_b1) = self.external_loc_dit.as_ref() {
+                            let solve_in = PatchSolveInput {
+                                batch_size: 1,
+                                patch_size: p,
+                                feat_dim: d,
+                                mu: TensorView::HostF32(&mu_batch[..mu_dim]),
+                                prefix_cond: &prefix_batch[..pd],
+                                init_noise: &noise_batch[..pd],
+                                steps: cfg.inference_timesteps,
+                                cfg_scale: cfg.cfg_value,
+                                use_cfg_zero_star: cfg.use_cfg_zero_star,
+                                perf_hint: active_perf_hint,
+                            };
+                            solve_patches_checked(
+                                solver_b1.as_ref(),
+                                &solve_in,
+                                &mut pred_patches[..pd],
+                                pool,
+                                cancel,
+                            )?;
+                        } else if let (Some(cpu_dit), Some(bufs)) =
+                            (self.feat_decoder.as_ref(), dit_bufs.as_mut())
+                        {
+                            cpu_dit.sample_patch_with_noise(
+                                &self.backend,
+                                pool,
+                                &arena,
+                                &self.rope,
+                                &mu_batch[..mu_dim],
+                                &prefix_batch[..pd],
+                                &noise_batch[..pd],
+                                cfg.inference_timesteps,
+                                cfg.cfg_value,
+                                cfg.use_cfg_zero_star,
+                                bufs,
+                                &mut scratch,
+                                &mut pred_patches[..pd],
+                                cancel,
+                            )?;
+                        } else {
+                            return Err(TtsError::Internal(
+                                "VoxCPM engine has neither CPU nor external LocDiT solver".into(),
+                            ));
+                        }
+                        locdit_ms += t_dit.elapsed().as_secs_f64() * 1000.0;
+
+                        // 3. Store patches and evaluate StopPredictor BEFORE advancing LMs!
+                        for (a, &b) in active.iter().enumerate() {
+                            let patch_slice = &pred_patches[a * pd..(a + 1) * pd];
+                            lane_latents[b].extend_from_slice(patch_slice);
+                            lane_prefix_cond[b].copy_from_slice(patch_slice);
+                        }
+
+                        let t_stop = Instant::now();
+                        let mut stop_flags = [false; 4];
+                        self.stop_predictor.should_stop_batch(
+                            &self.backend,
+                            pool,
+                            &arena,
+                            n_act,
+                            &lm_hiddens_act[..n_act * h],
+                            &mut stop_tmp,
+                            &mut stop_flags,
+                        );
+                        lm_ms += t_stop.elapsed().as_secs_f64() * 1000.0;
+
+                        // Active-lane compaction
+                        let mut next_active_pairs: Vec<(usize, usize)> = Vec::with_capacity(n_act);
+                        let mut next_active: Vec<usize> = Vec::with_capacity(n_act);
+                        for (a, &b) in active.iter().enumerate() {
+                            let hit_stop = step > cfg.min_len && stop_flags[a];
+                            let hit_cap = step + 1 >= lane_max_len[b]
+                                || base_kvs[b].len + 1 >= self.rope.max_seq;
+                            if hit_stop || hit_cap {
+                                lane_finished[b] = true;
+                            } else {
+                                next_active_pairs.push((a, b));
+                                next_active.push(b);
+                            }
+                        }
+
+                        // Stream newly produced patches & flush completed lanes to AudioVAE!
+                        flush_stream(
+                            &mut current_stream_lane,
+                            &lane_latents,
+                            &mut lane_patches_sent,
+                            &lane_finished,
+                        )?;
+
+                        if next_active.is_empty() {
+                            active.clear();
+                            break;
+                        }
+                        let n_next = next_active.len();
+
+                        // 4. Batched LocEnc (HTP B=4 -> HTP B=1 -> CPU batched)
+                        let t_enc = Instant::now();
+                        for (j, &(old_a, _)) in next_active_pairs.iter().enumerate() {
+                            pred_patches_next[j * pd..(j + 1) * pd]
+                                .copy_from_slice(&pred_patches[old_a * pd..(old_a + 1) * pd]);
+                        }
+                        if n_next > 1 {
+                            if let Some(enc_b4) = self.external_loc_enc_b4.as_ref() {
+                                let enc_in = PatchEncodeInput {
+                                    batch_size: n_next,
+                                    patch_size: p,
+                                    feat_dim: d,
+                                    patch_feat: &pred_patches_next[..n_next * pd],
+                                    perf_hint: active_perf_hint,
+                                };
+                                encode_patches_checked(
+                                    enc_b4.as_ref(),
+                                    &enc_in,
+                                    &mut curr_embeds[..n_next * h],
+                                    cancel,
+                                )?;
+                            } else if let Some(enc_b1) = self.external_loc_enc_b1.as_ref() {
+                                for j in 0..n_next {
+                                    let enc_in = PatchEncodeInput {
+                                        batch_size: 1,
+                                        patch_size: p,
+                                        feat_dim: d,
+                                        patch_feat: &pred_patches_next[j * pd..(j + 1) * pd],
+                                        perf_hint: active_perf_hint,
+                                    };
+                                    encode_patches_checked(
+                                        enc_b1.as_ref(),
+                                        &enc_in,
+                                        &mut curr_embeds[j * h..(j + 1) * h],
+                                        cancel,
+                                    )?;
+                                }
+                            } else if let Some(cpu_enc) = self.feat_encoder.as_ref() {
+                                cpu_enc.encode_patches_batch(
+                                    &self.backend,
+                                    pool,
+                                    &arena,
+                                    &self.rope,
+                                    n_next,
+                                    &pred_patches_next[..n_next * pd],
+                                    &mut enc_seq_batch,
+                                    &mut enc_cls_batch,
+                                    &mut scratch,
+                                    &mut curr_embeds[..n_next * h],
+                                    cancel,
+                                )?;
+                            } else {
+                                return Err(TtsError::Internal(
+                                    "VoxCPM engine has neither CPU nor external LocEnc encoder"
+                                        .into(),
+                                ));
+                            }
+                        } else {
+                            self.encode_single_patch(
+                                pool,
+                                &arena,
+                                &pred_patches_next[..pd],
+                                active_perf_hint,
+                                &mut enc_seq_single,
+                                &mut scratch,
+                                &mut curr_embeds[..h],
+                                cancel,
+                            )?;
+                        }
+                        locenc_ms += t_enc.elapsed().as_secs_f64() * 1000.0;
+
+                        // 5. Batched LM step: base_lm -> FSQ -> fusion -> residual_lm
+                        let t_lm = Instant::now();
+                        self.base_lm.decode_step_batch(
+                            &self.backend,
+                            pool,
+                            &arena,
+                            &self.rope,
+                            &next_active,
+                            &curr_embeds[..n_next * h],
+                            &mut base_kvs,
+                            &mut scratch,
+                            &mut next_lm_raw[..n_next * h],
+                            cancel,
+                        )?;
+                        self.fsq_layer.forward_batch(
+                            &self.backend,
+                            pool,
+                            &arena,
+                            n_next,
+                            &next_lm_raw[..n_next * h],
+                            &mut fsq_latent_batch,
+                            &mut next_lm_hidden[..n_next * h],
+                        );
+                        if let Some(fusion_proj) = self.fusion_concat_proj.as_ref() {
+                            for j in 0..n_next {
+                                let dst = &mut res_cat_batch[j * 2 * h..(j + 1) * 2 * h];
+                                dst[..h]
+                                    .copy_from_slice(&next_lm_hidden[j * h..(j + 1) * h]);
+                                dst[h..2 * h]
+                                    .copy_from_slice(&curr_embeds[j * h..(j + 1) * h]);
+                            }
+                            fusion_proj.forward(
+                                &self.backend,
+                                pool,
+                                &arena,
+                                n_next,
+                                &res_cat_batch[..n_next * 2 * h],
+                                &mut res_in_batch[..n_next * h],
+                            );
+                        } else {
+                            for i in 0..n_next * h {
+                                res_in_batch[i] = next_lm_hidden[i] + curr_embeds[i];
+                            }
+                        }
+                        self.residual_lm.decode_step_batch(
+                            &self.backend,
+                            pool,
+                            &arena,
+                            &self.rope,
+                            &next_active,
+                            &res_in_batch[..n_next * h],
+                            &mut res_kvs,
+                            &mut scratch,
+                            &mut next_res_hidden[..n_next * h],
+                            cancel,
+                        )?;
+                        for (j, &b) in next_active.iter().enumerate() {
+                            lane_lm_hidden[b]
+                                .copy_from_slice(&next_lm_hidden[j * h..(j + 1) * h]);
+                            lane_res_hidden[b]
+                                .copy_from_slice(&next_res_hidden[j * h..(j + 1) * h]);
+                        }
+                        lm_ms += t_lm.elapsed().as_secs_f64() * 1000.0;
+
+                        active = next_active;
+                    }
+
+                    // Mark any remaining lanes finished (e.g. if wave_max_steps reached) & flush all
+                    for f in lane_finished.iter_mut() {
+                        *f = true;
+                    }
+                    flush_stream(
+                        &mut current_stream_lane,
+                        &lane_latents,
+                        &mut lane_patches_sent,
+                        &lane_finished,
+                    )?;
+
+                    for b in 0..w {
+                        per_sentence_patches[wave_start + b] = lane_latents[b].len() / pd;
+                    }
+                    wave_start = wave_end;
+                }
+
+                Ok((prefill_ms, lm_ms, locdit_ms, locenc_ms, per_sentence_patches))
+            })();
+
+            if gen_res.is_err() {
+                ar_failed_ref.store(true, Ordering::Release);
+            }
+            ar_done_ref.store(true, Ordering::Release);
+            drop(patch_tx);
+
+            let voc_res = voc_handle
+                .join()
+                .map_err(|_| TtsError::Internal("AudioVAE worker thread panicked".into()))?;
+            let gen = gen_res?;
+            let (pcm, vae_ms, ttfa_ms) = voc_res?;
+            Ok::<_, TtsError>((gen, pcm, vae_ms, ttfa_ms))
+        })?;
+
+        let (prefill_ms, lm_ms, locdit_ms, locenc_ms, per_sentence_patches) = gen_stats;
+        let total_patches: usize = per_sentence_patches.iter().sum();
+        let wall_ms = t_wall.elapsed().as_secs_f64() * 1000.0;
+        let audio_sec = (pcm.len() as f64) / (native_sr as f64);
+        let rtf = if audio_sec > 1e-6 {
+            wall_ms / (audio_sec * 1000.0)
+        } else {
+            0.0
+        };
+
+        Ok((
+            pcm,
+            VoxCpmBatchStats {
+                sentences: sentences.len(),
+                batch_size,
+                total_patches,
+                audio_sec,
+                prefill_ms,
+                lm_ms,
+                locdit_ms,
+                locenc_ms,
+                vae_ms,
+                ttfa_ms,
+                wall_ms,
+                rtf,
+                peak_rss_mb: read_peak_rss_mb_proc(),
+                execution_profile: self.execution_profile.to_string(),
+                loc_dit_backend: self.loc_dit_backend_name().to_string(),
+                loc_enc_backend: self.loc_enc_backend_name().to_string(),
+                cpu_loc_dit_loaded: self.has_cpu_loc_dit(),
+                cpu_loc_enc_loaded: self.has_cpu_loc_enc(),
+                loc_dit_b4_active: self.has_loc_dit_b4() && batch_size > 1,
+                loc_enc_b4_active: self.has_loc_enc_b4() && batch_size > 1,
+                per_sentence_patches,
+            },
+        ))
     }
 }
 

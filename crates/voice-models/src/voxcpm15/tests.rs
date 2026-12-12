@@ -446,3 +446,315 @@ fn long_rope_table_applies_ext_factors_and_preserves_norm() {
         .fold(0.0f32, f32::max);
     assert!(err0 < 1e-6);
 }
+
+#[test]
+fn mini_cpm_decode_step_batch_matches_single_lane() {
+    use voice_hal::quant::{CanonicalQ8G32, DEFAULT_GROUP_SIZE};
+    use voice_hal::RepackedQ4Matrix;
+
+    let profile = DeviceProfile::probe();
+    let isa = profile.isa_tier;
+    let backend = KleidiCpuBackend::new(isa);
+    let pool = ClusterThreadPool::for_role(&profile, ClusterRole::PerfSteady, Some(2));
+    let arena = StaticArena::new(4 * 1024 * 1024);
+    let cancel = CancelToken::new();
+
+    // Small realistic GQA MiniCPM-4 dimensions (divisible by 32 for Q4/Q8 g32)
+    let num_layers = 2usize;
+    let h = 64usize;
+    let inter = 128usize;
+    let num_heads = 4usize;
+    let num_kv_heads = 2usize;
+    let head_dim = 16usize; // q_dim = 64, kv_dim = 32
+    let q_dim = num_heads * head_dim;
+    let kv_dim = num_kv_heads * head_dim;
+
+    let make_w = |rows: usize, cols: usize, salt: usize| -> Vec<f32> {
+        (0..rows * cols)
+            .map(|i| (((i * 17 + salt * 31) % 97) as f32 - 48.0) / 180.0)
+            .collect()
+    };
+
+    // Build mixed Q4/Q8 weights for 2 layers (matching real VoxCPM2 layout: v/down Q8, rest Q4)
+    let mut q_mats = Vec::new();
+    let mut k_mats = Vec::new();
+    let mut v_mats = Vec::new();
+    let mut o_mats = Vec::new();
+    let mut gate_mats = Vec::new();
+    let mut up_mats = Vec::new();
+    let mut down_mats = Vec::new();
+
+    for l in 0..num_layers {
+        let s = l * 100 + 1;
+        q_mats.push(RepackedQ4Matrix::quantize_and_repack(isa, &make_w(q_dim, h, s), q_dim, h, None).unwrap());
+        k_mats.push(RepackedQ4Matrix::quantize_and_repack(isa, &make_w(kv_dim, h, s + 1), kv_dim, h, None).unwrap());
+        v_mats.push(CanonicalQ8G32::quantize_from_f32(&make_w(kv_dim, h, s + 2), kv_dim, h, DEFAULT_GROUP_SIZE));
+        o_mats.push(RepackedQ4Matrix::quantize_and_repack(isa, &make_w(h, q_dim, s + 3), h, q_dim, None).unwrap());
+        gate_mats.push(RepackedQ4Matrix::quantize_and_repack(isa, &make_w(inter, h, s + 4), inter, h, None).unwrap());
+        up_mats.push(RepackedQ4Matrix::quantize_and_repack(isa, &make_w(inter, h, s + 5), inter, h, None).unwrap());
+        down_mats.push(CanonicalQ8G32::quantize_from_f32(&make_w(h, inter, s + 6), h, inter, DEFAULT_GROUP_SIZE));
+    }
+
+    let factors = vec![1.0f32; head_dim / 2];
+    let rope = LongRopeTable::new(head_dim, 64, 10_000.0, 32768, 32768, &factors);
+
+    for use_rope in [true, false] {
+        let layers: Vec<MiniCpmBlock<'_>> = (0..num_layers)
+            .map(|l| MiniCpmBlock {
+                input_norm: (0..h).map(|i| 0.8 + (i as f32) * 0.005 + (l as f32) * 0.05).collect(),
+                post_attn_norm: (0..h).map(|i| 0.9 + (i as f32) * 0.004).collect(),
+                q_proj: LinearWeight::Q4(q_mats[l].as_view()),
+                k_proj: LinearWeight::Q4(k_mats[l].as_view()),
+                v_proj: LinearWeight::Q8(v_mats[l].as_view()),
+                o_proj: LinearWeight::Q4(o_mats[l].as_view()),
+                gate_proj: LinearWeight::Q4(gate_mats[l].as_view()),
+                up_proj: LinearWeight::Q4(up_mats[l].as_view()),
+                down_proj: LinearWeight::Q8(down_mats[l].as_view()),
+            })
+            .collect();
+
+        let backbone = MiniCpmBackbone {
+            layers,
+            final_norm: (0..h).map(|i| 1.0 + (i as f32) * 0.002).collect(),
+            hidden_size: h,
+            intermediate_size: inter,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            rms_eps: 1e-5,
+            residual_scale: 1.4 / (num_layers as f32).sqrt(),
+            use_rope,
+        };
+
+        // 4 lanes with 4 DIFFERENT prompt lengths!
+        let prompt_lens = [3usize, 5, 2, 7];
+        let mut single_kvs: Vec<BackboneKvCache> = (0..4)
+            .map(|_| BackboneKvCache::new(num_layers, kv_dim, 32))
+            .collect();
+        let mut batch_kvs: Vec<BackboneKvCache> = (0..4)
+            .map(|_| BackboneKvCache::new(num_layers, kv_dim, 32))
+            .collect();
+        let mut scratch = MiniCpmScratch::default();
+
+        for (b, &plen) in prompt_lens.iter().enumerate() {
+            let prompt_in: Vec<f32> = (0..plen * h)
+                .map(|i| ((i as f32 + (b as f32) * 13.0) * 0.17).sin() * 0.6)
+                .collect();
+            let mut h_s = prompt_in.clone();
+            backbone
+                .forward_prefill_causal(
+                    &backend,
+                    &pool,
+                    &arena,
+                    &rope,
+                    &mut h_s,
+                    plen,
+                    &mut single_kvs[b],
+                    &mut scratch,
+                    &cancel,
+                )
+                .unwrap();
+            let mut h_b = prompt_in;
+            backbone
+                .forward_prefill_causal(
+                    &backend,
+                    &pool,
+                    &arena,
+                    &rope,
+                    &mut h_b,
+                    plen,
+                    &mut batch_kvs[b],
+                    &mut scratch,
+                    &cancel,
+                )
+                .unwrap();
+        }
+
+        // Exercise full B=4, then compacted B=3 (lane 1 finished), then compacted B=2 (lane 0 finished)
+        let active_schedule: [&[usize]; 3] = [&[0, 1, 2, 3], &[0, 2, 3], &[2, 3]];
+        for (step, active) in active_schedule.iter().enumerate() {
+            let m = active.len();
+            let mut batch_in = vec![0.0f32; m * h];
+            let mut single_outs = vec![0.0f32; m * h];
+            for (a, &lane) in active.iter().enumerate() {
+                let row = &mut batch_in[a * h..(a + 1) * h];
+                for j in 0..h {
+                    row[j] = (((step * 19 + lane * 37 + j * 7) as f32) * 0.11).cos() * 0.8;
+                }
+                let pos = single_kvs[lane].len;
+                backbone
+                    .forward_step_causal(
+                        &backend,
+                        &pool,
+                        &arena,
+                        &rope,
+                        row,
+                        pos,
+                        &mut single_kvs[lane],
+                        &mut scratch,
+                        &mut single_outs[a * h..(a + 1) * h],
+                        &cancel,
+                    )
+                    .unwrap();
+            }
+
+            let mut batch_outs = vec![0.0f32; m * h];
+            backbone
+                .decode_step_batch(
+                    &backend,
+                    &pool,
+                    &arena,
+                    &rope,
+                    active,
+                    &batch_in,
+                    &mut batch_kvs,
+                    &mut scratch,
+                    &mut batch_outs,
+                    &cancel,
+                )
+                .unwrap();
+
+            let max_diff = single_outs
+                .iter()
+                .zip(batch_outs.iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-4,
+                "decode_step_batch diverged from single-lane (use_rope={use_rope}, step={step}, active={active:?}): max_diff={max_diff}"
+            );
+            for &lane in *active {
+                assert_eq!(single_kvs[lane].len, batch_kvs[lane].len);
+            }
+        }
+    }
+}
+
+#[test]
+fn voxcpm_loc_enc_batch_matches_single_lane() {
+    use voice_hal::quant::{CanonicalQ8G32, DEFAULT_GROUP_SIZE};
+    use voice_hal::RepackedQ4Matrix;
+
+    let profile = DeviceProfile::probe();
+    let isa = profile.isa_tier;
+    let backend = KleidiCpuBackend::new(isa);
+    let pool = ClusterThreadPool::for_role(&profile, ClusterRole::PerfSteady, Some(2));
+    let arena = StaticArena::new(4 * 1024 * 1024);
+    let cancel = CancelToken::new();
+
+    let h = 64usize;
+    let lm_h = 64usize;
+    let inter = 128usize;
+    let num_heads = 4usize;
+    let num_kv_heads = 2usize;
+    let head_dim = 16usize;
+    let p = 4usize;
+    let d = 32usize;
+    let pd = p * d;
+
+    let make_w = |rows: usize, cols: usize, salt: usize| -> Vec<f32> {
+        (0..rows * cols)
+            .map(|i| (((i * 13 + salt * 29) % 89) as f32 - 44.0) / 160.0)
+            .collect()
+    };
+
+    let in_w = RepackedQ4Matrix::quantize_and_repack(isa, &make_w(h, d, 1), h, d, None).unwrap();
+    let out_w = RepackedQ4Matrix::quantize_and_repack(isa, &make_w(lm_h, h, 2), lm_h, h, None).unwrap();
+    let q_w = RepackedQ4Matrix::quantize_and_repack(isa, &make_w(h, h, 3), h, h, None).unwrap();
+    let k_w = RepackedQ4Matrix::quantize_and_repack(isa, &make_w(32, h, 4), 32, h, None).unwrap();
+    let v_w = CanonicalQ8G32::quantize_from_f32(&make_w(32, h, 5), 32, h, DEFAULT_GROUP_SIZE);
+    let o_w = RepackedQ4Matrix::quantize_and_repack(isa, &make_w(h, h, 6), h, h, None).unwrap();
+    let gate_w = RepackedQ4Matrix::quantize_and_repack(isa, &make_w(inter, h, 7), inter, h, None).unwrap();
+    let up_w = RepackedQ4Matrix::quantize_and_repack(isa, &make_w(inter, h, 8), inter, h, None).unwrap();
+    let down_w = CanonicalQ8G32::quantize_from_f32(&make_w(h, inter, 9), h, inter, DEFAULT_GROUP_SIZE);
+
+    let loc_enc = VoxCpmLocEnc {
+        special_token: (0..h).map(|i| (i as f32 * 0.09).sin() * 0.2).collect(),
+        in_proj: BiasedLinear {
+            weight: LinearWeight::Q4(in_w.as_view()),
+            bias: vec![0.02; h],
+        },
+        encoder: MiniCpmBackbone {
+            layers: vec![MiniCpmBlock {
+                input_norm: vec![1.0; h],
+                post_attn_norm: vec![1.0; h],
+                q_proj: LinearWeight::Q4(q_w.as_view()),
+                k_proj: LinearWeight::Q4(k_w.as_view()),
+                v_proj: LinearWeight::Q8(v_w.as_view()),
+                o_proj: LinearWeight::Q4(o_w.as_view()),
+                gate_proj: LinearWeight::Q4(gate_w.as_view()),
+                up_proj: LinearWeight::Q4(up_w.as_view()),
+                down_proj: LinearWeight::Q8(down_w.as_view()),
+            }],
+            final_norm: vec![1.0; h],
+            hidden_size: h,
+            intermediate_size: inter,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            rms_eps: 1e-5,
+            residual_scale: 1.0,
+            use_rope: true,
+        },
+        enc_to_lm_proj: BiasedLinear {
+            weight: LinearWeight::Q4(out_w.as_view()),
+            bias: vec![-0.01; lm_h],
+        },
+        patch_size: p,
+        feat_dim: d,
+    };
+
+    let factors = vec![1.0f32; head_dim / 2];
+    let rope = LongRopeTable::new(head_dim, 32, 10_000.0, 32768, 32768, &factors);
+    let patches: Vec<f32> = (0..4 * pd)
+        .map(|i| ((i as f32) * 0.13).sin() * 0.7)
+        .collect();
+
+    let mut scratch = MiniCpmScratch::default();
+    let mut seq_single = vec![0.0f32; (1 + p) * h];
+    let mut out_single = vec![0.0f32; 4 * lm_h];
+    for b in 0..4 {
+        loc_enc
+            .encode_patch(
+                &backend,
+                &pool,
+                &arena,
+                &rope,
+                &patches[b * pd..(b + 1) * pd],
+                &mut seq_single,
+                &mut scratch,
+                &mut out_single[b * lm_h..(b + 1) * lm_h],
+                &cancel,
+            )
+            .unwrap();
+    }
+
+    let mut seq_batch = vec![0.0f32; 4 * (1 + p) * h];
+    let mut cls_batch = vec![0.0f32; 4 * h];
+    let mut out_batch = vec![0.0f32; 4 * lm_h];
+    loc_enc
+        .encode_patches_batch(
+            &backend,
+            &pool,
+            &arena,
+            &rope,
+            4,
+            &patches,
+            &mut seq_batch,
+            &mut cls_batch,
+            &mut scratch,
+            &mut out_batch,
+            &cancel,
+        )
+        .unwrap();
+
+    let max_diff = out_single
+        .iter()
+        .zip(out_batch.iter())
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff < 1e-4,
+        "encode_patches_batch diverged from single-lane: max_diff={max_diff}"
+    );
+}

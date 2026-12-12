@@ -248,8 +248,17 @@ pub struct PluginLocDiTSolver {
 
 impl PluginLocDiTSolver {
     pub fn new(handle: AccelSubgraphHandle, model_fp: [u8; 16]) -> Self {
+        let max_b = (handle.info().max_batch as usize).max(1);
+        Self::with_max_batch(handle, model_fp, max_b)
+    }
+
+    pub fn with_max_batch(
+        handle: AccelSubgraphHandle,
+        model_fp: [u8; 16],
+        max_batch: usize,
+    ) -> Self {
         let info = handle.info().clone();
-        let max_b = (info.max_batch as usize).max(1);
+        let max_b = max_batch.max(1);
         let supported_batches = (1..=max_b).collect();
         Self {
             handle,
@@ -414,6 +423,339 @@ pub fn resolve_voxcpm_profile(
     )
 }
 
+/// Complete intent-level input for encoding `batch_size` acoustic patches `[B, P, D]`
+/// into LM-space conditioning embeddings `[B, H_lm]` (`feat_encoder` + `enc_to_lm_proj`).
+pub struct PatchEncodeInput<'a> {
+    pub batch_size: usize,
+    pub patch_size: usize,
+    pub feat_dim: usize,
+    /// Acoustic latent patches `[B, P, D]` in row-major `[b, p, d]` layout.
+    pub patch_feat: &'a [f32],
+    pub perf_hint: PerfHint,
+}
+
+/// Coarse-grained static patch encoder trait (`feat_encoder` + `enc_to_lm_proj`),
+/// symmetric with `PatchDiffusionSolver`.
+pub trait PatchEncoder: Send + Sync {
+    fn backend_name(&self) -> &str;
+    fn max_batch(&self) -> usize;
+    fn encode_patches(
+        &self,
+        input: &PatchEncodeInput<'_>,
+        out_lm_embed: &mut [f32],
+        cancel: &CancelToken,
+    ) -> Result<(), TtsError>;
+}
+
+/// Validate input/output lengths and cancellation, invoke `encoder.encode_patches`,
+/// and reject any non-finite outputs.
+pub fn encode_patches_checked(
+    encoder: &dyn PatchEncoder,
+    input: &PatchEncodeInput<'_>,
+    out_lm_embed: &mut [f32],
+    cancel: &CancelToken,
+) -> Result<(), TtsError> {
+    if cancel.is_cancelled() {
+        return Err(TtsError::Cancelled);
+    }
+    validate_patch_encode_io(encoder.max_batch(), input, out_lm_embed)?;
+    encoder.encode_patches(input, out_lm_embed, cancel)?;
+    if cancel.is_cancelled() {
+        return Err(TtsError::Cancelled);
+    }
+    if !out_lm_embed.iter().all(|v| v.is_finite()) {
+        return Err(TtsError::Internal(format!(
+            "LocEnc encoder `{}` produced non-finite output",
+            encoder.backend_name()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_patch_encode_io(
+    max_batch: usize,
+    input: &PatchEncodeInput<'_>,
+    out_lm_embed: &[f32],
+) -> Result<usize, TtsError> {
+    if input.batch_size == 0 || input.batch_size > max_batch {
+        return Err(TtsError::InvalidArgument(format!(
+            "unsupported LocEnc batch_size={} (max_batch={max_batch})",
+            input.batch_size
+        )));
+    }
+    if input.patch_size == 0 || input.feat_dim == 0 {
+        return Err(TtsError::InvalidArgument(
+            "LocEnc patch_size and feat_dim must be >= 1".into(),
+        ));
+    }
+    let expected_in = input
+        .batch_size
+        .checked_mul(input.patch_size)
+        .and_then(|v| v.checked_mul(input.feat_dim))
+        .ok_or_else(|| TtsError::InvalidArgument("LocEnc input tensor size overflow".into()))?;
+    if input.patch_feat.len() != expected_in {
+        return Err(TtsError::InvalidArgument(format!(
+            "LocEnc patch_feat len {} != expected {expected_in}",
+            input.patch_feat.len()
+        )));
+    }
+    if out_lm_embed.is_empty() || out_lm_embed.len() % input.batch_size != 0 {
+        return Err(TtsError::InvalidArgument(format!(
+            "LocEnc out_lm_embed len {} is not a positive multiple of batch_size {}",
+            out_lm_embed.len(),
+            input.batch_size
+        )));
+    }
+    Ok(out_lm_embed.len() / input.batch_size)
+}
+
+/// Accelerator plugin-backed `PatchEncoder` (`voice_accel_v1` C-ABI).
+///
+/// Invokes subgraph `"patch_feat"` (`[B, P, D]`) -> `"lm_embed"` (`[B, H_lm]`).
+pub struct PluginPatchEncoder {
+    handle: AccelSubgraphHandle,
+    info: AccelInfo,
+    model_fp: [u8; 16],
+    max_batch: usize,
+}
+
+impl PluginPatchEncoder {
+    pub fn new(handle: AccelSubgraphHandle, model_fp: [u8; 16]) -> Self {
+        let max_b = (handle.info().max_batch as usize).max(1);
+        Self::with_max_batch(handle, model_fp, max_b)
+    }
+
+    pub fn with_max_batch(
+        handle: AccelSubgraphHandle,
+        model_fp: [u8; 16],
+        max_batch: usize,
+    ) -> Self {
+        let info = handle.info().clone();
+        Self {
+            handle,
+            info,
+            model_fp,
+            max_batch: max_batch.max(1),
+        }
+    }
+
+    pub fn info(&self) -> &AccelInfo {
+        &self.info
+    }
+
+    pub fn model_fingerprint(&self) -> [u8; 16] {
+        self.model_fp
+    }
+}
+
+impl PatchEncoder for PluginPatchEncoder {
+    fn backend_name(&self) -> &str {
+        &self.info.backend_name
+    }
+
+    fn max_batch(&self) -> usize {
+        self.max_batch
+    }
+
+    fn encode_patches(
+        &self,
+        input: &PatchEncodeInput<'_>,
+        out_lm_embed: &mut [f32],
+        cancel: &CancelToken,
+    ) -> Result<(), TtsError> {
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        let h_lm = validate_patch_encode_io(self.max_batch, input, out_lm_embed)?;
+
+        let b_u32 = u32::try_from(input.batch_size)
+            .map_err(|_| TtsError::InvalidArgument("batch_size exceeds u32".into()))?;
+        let p_u32 = u32::try_from(input.patch_size)
+            .map_err(|_| TtsError::InvalidArgument("patch_size exceeds u32".into()))?;
+        let d_u32 = u32::try_from(input.feat_dim)
+            .map_err(|_| TtsError::InvalidArgument("feat_dim exceeds u32".into()))?;
+        let h_u32 = u32::try_from(h_lm)
+            .map_err(|_| TtsError::InvalidArgument("h_lm exceeds u32".into()))?;
+
+        let params = AccelRunParams::new(b_u32, 1, 1.0, false, input.perf_hint.to_abi());
+        let inputs = [AccelTensorIn {
+            name: b"patch_feat\0".as_ptr() as *const c_char,
+            data: input.patch_feat.as_ptr(),
+            rank: 3,
+            dims: [b_u32, p_u32, d_u32, 0],
+        }];
+        let outputs = [AccelTensorOut {
+            name: b"lm_embed\0".as_ptr() as *const c_char,
+            data: out_lm_embed.as_mut_ptr(),
+            rank: 2,
+            dims: [b_u32, h_u32, 0, 0],
+        }];
+
+        self.handle.run(&params, &inputs, &outputs).map_err(|e| {
+            TtsError::Internal(format!(
+                "LocEnc plugin `{}` error: {e}",
+                self.info.backend_name
+            ))
+        })?;
+
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        if !out_lm_embed.iter().all(|v| v.is_finite()) {
+            return Err(TtsError::Internal(format!(
+                "LocEnc plugin `{}` produced non-finite output",
+                self.info.backend_name
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Resolved bundle of optional HTP subgraph handles for VoxCPM (`LocDiT` + optional `LocEnc`,
+/// `B=1` + optional `B=4`), governed by the strictly closed `ExecutionProfile`.
+#[derive(Default)]
+pub struct VoxCpmHtpBundle {
+    pub profile: ExecutionProfile,
+    pub loc_dit_b1: Option<Arc<dyn PatchDiffusionSolver>>,
+    pub loc_dit_b4: Option<Arc<dyn PatchDiffusionSolver>>,
+    pub loc_enc_b1: Option<Arc<dyn PatchEncoder>>,
+    pub loc_enc_b4: Option<Arc<dyn PatchEncoder>>,
+}
+
+impl VoxCpmHtpBundle {
+    pub fn cpu_only() -> Self {
+        Self::default()
+    }
+}
+
+/// Resolve optional HTP subgraph handles for VoxCPM (`locdit.b1`, plus optional `locdit.b4`,
+/// `locenc.b1`, and `locenc.b4`), keeping `ExecutionProfile` strictly closed.
+///
+/// - Opens `"{prefix}.locdit.b1"` whenever `plugin_dir` is provided and HTP is available.
+/// - If `enable_batch4`, also tries `"{prefix}.locdit.b4"` (graceful `None` if absent).
+/// - If `enable_locenc`, also tries `"{prefix}.locenc.b1"` (and `"{prefix}.locenc.b4"` when
+///   `enable_batch4`), gracefully returning `None` for any absent subgraph.
+pub fn resolve_voxcpm_htp_bundle(
+    profile: &DeviceProfile,
+    plugin_dir: Option<&Path>,
+    cache_dir: &Path,
+    model_fp: [u8; 16],
+    is_v2: bool,
+    enable_locenc: bool,
+    enable_batch4: bool,
+) -> VoxCpmHtpBundle {
+    let Some(dir) = plugin_dir else {
+        return VoxCpmHtpBundle::cpu_only();
+    };
+
+    if profile.npu.qualcomm_arch().is_none() && !profile.npu.fast_rpc_accessible {
+        eprintln!(
+            "[voice-hetero] no Qualcomm Hexagon NPU / FastRPC detected; falling back to CpuOnly"
+        );
+        return VoxCpmHtpBundle::cpu_only();
+    }
+
+    let lib = match AccelPluginLibrary::load(dir) {
+        Ok(lib) => Arc::new(lib),
+        Err(err) => {
+            eprintln!("[voice-hetero] plugin load failed ({err}); falling back to CpuOnly");
+            return VoxCpmHtpBundle::cpu_only();
+        }
+    };
+
+    let hexagon_arch = if lib.info().hexagon_arch > 0 {
+        lib.info().hexagon_arch
+    } else if let Some(arch) = profile.npu.qualcomm_arch() {
+        arch
+    } else {
+        eprintln!(
+            "[voice-hetero] plugin `{}` reported hexagon_arch=0; falling back to CpuOnly",
+            lib.info().backend_name
+        );
+        return VoxCpmHtpBundle::cpu_only();
+    };
+
+    let prefix = if is_v2 { "voxcpm2" } else { "voxcpm15" };
+    let locdit_b1_id = format!("{prefix}.locdit.b1");
+    let loc_dit_b1_handle =
+        match AccelSubgraphHandle::open(Arc::clone(&lib), dir, cache_dir, model_fp, &locdit_b1_id) {
+            Ok(h) => h,
+            Err(err) => {
+                eprintln!(
+                    "[voice-hetero] subgraph `{locdit_b1_id}` open failed ({err}); falling back to CpuOnly"
+                );
+                return VoxCpmHtpBundle::cpu_only();
+            }
+        };
+    let loc_dit_b1: Arc<dyn PatchDiffusionSolver> =
+        Arc::new(PluginLocDiTSolver::with_max_batch(loc_dit_b1_handle, model_fp, 1));
+
+    let loc_dit_b4 = if enable_batch4 {
+        let locdit_b4_id = format!("{prefix}.locdit.b4");
+        match AccelSubgraphHandle::open(Arc::clone(&lib), dir, cache_dir, model_fp, &locdit_b4_id) {
+            Ok(h) => {
+                let solver: Arc<dyn PatchDiffusionSolver> =
+                    Arc::new(PluginLocDiTSolver::with_max_batch(h, model_fp, 4));
+                Some(solver)
+            }
+            Err(err) => {
+                eprintln!(
+                    "[voice-hetero] optional subgraph `{locdit_b4_id}` unavailable ({err}); B=4 will loop B=1"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let loc_enc_b1 = if enable_locenc {
+        let locenc_b1_id = format!("{prefix}.locenc.b1");
+        match AccelSubgraphHandle::open(Arc::clone(&lib), dir, cache_dir, model_fp, &locenc_b1_id) {
+            Ok(h) => {
+                let enc: Arc<dyn PatchEncoder> =
+                    Arc::new(PluginPatchEncoder::with_max_batch(h, model_fp, 1));
+                Some(enc)
+            }
+            Err(err) => {
+                eprintln!(
+                    "[voice-hetero] optional subgraph `{locenc_b1_id}` unavailable ({err}); LocEnc stays on CPU"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let loc_enc_b4 = if enable_locenc && enable_batch4 {
+        let locenc_b4_id = format!("{prefix}.locenc.b4");
+        match AccelSubgraphHandle::open(Arc::clone(&lib), dir, cache_dir, model_fp, &locenc_b4_id) {
+            Ok(h) => {
+                let enc: Arc<dyn PatchEncoder> =
+                    Arc::new(PluginPatchEncoder::with_max_batch(h, model_fp, 4));
+                Some(enc)
+            }
+            Err(err) => {
+                eprintln!(
+                    "[voice-hetero] optional subgraph `{locenc_b4_id}` unavailable ({err}); B=4 LocEnc will fall back"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    VoxCpmHtpBundle {
+        profile: ExecutionProfile::HybridHtpLocDiT { hexagon_arch },
+        loc_dit_b1: Some(loc_dit_b1),
+        loc_dit_b4,
+        loc_enc_b1,
+        loc_enc_b4,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -551,5 +893,135 @@ mod tests {
             solve_patches_checked(&good_solver, &input, &mut out, &pool, &cancel),
             Err(TtsError::Cancelled)
         );
+    }
+
+    struct MockPatchEncoder {
+        emit_nan: bool,
+        max_b: usize,
+    }
+
+    impl PatchEncoder for MockPatchEncoder {
+        fn backend_name(&self) -> &str {
+            "mock-htp-locenc"
+        }
+
+        fn max_batch(&self) -> usize {
+            self.max_b
+        }
+
+        fn encode_patches(
+            &self,
+            input: &PatchEncodeInput<'_>,
+            out_lm_embed: &mut [f32],
+            cancel: &CancelToken,
+        ) -> Result<(), TtsError> {
+            if cancel.is_cancelled() {
+                return Err(TtsError::Cancelled);
+            }
+            let h_lm = out_lm_embed.len() / input.batch_size;
+            let pd = input.patch_size * input.feat_dim;
+            for b in 0..input.batch_size {
+                let sum: f32 = input.patch_feat[b * pd..(b + 1) * pd].iter().sum();
+                for j in 0..h_lm {
+                    out_lm_embed[b * h_lm + j] = if self.emit_nan {
+                        f32::NAN
+                    } else {
+                        sum + j as f32
+                    };
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn checked_patch_encoder_validates_shapes_batch_nan_and_cancellation() {
+        let cancel = CancelToken::new();
+        let good_enc = MockPatchEncoder {
+            emit_nan: false,
+            max_b: 4,
+        };
+        let feats = vec![1.0f32; 2 * 4 * 3]; // B=2, P=4, D=3 (sum per batch = 12.0)
+        let mut out = vec![0.0f32; 2 * 8]; // B=2, H_lm=8
+        let input = PatchEncodeInput {
+            batch_size: 2,
+            patch_size: 4,
+            feat_dim: 3,
+            patch_feat: &feats,
+            perf_hint: PerfHint::Sustained,
+        };
+        encode_patches_checked(&good_enc, &input, &mut out, &cancel).unwrap();
+        assert!((out[0] - 12.0).abs() < 1e-6);
+        assert!((out[8 + 3] - 15.0).abs() < 1e-6);
+
+        // Batch exceeding max_batch rejected
+        let big_feats = vec![1.0f32; 5 * 4 * 3];
+        let mut big_out = vec![0.0f32; 5 * 8];
+        let bad_batch = PatchEncodeInput {
+            batch_size: 5,
+            patch_feat: &big_feats,
+            ..input
+        };
+        assert!(matches!(
+            encode_patches_checked(&good_enc, &bad_batch, &mut big_out, &cancel),
+            Err(TtsError::InvalidArgument(_))
+        ));
+
+        // Input length mismatch rejected
+        let bad_in = PatchEncodeInput {
+            patch_feat: &feats[..10],
+            ..input
+        };
+        assert!(matches!(
+            encode_patches_checked(&good_enc, &bad_in, &mut out, &cancel),
+            Err(TtsError::InvalidArgument(_))
+        ));
+
+        // Output length not multiple of batch_size rejected
+        let mut bad_out = vec![0.0f32; 7];
+        assert!(matches!(
+            encode_patches_checked(&good_enc, &input, &mut bad_out, &cancel),
+            Err(TtsError::InvalidArgument(_))
+        ));
+
+        // NaN rejected
+        let nan_enc = MockPatchEncoder {
+            emit_nan: true,
+            max_b: 4,
+        };
+        assert!(matches!(
+            encode_patches_checked(&nan_enc, &input, &mut out, &cancel),
+            Err(TtsError::Internal(_))
+        ));
+
+        // Cancelled token rejected
+        cancel.cancel();
+        assert_eq!(
+            encode_patches_checked(&good_enc, &input, &mut out, &cancel),
+            Err(TtsError::Cancelled)
+        );
+    }
+
+    #[test]
+    fn resolve_htp_bundle_falls_back_gracefully_to_cpu_only() {
+        let cache = Path::new("/tmp");
+        let fp = [9u8; 16];
+        let host_profile = DeviceProfile::from_classified("x86_64", IsaFeatures::default(), 4, vec![]);
+        let b1 = resolve_voxcpm_htp_bundle(&host_profile, None, cache, fp, true, true, true);
+        assert_eq!(b1.profile, ExecutionProfile::CpuOnly);
+        assert!(b1.loc_dit_b1.is_none());
+        assert!(b1.loc_dit_b4.is_none());
+        assert!(b1.loc_enc_b1.is_none());
+        assert!(b1.loc_enc_b4.is_none());
+
+        let missing = Path::new("/tmp/voice-models-missing-plugin-9999");
+        let qcom_profile = host_profile.with_npu(NpuCapability {
+            vendor: NpuVendor::QualcommHexagon { arch: 69 },
+            fast_rpc_accessible: true,
+        });
+        let b2 = resolve_voxcpm_htp_bundle(&qcom_profile, Some(missing), cache, fp, true, true, true);
+        assert_eq!(b2.profile, ExecutionProfile::CpuOnly);
+        assert!(b2.loc_dit_b1.is_none());
+        assert!(b2.loc_enc_b1.is_none());
     }
 }

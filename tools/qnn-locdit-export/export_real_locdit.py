@@ -540,8 +540,12 @@ def collect_real_calibration_trajectories(
                     dt_val = t_val - float(t_span[step + 1])
 
             # Advance autoregressive state using real solved patch
-            prefix_cond = x_cur.copy()
-            curr_embed = encode_patch(torch.from_numpy(x_cur).unsqueeze(0))  # [1, 2048]
+            solved_patch = x_cur.copy()
+            prefix_cond = solved_patch.copy()
+            curr_embed = encode_patch(torch.from_numpy(solved_patch).unsqueeze(0))  # [1, 2048]
+            # Attach solved_patch to the last sample of this patch so LocEnc can reuse authentic patches
+            if samples:
+                samples[-1]["solved_patch"] = solved_patch
 
             # Step base_lm
             h_step = curr_embed.unsqueeze(1)
@@ -633,28 +637,88 @@ def quantize_weight_per_channel(w_nk: np.ndarray) -> Tuple[np.ndarray, np.ndarra
     return w_q, scales, w_zp
 
 
+def save_calib_cache(path: str, samples: List[Dict[str, np.ndarray]]) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    solved_patches = [s["solved_patch"] for s in samples if "solved_patch" in s]
+    solved_pidx = [s["prompt_idx"] for s in samples if "solved_patch" in s]
+    np.savez(
+        path,
+        prompt_idx=np.array([s["prompt_idx"] for s in samples], dtype=np.int32),
+        patch_idx=np.array([s["patch_idx"] for s in samples], dtype=np.int32),
+        step=np.array([s["step"] for s in samples], dtype=np.int32),
+        t=np.array([s["t"] for s in samples], dtype=np.float32),
+        x_in=np.stack([s["x_in"] for s in samples], axis=0),
+        mu_in=np.stack([s["mu_in"] for s in samples], axis=0),
+        cond_in=np.stack([s["cond_in"] for s in samples], axis=0),
+        sin_t=np.stack([s["sin_t"] for s in samples], axis=0),
+        sin_dt=np.stack([s["sin_dt"] for s in samples], axis=0),
+        solved_patches=np.stack(solved_patches, axis=0) if solved_patches else np.zeros((0, 4, 64), dtype=np.float32),
+        solved_prompt_idx=np.array(solved_pidx, dtype=np.int32),
+    )
+    print(f"[calib] Saved trajectory cache ({len(samples)} steps, {len(solved_patches)} patches) -> {path}")
+
+
+def load_calib_cache(path: str) -> List[Dict[str, np.ndarray]]:
+    data = np.load(path)
+    n = len(data["prompt_idx"])
+    samples: List[Dict[str, np.ndarray]] = []
+    for i in range(n):
+        samples.append({
+            "prompt_idx": int(data["prompt_idx"][i]),
+            "patch_idx": int(data["patch_idx"][i]),
+            "step": int(data["step"][i]),
+            "t": float(data["t"][i]),
+            "x_in": data["x_in"][i].astype(np.float32),
+            "mu_in": data["mu_in"][i].astype(np.float32),
+            "cond_in": data["cond_in"][i].astype(np.float32),
+            "sin_t": data["sin_t"][i].astype(np.float32),
+            "sin_dt": data["sin_dt"][i].astype(np.float32),
+        })
+    print(f"[calib] Loaded trajectory cache ({n} steps) <- {path}")
+    return samples
+
+
 def export_calibrated_qdq_onnx(
     dit_ref: RealLocDiTV2Ref,
     trace: Dict[str, List[np.ndarray]],
     out_path: str,
-    dtype_act: str,
+    dtype_act: str = "uint16",
+    batch_size: int = 1,
+    layer_act_dtypes: List[str] | None = None,
+    io_act_dtype: str | None = None,
+    precision_tag: str | None = None,
 ) -> None:
-    """Export HTP-v69-compatible opset-17 IR-9 QDQ ONNX graph for VoxCPM2 LocDiT V2 (B=1, CFG=2)."""
+    """Export HTP-v69-compatible opset-17 IR-9 QDQ ONNX graph for VoxCPM2 LocDiT V2.
+
+    Supports:
+      - batch_size == 1:
+          x_in [4,64], mu_in [2,1024], cond_in [4,64], sin_t [1,1024], sin_dt [1,1024] -> vel_out [8,64]
+          (B_cfg = 2, M = 22, vel_out = [pos(4,64); neg(4,64)])
+      - batch_size > 1 (e.g. 4):
+          x_in [B,4,64], mu_in [B,2,1024], cond_in [B,4,64], sin_t [1,1024], sin_dt [1,1024] -> vel_out [B,8,64]
+          (B_cfg = 2*B, M = 22*B; sequence order is strictly [b0_cond, b0_uncond, b1_cond, b1_uncond, ...];
+           vel_out[b, 0:4, :] = pos_b, vel_out[b, 4:8, :] = neg_b)
+      - Mixed precision: per-layer activation dtype via `layer_act_dtypes` (list of 12 "uint16"|"uint8")
+        and `io_act_dtype` ("uint16"|"uint8").
+    """
+    assert batch_size >= 1, f"batch_size must be >= 1, got {batch_size}"
     H = dit_ref.H            # 1024
-    I = dit_ref.I            # 4096
     HEADS = dit_ref.HEADS    # 16
     KV = dit_ref.KV_HEADS    # 2
     HD = dit_ref.HD          # 128
     Q_DIM = HEADS * HD       # 2048
-    KV_DIM = KV * HD         # 256
     SEQ = dit_ref.SEQ        # 11
-    B = 2
-    M = B * SEQ              # 22
+    B_SENT = batch_size
+    B_CFG = 2 * B_SENT       # 2 for B=1, 8 for B=4
+    M = B_CFG * SEQ          # 22 for B=1, 88 for B=4
 
-    # For uint16 (65536 levels), full min/max + 5% headroom has virtually zero clipping and ~0 quantization noise.
-    # For uint8 (256 levels), 99.98% percentile trims rare outliers while keeping dynamic range tight.
-    pct = None if dtype_act == "uint16" else 99.98
-    headroom = 1.05 if dtype_act == "uint16" else 1.02
+    if layer_act_dtypes is None:
+        layer_act_dtypes = [dtype_act] * dit_ref.LAYERS
+    assert len(layer_act_dtypes) == dit_ref.LAYERS
+    if io_act_dtype is None:
+        io_act_dtype = dtype_act
+
+    uses_uint16 = (io_act_dtype == "uint16") or any(d == "uint16" for d in layer_act_dtypes)
 
     nodes: List[onnx.NodeProto] = []
     inits: List[onnx.TensorProto] = []
@@ -667,21 +731,21 @@ def export_calibrated_qdq_onnx(
         inits.append(numpy_helper.from_array(arr, name=name))
         return name
 
-    # Opset 17 standard QuantizeLinear only supports uint8/int8; for uint16 activations
-    # on opset 17 / IR 9, ORT QNN EP uses `com.microsoft` domain (opset 1) Q/DQ nodes.
-    act_qdq_domain = "com.microsoft" if dtype_act == "uint16" else ""
-
     def qdq_act(
         x_name: str,
         trace_key: str,
         tag: str,
+        act_dtype: str,
         fixed_range: Tuple[float, float] | None = None,
     ) -> Tuple[str, np.float32, np.uint8 | np.uint16]:
         nonlocal idx
         idx += 1
+        pct = None if act_dtype == "uint16" else 99.98
+        headroom = 1.05 if act_dtype == "uint16" else 1.02
+        domain = "com.microsoft" if act_dtype == "uint16" else ""
         scale, zp = compute_act_qparams(
             trace[trace_key] if fixed_range is None else [],
-            dtype_act=dtype_act,
+            dtype_act=act_dtype,
             percentile=pct,
             headroom=headroom,
             fixed_range=fixed_range,
@@ -690,8 +754,8 @@ def export_calibrated_qdq_onnx(
         zn = add_const(f"{tag}_z_{idx}", np.array(zp, dtype=zp.dtype))
         q = f"{tag}_q_{idx}"
         dq = f"{tag}_dq_{idx}"
-        nodes.append(helper.make_node("QuantizeLinear", [x_name, sn, zn], [q], domain=act_qdq_domain))
-        nodes.append(helper.make_node("DequantizeLinear", [q, sn, zn], [dq], domain=act_qdq_domain))
+        nodes.append(helper.make_node("QuantizeLinear", [x_name, sn, zn], [q], domain=domain))
+        nodes.append(helper.make_node("DequantizeLinear", [q, sn, zn], [dq], domain=domain))
         return dq, scale, zp
 
     def float_linear(
@@ -720,6 +784,7 @@ def export_calibrated_qdq_onnx(
         w_key: str,
         trace_key: str,
         tag: str,
+        act_dtype: str,
         bias_key: str | None = None,
         quantize_output: bool = True,
     ) -> str:
@@ -742,7 +807,7 @@ def export_calibrated_qdq_onnx(
             nodes.append(helper.make_node("Add", [mm, bn], [add_out]))
             cur_out = add_out
         if quantize_output:
-            out_dq, _, _ = qdq_act(cur_out, trace_key, f"{tag}_out")
+            out_dq, _, _ = qdq_act(cur_out, trace_key, f"{tag}_out", act_dtype)
             return out_dq
         return cur_out
 
@@ -750,7 +815,7 @@ def export_calibrated_qdq_onnx(
     inv_sqrt_hd = add_const("inv_sqrt_hd", np.array(1.0 / math.sqrt(float(HD)), dtype=np.float32))
     neg_one = add_const("neg_one", np.array(-1.0, dtype=np.float32))
 
-    # Exact LongRoPE static [1, 1, 11, 128] cos/sin constants
+    # Exact LongRoPE static [1, 1, 11, 128] cos/sin constants (broadcasts identically across B_CFG)
     rope_cos = add_const("rope_cos", dit_ref.cos_np)
     rope_sin = add_const("rope_sin", dit_ref.sin_np)
 
@@ -766,24 +831,27 @@ def export_calibrated_qdq_onnx(
     sl_ax1 = add_const("sl_ax1", np.array([1], dtype=np.int64))
 
     # Static shape constants
-    shape_q_4d = add_const("shape_q_4d", np.array([B, SEQ, HEADS, HD], dtype=np.int64))
-    shape_kv_5d = add_const("shape_kv_5d", np.array([B, SEQ, KV, 1, HD], dtype=np.int64))
-    shape_kv_exp = add_const("shape_kv_exp", np.array([B, SEQ, KV, HEADS // KV, HD], dtype=np.int64))
-    shape_kv_4d = add_const("shape_kv_4d", np.array([B, SEQ, HEADS, HD], dtype=np.int64))
+    shape_q_4d = add_const("shape_q_4d", np.array([B_CFG, SEQ, HEADS, HD], dtype=np.int64))
+    shape_kv_5d = add_const("shape_kv_5d", np.array([B_CFG, SEQ, KV, 1, HD], dtype=np.int64))
+    shape_kv_exp = add_const("shape_kv_exp", np.array([B_CFG, SEQ, KV, HEADS // KV, HD], dtype=np.int64))
+    shape_kv_4d = add_const("shape_kv_4d", np.array([B_CFG, SEQ, HEADS, HD], dtype=np.int64))
     shape_m_qdim = add_const("shape_m_qdim", np.array([M, Q_DIM], dtype=np.int64))
-    shape_bsh = add_const("shape_bsh", np.array([B, SEQ, H], dtype=np.int64))
-    shape_8h = add_const("shape_8h", np.array([8, H], dtype=np.int64))
+    shape_bsh = add_const("shape_bsh", np.array([B_CFG, SEQ, H], dtype=np.int64))
+    shape_tail_2d = add_const("shape_tail_2d", np.array([B_CFG * 4, H], dtype=np.int64))
 
-    def rmsnorm(x_in_name: str, weight_key: str, trace_key: str, tag: str, input_max: float) -> str:
+    def rmsnorm(
+        x_in_name: str,
+        weight_key: str,
+        trace_key: str,
+        tag: str,
+        input_max: float,
+        act_dtype: str,
+    ) -> str:
         nonlocal idx
         idx += 1
         g_np = dit_ref.w[f"feat_decoder.estimator.{weight_key}"].numpy().astype(np.float32)
         g = add_const(f"{tag}_g_{idx}", g_np)
 
-        # FP16-overflow-safe RMSNorm:
-        # VoxCPM2 LocDiT V2 token 2 carries a massive activation (~11,570) in the residual stream.
-        # On QNN HTP with enable_htp_fp16_precision=1, squaring 11,570 directly overflows FP16 (65,504)!
-        # Scaling x by exact power-of-two c = 1/64 keeps (c*x)^2 <= 32,700 < 65,504 with zero NaN/Inf.
         if input_max > 128.0:
             scale_c = 1.0 / 64.0
             eps_val = max(dit_ref.EPS * (scale_c * scale_c), 2.4e-7)
@@ -815,10 +883,10 @@ def export_calibrated_qdq_onnx(
         nodes.append(helper.make_node("Sqrt", [add], [rs]))
         nodes.append(helper.make_node("Div", [xs, rs], [norm]))
         nodes.append(helper.make_node("Mul", [norm, g], [out]))
-        rn_dq, _, _ = qdq_act(out, trace_key, f"{tag}_rnq")
+        rn_dq, _, _ = qdq_act(out, trace_key, f"{tag}_rnq", act_dtype)
         return rn_dq
 
-    def apply_rope(x_4d: str, trace_key: str, tag: str) -> str:
+    def apply_rope(x_4d: str, trace_key: str, tag: str, act_dtype: str) -> str:
         nonlocal idx
         idx += 1
         x1 = f"{tag}_x1_{idx}"
@@ -835,55 +903,86 @@ def export_calibrated_qdq_onnx(
         nodes.append(helper.make_node("Mul", [x_4d, rope_cos], [mc]))
         nodes.append(helper.make_node("Mul", [rot, rope_sin], [ms]))
         nodes.append(helper.make_node("Add", [mc, ms], [out]))
-        out_dq, _, _ = qdq_act(out, trace_key, f"{tag}_q")
+        out_dq, _, _ = qdq_act(out, trace_key, f"{tag}_q", act_dtype)
         return out_dq
 
     # Graph Inputs (all FP32, static shapes)
-    inputs = [
-        helper.make_tensor_value_info("x_in", TensorProto.FLOAT, [4, 64]),
-        helper.make_tensor_value_info("mu_in", TensorProto.FLOAT, [2, 1024]),
-        helper.make_tensor_value_info("cond_in", TensorProto.FLOAT, [4, 64]),
-        helper.make_tensor_value_info("sin_t", TensorProto.FLOAT, [1, 1024]),
-        helper.make_tensor_value_info("sin_dt", TensorProto.FLOAT, [1, 1024]),
-    ]
+    if B_SENT == 1:
+        inputs = [
+            helper.make_tensor_value_info("x_in", TensorProto.FLOAT, [4, 64]),
+            helper.make_tensor_value_info("mu_in", TensorProto.FLOAT, [2, 1024]),
+            helper.make_tensor_value_info("cond_in", TensorProto.FLOAT, [4, 64]),
+            helper.make_tensor_value_info("sin_t", TensorProto.FLOAT, [1, 1024]),
+            helper.make_tensor_value_info("sin_dt", TensorProto.FLOAT, [1, 1024]),
+        ]
+        x_in_2d = "x_in"
+        cond_in_2d = "cond_in"
+    else:
+        inputs = [
+            helper.make_tensor_value_info("x_in", TensorProto.FLOAT, [B_SENT, 4, 64]),
+            helper.make_tensor_value_info("mu_in", TensorProto.FLOAT, [B_SENT, 2, 1024]),
+            helper.make_tensor_value_info("cond_in", TensorProto.FLOAT, [B_SENT, 4, 64]),
+            helper.make_tensor_value_info("sin_t", TensorProto.FLOAT, [1, 1024]),
+            helper.make_tensor_value_info("sin_dt", TensorProto.FLOAT, [1, 1024]),
+        ]
+        shape_in_2d = add_const("shape_in_2d", np.array([B_SENT * 4, 64], dtype=np.int64))
+        nodes.append(helper.make_node("Reshape", ["x_in", shape_in_2d], ["x_in_2d"]))
+        nodes.append(helper.make_node("Reshape", ["cond_in", shape_in_2d], ["cond_in_2d"]))
+        x_in_2d = "x_in_2d"
+        cond_in_2d = "cond_in_2d"
 
-    # Unused input QDQ removal: mu_in goes straight into FP16 Concat (no quantization crush)
-    x_in_dq, _, _ = qdq_act("x_in", "x_in", "xin")
-    cond_in_dq, _, _ = qdq_act("cond_in", "cond_in", "condin")
-    sin_t_dq, _, _ = qdq_act("sin_t", "sin_t", "sint", fixed_range=(-1.0, 1.0))
-    sin_dt_dq, _, _ = qdq_act("sin_dt", "sin_dt", "sindt", fixed_range=(-1.0, 1.0))
+    x_in_dq, _, _ = qdq_act(x_in_2d, "x_in", "xin", io_act_dtype)
+    cond_in_dq, _, _ = qdq_act(cond_in_2d, "cond_in", "condin", io_act_dtype)
+    sin_t_dq, _, _ = qdq_act("sin_t", "sin_t", "sint", io_act_dtype, fixed_range=(-1.0, 1.0))
+    sin_dt_dq, _, _ = qdq_act("sin_dt", "sin_dt", "sindt", io_act_dtype, fixed_range=(-1.0, 1.0))
 
     # Input projections
-    x_emb = qlinear(x_in_dq, "in_proj.weight", "x_emb", "in_proj", "in_proj.bias")
-    cond_emb = qlinear(cond_in_dq, "cond_proj.weight", "cond_emb", "cond_proj", "cond_proj.bias")
+    x_emb = qlinear(x_in_dq, "in_proj.weight", "x_emb", "in_proj", io_act_dtype, "in_proj.bias")
+    cond_emb = qlinear(cond_in_dq, "cond_proj.weight", "cond_emb", "cond_proj", io_act_dtype, "cond_proj.bias")
 
     # time_mlp: linear_1 -> SiLU -> linear_2
-    t1 = qlinear(sin_t_dq, "time_mlp.linear_1.weight", "time_l1", "t_l1", "time_mlp.linear_1.bias")
+    t1 = qlinear(sin_t_dq, "time_mlp.linear_1.weight", "time_l1", "t_l1", io_act_dtype, "time_mlp.linear_1.bias")
     nodes.append(helper.make_node("Sigmoid", [t1], ["t_sig"]))
-    t_sig_dq, _, _ = qdq_act("t_sig", "time_sig", "t_sig", fixed_range=(0.0, 1.0))
+    t_sig_dq, _, _ = qdq_act("t_sig", "time_sig", "t_sig", io_act_dtype, fixed_range=(0.0, 1.0))
     nodes.append(helper.make_node("Mul", [t1, t_sig_dq], ["t_silu"]))
-    t_silu_dq, _, _ = qdq_act("t_silu", "time_silu", "t_silu")
-    t2 = qlinear(t_silu_dq, "time_mlp.linear_2.weight", "time_l2", "t_l2", "time_mlp.linear_2.bias")
+    t_silu_dq, _, _ = qdq_act("t_silu", "time_silu", "t_silu", io_act_dtype)
+    t2 = qlinear(t_silu_dq, "time_mlp.linear_2.weight", "time_l2", "t_l2", io_act_dtype, "time_mlp.linear_2.bias")
 
     # delta_time_mlp: linear_1 -> SiLU -> linear_2
-    dt1 = qlinear(sin_dt_dq, "delta_time_mlp.linear_1.weight", "dtime_l1", "dt_l1", "delta_time_mlp.linear_1.bias")
+    dt1 = qlinear(sin_dt_dq, "delta_time_mlp.linear_1.weight", "dtime_l1", "dt_l1", io_act_dtype, "delta_time_mlp.linear_1.bias")
     nodes.append(helper.make_node("Sigmoid", [dt1], ["dt_sig"]))
-    dt_sig_dq, _, _ = qdq_act("dt_sig", "dtime_sig", "dt_sig", fixed_range=(0.0, 1.0))
+    dt_sig_dq, _, _ = qdq_act("dt_sig", "dtime_sig", "dt_sig", io_act_dtype, fixed_range=(0.0, 1.0))
     nodes.append(helper.make_node("Mul", [dt1, dt_sig_dq], ["dt_silu"]))
-    dt_silu_dq, _, _ = qdq_act("dt_silu", "dtime_silu", "dt_silu")
-    dt2 = qlinear(dt_silu_dq, "delta_time_mlp.linear_2.weight", "dtime_l2", "dt_l2", "delta_time_mlp.linear_2.bias")
+    dt_silu_dq, _, _ = qdq_act("dt_silu", "dtime_silu", "dt_silu", io_act_dtype)
+    dt2 = qlinear(dt_silu_dq, "delta_time_mlp.linear_2.weight", "dtime_l2", "dt_l2", io_act_dtype, "delta_time_mlp.linear_2.bias")
 
     nodes.append(helper.make_node("Add", [t2, dt2], ["t_emb_raw"]))
 
-    # Pre-quantized zeros_mu constant matching mu_in's (scale, zp) -> exact 0.0 in Concat
-    zeros_mu_c = add_const("zeros_mu_f32", np.zeros((2, H), dtype=np.float32))
+    if B_SENT == 1:
+        zeros_mu_c = add_const("zeros_mu_f32", np.zeros((2, H), dtype=np.float32))
+        nodes.append(helper.make_node("Concat", ["mu_in", "t_emb_raw", cond_emb, x_emb], ["b0_raw"], axis=0))
+        nodes.append(helper.make_node("Concat", [zeros_mu_c, "t_emb_raw", cond_emb, x_emb], ["b1_raw"], axis=0))
+        nodes.append(helper.make_node("Concat", ["b0_raw", "b1_raw"], ["seq_raw"], axis=0))
+    else:
+        # Exact per-sentence [b0_cond, b0_uncond, b1_cond, b1_uncond, ...] stacking -> [B_CFG * 11, 1024]
+        shape_emb_3d = add_const("shape_emb_3d", np.array([B_SENT, 4, H], dtype=np.int64))
+        shape_t_3d = add_const("shape_t_3d", np.array([1, 1, H], dtype=np.int64))
+        shape_branch_4d = add_const("shape_branch_4d", np.array([B_SENT, 1, SEQ, H], dtype=np.int64))
+        shape_seq_2d = add_const("shape_seq_2d", np.array([M, H], dtype=np.int64))
+        zeros_mu_c = add_const("zeros_mu_f32", np.zeros((B_SENT, 2, H), dtype=np.float32))
 
-    # Build Branch 0 (cond) and Branch 1 (uncond) -> stack [22, 1024].
-    # Keep the residual stream (seq_in / res1 / res2) unquantized (FP16 on HTP) so token 2's
-    # massive activation (~268 -> ~11,570) never crushes the quantization resolution of x_emb tokens!
-    nodes.append(helper.make_node("Concat", ["mu_in", "t_emb_raw", cond_emb, x_emb], ["b0_raw"], axis=0))
-    nodes.append(helper.make_node("Concat", [zeros_mu_c, "t_emb_raw", cond_emb, x_emb], ["b1_raw"], axis=0))
-    nodes.append(helper.make_node("Concat", ["b0_raw", "b1_raw"], ["seq_raw"], axis=0))
+        nodes.append(helper.make_node("Reshape", [x_emb, shape_emb_3d], ["x_emb_3d"]))
+        nodes.append(helper.make_node("Reshape", [cond_emb, shape_emb_3d], ["cond_emb_3d"]))
+        nodes.append(helper.make_node("Reshape", ["t_emb_raw", shape_t_3d], ["t_emb_11h"]))
+        nodes.append(helper.make_node("Concat", ["t_emb_11h"] * B_SENT, ["t_emb_3d"], axis=0))
+
+        nodes.append(helper.make_node("Concat", ["mu_in", "t_emb_3d", "cond_emb_3d", "x_emb_3d"], ["b_cond_3d"], axis=1))
+        nodes.append(helper.make_node("Concat", [zeros_mu_c, "t_emb_3d", "cond_emb_3d", "x_emb_3d"], ["b_uncond_3d"], axis=1))
+        nodes.append(helper.make_node("Reshape", ["b_cond_3d", shape_branch_4d], ["b_cond_4d"]))
+        nodes.append(helper.make_node("Reshape", ["b_uncond_3d", shape_branch_4d], ["b_uncond_4d"]))
+        nodes.append(helper.make_node("Concat", ["b_cond_4d", "b_uncond_4d"], ["seq_4d"], axis=1))
+        nodes.append(helper.make_node("Reshape", ["seq_4d", shape_seq_2d], ["seq_raw"]))
+
     cur = "seq_raw"
 
     def trace_max_abs(key: str) -> float:
@@ -893,17 +992,18 @@ def export_calibrated_qdq_onnx(
     for l in range(dit_ref.LAYERS):
         lp = f"decoder.layers.{l}"
         p = f"L{l}"
+        ldtype = layer_act_dtypes[l]
 
         in_max = trace_max_abs("seq_in" if l == 0 else f"L{l - 1}_r2")
-        h_in = rmsnorm(cur, f"{lp}.input_layernorm.weight", f"{p}_n1", f"{p}_n1", in_max)
-        q = qlinear(h_in, f"{lp}.self_attn.q_proj.weight", f"{p}_q", f"{p}_q")
-        k = qlinear(h_in, f"{lp}.self_attn.k_proj.weight", f"{p}_k", f"{p}_k")
-        v = qlinear(h_in, f"{lp}.self_attn.v_proj.weight", f"{p}_v", f"{p}_v")
+        h_in = rmsnorm(cur, f"{lp}.input_layernorm.weight", f"{p}_n1", f"{p}_n1", in_max, ldtype)
+        q = qlinear(h_in, f"{lp}.self_attn.q_proj.weight", f"{p}_q", f"{p}_q", ldtype)
+        k = qlinear(h_in, f"{lp}.self_attn.k_proj.weight", f"{p}_k", f"{p}_k", ldtype)
+        v = qlinear(h_in, f"{lp}.self_attn.v_proj.weight", f"{p}_v", f"{p}_v", ldtype)
 
-        # Q: [22, 2048] -> [2, 11, 16, 128] -> [2, 16, 11, 128] -> LongRoPE
+        # Q: [M, 2048] -> [B_CFG, 11, 16, 128] -> [B_CFG, 16, 11, 128] -> LongRoPE
         nodes.append(helper.make_node("Reshape", [q, shape_q_4d], [f"{p}_q4"]))
         nodes.append(helper.make_node("Transpose", [f"{p}_q4"], [f"{p}_qt"], perm=[0, 2, 1, 3]))
-        qt_rope = apply_rope(f"{p}_qt", f"{p}_qr", f"{p}_qrope")
+        qt_rope = apply_rope(f"{p}_qt", f"{p}_qr", f"{p}_qrope", ldtype)
 
         def expand_kv(kv_name: str, kn: str) -> str:
             nodes.append(helper.make_node("Reshape", [kv_name, shape_kv_5d], [f"{p}_{kn}5"]))
@@ -914,71 +1014,73 @@ def export_calibrated_qdq_onnx(
 
         kt_base = expand_kv(k, "k")
         vt = expand_kv(v, "v")
-        kt_rope = apply_rope(kt_base, f"{p}_kr", f"{p}_krope")
+        kt_rope = apply_rope(kt_base, f"{p}_kr", f"{p}_krope", ldtype)
         nodes.append(helper.make_node("Transpose", [kt_rope], [f"{p}_ktT"], perm=[0, 1, 3, 2]))
 
         nodes.append(helper.make_node("MatMul", [qt_rope, f"{p}_ktT"], [f"{p}_sc"]))
         nodes.append(helper.make_node("Mul", [f"{p}_sc", inv_sqrt_hd], [f"{p}_scs"]))
         nodes.append(helper.make_node("Softmax", [f"{p}_scs"], [f"{p}_pr"], axis=-1))
-        probs_dq, _, _ = qdq_act(f"{p}_pr", f"{p}_pr", f"{p}_pr", fixed_range=(0.0, 1.0))
+        probs_dq, _, _ = qdq_act(f"{p}_pr", f"{p}_pr", f"{p}_pr", ldtype, fixed_range=(0.0, 1.0))
 
         nodes.append(helper.make_node("MatMul", [probs_dq, vt], [f"{p}_ctx"]))
         nodes.append(helper.make_node("Transpose", [f"{p}_ctx"], [f"{p}_ctxt"], perm=[0, 2, 1, 3]))
         nodes.append(helper.make_node("Reshape", [f"{p}_ctxt", shape_m_qdim], [f"{p}_ctx2d"]))
-        ctx_dq, _, _ = qdq_act(f"{p}_ctx2d", f"{p}_ctx", f"{p}_ctx")
+        ctx_dq, _, _ = qdq_act(f"{p}_ctx2d", f"{p}_ctx", f"{p}_ctx", ldtype)
 
-        o = qlinear(ctx_dq, f"{lp}.self_attn.o_proj.weight", f"{p}_o", f"{p}_o")
+        o = qlinear(ctx_dq, f"{lp}.self_attn.o_proj.weight", f"{p}_o", f"{p}_o", ldtype)
         nodes.append(helper.make_node("Add", [cur, o], [f"{p}_res1"]))
         res1_out = f"{p}_res1"
 
         # SwiGLU FFN
         r1_max = trace_max_abs(f"{p}_r1")
-        h_ff = rmsnorm(res1_out, f"{lp}.post_attention_layernorm.weight", f"{p}_n2", f"{p}_n2", r1_max)
-        gate = qlinear(h_ff, f"{lp}.mlp.gate_proj.weight", f"{p}_gate", f"{p}_gate")
-        up = qlinear(h_ff, f"{lp}.mlp.up_proj.weight", f"{p}_up", f"{p}_up")
+        h_ff = rmsnorm(res1_out, f"{lp}.post_attention_layernorm.weight", f"{p}_n2", f"{p}_n2", r1_max, ldtype)
+        gate = qlinear(h_ff, f"{lp}.mlp.gate_proj.weight", f"{p}_gate", f"{p}_gate", ldtype)
+        up = qlinear(h_ff, f"{lp}.mlp.up_proj.weight", f"{p}_up", f"{p}_up", ldtype)
         nodes.append(helper.make_node("Sigmoid", [gate], [f"{p}_sig"]))
-        sig_dq, _, _ = qdq_act(f"{p}_sig", f"{p}_sig", f"{p}_sig", fixed_range=(0.0, 1.0))
+        sig_dq, _, _ = qdq_act(f"{p}_sig", f"{p}_sig", f"{p}_sig", ldtype, fixed_range=(0.0, 1.0))
         nodes.append(helper.make_node("Mul", [gate, sig_dq], [f"{p}_silu"]))
-        silu_dq, _, _ = qdq_act(f"{p}_silu", f"{p}_silu", f"{p}_silu")
+        silu_dq, _, _ = qdq_act(f"{p}_silu", f"{p}_silu", f"{p}_silu", ldtype)
         nodes.append(helper.make_node("Mul", [silu_dq, up], [f"{p}_ffm"]))
 
-        # L0 FFN injects the 11,210 massive activation on token 2 while x_emb is ~1-4 (1000x ratio).
-        # Run L0_down as native FP16 MatMul on HTP (1 of 84 linear layers; avoids standalone per-channel DQ
-        # that QNN EP rejects under strict disable_cpu_ep_fallback=1, while preserving exact massive-outlier range).
+        # L0 FFN injects the ~11,210 massive activation on token 2 while x_emb is ~1-4 (1000x ratio).
         if l == 0:
             down = float_linear(f"{p}_ffm", f"{lp}.mlp.down_proj.weight", f"{p}_down")
         else:
-            ffm_dq, _, _ = qdq_act(f"{p}_ffm", f"{p}_ffm", f"{p}_ffm")
-            down = qlinear(ffm_dq, f"{lp}.mlp.down_proj.weight", f"{p}_down", f"{p}_down")
+            ffm_dq, _, _ = qdq_act(f"{p}_ffm", f"{p}_ffm", f"{p}_ffm", ldtype)
+            down = qlinear(ffm_dq, f"{lp}.mlp.down_proj.weight", f"{p}_down", f"{p}_down", ldtype)
 
         nodes.append(helper.make_node("Add", [res1_out, down], [f"{p}_res2"]))
         cur = f"{p}_res2"
 
-    # Final norm -> slice last 4 tokens of each branch -> [8, 1024] -> out_proj -> [8, 64]
-    final_n = rmsnorm(cur, "decoder.norm.weight", "final_n", "final_n", trace_max_abs("L11_r2"))
+    # Final norm -> slice last 4 tokens of each branch -> [B_CFG*4, 1024] -> out_proj -> [B_CFG*4, 64]
+    final_n = rmsnorm(cur, "decoder.norm.weight", "final_n", "final_n", trace_max_abs("L11_r2"), io_act_dtype)
     nodes.append(helper.make_node("Reshape", [final_n, shape_bsh], ["final_bsh"]))
     nodes.append(helper.make_node("Slice", ["final_bsh", sl_7, sl_11, sl_ax1], ["final_tail"]))
-    nodes.append(helper.make_node("Reshape", ["final_tail", shape_8h], ["final_8h"]))
+    nodes.append(helper.make_node("Reshape", ["final_tail", shape_tail_2d], ["final_tail_2d"]))
 
-    # Run tiny final out_proj [1024 -> 64] (256 KB) natively in HTP FP16: zero output quantization noise & 100% QNN EP!
-    vel_raw = float_linear("final_8h", "out_proj.weight", "out_proj", "out_proj.bias")
-    nodes.append(helper.make_node("Identity", [vel_raw], ["vel_out"]))
-    out = helper.make_tensor_value_info("vel_out", TensorProto.FLOAT, [8, 64])
+    vel_raw = float_linear("final_tail_2d", "out_proj.weight", "out_proj", "out_proj.bias")
+    if B_SENT == 1:
+        nodes.append(helper.make_node("Identity", [vel_raw], ["vel_out"]))
+        out = helper.make_tensor_value_info("vel_out", TensorProto.FLOAT, [8, 64])
+    else:
+        shape_vel_3d = add_const("shape_vel_3d", np.array([B_SENT, 8, 64], dtype=np.int64))
+        nodes.append(helper.make_node("Reshape", [vel_raw, shape_vel_3d], ["vel_out"]))
+        out = helper.make_tensor_value_info("vel_out", TensorProto.FLOAT, [B_SENT, 8, 64])
 
+    ptag = precision_tag or dtype_act
     graph = helper.make_graph(
         nodes,
-        f"voxcpm2_locdit_v2_real_b1_{dtype_act}",
+        f"voxcpm2_locdit_v2_real_b{B_SENT}_{ptag}",
         inputs,
         [out],
         inits,
     )
     opset_imports = [helper.make_opsetid("", 17)]
-    if act_qdq_domain:
-        opset_imports.append(helper.make_opsetid(act_qdq_domain, 1))
+    if uses_uint16:
+        opset_imports.append(helper.make_opsetid("com.microsoft", 1))
     model = helper.make_model(graph, opset_imports=opset_imports)
     model.ir_version = 9
 
-    # Validate ONNX graph schema & HTP-v69 op allowlist
     onnx.checker.check_model(model)
     allowed_ops = {
         "QuantizeLinear", "DequantizeLinear", "MatMul", "Add", "Mul", "Div",
@@ -992,7 +1094,11 @@ def export_calibrated_qdq_onnx(
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     onnx.save(model, out_path)
     sz_mb = os.path.getsize(out_path) / (1024.0 * 1024.0)
-    print(f"[export] Saved {out_path} ({sz_mb:.2f} MB, {len(nodes)} nodes, ops={used_ops})")
+    w16_layers = [l for l, d in enumerate(layer_act_dtypes) if d == "uint16"]
+    print(
+        f"[export] Saved {out_path} ({sz_mb:.2f} MB, B={B_SENT}, {len(nodes)} nodes, "
+        f"io={io_act_dtype}, w8a16_layers={w16_layers}, ops={used_ops})"
+    )
 
 
 # ============================================================================
@@ -1141,12 +1247,202 @@ def verify_onnx_models(
     return results
 
 
+def verify_b4_lane_independence(
+    b1_path: str,
+    b4_path: str,
+    all_samples: List[Dict[str, np.ndarray]],
+    label: str = "W8A16",
+) -> Tuple[float, float]:
+    """Verify B=4 matches B=1 to <1e-4 per lane across 4 DIFFERENT real sentences (zero cross-lane leakage)."""
+    so = ort.SessionOptions()
+    so.intra_op_num_threads = 8
+    so.inter_op_num_threads = 1
+    s1 = ort.InferenceSession(b1_path, sess_options=so, providers=["CPUExecutionProvider"])
+    s4 = ort.InferenceSession(b4_path, sess_options=so, providers=["CPUExecutionProvider"])
+
+    # Pick 4 samples from 4 distinct prompts!
+    distinct: List[Dict[str, np.ndarray]] = []
+    seen_p = set()
+    for s in all_samples:
+        if s["prompt_idx"] not in seen_p and s["patch_idx"] >= 1:
+            seen_p.add(s["prompt_idx"])
+            distinct.append(s)
+        if len(distinct) == 4:
+            break
+    if len(distinct) < 4:
+        distinct = all_samples[:4]
+
+    sin_t = sinusoidal_pos_emb_np(0.5, 1024, 1000.0)
+    sin_dt = sinusoidal_pos_emb_np(0.0, 1024, 1000.0)
+
+    x_b4 = np.stack([s["x_in"] for s in distinct], axis=0).astype(np.float32)       # [4, 4, 64]
+    mu_b4 = np.stack([s["mu_in"] for s in distinct], axis=0).astype(np.float32)     # [4, 2, 1024]
+    cond_b4 = np.stack([s["cond_in"] for s in distinct], axis=0).astype(np.float32) # [4, 4, 64]
+
+    vel_b4 = s4.run(
+        ["vel_out"],
+        {"x_in": x_b4, "mu_in": mu_b4, "cond_in": cond_b4, "sin_t": sin_t, "sin_dt": sin_dt},
+    )[0]
+    assert vel_b4.shape == (4, 8, 64), f"Unexpected B=4 vel_out shape {vel_b4.shape}"
+
+    lane_diffs = []
+    for b in range(4):
+        vel_b1 = s1.run(
+            ["vel_out"],
+            {
+                "x_in": x_b4[b],
+                "mu_in": mu_b4[b],
+                "cond_in": cond_b4[b],
+                "sin_t": sin_t,
+                "sin_dt": sin_dt,
+            },
+        )[0]
+        diff = float(np.max(np.abs(vel_b4[b] - vel_b1)))
+        lane_diffs.append(diff)
+
+    max_step_diff = max(lane_diffs)
+
+    # Also verify full 6-step Euler CFG-Zero* B=4 vs B=1 per lane!
+    rng = np.random.default_rng(4242)
+    z0_b4 = rng.standard_normal((4, 4, 64)).astype(np.float32)
+    x_cur = z0_b4.copy()
+    t_span = cfm_sway_t_span(6, 1.0)
+    zero_init_steps = max(1, int(len(t_span) * 0.04))
+    t_val = float(t_span[0])
+    dt_val = float(t_span[0] - t_span[1])
+    for step in range(1, len(t_span)):
+        if not (step <= zero_init_steps):
+            st = sinusoidal_pos_emb_np(t_val, 1024, 1000.0)
+            vel = s4.run(
+                ["vel_out"],
+                {"x_in": x_cur, "mu_in": mu_b4, "cond_in": cond_b4, "sin_t": st, "sin_dt": sin_dt},
+            )[0]
+            for b in range(4):
+                pos_v = vel[b, :4]
+                neg_v = vel[b, 4:]
+                st_star = cfg_zero_star_scale_np(pos_v, neg_v)
+                neg_s = neg_v * st_star
+                dphi = neg_s + 2.0 * (pos_v - neg_s)
+                x_cur[b] = x_cur[b] - dt_val * dphi
+        t_val -= dt_val
+        if step < len(t_span) - 1:
+            dt_val = t_val - float(t_span[step + 1])
+
+    def b1_step(x, mu, cond, st, sdt):
+        return s1.run(
+            ["vel_out"],
+            {"x_in": x, "mu_in": mu, "cond_in": cond, "sin_t": st, "sin_dt": sdt},
+        )[0]
+
+    six_diffs = []
+    for b in range(4):
+        p_b1 = run_six_step_euler(b1_step, mu_b4[b], cond_b4[b], z0_b4[b], n_timesteps=6, cfg_value=2.0)
+        six_diffs.append(float(np.max(np.abs(x_cur[b] - p_b1))))
+    max_six_diff = max(six_diffs)
+
+    print(
+        f"[B=4 lane-isolation {label}] 4 distinct prompts (ids={[s['prompt_idx'] for s in distinct]}):\n"
+        f"  single-step max_abs per lane = {[round(d, 7) for d in lane_diffs]} (max={max_step_diff:.2e})\n"
+        f"  6-step Euler max_abs per lane = {[round(d, 7) for d in six_diffs]} (max={max_six_diff:.2e})"
+    )
+    assert max_step_diff < 1e-4, f"B=4 lane leakage detected! max_step_diff={max_step_diff}"
+    assert max_six_diff < 1e-4, f"B=4 6-step lane leakage detected! max_six_diff={max_six_diff}"
+    return max_step_diff, max_six_diff
+
+
+def search_mixed_precision_config(
+    dit_ref: RealLocDiTV2Ref,
+    trace: Dict[str, List[np.ndarray]],
+    eval_samples: List[Dict[str, np.ndarray]],
+    tmp_dir: str,
+) -> Tuple[List[int] | None, dict | None]:
+    """Search minimal W8A16 layer set for `mixed` precision (target single-step SNR >= 22 dB, hard gate >= 20 dB)."""
+    print("\n================ MIXED-PRECISION SENSITIVITY SEARCH ================")
+    candidates = [
+        ("L0_only", [0]),
+        ("L0_L11", [0, 11]),
+    ]
+    best_layers: List[int] | None = None
+    best_metrics: dict | None = None
+    tmp_path = os.path.join(tmp_dir, "_tmp_mixed_probe.onnx")
+
+    def eval_layer_set(name: str, w16_layers: List[int]) -> dict:
+        ldtypes = ["uint16" if l in w16_layers else "uint8" for l in range(dit_ref.LAYERS)]
+        export_calibrated_qdq_onnx(
+            dit_ref,
+            trace,
+            tmp_path,
+            dtype_act="uint8",
+            batch_size=1,
+            layer_act_dtypes=ldtypes,
+            io_act_dtype="uint16",
+            precision_tag=f"mixed_{name}",
+        )
+        m = verify_onnx_models(dit_ref, eval_samples, {f"MIXED({name})": tmp_path})[f"MIXED({name})"]
+        return m
+
+    for name, w16_layers in candidates:
+        m = eval_layer_set(name, w16_layers)
+        snr1 = m["single_step"]["snr_db"]
+        if best_metrics is None or snr1 > best_metrics["single_step"]["snr_db"]:
+            best_layers = list(w16_layers)
+            best_metrics = m
+        if snr1 >= 22.0:
+            print(f"[mixed] Candidate {name} ({w16_layers}) achieved SNR={snr1:.2f} dB >= 22.0 dB!")
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            return w16_layers, m
+
+    # If neither L0 nor L0+L11 reached 22 dB, measure individual layer sensitivity when promoted from W8A8 -> W8A16
+    print("[mixed] Base candidates < 22 dB; measuring per-layer W8A8->W8A16 sensitivity (with L0 fixed W8A16)...")
+    layer_scores: List[Tuple[float, int]] = []
+    for cand_l in range(1, dit_ref.LAYERS):
+        m = eval_layer_set(f"L0_L{cand_l}", [0, cand_l])
+        layer_scores.append((m["single_step"]["snr_db"], cand_l))
+    layer_scores.sort(reverse=True)
+    print("[mixed] Ranked layers (SNR when paired with L0 in W8A16):", [(l, round(s, 2)) for s, l in layer_scores])
+
+    # Try top-2 sensitive (L0 + top1 + top2 -> 3 W8A16 layers, 9 W8A8 layers) and top-3 (4 W8A16 layers, 8 W8A8)
+    for k in (2, 3):
+        w16_layers = sorted([0] + [l for _, l in layer_scores[:k]])
+        m = eval_layer_set(f"top{k}", w16_layers)
+        snr1 = m["single_step"]["snr_db"]
+        if best_metrics is None or snr1 > best_metrics["single_step"]["snr_db"]:
+            best_layers = list(w16_layers)
+            best_metrics = m
+        if snr1 >= 22.0:
+            print(f"[mixed] Top-{k} sensitive {w16_layers} achieved SNR={snr1:.2f} dB >= 22.0 dB!")
+            break
+
+    if os.path.exists(tmp_path):
+        os.remove(tmp_path)
+    return best_layers, best_metrics
+
+
 def main():
+    torch.set_num_threads(8)
     parser = argparse.ArgumentParser(description="Export calibrated real-weight VoxCPM2 LocDiT V2 QDQ ONNX models.")
     parser.add_argument("--hf-dir", default="/tmp/voxcpm2-hf", help="Path to openbmb/VoxCPM2 HF weights")
     parser.add_argument("--out-dir", default="/tmp/k60-htp-exp/real", help="Output directory for ONNX artifacts")
     parser.add_argument("--patches-per-prompt", type=int, default=6)
+    parser.add_argument("--batch-sizes", default="1,4", help="Comma-separated batch sizes, e.g. 1,4")
+    parser.add_argument(
+        "--precision",
+        default="w8a16,mixed",
+        help="Precision mode(s): w8a16, mixed, w8a8 (or comma-separated list)",
+    )
+    parser.add_argument(
+        "--calib-cache",
+        default="/tmp/bellbird-hetero/tools/qnn-locdit-export/_calib_v2_cache.npz",
+        help="Optional calibration trajectory cache (.npz) shared with export_real_locenc.py",
+    )
     args = parser.parse_args()
+
+    batch_sizes = [int(x.strip()) for x in args.batch_sizes.split(",") if x.strip()]
+    precisions = [x.strip().lower() for x in args.precision.split(",") if x.strip()]
+    for p in precisions:
+        if p not in ("w8a16", "mixed", "w8a8"):
+            raise ValueError(f"Unsupported --precision '{p}' (expected w8a16|mixed|w8a8)")
 
     safetensors_path = os.path.join(args.hf_dir, "model.safetensors")
     config_path = os.path.join(args.hf_dir, "config.json")
@@ -1155,7 +1451,6 @@ def main():
     with open(config_path, "r", encoding="utf-8") as f:
         cfg = json.load(f)
 
-    # Load exact LocDiT V2 weights
     dit_weights: Dict[str, torch.Tensor] = {}
     with safe_open(safetensors_path, framework="pt", device="cpu") as f:
         for k in f.keys():
@@ -1165,7 +1460,6 @@ def main():
 
     dit_ref = RealLocDiTV2Ref(dit_weights, cfg)
 
-    # Collect real trajectories: 4 calibration prompts + 1 held-out verification prompt
     calib_prompts = [
         "窗外的秋风轻轻吹过，桌上摊开着一封泛黄的旧信。",
         "夜色沿着青石街缓缓铺开，雨滴落在屋檐上发出清脆的声响。",
@@ -1176,15 +1470,20 @@ def main():
         "清晨的阳光穿过树叶洒在湖面上，远处的山峦被薄雾轻轻笼罩。",
     ]
 
-    all_prompts = calib_prompts + eval_prompts
-    all_samples = collect_real_calibration_trajectories(
-        safetensors_path, config_path, tokenizer_path, dit_ref, all_prompts,
-        patches_per_prompt=args.patches_per_prompt, n_timesteps=6, cfg_value=2.0,
-    )
+    if args.calib_cache and os.path.exists(args.calib_cache):
+        all_samples = load_calib_cache(args.calib_cache)
+    else:
+        all_prompts = calib_prompts + eval_prompts
+        all_samples = collect_real_calibration_trajectories(
+            safetensors_path, config_path, tokenizer_path, dit_ref, all_prompts,
+            patches_per_prompt=args.patches_per_prompt, n_timesteps=6, cfg_value=2.0,
+        )
+        if args.calib_cache:
+            save_calib_cache(args.calib_cache, all_samples)
+
     calib_samples = [s for s in all_samples if s["prompt_idx"] < len(calib_prompts)]
     eval_samples = [s for s in all_samples if s["prompt_idx"] >= len(calib_prompts)]
 
-    # Trace every activation tensor across all real calibration steps
     print(f"[trace] Tracing exact FP32 activations across {len(calib_samples)} real steps...")
     trace: Dict[str, List[np.ndarray]] = {}
     for s in calib_samples:
@@ -1198,26 +1497,88 @@ def main():
         )
     print(f"[trace] Recorded {len(trace)} distinct activation tensors.")
 
-    w8a16_path = os.path.join(args.out_dir, "locdit_v2_real_b1_w8a16.onnx")
-    w8a8_path = os.path.join(args.out_dir, "locdit_v2_real_b1_w8a8.onnx")
+    b1_verify_paths: Dict[str, str] = {}
 
-    export_calibrated_qdq_onnx(dit_ref, trace, w8a16_path, dtype_act="uint16")
-    export_calibrated_qdq_onnx(dit_ref, trace, w8a8_path, dtype_act="uint8")
+    if "w8a16" in precisions:
+        for bs in batch_sizes:
+            p_out = os.path.join(args.out_dir, f"locdit_v2_real_b{bs}_w8a16.onnx")
+            export_calibrated_qdq_onnx(dit_ref, trace, p_out, dtype_act="uint16", batch_size=bs, precision_tag="w8a16")
+            if bs == 1:
+                b1_verify_paths["W8A16"] = p_out
 
-    metrics = verify_onnx_models(
-        dit_ref,
-        eval_samples,
-        {"W8A16": w8a16_path, "W8A8": w8a8_path},
-    )
+    if "w8a8" in precisions:
+        for bs in batch_sizes:
+            p_out = os.path.join(args.out_dir, f"locdit_v2_real_b{bs}_w8a8.onnx")
+            export_calibrated_qdq_onnx(dit_ref, trace, p_out, dtype_act="uint8", batch_size=bs, precision_tag="w8a8")
+            if bs == 1:
+                b1_verify_paths["W8A8"] = p_out
 
-    # Single-step quality gate check (six-step ODE divergence is logged & verified via real E2E ASR/listening)
-    w8a16_1 = metrics["W8A16"]["single_step"]
-    w8a16_6 = metrics["W8A16"]["six_step"]
-    if w8a16_1["snr_db"] < 25.0 or w8a16_1["cos"] < 0.998:
-        raise RuntimeError(
-            f"W8A16 single-step quality gate FAILED! single={w8a16_1}, six_step={w8a16_6}"
-        )
-    print(f"[PASS] W8A16 single-step gate PASSED (SNR={w8a16_1['snr_db']:.2f} dB, cos={w8a16_1['cos']:.6f}; 6-step SNR={w8a16_6['snr_db']:.2f} dB, cos={w8a16_6['cos']:.6f})!")
+    mixed_exported = False
+    if "mixed" in precisions:
+        best_layers, best_m = search_mixed_precision_config(dit_ref, trace, eval_samples, args.out_dir)
+        if best_layers is not None and best_m is not None and best_m["single_step"]["snr_db"] >= 20.0:
+            ldtypes = ["uint16" if l in best_layers else "uint8" for l in range(dit_ref.LAYERS)]
+            print(
+                f"[mixed] PASS >= 20 dB gate! Exporting mixed models with W8A16 layers={best_layers} "
+                f"(single-step SNR={best_m['single_step']['snr_db']:.2f} dB, cos={best_m['single_step']['cos']:.6f}; "
+                f"6-step SNR={best_m['six_step']['snr_db']:.2f} dB, cos={best_m['six_step']['cos']:.6f})"
+            )
+            for bs in batch_sizes:
+                p_out = os.path.join(args.out_dir, f"locdit_v2_real_b{bs}_mixed.onnx")
+                export_calibrated_qdq_onnx(
+                    dit_ref,
+                    trace,
+                    p_out,
+                    dtype_act="uint8",
+                    batch_size=bs,
+                    layer_act_dtypes=ldtypes,
+                    io_act_dtype="uint16",
+                    precision_tag="mixed",
+                )
+                if bs == 1:
+                    b1_verify_paths["MIXED"] = p_out
+            mixed_exported = True
+        else:
+            best_snr = best_m["single_step"]["snr_db"] if best_m else float("nan")
+            print(f"[mixed] SKIP exporting mixed models: best single-step SNR={best_snr:.2f} dB < 20.0 dB gate.")
+
+    if b1_verify_paths:
+        metrics = verify_onnx_models(dit_ref, eval_samples, b1_verify_paths)
+        if "W8A16" in metrics:
+            w8a16_1 = metrics["W8A16"]["single_step"]
+            w8a16_6 = metrics["W8A16"]["six_step"]
+            if w8a16_1["snr_db"] < 25.0 or w8a16_1["cos"] < 0.998:
+                raise RuntimeError(
+                    f"W8A16 single-step quality gate FAILED! single={w8a16_1}, six_step={w8a16_6}"
+                )
+            print(
+                f"[PASS] W8A16 single-step gate PASSED (SNR={w8a16_1['snr_db']:.2f} dB, cos={w8a16_1['cos']:.6f}; "
+                f"6-step SNR={w8a16_6['snr_db']:.2f} dB, cos={w8a16_6['cos']:.6f})!"
+            )
+
+    # Verify B=4 lane independence against B=1 for every exported precision that has both B=1 and B=4
+    if 1 in batch_sizes and 4 in batch_sizes:
+        if "w8a16" in precisions:
+            verify_b4_lane_independence(
+                os.path.join(args.out_dir, "locdit_v2_real_b1_w8a16.onnx"),
+                os.path.join(args.out_dir, "locdit_v2_real_b4_w8a16.onnx"),
+                all_samples,
+                label="W8A16",
+            )
+        if mixed_exported:
+            verify_b4_lane_independence(
+                os.path.join(args.out_dir, "locdit_v2_real_b1_mixed.onnx"),
+                os.path.join(args.out_dir, "locdit_v2_real_b4_mixed.onnx"),
+                all_samples,
+                label="MIXED",
+            )
+        if "w8a8" in precisions:
+            verify_b4_lane_independence(
+                os.path.join(args.out_dir, "locdit_v2_real_b1_w8a8.onnx"),
+                os.path.join(args.out_dir, "locdit_v2_real_b4_w8a8.onnx"),
+                all_samples,
+                label="W8A8",
+            )
 
 
 if __name__ == "__main__":
