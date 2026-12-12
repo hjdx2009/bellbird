@@ -5,7 +5,9 @@
 
 use linkify::{LinkFinder, LinkKind};
 
-use super::preclean::{is_cjk, is_cjk_punctuation, is_horizontal_space, is_invisible_or_control};
+use super::preclean::{
+    is_cjk, is_cjk_punctuation, is_horizontal_space, is_invisible_or_control, is_unicode_line_break,
+};
 
 const MAX_MD_LABEL_BYTES: usize = 256;
 const MAX_MD_DEST_BYTES: usize = 512;
@@ -86,13 +88,12 @@ fn parse_bracket_dest(after_open_bracket: &str, allow_empty_label: bool) -> Opti
         if idx > MAX_MD_LABEL_BYTES {
             return None;
         }
-        match c {
-            '\r' | '\n' | '[' => return None,
-            ']' => {
-                label_end = Some(idx);
-                break;
-            }
-            _ => {}
+        if matches!(c, '\r' | '\n' | '[') || is_unicode_line_break(c) {
+            return None;
+        }
+        if c == ']' {
+            label_end = Some(idx);
+            break;
         }
     }
     let label_end = label_end?;
@@ -139,7 +140,7 @@ fn looks_like_link_target(target: &str) -> bool {
             .get(..p.len())
             .is_some_and(|x| x.eq_ignore_ascii_case(p))
     };
-    lower_prefix("http://")
+    if lower_prefix("http://")
         || lower_prefix("https://")
         || lower_prefix("www.")
         || lower_prefix("mailto:")
@@ -147,10 +148,16 @@ fn looks_like_link_target(target: &str) -> bool {
         || target.starts_with("./")
         || target.starts_with("../")
         || target.starts_with('#')
-        || target.contains('.')
-            && target
-                .rsplit_once('.')
-                .is_some_and(|(l, ext)| !l.is_empty() && (2..=5).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
+    {
+        return true;
+    }
+    // Relative filenames such as `map.png` or `chapter.md`: require alphabetic stem & extension
+    // so numeric annotations like `[评分](9.75)` or `[版本](1.23)` are never mistaken for links.
+    target.rsplit_once('.').is_some_and(|(stem, ext)| {
+        stem.bytes().any(|b| b.is_ascii_alphabetic())
+            && (2..=5).contains(&ext.len())
+            && ext.bytes().all(|b| b.is_ascii_alphabetic())
+    })
 }
 
 /// Matches a strict same-line Markdown image `![alt](url)` and returns its total byte length.
@@ -288,11 +295,9 @@ pub(crate) fn unwrap_inline_markdown(s: &str) -> String {
 }
 
 fn find_inline_closer(rest: &str, delim: &str, forbid_edge_space: bool) -> Option<usize> {
-    let mut limit = rest.find('\n').unwrap_or(rest.len());
-    if limit > MAX_INLINE_MD_BYTES {
-        limit = floor_char_boundary(rest, MAX_INLINE_MD_BYTES);
-    }
-    let window = &rest[..limit];
+    let bounded = &rest[..floor_char_boundary(rest, MAX_INLINE_MD_BYTES)];
+    let limit = bounded.find('\n').unwrap_or(bounded.len());
+    let window = &bounded[..limit];
     let close = window.find(delim)?;
     let inner = &window[..close];
     if inner.is_empty() {

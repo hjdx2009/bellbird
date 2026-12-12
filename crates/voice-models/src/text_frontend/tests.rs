@@ -273,7 +273,8 @@ fn original_byte_ranges_survive_expansion_and_cleaning() {
 
 #[test]
 fn review_regressions_p1_and_p2() {
-    // P1-1: malformed `![1]` followed later by `[Map](map.png)` must never delete prose between them.
+    // P1-1: malformed `![1]` followed later by `[Map](map.png)` must never delete prose between them;
+    // numeric annotations such as `[评分](9.75)` must never be mistaken for relative link targets.
     assert_eq!(
         split_sentences("Stop![1] He ran away. [Map](map.png)"),
         ["Stop![1] He ran away.", "Map"]
@@ -282,18 +283,25 @@ fn review_regressions_p1_and_p2() {
         split_sentences("前文[1]正常内容不能丢，后面还有[参考](https://example.com)。"),
         ["前文[1]正常内容不能丢，后面还有参考。"]
     );
+    assert_eq!(split_sentences("[评分](9.75)"), ["[评分](9.75)"]);
+    assert_eq!(split_sentences("[体温](37.25)"), ["[体温](37.25)"]);
+    assert_eq!(split_sentences("[版本](1.23)"), ["[版本](1.23)"]);
 
     // P1-2: Unicode Letter_Number / Other_Number (`①`, `Ⅲ`) are speakable; keycaps are empty.
     assert_eq!(split_sentences("①"), ["①"]);
     assert_eq!(split_sentences("Ⅲ"), ["Ⅲ"]);
     assert!(split_sentences("1️⃣ 2⃣ #️⃣ *️⃣").is_empty());
 
-    // P1-4: numeric ranges with temperature / percentage units keep `到` meaning.
+    // P1-4: numeric ranges with temperature / percentage units (including standalone & spaced) keep `到`.
     assert_eq!(split_sentences("温度10～20℃。"), ["温度十到二十摄氏度。"]);
     assert_eq!(split_sentences("温度-5～10℃。"), ["温度零下五到十摄氏度。"]);
     assert_eq!(split_sentences("温度10℃～20℃。"), ["温度十摄氏度到二十摄氏度。"]);
+    assert_eq!(split_sentences("10～20℃"), ["十到二十摄氏度。"]);
+    assert_eq!(split_sentences("10℃～20℃"), ["十摄氏度到二十摄氏度。"]);
+    assert_eq!(split_sentences("10 ～ 20℃"), ["十到二十摄氏度。"]);
     assert_eq!(split_sentences("增长10%～20%。"), ["增长百分之十到百分之二十。"]);
     assert_eq!(split_sentences("增长10～20%。"), ["增长百分之十到百分之二十。"]);
+    assert_eq!(split_sentences("增长10% ～ 20%。"), ["增长百分之十到百分之二十。"]);
 
     // P1-5: atomic punctuation runs never split mid-ellipsis across offsets 8, 10, 42, 64.
     assert_eq!(

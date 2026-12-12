@@ -53,7 +53,7 @@ pub(crate) fn is_horizontal_space(c: char) -> bool {
     c == '\t' || c.general_category() == GeneralCategory::SpaceSeparator
 }
 
-fn is_unicode_line_break(c: char) -> bool {
+pub(crate) fn is_unicode_line_break(c: char) -> bool {
     matches!(
         c.general_category(),
         GeneralCategory::LineSeparator | GeneralCategory::ParagraphSeparator

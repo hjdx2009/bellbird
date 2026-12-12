@@ -23,7 +23,9 @@ mod tests;
 
 use std::ops::Range;
 
-use numbers::{chapter, clock, date, numeric_range, percentage, protected, temperature};
+use numbers::{
+    chapter, clock, date, percentage, percentage_range, protected, temperature, temperature_range,
+};
 use preclean::{is_cjk, preclean};
 use prosody::{finalize_spoken, is_hard_wrap_join};
 
@@ -195,14 +197,14 @@ pub(crate) fn split_with_ranges(raw_text: &str) -> Vec<Sentence> {
         let reading = match c {
             '第' => chapter(s),
             '0'..='9' if boundary => date(s)
-                .or_else(|| chinese.then(|| numeric_range(s)).flatten())
+                .or_else(|| temperature_range(s))
                 .or_else(|| temperature(s))
+                .or_else(|| chinese.then(|| percentage_range(s)).flatten())
                 .or_else(|| chinese.then(|| percentage(s)).flatten())
                 .or_else(|| (chinese && !ratio).then(|| clock(s)).flatten()),
-            '-' | '−' if boundary => chinese
-                .then(|| numeric_range(s))
-                .flatten()
+            '-' | '−' if boundary => temperature_range(s)
                 .or_else(|| temperature(s))
+                .or_else(|| chinese.then(|| percentage_range(s)).flatten())
                 .or_else(|| chinese.then(|| percentage(s)).flatten()),
             _ => None,
         };
@@ -233,9 +235,12 @@ pub(crate) fn split_with_ranges(raw_text: &str) -> Vec<Sentence> {
             count = 0;
         }
 
-        let next_non_space = text[pos + len..].trim_start_matches(' ').chars().next();
-        let is_hard_wrap_nl =
-            c == '\n' && is_hard_wrap_join(line_chars, buf.chars().next_back(), next_non_space);
+        let is_hard_wrap_nl = c == '\n'
+            && is_hard_wrap_join(
+                line_chars,
+                buf.chars().next_back(),
+                text[pos + len..].trim_start_matches(' ').chars().next(),
+            );
 
         if let Some((_, spoken)) = reading {
             buf.push_str(&spoken);

@@ -6,8 +6,8 @@
 
 // Convert a Java UTF-16 string to standard RFC 3629 UTF-8 instead of JNI Modified UTF-8
 // (CESU-8), so supplementary characters (emoji, CJK Extension B such as U+20BB7) always pass
-// Rust UTF-8 validation across both Android ART and desktop JVMs. Embedded NULs are skipped
-// and lone surrogates are replaced with U+FFFD.
+// Rust UTF-8 validation across both Android ART and desktop JVMs. Embedded NULs are replaced
+// with spaces and lone surrogates are replaced with U+FFFD.
 static char* jstring_to_utf8(JNIEnv* env, jstring jstr) {
     jsize len = (*env)->GetStringLength(env, jstr);
     if (len < 0) {

@@ -70,50 +70,46 @@ fn strip_temp_unit(s: &str) -> Option<&str> {
 }
 
 fn strip_range_sep(s: &str) -> Option<&str> {
-    s.strip_prefix('～').or_else(|| s.strip_prefix('~'))
+    let trimmed = s.trim_start_matches(' ');
+    let after = trimmed.strip_prefix('～').or_else(|| trimmed.strip_prefix('~'))?;
+    Some(after.trim_start_matches(' '))
 }
 
-/// Recognizes complete temperature and percentage ranges (`10～20℃`, `-5～10℃`, `10℃～20℃`,
-/// `10%～20%`, `10～20%`) BEFORE individual numeric tokens so the range meaning (`到`) is preserved.
-pub(crate) fn numeric_range(s: &str) -> Option<(usize, String)> {
-    let (lhs_len, lhs_neg, lhs_val) = parse_signed_decimal(s, 4)?;
+/// Recognizes explicit unit-bearing temperature ranges (`10～20℃`, `-5～10℃`, `10℃～20℃`,
+/// `10 ～ 20℃`) independently of whether Chinese prose appears elsewhere in the request.
+pub(crate) fn temperature_range(s: &str) -> Option<(usize, String)> {
+    let (lhs_len, lhs_neg, lhs_val) = parse_signed_decimal(s, 3)?;
     let after_lhs = &s[lhs_len..];
-
-    // Temperature range: `10～20℃`, `-5～10℃`, `10℃～20℃`.
     let (lhs_has_temp, after_lhs_unit) = match strip_temp_unit(after_lhs) {
         Some(rest) => (true, rest),
         None => (false, after_lhs),
     };
-    if let Some(after_sep) = strip_range_sep(after_lhs_unit) {
-        if let Some((rhs_len, rhs_neg, rhs_val)) = parse_signed_decimal(after_sep, 3) {
-            if let Some(tail) = strip_temp_unit(&after_sep[rhs_len..]) {
-                let lhs_sign = if lhs_neg { "零下" } else { "" };
-                let rhs_sign = if rhs_neg { "零下" } else { "" };
-                let lhs_unit = if lhs_has_temp { "摄氏度" } else { "" };
-                return Some((
-                    s.len() - tail.len(),
-                    format!("{lhs_sign}{lhs_val}{lhs_unit}到{rhs_sign}{rhs_val}摄氏度"),
-                ));
-            }
-        }
-    }
+    let after_sep = strip_range_sep(after_lhs_unit)?;
+    let (rhs_len, rhs_neg, rhs_val) = parse_signed_decimal(after_sep, 3)?;
+    let tail = strip_temp_unit(&after_sep[rhs_len..])?;
+    let lhs_sign = if lhs_neg { "零下" } else { "" };
+    let rhs_sign = if rhs_neg { "零下" } else { "" };
+    let lhs_unit = if lhs_has_temp { "摄氏度" } else { "" };
+    Some((
+        s.len() - tail.len(),
+        format!("{lhs_sign}{lhs_val}{lhs_unit}到{rhs_sign}{rhs_val}摄氏度"),
+    ))
+}
 
-    // Percentage range: `10%～20%`, `10～20%`, `-5%～5%`.
+/// Recognizes Chinese percentage ranges (`10%～20%`, `10～20%`, `-5%～5%`, `10% ～ 20%`).
+pub(crate) fn percentage_range(s: &str) -> Option<(usize, String)> {
+    let (lhs_len, lhs_neg, lhs_val) = parse_signed_decimal(s, 4)?;
+    let after_lhs = &s[lhs_len..];
     let after_lhs_pct = after_lhs.strip_prefix('%').unwrap_or(after_lhs);
-    if let Some(after_sep) = strip_range_sep(after_lhs_pct) {
-        if let Some((rhs_len, rhs_neg, rhs_val)) = parse_signed_decimal(after_sep, 4) {
-            if let Some(tail) = after_sep[rhs_len..].strip_prefix('%') {
-                let lhs_sign = if lhs_neg { "负" } else { "" };
-                let rhs_sign = if rhs_neg { "负" } else { "" };
-                return Some((
-                    s.len() - tail.len(),
-                    format!("{lhs_sign}百分之{lhs_val}到{rhs_sign}百分之{rhs_val}"),
-                ));
-            }
-        }
-    }
-
-    None
+    let after_sep = strip_range_sep(after_lhs_pct)?;
+    let (rhs_len, rhs_neg, rhs_val) = parse_signed_decimal(after_sep, 4)?;
+    let tail = after_sep[rhs_len..].strip_prefix('%')?;
+    let lhs_sign = if lhs_neg { "负" } else { "" };
+    let rhs_sign = if rhs_neg { "负" } else { "" };
+    Some((
+        s.len() - tail.len(),
+        format!("{lhs_sign}百分之{lhs_val}到{rhs_sign}百分之{rhs_val}"),
+    ))
 }
 
 pub(crate) fn date(s: &str) -> Option<(usize, String)> {
