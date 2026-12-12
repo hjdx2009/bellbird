@@ -17,6 +17,15 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifdef __ANDROID__
+#include <android/log.h>
+#define VOICE_QNN_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "BellbirdQnn", __VA_ARGS__)
+#define VOICE_QNN_LOGW(...) __android_log_print(ANDROID_LOG_WARN, "BellbirdQnn", __VA_ARGS__)
+#else
+#define VOICE_QNN_LOGI(...) ((void)0)
+#define VOICE_QNN_LOGW(...) ((void)0)
+#endif
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -123,11 +132,8 @@ std::string join_path(const std::string& dir, const std::string& name) {
     return dir + "/" + name;
 }
 
-void configure_adsp_env(const std::string& runtime_dir, const std::string& extra_dir = std::string()) {
+void configure_adsp_env(const std::string& runtime_dir) {
     std::string adsp = runtime_dir;
-    if (!extra_dir.empty() && extra_dir != runtime_dir) {
-        adsp += ";" + extra_dir;
-    }
     adsp += ";/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp;/dsp";
     ::setenv("ADSP_LIBRARY_PATH", adsp.c_str(), 1);
 }
@@ -289,6 +295,7 @@ struct QnnPluginHandle {
 };
 
 int32_t set_handle_error(QnnPluginHandle* h, int32_t code, const std::string& msg) {
+    VOICE_QNN_LOGW("%s", msg.c_str());
     if (h != nullptr) {
         h->last_error = msg;
     }
@@ -578,6 +585,7 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_probe(const char* runtime_dir, VoiceAcce
     std::string err;
     int32_t rc = probe_internal(runtime_dir, out_info, &err);
     if (rc != VOICE_ACCEL_OK) {
+        VOICE_QNN_LOGW("probe failed: %s", err.c_str());
         set_global_error(err);
     } else {
         set_global_error("");
@@ -699,7 +707,7 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open(
     const std::string cdir = (cache_dir != nullptr) ? std::string(cache_dir) : std::string();
     const std::string fp_hex = hex_fingerprint(model_fp);
 
-    configure_adsp_env(rdir, cdir);
+    configure_adsp_env(rdir);
 
     const std::string rt_ctx = join_path(rdir, sg + ".ctx.onnx");
     const std::string cdir_ctx = cdir.empty() ? std::string() : join_path(cdir, sg + ".ctx.onnx");
@@ -877,9 +885,16 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open(
 
         *out_handle = h.release();
         set_global_error("");
+        VOICE_QNN_LOGI("opened %s on qnn-htp-v%u (batch=%u, graph=%s)",
+                       sg.c_str(),
+                       static_cast<unsigned>(info.hexagon_arch),
+                       static_cast<unsigned>(B),
+                       load_path.c_str());
         return VOICE_ACCEL_OK;
     } catch (const std::exception& e) {
-        set_global_error(std::string("voice_accel_open: ") + e.what());
+        const std::string msg = std::string("voice_accel_open(") + sg + "): " + e.what();
+        VOICE_QNN_LOGW("%s", msg.c_str());
+        set_global_error(msg);
         return VOICE_ACCEL_ERR_RUNTIME;
     }
 }

@@ -7,6 +7,18 @@
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher">
 
+        <!-- Optional Qualcomm FastRPC public native libraries so Hexagon HTP NPU offload can load
+             libQnnHtpV*Stub.so under Android 12+ linker namespaces; safely ignored on non-Qualcomm devices. -->
+        <uses-native-library
+            android:name="libcdsprpc.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libadsprpc.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libsdsprpc.so"
+            android:required="false" />
+
         <activity
             android:name=".MainActivity"
             android:exported="true"
