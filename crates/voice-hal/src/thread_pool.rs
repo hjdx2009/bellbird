@@ -649,6 +649,52 @@ impl ClusterThreadPool {
             resume_unwind(payload);
         }
     }
+
+    /// Execute `f(chunk_start, subslice)` in parallel over disjoint mutable chunks of `slice`.
+    ///
+    /// Logical chunks have length `chunk_len` elements (e.g., `c_out` or `head_dim`), with
+    /// `num_chunks = slice.len().div_ceil(chunk_len)`. Each worker receives a contiguous,
+    /// non-overlapping `&mut [T]` covering `chunk_start..chunk_end` (`chunk_start * chunk_len`
+    /// through `(chunk_end * chunk_len).min(slice.len())`), so a non-divisible trailing chunk
+    /// is passed intact at the end of the final worker's subslice.
+    ///
+    /// Returns immediately without invoking `f` when `slice.is_empty()` or `chunk_len == 0`.
+    pub fn parallel_chunks_mut<T: Send>(
+        &self,
+        slice: &mut [T],
+        chunk_len: usize,
+        f: impl Fn(usize, &mut [T]) + Sync,
+    ) {
+        self.check_health();
+        if slice.is_empty() || chunk_len == 0 {
+            return;
+        }
+        struct SendMutPtr<T>(*mut T);
+        // Safety: `parallel_for` assigns strictly disjoint `[chunk_start, chunk_end)` ranges
+        // across active workers and joins all workers before returning or unwinding.
+        unsafe impl<T: Send> Sync for SendMutPtr<T> {}
+        impl<T> SendMutPtr<T> {
+            #[inline]
+            fn as_ptr(&self) -> *mut T {
+                self.0
+            }
+        }
+
+        let len = slice.len();
+        let num_chunks = len.div_ceil(chunk_len);
+        let base = SendMutPtr(slice.as_mut_ptr());
+
+        self.parallel_for(num_chunks, 1, |chunk_start, chunk_end| {
+            let elem_start = chunk_start.saturating_mul(chunk_len);
+            let elem_end = chunk_end.saturating_mul(chunk_len).min(len);
+            let subslice = unsafe {
+                // Safety: `chunk_start < chunk_end <= num_chunks` implies
+                // `elem_start < elem_end <= len`, and each worker's range is disjoint.
+                std::slice::from_raw_parts_mut(base.as_ptr().add(elem_start), elem_end - elem_start)
+            };
+            f(chunk_start, subslice);
+        });
+    }
 }
 
 impl Drop for ClusterThreadPool {
@@ -1064,5 +1110,114 @@ mod tests {
         assert_eq!(s3.load(Ordering::Relaxed), 64);
         #[cfg(any(target_os = "linux", target_os = "android"))]
         assert!(!pool.worker_tids_with_caller().is_empty());
+    }
+
+    #[test]
+    fn parallel_chunks_mut_handles_empty_zero_chunk_and_single_thread() {
+        let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0, 1, 2, 3]);
+        let calls = AtomicUsize::new(0);
+
+        let mut empty: Vec<u32> = Vec::new();
+        pool.parallel_chunks_mut(&mut empty, 4, |_, _| {
+            calls.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        let mut non_empty = vec![1u32, 2, 3, 4];
+        pool.parallel_chunks_mut(&mut non_empty, 0, |_, _| {
+            calls.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert_eq!(non_empty, vec![1, 2, 3, 4]);
+
+        let single = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0]);
+        let mut data = vec![0usize; 12];
+        single.parallel_chunks_mut(&mut data, 3, |chunk_start, sub| {
+            assert_eq!(chunk_start, 0);
+            assert_eq!(sub.len(), 12);
+            for (ci, row) in sub.chunks_exact_mut(3).enumerate() {
+                for (j, slot) in row.iter_mut().enumerate() {
+                    *slot = (chunk_start + ci) * 10 + j;
+                }
+            }
+        });
+        let expected: Vec<usize> = (0..4).flat_map(|c| (0..3).map(move |j| c * 10 + j)).collect();
+        assert_eq!(data, expected);
+    }
+
+    #[test]
+    fn parallel_chunks_mut_disjoint_multi_thread_and_non_divisible_remainder() {
+        let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0, 1, 2, 3]);
+
+        // Divisible multi-thread writes (64 chunks of 8 elements).
+        let stride = 8usize;
+        let num_chunks = 64usize;
+        let mut grid = vec![0usize; num_chunks * stride];
+        let visits = AtomicUsize::new(0);
+        pool.parallel_chunks_mut(&mut grid, stride, |chunk_start, sub| {
+            assert_eq!(sub.len() % stride, 0);
+            for (local_chunk, row) in sub.chunks_exact_mut(stride).enumerate() {
+                let c = chunk_start + local_chunk;
+                for (j, slot) in row.iter_mut().enumerate() {
+                    *slot = c * 100 + j + 1;
+                }
+                visits.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        assert_eq!(visits.load(Ordering::Relaxed), num_chunks);
+        for c in 0..num_chunks {
+            for j in 0..stride {
+                assert_eq!(grid[c * stride + j], c * 100 + j + 1);
+            }
+        }
+
+        // Non-divisible remainder (25 elements, chunk_len = 4 -> 6 full + 1 trailing of len 1).
+        for threads in [2usize, 4usize] {
+            let p = ClusterThreadPool::with_cores(
+                ClusterRole::PerfSteady,
+                (0..threads).collect(),
+            );
+            let mut buf = vec![0usize; 25];
+            p.parallel_chunks_mut(&mut buf, 4, |chunk_start, sub| {
+                let elem_base = chunk_start * 4;
+                for (offset, slot) in sub.iter_mut().enumerate() {
+                    *slot = elem_base + offset + 1;
+                }
+            });
+            let expected: Vec<usize> = (1..=25).collect();
+            assert_eq!(buf, expected);
+        }
+
+        // Single partial chunk where chunk_len > slice.len().
+        let mut small = vec![0usize; 3];
+        pool.parallel_chunks_mut(&mut small, 10, |chunk_start, sub| {
+            assert_eq!(chunk_start, 0);
+            assert_eq!(sub.len(), 3);
+            for (i, slot) in sub.iter_mut().enumerate() {
+                *slot = i + 7;
+            }
+        });
+        assert_eq!(small, vec![7, 8, 9]);
+    }
+
+    #[test]
+    fn parallel_chunks_mut_nested_reentrancy_and_send_not_sync() {
+        let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0, 1, 2, 3]);
+        // `Cell<usize>` is `Send` and `!Sync`, proving only `T: Send` is required.
+        let mut cells: Vec<Cell<usize>> = (0..48).map(|_| Cell::new(0)).collect();
+        pool.parallel_chunks_mut(&mut cells, 12, |outer_start, outer_sub| {
+            let outer_tid = thread::current().id();
+            pool.parallel_chunks_mut(outer_sub, 4, |inner_start, inner_sub| {
+                assert_eq!(thread::current().id(), outer_tid);
+                assert_eq!(inner_start, 0);
+                let base = outer_start * 12;
+                for (i, cell) in inner_sub.iter().enumerate() {
+                    cell.set(base + i + 1);
+                }
+            });
+        });
+        let got: Vec<usize> = cells.into_iter().map(Cell::into_inner).collect();
+        let expected: Vec<usize> = (1..=48).collect();
+        assert_eq!(got, expected);
     }
 }

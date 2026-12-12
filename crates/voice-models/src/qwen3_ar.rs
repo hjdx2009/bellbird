@@ -673,7 +673,6 @@ impl<'a> Qwen3ArEngine<'a> {
     }
 
     pub fn backend_name(&self) -> &'static str {
-        use voice_hal::ComputeBackend;
         self.backend.name()
     }
 

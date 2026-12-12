@@ -43,13 +43,7 @@ use crate::{PcmStream, VoicePipeline};
 mod generation;
 mod policy;
 use generation::execute_audiobook;
-use policy::{
-    early_second_chunk, estimated_lead_sec, stream_chunk_threshold, WatermarkController,
-    WaveDecision,
-};
-
-/// Canonical `.qtts` container magic header (`QTTS0001`).
-pub const QTTS_MAGIC: &[u8; 8] = b"QTTS0001";
+use policy::{estimated_lead_sec, stream_chunk_threshold, WatermarkController, WaveDecision};
 
 /// Initial and steady chunk sizes for stateful synthesis.
 /// Because `Code2WavStreamState` preserves exact causal conv + sliding-window KV state across
@@ -57,7 +51,6 @@ pub const QTTS_MAGIC: &[u8; 8] = b"QTTS0001";
 /// positive playback cushion even at `1.25×` and `1.50×` speeds.
 pub const FIRST_CHUNK_FRAMES: usize = 12;
 pub const STREAM_CHUNK_FRAMES: usize = 12;
-pub const LEFT_CONTEXT_FRAMES: usize = 0;
 /// Select intra-paragraph batch size for Qwen3-TTS based on discovered hardware and thermal state.
 pub fn select_batch_size(
     profile: &DeviceProfile,

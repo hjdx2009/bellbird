@@ -305,14 +305,11 @@ where
     let mut per_sentence_eos = Vec::with_capacity(sentences.len());
 
     // --- Phase 1: Stream S1 at B = 1 on unified pool for ultra-low TTFA ---
-    let progressive =
-        std::env::var_os("VOICE_QWEN_PROGRESSIVE_CHUNKS").is_some_and(|value| value == "1");
     let t_s1 = Instant::now();
     let c2w_before_s1 = ctx.code2wav_ms;
     let s1_cfg = make_ar_cfg(0, &sentences[0]);
     let mut s1_all_frames: Vec<[u16; NUM_CODEBOOKS]> = Vec::with_capacity(s1_cfg.max_frames);
     let mut s1_emitted = 0usize;
-    let mut first_dispatch: Option<Instant> = None;
 
     let s1_out = {
         let s1_ar_cap = ar_b1_threads.min(thermal_max_threads(live_level(), false));
@@ -321,14 +318,14 @@ where
             s1_all_frames.push(frame);
             let pending = s1_all_frames.len() - s1_emitted;
             let threshold = stream_chunk_threshold(s1_emitted, true, false, rate);
-            let level = live_level();
-            if pending >= threshold
-                || first_dispatch.is_some_and(|start| {
-                    early_second_chunk(pending, rate, level, start.elapsed(), ctx.total_samples)
-                })
-            {
-                first_dispatch = (progressive && s1_emitted == 0).then(Instant::now);
-                ctx.decode_and_emit(&s1_all_frames, &mut s1_emitted, 0, active_eco_mode, level)?;
+            if pending >= threshold {
+                ctx.decode_and_emit(
+                    &s1_all_frames,
+                    &mut s1_emitted,
+                    0,
+                    active_eco_mode,
+                    live_level(),
+                )?;
             }
             Ok(())
         })?

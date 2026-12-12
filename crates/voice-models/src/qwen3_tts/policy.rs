@@ -1,6 +1,5 @@
 //! Qwen wave and chunk decisions. No threads, wall clock reads or model weights.
 use super::{FIRST_CHUNK_FRAMES, STREAM_CHUNK_FRAMES};
-use std::time::Duration;
 use voice_contract::{ThermalLevel, AUDIO_SAMPLE_RATE};
 
 /// Estimate production headroom assuming uninterrupted playback. Low headroom
@@ -166,32 +165,6 @@ pub(super) fn estimated_lead_sec(samples: u64, first_ms_plus_one: u64, now_ms: u
     Some((produced - elapsed_ms as f64 / 1000.0).max(0.0))
 }
 
-/// Opt-in S1 second dispatch only. Keep the cold first chunk, then try 8..11
-/// frames (10..11 at higher rates) before resuming the usual 12. Never wait
-/// for feedback. A missing first delivery, high heat or >1.5x keeps baseline.
-pub(super) fn early_second_chunk(
-    pending: usize,
-    rate: f32,
-    level: ThermalLevel,
-    since_dispatch: Duration,
-    delivered_samples: u64,
-) -> bool {
-    let min_frames = if rate > 1.05 { 10 } else { 8 };
-    if !(min_frames..STREAM_CHUNK_FRAMES).contains(&pending)
-        || !(0.5..=1.5).contains(&rate)
-        || level >= ThermalLevel::Moderate
-        || since_dispatch.is_zero()
-    {
-        return false;
-    }
-    // The first callback has returned and AR has generated pending frames in
-    // parallel. Their shared elapsed time bounds both costs. Require 20% slack
-    // against the scaled duration of the shorter span at the observed AR pace.
-    let first_frames = stream_chunk_threshold(0, true, false, rate);
-    let first_sec = delivered_samples as f64 / AUDIO_SAMPLE_RATE as f64;
-    since_dispatch.as_secs_f64() <= 0.8 * first_sec * pending as f64 / first_frames as f64
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,40 +178,13 @@ mod tests {
     }
 
     #[test]
-    fn progressive_dispatch_preserves_rate_dependent_first_and_batch_sizes() {
-        for (rate, first, earliest) in [(1.0, 12, 8), (1.25, 14, 10), (1.5, 16, 10), (2.0, 16, 12)]
-        {
+    fn stream_chunk_threshold_preserves_rate_dependent_first_and_batch_sizes() {
+        for (rate, first) in [(1.0, 12), (1.25, 14), (1.5, 16), (2.0, 16)] {
             assert_eq!(stream_chunk_threshold(0, true, false, rate), first);
             assert_eq!(stream_chunk_threshold(first, true, false, rate), 12);
             assert_eq!(stream_chunk_threshold(0, false, true, rate), 6);
             assert_eq!(stream_chunk_threshold(6, false, true, rate), 12);
-            let scaled = (first as f32 * 1920.0 / rate) as u64;
-            let dispatch = (1..12)
-                .find(|&pending| {
-                    early_second_chunk(
-                        pending,
-                        rate,
-                        ThermalLevel::None,
-                        Duration::from_millis(300),
-                        scaled,
-                    )
-                })
-                .unwrap_or(12);
-            assert_eq!(dispatch, earliest);
         }
-    }
-
-    #[test]
-    fn second_chunk_falls_back_without_headroom_or_feedback() {
-        let early = |ms, samples, level| {
-            early_second_chunk(8, 1.0, level, Duration::from_millis(ms), samples)
-        };
-        let samples = 12 * 1920;
-        assert!(!early(0, samples, ThermalLevel::None));
-        assert!(!early(300, 0, ThermalLevel::None));
-        assert!(!early(300, samples, ThermalLevel::Moderate));
-        assert!(!early(513, samples, ThermalLevel::None));
-        assert!(early(511, samples, ThermalLevel::Light));
     }
 
     #[test]

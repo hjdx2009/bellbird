@@ -7,7 +7,6 @@ use crate::arena::StaticArena;
 use crate::quant::{CanonicalQ4G32, DEFAULT_GROUP_SIZE};
 use crate::thread_pool::ClusterThreadPool;
 use crate::topology::{runtime_features, IsaTier};
-use crate::ComputeBackend;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -439,7 +438,7 @@ impl RepackedQ4Matrix {
     }
 }
 
-/// Primary CPU `ComputeBackend` powered by Arm KleidiAI (`SME2 -> i8mm -> sdot`) with portable fallback.
+/// Primary CPU compute backend powered by Arm KleidiAI (`SME2 -> i8mm -> sdot`) with portable fallback.
 #[derive(Debug, Clone, Copy)]
 pub struct KleidiCpuBackend {
     isa_tier: IsaTier,
@@ -448,6 +447,23 @@ pub struct KleidiCpuBackend {
 impl KleidiCpuBackend {
     pub fn new(isa_tier: IsaTier) -> Self {
         Self { isa_tier }
+    }
+
+    pub fn name(&self) -> &'static str {
+        if has_arm_kleidiai_kernels() {
+            match self.isa_tier {
+                IsaTier::ArmSme2 => "kleidiai-arm64-sme2",
+                IsaTier::ArmI8mm => "kleidiai-arm64-i8mm",
+                IsaTier::ArmDotProd => "kleidiai-arm64-dotprod",
+                _ => "kleidiai-portable",
+            }
+        } else {
+            "kleidiai-portable-ref"
+        }
+    }
+
+    pub fn isa_tier(&self) -> IsaTier {
+        self.isa_tier
     }
 
     /// Execute `dst[M, N] = lhs[M, K] * rhs[N, K]^T` using a zero-allocation `StaticArena`
@@ -517,25 +533,6 @@ impl KleidiCpuBackend {
                 assert_eq!(rc_slice, 0, "voice_kai_matmul_q4_g32_slice failed");
             });
         });
-    }
-}
-
-impl ComputeBackend for KleidiCpuBackend {
-    fn name(&self) -> &'static str {
-        if has_arm_kleidiai_kernels() {
-            match self.isa_tier {
-                IsaTier::ArmSme2 => "kleidiai-arm64-sme2",
-                IsaTier::ArmI8mm => "kleidiai-arm64-i8mm",
-                IsaTier::ArmDotProd => "kleidiai-arm64-dotprod",
-                _ => "kleidiai-portable",
-            }
-        } else {
-            "kleidiai-portable-ref"
-        }
-    }
-
-    fn isa_tier(&self) -> IsaTier {
-        self.isa_tier
     }
 }
 

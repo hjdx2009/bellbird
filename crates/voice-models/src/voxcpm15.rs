@@ -42,8 +42,8 @@ use voice_hal::ops::{
 };
 use voice_hal::quant::{bf16_to_f32, f16_to_f32, CanonicalQ8G32View, QuantDType};
 use voice_hal::{
-    ClusterRole, ClusterThreadPool, ComputeBackend, DeviceProfile, IsaTier, KleidiCpuBackend,
-    RepackCache, RepackedQ4View, StaticArena,
+    ClusterRole, ClusterThreadPool, DeviceProfile, IsaTier, KleidiCpuBackend, RepackCache,
+    RepackedQ4View, StaticArena,
 };
 
 use crate::qtts_format::QttsContainer;

@@ -11,12 +11,12 @@
 
 use std::time::Instant;
 
-use crate::arena::StaticArena;
-use crate::kleidiai::{KleidiCpuBackend, RepackedQ4Matrix};
-use crate::ops::{gqa_short_seq_attn, matmul_q8_g32, rmsnorm_batch, silu_mul, RopeTable};
-use crate::quant::CanonicalQ8G32;
-use crate::thread_pool::ClusterThreadPool;
-use crate::topology::IsaTier;
+use voice_hal::arena::StaticArena;
+use voice_hal::kleidiai::{KleidiCpuBackend, RepackedQ4Matrix};
+use voice_hal::ops::{gqa_short_seq_attn, matmul_q8_g32, rmsnorm_batch, silu_mul, RopeTable};
+use voice_hal::quant::CanonicalQ8G32;
+use voice_hal::thread_pool::ClusterThreadPool;
+use voice_hal::topology::IsaTier;
 
 pub const CP_MAX_SEQ: usize = 16;
 
@@ -53,6 +53,7 @@ impl CodePredictorConfig {
     }
 
     /// Compact config for fast unit-test FP32 numerical equivalence verification.
+    #[cfg(test)]
     pub const fn tiny_test() -> Self {
         Self {
             num_layers: 2,
@@ -109,6 +110,7 @@ pub struct CodePredictorRunner {
 
 /// Performance benchmark report for the 5-layer Code Predictor static micro-loop.
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct CodePredictorBenchReport {
     pub backend_name: &'static str,
     pub isa_tier: IsaTier,
@@ -362,8 +364,6 @@ impl CodePredictorRunner {
         warmup_frames: usize,
         measure_frames: usize,
     ) -> CodePredictorBenchReport {
-        use crate::ComputeBackend;
-
         let arena_bytes = self.cfg.kv_cache_bytes(batch_size) + 16 * 1024 * 1024;
         let mut arena = StaticArena::new(arena_bytes);
         let input: Vec<f32> = (0..batch_size * self.cfg.hidden_size)
@@ -405,8 +405,8 @@ impl CodePredictorRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::thread_pool::ClusterRole;
-    use crate::topology::DeviceProfile;
+    use voice_hal::thread_pool::ClusterRole;
+    use voice_hal::topology::DeviceProfile;
 
     #[test]
     fn code_predictor_static_micro_loop_b1_and_b4_consistency() {

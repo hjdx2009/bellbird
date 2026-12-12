@@ -9,6 +9,7 @@
 //! - `voice-cli bench-paragraph --qtts <path> --repack-dir <dir> [--text <paragraph>] [--batch-size 4] [--out <file.wav>]`
 
 mod bench_stage;
+mod code_predictor_bench;
 
 use std::fs::File;
 use std::io::Write;
@@ -21,10 +22,8 @@ use voice_contract::{
 };
 use voice_engine::{device_profile, init_engine, list_voices, read_pcm_into, synthesize_stream};
 use voice_hal::dsp::SonicTimeScaler;
-use voice_hal::{
-    has_arm_kleidiai_kernels, ClusterRole, ClusterThreadPool, CodePredictorConfig,
-    CodePredictorRunner, DeviceProfile,
-};
+use crate::code_predictor_bench::{CodePredictorConfig, CodePredictorRunner};
+use voice_hal::{has_arm_kleidiai_kernels, ClusterRole, ClusterThreadPool, DeviceProfile};
 use voice_models::code2wav::{Code2WavDecoder, Code2WavTapCache};
 use voice_models::qtts_format::{ModelArch, QttsContainer};
 use voice_models::qwen3_ar::{write_codes_bin, ArGenerateConfig, Qwen3ArEngine};
