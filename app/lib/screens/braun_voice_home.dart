@@ -452,12 +452,16 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   }
 
   Widget _buildFaceplateHeader(MorandiPalette pal, bool isCurrentDefault) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(26, 22, 24, 20),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.center,
-        children: [
-          Expanded(
+    return BraunTopSpeakerFaceplate(
+      palette: pal,
+      isPlaying: _isPlaying,
+      amplitude: _amplitude,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(26, 36, 24, 18),
+        child: Align(
+          alignment: Alignment.centerLeft,
+          child: FractionallySizedBox(
+            widthFactor: 0.58,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
@@ -491,7 +495,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
                                 color: pal.ink,
-                                fontSize: 28,
+                                fontSize: 27,
                                 fontWeight: FontWeight.w700,
                                 letterSpacing: -0.5,
                                 height: 1.15,
@@ -514,14 +518,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
               ],
             ),
           ),
-          const SizedBox(width: 14),
-          BraunSpeakerGrille(
-            palette: pal,
-            isPlaying: _isPlaying,
-            amplitude: _amplitude,
-            size: 62,
-          ),
-        ],
+        ),
       ),
     );
   }
