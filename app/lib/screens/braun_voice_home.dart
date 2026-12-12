@@ -8,7 +8,9 @@ import '../models/voice_models.dart';
 import '../models/reading_setup.dart';
 import '../services/tts_platform_channel.dart';
 import '../theme/morandi_palettes.dart';
-import '../widgets/bottom_sheets.dart';
+import '../widgets/excerpt_editor_sheet.dart';
+import '../widgets/reading_settings_sheet.dart';
+import '../widgets/voice_list_sheet.dart';
 import '../widgets/player_controls.dart';
 import '../widgets/voice_header.dart';
 import '../widgets/vertical_glass_vernier.dart';
@@ -41,6 +43,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   bool get _isPlaying => _playback.value.playing;
   VoiceItem? _pendingVoice;
   int _selectionRevision = 0;
+  late Future<void> _voiceLoad;
   final _reading = ReadingSetupState();
   Timer? _confirmationTimer;
   Future<SettingsDestination>? _launch;
@@ -68,7 +71,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     );
     _recomputeEstimatedSeconds();
     _subscribePlayback();
-    _hydrateFromNative();
+    _voiceLoad = _hydrateFromNative();
   }
 
   @override
@@ -119,6 +122,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   }
 
   Future<void> _hydrateFromNative() async {
+    final revision = _refreshRevision;
     final (
       engineStatus,
       loadedVoices,
@@ -144,10 +148,12 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     final activeVoice = voices[initialIdx];
 
     setState(() {
-      _engineStatus = engineStatus;
+      if (revision == _refreshRevision) {
+        _engineStatus = engineStatus;
+        _reading.refresh(setup, modelReady: engineStatus.ready);
+      }
       _voices = voices;
       _playback.value = (voice: activeVoice, playing: false, amplitude: 0.0);
-      _reading.refresh(setup, modelReady: engineStatus.ready);
       _speechRate = _snapSpeed(savedRate);
       _fromPalette = activeVoice.palette;
       if (!_passage.isCustom) {
@@ -180,7 +186,10 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         if (mounted) setState(_reading.dismissConfirmation);
       });
     }
-    if (becameReady) await _hydrateFromNative();
+    if (becameReady) {
+      _voiceLoad = _hydrateFromNative();
+      await _voiceLoad;
+    }
   }
 
   Future<SettingsDestination> _launchSettings(bool general) async {
@@ -257,7 +266,9 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   }
 
   Future<void> _switchVoiceByDelta(int delta) async {
-    if (_voices.length <= 1) return;
+    // Resolve relative to the persisted selection, never to the fallback list.
+    await _voiceLoad;
+    if (!mounted || _voices.length <= 1) return;
     final index = _voices.indexOf(_pendingVoice ?? _currentVoice);
     await _selectVoice(_voices[(index + delta) % _voices.length]);
   }
@@ -367,8 +378,10 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     await _startPreview(startProgress: _timeline.startOf(lineIndex));
   }
 
-  void _openVoiceSheet() {
-    showVoiceListSheet(
+  Future<void> _openVoiceSheet() async {
+    await _voiceLoad;
+    if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+    await showVoiceListSheet(
       context: context,
       voices: _voices,
       playback: _playback,
