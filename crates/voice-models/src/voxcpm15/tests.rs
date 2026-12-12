@@ -1,23 +1,5 @@
 use super::*;
-
-#[test]
-fn float_views_reject_dimension_and_byte_overflow() {
-    for shape in [
-        [usize::MAX, 2, 0, 0],
-        [usize::MAX / 2 + 1, 1, 0, 0],
-        [4, 4, 0, 0],
-    ] {
-        let mut view = FloatWeightView {
-            dtype: QuantDType::F16,
-            bytes: &[0; 8],
-            shape,
-            ndim: 2,
-        };
-        assert!(view.as_f16_slice().is_none());
-        view.dtype = QuantDType::F32;
-        assert!(view.as_f32_slice().is_none());
-    }
-}
+use voice_hal::quant::QuantDType;
 
 #[test]
 fn concurrent_prompt_publication_is_voice_local_and_first_writer_wins() {

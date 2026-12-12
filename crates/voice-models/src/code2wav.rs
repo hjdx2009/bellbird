@@ -28,9 +28,10 @@ use voice_hal::ops::{
     rmsnorm, sgemm_nt_f32_f16, sgemm_nt_f32_f32, snake_beta_inplace_time_major,
     snake_beta_time_major, RopeTable,
 };
-use voice_hal::quant::{bf16_to_f32, f16_to_f32, QuantDType};
+use voice_hal::quant::QuantDType;
 use voice_hal::ClusterThreadPool;
 
+use crate::nn::{extract_trans_conv1d_tap_f16, FloatWeightView};
 use crate::qtts_format::QttsContainer;
 use crate::qwen3_ar::NUM_CODEBOOKS;
 
@@ -46,145 +47,6 @@ const CONVNEXT_LN_EPS: f32 = 1e-6;
 const SNAKE_BETA_EPS: f32 = 1e-9;
 const RVQ_CLUSTER_USAGE_EPS: f32 = 1e-5;
 const RESUNIT_DILATIONS: [usize; 3] = [1, 3, 9];
-
-/// Zero-copy borrowed float weight slice directly from `mmap`'d `.qtts` container.
-#[derive(Clone, Copy)]
-struct FloatWeightView<'a> {
-    dtype: QuantDType,
-    bytes: &'a [u8],
-    shape: [usize; 4],
-    ndim: usize,
-}
-
-impl<'a> FloatWeightView<'a> {
-    fn from_qtts(container: &'a QttsContainer, name: &str) -> Result<Self, TtsError> {
-        let (entry, bytes) = container
-            .tensor_bytes(name)
-            .ok_or_else(|| TtsError::InvalidModel(format!("missing Code2Wav tensor: {name}")))?;
-        match entry.dtype {
-            QuantDType::F16 | QuantDType::F32 | QuantDType::Bf16 => {}
-            other => {
-                return Err(TtsError::InvalidModel(format!(
-                    "Code2Wav tensor {name} expected F16/F32/BF16, got {other:?}"
-                )));
-            }
-        }
-        let view = Self {
-            dtype: entry.dtype,
-            bytes,
-            shape: [
-                entry.shape[0] as usize,
-                entry.shape[1] as usize,
-                entry.shape[2] as usize,
-                entry.shape[3] as usize,
-            ],
-            ndim: entry.ndim as usize,
-        };
-        let width = if view.dtype == QuantDType::F32 { 4 } else { 2 };
-        if view.checked_elements(width).is_none() {
-            return Err(TtsError::InvalidModel(format!(
-                "invalid float tensor extent for {name}"
-            )));
-        }
-        Ok(view)
-    }
-
-    fn checked_elements(&self, width: usize) -> Option<usize> {
-        let n = self
-            .shape
-            .get(..self.ndim)?
-            .iter()
-            .try_fold(1usize, |n, &d| n.checked_mul(d))?;
-        let bytes = n.checked_mul(width)?;
-        (self.ndim > 0 && n != 0 && bytes <= isize::MAX as usize && bytes <= self.bytes.len())
-            .then_some(n)
-    }
-
-    #[inline]
-    fn get_f32(&self, idx: usize) -> f32 {
-        match self.dtype {
-            QuantDType::F16 => {
-                let off = idx * 2;
-                f16_to_f32(u16::from_le_bytes([self.bytes[off], self.bytes[off + 1]]))
-            }
-            QuantDType::F32 => {
-                let off = idx * 4;
-                f32::from_le_bytes([
-                    self.bytes[off],
-                    self.bytes[off + 1],
-                    self.bytes[off + 2],
-                    self.bytes[off + 3],
-                ])
-            }
-            QuantDType::Bf16 => {
-                let off = idx * 2;
-                bf16_to_f32(u16::from_le_bytes([self.bytes[off], self.bytes[off + 1]]))
-            }
-            _ => unreachable!(),
-        }
-    }
-
-    /// Decode a contiguous range `[start .. start + len]` into `dst`.
-    fn decode_range(&self, start: usize, dst: &mut [f32]) {
-        let len = dst.len();
-        match self.dtype {
-            QuantDType::F16 => {
-                let slice = &self.bytes[start * 2..(start + len) * 2];
-                for (i, ch) in slice.chunks_exact(2).enumerate() {
-                    dst[i] = f16_to_f32(u16::from_le_bytes([ch[0], ch[1]]));
-                }
-            }
-            QuantDType::F32 => {
-                let slice = &self.bytes[start * 4..(start + len) * 4];
-                for (i, ch) in slice.chunks_exact(4).enumerate() {
-                    dst[i] = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
-                }
-            }
-            QuantDType::Bf16 => {
-                let slice = &self.bytes[start * 2..(start + len) * 2];
-                for (i, ch) in slice.chunks_exact(2).enumerate() {
-                    dst[i] = bf16_to_f32(u16::from_le_bytes([ch[0], ch[1]]));
-                }
-            }
-            _ => unreachable!(),
-        }
-    }
-
-    fn decode_all_into(&self, dst: &mut Vec<f32>) {
-        let mut elems = 1usize;
-        for d in 0..self.ndim.min(4) {
-            elems *= self.shape[d];
-        }
-        dst.resize(elems, 0.0);
-        self.decode_range(0, dst);
-    }
-
-    /// Zero-copy view as IEEE-754 `u16` FP16 slice when `dtype == F16` and 2-byte aligned.
-    #[inline]
-    fn as_f16_slice(&self) -> Option<&'a [u16]> {
-        if self.dtype != QuantDType::F16 {
-            return None;
-        }
-        let n = self.checked_elements(2)?;
-        if (self.bytes.as_ptr() as usize) % 2 != 0 {
-            return None;
-        }
-        Some(unsafe { std::slice::from_raw_parts(self.bytes.as_ptr() as *const u16, n) })
-    }
-
-    /// Zero-copy view as `f32` slice when `dtype == F32` and 4-byte aligned.
-    #[inline]
-    fn as_f32_slice(&self) -> Option<&'a [f32]> {
-        if self.dtype != QuantDType::F32 {
-            return None;
-        }
-        let n = self.checked_elements(4)?;
-        if (self.bytes.as_ptr() as usize) % 4 != 0 {
-            return None;
-        }
-        Some(unsafe { std::slice::from_raw_parts(self.bytes.as_ptr() as *const f32, n) })
-    }
-}
 
 /// Reusable scratch buffers for single-tap Conv1d / TransConv1d weight extraction & W8A8 activation quant.
 #[derive(Default)]
@@ -1763,69 +1625,58 @@ fn sliding_window_causal_attn_with_past(
     out: &mut [f32],
 ) {
     let q_dim = num_heads * head_dim;
+    if t_len == 0 || num_heads == 0 || head_dim == 0 || window == 0 {
+        return;
+    }
     let scale = 1.0f32 / (head_dim as f32).sqrt();
-    let q_addr = q.as_ptr() as usize;
-    let k_addr = k_all.as_ptr() as usize;
-    let v_addr = v_all.as_ptr() as usize;
-    let out_addr = out.as_mut_ptr() as usize;
 
-    pool.parallel_for(num_heads, 1, |h_start, h_end| {
-        let mut scores = vec![0.0f32; window];
-        for h in h_start..h_end {
+    pool.parallel_chunks_mut(&mut out[..t_len * q_dim], head_dim, |item_start, out_chunk| {
+        let mut stack = [0.0f32; 128];
+        let mut spill = Vec::new();
+        let scores: &mut [f32] = if window <= stack.len() {
+            &mut stack[..window]
+        } else {
+            spill.resize(window, 0.0);
+            &mut spill
+        };
+        for (local_idx, o_vec) in out_chunk.chunks_exact_mut(head_dim).enumerate() {
+            let idx = item_start + local_idx;
+            let t = idx / num_heads;
+            let h = idx % num_heads;
             let h_off = h * head_dim;
-            for t in 0..t_len {
-                let cur = past_len + t;
-                let s_start = cur.saturating_sub(window - 1);
-                let span = cur - s_start + 1;
-                let q_vec = unsafe {
-                    std::slice::from_raw_parts((q_addr as *const f32).add(t * q_dim + h_off), head_dim)
-                };
+            let cur = past_len + t;
+            let s_start = cur.saturating_sub(window - 1);
+            let span = cur - s_start + 1;
+            let q_vec = &q[idx * head_dim..(idx + 1) * head_dim];
 
-                let mut max_s = f32::NEG_INFINITY;
-                for (idx, s) in (s_start..=cur).enumerate() {
-                    let k_vec = unsafe {
-                        std::slice::from_raw_parts(
-                            (k_addr as *const f32).add(s * q_dim + h_off),
-                            head_dim,
-                        )
-                    };
-                    let mut dot = 0.0f32;
-                    for d in 0..head_dim {
-                        dot += q_vec[d] * k_vec[d];
-                    }
-                    let sc = dot * scale;
-                    scores[idx] = sc;
-                    if sc > max_s {
-                        max_s = sc;
-                    }
+            let mut max_s = f32::NEG_INFINITY;
+            for (s_idx, s) in (s_start..=cur).enumerate() {
+                let k_vec = &k_all[s * q_dim + h_off..s * q_dim + h_off + head_dim];
+                let mut dot = 0.0f32;
+                for d in 0..head_dim {
+                    dot += q_vec[d] * k_vec[d];
                 }
-
-                let mut sum_exp = 0.0f32;
-                for sc in &mut scores[..span] {
-                    let e = (*sc - max_s).exp();
-                    *sc = e;
-                    sum_exp += e;
+                let sc = dot * scale;
+                scores[s_idx] = sc;
+                if sc > max_s {
+                    max_s = sc;
                 }
-                let inv_sum = 1.0f32 / sum_exp;
+            }
 
-                let o_vec = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        (out_addr as *mut f32).add(t * q_dim + h_off),
-                        head_dim,
-                    )
-                };
-                o_vec.fill(0.0);
-                for (idx, s) in (s_start..=cur).enumerate() {
-                    let w = scores[idx] * inv_sum;
-                    let v_vec = unsafe {
-                        std::slice::from_raw_parts(
-                            (v_addr as *const f32).add(s * q_dim + h_off),
-                            head_dim,
-                        )
-                    };
-                    for d in 0..head_dim {
-                        o_vec[d] += w * v_vec[d];
-                    }
+            let mut sum_exp = 0.0f32;
+            for sc in &mut scores[..span] {
+                let e = (*sc - max_s).exp();
+                *sc = e;
+                sum_exp += e;
+            }
+            let inv_sum = 1.0f32 / sum_exp;
+
+            o_vec.fill(0.0);
+            for (s_idx, s) in (s_start..=cur).enumerate() {
+                let w = scores[s_idx] * inv_sum;
+                let v_vec = &v_all[s * q_dim + h_off..s * q_dim + h_off + head_dim];
+                for d in 0..head_dim {
+                    o_vec[d] += w * v_vec[d];
                 }
             }
         }
@@ -1902,71 +1753,18 @@ fn extract_conv1d_tap_f16(
     k: usize,
     dst: &mut [u16],
 ) {
-    let src_addr = w_all.as_ptr() as usize;
-    let dst_addr = dst.as_mut_ptr() as usize;
+    if c_out == 0 || c_in == 0 || k_size == 0 {
+        return;
+    }
     let grain = (c_out / pool.num_threads().max(1)).clamp(8, 128);
-    pool.parallel_for(c_out, grain, |oc_start, oc_end| {
-        let src = unsafe { std::slice::from_raw_parts(src_addr as *const u16, c_out * c_in * k_size) };
-        for oc in oc_start..oc_end {
+    pool.parallel_chunks_mut(&mut dst[..c_out * c_in], grain * c_in, |chunk_idx, dst_chunk| {
+        let oc_start = chunk_idx * grain;
+        for (local_oc, dst_row) in dst_chunk.chunks_exact_mut(c_in).enumerate() {
+            let oc = oc_start + local_oc;
             let w_base = oc * c_in * k_size + k;
-            let dst_row = unsafe {
-                std::slice::from_raw_parts_mut((dst_addr as *mut u16).add(oc * c_in), c_in)
-            };
             for ic in 0..c_in {
-                dst_row[ic] = src[w_base + ic * k_size];
+                dst_row[ic] = w_all[w_base + ic * k_size];
             }
-        }
-    });
-}
-
-/// Cache-tiled parallel transpose of tap `k` from PyTorch ConvTranspose1d `[c_in, c_out, k_size]`
-/// FP16 weights into `[c_out, c_in]` raw `u16` (reads `oc` sequentially inside 32×32 tiles to
-/// avoid 24 KB strided TLB misses and eliminates all scalar `f16_to_f32` conversions!).
-fn extract_trans_conv1d_tap_f16(
-    pool: &ClusterThreadPool,
-    w_all: &[u16],
-    c_in: usize,
-    c_out: usize,
-    k_size: usize,
-    k: usize,
-    dst: &mut [u16],
-) {
-    const TILE: usize = 32;
-    let src_addr = w_all.as_ptr() as usize;
-    let dst_addr = dst.as_mut_ptr() as usize;
-    let total_src = c_in * c_out * k_size;
-    let grain = ((c_out / pool.num_threads().max(1)) / TILE * TILE).max(TILE);
-
-    pool.parallel_for(c_out, grain, |oc_range_start, oc_range_end| {
-        let src = unsafe { std::slice::from_raw_parts(src_addr as *const u16, total_src) };
-        let mut tile_buf = [0u16; TILE * TILE];
-
-        let mut oc0 = oc_range_start;
-        while oc0 < oc_range_end {
-            let oc_len = (oc_range_end - oc0).min(TILE);
-            let mut ic0 = 0usize;
-            while ic0 < c_in {
-                let ic_len = (c_in - ic0).min(TILE);
-                // Read sequentially along `oc` (stride = k_size u16s) into L1 stack tile
-                for di in 0..ic_len {
-                    let row_base = ((ic0 + di) * c_out + oc0) * k_size + k;
-                    for do_ in 0..oc_len {
-                        tile_buf[do_ * TILE + di] = src[row_base + do_ * k_size];
-                    }
-                }
-                // Write sequentially along `ic` into dst[oc * c_in + ic0..ic0+ic_len]
-                for do_ in 0..oc_len {
-                    let dst_row = unsafe {
-                        std::slice::from_raw_parts_mut(
-                            (dst_addr as *mut u16).add((oc0 + do_) * c_in + ic0),
-                            ic_len,
-                        )
-                    };
-                    dst_row.copy_from_slice(&tile_buf[do_ * TILE..do_ * TILE + ic_len]);
-                }
-                ic0 += TILE;
-            }
-            oc0 += TILE;
         }
     });
 }
@@ -2502,6 +2300,59 @@ fn causal_trans_conv1d_tm_stateful(
 }
 
 /// Time-major `ConvNeXtBlock`:
+fn finish_convnext_block(
+    pool: &ClusterThreadPool,
+    x: &mut [f32],
+    t_len: usize,
+    block: &ConvNeXtBlock<'_>,
+    normed: &mut [f32],
+    w_scratch: &mut WeightScratch,
+) {
+    let c = block.channels;
+    // 2. pwconv1 (1024 -> 4096) + exact GELU (parallelized over rows)
+    let pw1_dim = block.pwconv1.out_dim;
+    let mut mid = vec![0.0f32; t_len * pw1_dim];
+    linear_tm(pool, normed, t_len, &block.pwconv1, w_scratch, &mut mid);
+    pool.parallel_chunks_mut(&mut mid, 4096, |_, slice| {
+        for v in slice {
+            *v = gelu_exact(*v);
+        }
+    });
+
+    // 3. pwconv2 (4096 -> 1024) -> reuse `normed` buffer
+    linear_tm(pool, &mid, t_len, &block.pwconv2, w_scratch, normed);
+
+    // 4. Residual add with `gamma`: x[t, ch] += gamma[ch] * normed[t, ch] (parallelized)
+    let gamma = &block.gamma;
+    pool.parallel_chunks_mut(&mut x[..t_len * c], 4 * c, |chunk_idx, x_chunk| {
+        let t_start = chunk_idx * 4;
+        for (dt, x_row) in x_chunk.chunks_exact_mut(c).enumerate() {
+            let o_row = &normed[(t_start + dt) * c..(t_start + dt + 1) * c];
+            for ch in 0..c {
+                x_row[ch] += gamma[ch] * o_row[ch];
+            }
+        }
+    });
+}
+
+fn layernorm_convnext_row(row: &mut [f32], ln_w: &[f32], ln_b: &[f32]) {
+    let c = row.len();
+    let mut mean = 0.0f32;
+    for &v in row.iter() {
+        mean += v;
+    }
+    mean /= c as f32;
+    let mut var = 0.0f32;
+    for &v in row.iter() {
+        let d = v - mean;
+        var += d * d;
+    }
+    let inv_std = 1.0f32 / (var / (c as f32) + CONVNEXT_LN_EPS).sqrt();
+    for ch in 0..c {
+        row[ch] = (row[ch] - mean) * inv_std * ln_w[ch] + ln_b[ch];
+    }
+}
+
 /// `x = x + gamma * pwconv2(GELU(pwconv1(LayerNorm(causal_dwconv(x)))))`.
 fn run_convnext_block(
     pool: &ClusterThreadPool,
@@ -2516,89 +2367,32 @@ fn run_convnext_block(
 
     // 1. Causal depthwise Conv1d + LayerNorm (fused per time step `t`, parallelized over `T`)
     let mut normed = vec![0.0f32; t_len * c];
-    let x_addr = x.as_ptr() as usize;
-    let out_addr = normed.as_mut_ptr() as usize;
-    let dw_w_addr = block.dwconv_weight.as_ptr() as usize;
-    let dw_b_addr = block.dwconv_bias.as_ptr() as usize;
-    let ln_w_addr = block.norm_weight.as_ptr() as usize;
-    let ln_b_addr = block.norm_bias.as_ptr() as usize;
+    let x_ref: &[f32] = x;
+    let dw_w = &block.dwconv_weight;
+    let dw_b = &block.dwconv_bias;
+    let ln_w = &block.norm_weight;
+    let ln_b = &block.norm_bias;
 
-    pool.parallel_for(t_len, 4, |t_start, t_end| {
-        let x_all = unsafe { std::slice::from_raw_parts(x_addr as *const f32, t_len * c) };
-        let dw_w = unsafe { std::slice::from_raw_parts(dw_w_addr as *const f32, k_size * c) };
-        let dw_b = unsafe { std::slice::from_raw_parts(dw_b_addr as *const f32, c) };
-        let ln_w = unsafe { std::slice::from_raw_parts(ln_w_addr as *const f32, c) };
-        let ln_b = unsafe { std::slice::from_raw_parts(ln_b_addr as *const f32, c) };
-
-        for t in t_start..t_end {
-            let row = unsafe {
-                std::slice::from_raw_parts_mut((out_addr as *mut f32).add(t * c), c)
-            };
+    pool.parallel_chunks_mut(&mut normed, 4 * c, |chunk_idx, out_chunk| {
+        let t_start = chunk_idx * 4;
+        for (dt, row) in out_chunk.chunks_exact_mut(c).enumerate() {
+            let t = t_start + dt;
             row.copy_from_slice(dw_b);
             for k in 0..k_size {
                 let tap = k_size - 1 - k;
                 if t >= tap {
-                    let src = &x_all[(t - tap) * c..(t - tap + 1) * c];
+                    let src = &x_ref[(t - tap) * c..(t - tap + 1) * c];
                     let w = &dw_w[k * c..(k + 1) * c];
                     for ch in 0..c {
                         row[ch] += src[ch] * w[ch];
                     }
                 }
             }
-            // LayerNorm across channels (eps = 1e-6)
-            let mut mean = 0.0f32;
-            for &v in row.iter() {
-                mean += v;
-            }
-            mean /= c as f32;
-            let mut var = 0.0f32;
-            for &v in row.iter() {
-                let d = v - mean;
-                var += d * d;
-            }
-            let inv_std = 1.0f32 / (var / (c as f32) + CONVNEXT_LN_EPS).sqrt();
-            for ch in 0..c {
-                row[ch] = (row[ch] - mean) * inv_std * ln_w[ch] + ln_b[ch];
-            }
+            layernorm_convnext_row(row, ln_w, ln_b);
         }
     });
 
-    // 2. pwconv1 (1024 -> 4096) + exact GELU (parallelized over rows)
-    let pw1_dim = block.pwconv1.out_dim;
-    let mut mid = vec![0.0f32; t_len * pw1_dim];
-    linear_tm(pool, &normed, t_len, &block.pwconv1, w_scratch, &mut mid);
-    let mid_addr = mid.as_mut_ptr() as usize;
-    let mid_len = mid.len();
-    pool.parallel_for(mid_len, 4096, |start, end| {
-        let slice = unsafe {
-            std::slice::from_raw_parts_mut((mid_addr as *mut f32).add(start), end - start)
-        };
-        for v in slice {
-            *v = gelu_exact(*v);
-        }
-    });
-
-    // 3. pwconv2 (4096 -> 1024) -> reuse `normed` buffer
-    linear_tm(pool, &mid, t_len, &block.pwconv2, w_scratch, &mut normed);
-
-    // 4. Residual add with `gamma`: x[t, ch] += gamma[ch] * normed[t, ch] (parallelized)
-    let x_mut_addr = x.as_mut_ptr() as usize;
-    let o_addr = normed.as_ptr() as usize;
-    let g_addr = block.gamma.as_ptr() as usize;
-    pool.parallel_for(t_len, 4, |t_start, t_end| {
-        let gamma = unsafe { std::slice::from_raw_parts(g_addr as *const f32, c) };
-        for t in t_start..t_end {
-            let x_row = unsafe {
-                std::slice::from_raw_parts_mut((x_mut_addr as *mut f32).add(t * c), c)
-            };
-            let o_row = unsafe {
-                std::slice::from_raw_parts((o_addr as *const f32).add(t * c), c)
-            };
-            for ch in 0..c {
-                x_row[ch] += gamma[ch] * o_row[ch];
-            }
-        }
-    });
+    finish_convnext_block(pool, x, t_len, block, &mut normed, w_scratch);
 }
 
 /// Stateful `ConvNeXtBlock` preserving exact causal depthwise Conv1d history across chunks.
@@ -2618,85 +2412,30 @@ fn run_convnext_block_stateful(
 
     let ext = dw_state.push_and_build_ext(x, t_len);
     let mut normed = vec![0.0f32; t_len * c];
-    let ext_addr = ext.as_ptr() as usize;
-    let ext_len = ext.len();
-    let out_addr = normed.as_mut_ptr() as usize;
-    let dw_w_addr = block.dwconv_weight.as_ptr() as usize;
-    let dw_b_addr = block.dwconv_bias.as_ptr() as usize;
-    let ln_w_addr = block.norm_weight.as_ptr() as usize;
-    let ln_b_addr = block.norm_bias.as_ptr() as usize;
+    let dw_w = &block.dwconv_weight;
+    let dw_b = &block.dwconv_bias;
+    let ln_w = &block.norm_weight;
+    let ln_b = &block.norm_bias;
 
-    pool.parallel_for(t_len, 4, |t_start, t_end| {
-        let ext_all = unsafe { std::slice::from_raw_parts(ext_addr as *const f32, ext_len) };
-        let dw_w = unsafe { std::slice::from_raw_parts(dw_w_addr as *const f32, k_size * c) };
-        let dw_b = unsafe { std::slice::from_raw_parts(dw_b_addr as *const f32, c) };
-        let ln_w = unsafe { std::slice::from_raw_parts(ln_w_addr as *const f32, c) };
-        let ln_b = unsafe { std::slice::from_raw_parts(ln_b_addr as *const f32, c) };
-
-        for t in t_start..t_end {
-            let row = unsafe {
-                std::slice::from_raw_parts_mut((out_addr as *mut f32).add(t * c), c)
-            };
+    pool.parallel_chunks_mut(&mut normed, 4 * c, |chunk_idx, out_chunk| {
+        let t_start = chunk_idx * 4;
+        for (dt, row) in out_chunk.chunks_exact_mut(c).enumerate() {
+            let t = t_start + dt;
             row.copy_from_slice(dw_b);
             for k in 0..k_size {
                 let tap = k_size - 1 - k;
                 let src_idx = hist_len + t - tap;
-                let src = &ext_all[src_idx * c..(src_idx + 1) * c];
+                let src = &ext[src_idx * c..(src_idx + 1) * c];
                 let w = &dw_w[k * c..(k + 1) * c];
                 for ch in 0..c {
                     row[ch] += src[ch] * w[ch];
                 }
             }
-            let mut mean = 0.0f32;
-            for &v in row.iter() {
-                mean += v;
-            }
-            mean /= c as f32;
-            let mut var = 0.0f32;
-            for &v in row.iter() {
-                let d = v - mean;
-                var += d * d;
-            }
-            let inv_std = 1.0f32 / (var / (c as f32) + CONVNEXT_LN_EPS).sqrt();
-            for ch in 0..c {
-                row[ch] = (row[ch] - mean) * inv_std * ln_w[ch] + ln_b[ch];
-            }
+            layernorm_convnext_row(row, ln_w, ln_b);
         }
     });
 
-    let pw1_dim = block.pwconv1.out_dim;
-    let mut mid = vec![0.0f32; t_len * pw1_dim];
-    linear_tm(pool, &normed, t_len, &block.pwconv1, w_scratch, &mut mid);
-    let mid_addr = mid.as_mut_ptr() as usize;
-    let mid_len = mid.len();
-    pool.parallel_for(mid_len, 4096, |start, end| {
-        let slice = unsafe {
-            std::slice::from_raw_parts_mut((mid_addr as *mut f32).add(start), end - start)
-        };
-        for v in slice {
-            *v = gelu_exact(*v);
-        }
-    });
-
-    linear_tm(pool, &mid, t_len, &block.pwconv2, w_scratch, &mut normed);
-
-    let x_mut_addr = x.as_mut_ptr() as usize;
-    let o_addr = normed.as_ptr() as usize;
-    let g_addr = block.gamma.as_ptr() as usize;
-    pool.parallel_for(t_len, 4, |t_start, t_end| {
-        let gamma = unsafe { std::slice::from_raw_parts(g_addr as *const f32, c) };
-        for t in t_start..t_end {
-            let x_row = unsafe {
-                std::slice::from_raw_parts_mut((x_mut_addr as *mut f32).add(t * c), c)
-            };
-            let o_row = unsafe {
-                std::slice::from_raw_parts((o_addr as *const f32).add(t * c), c)
-            };
-            for ch in 0..c {
-                x_row[ch] += gamma[ch] * o_row[ch];
-            }
-        }
-    });
+    finish_convnext_block(pool, x, t_len, block, &mut normed, w_scratch);
 }
 
 /// High-precision exact `GELU(x) = 0.5 * x * (1 + erf(x / sqrt(2)))` (Abramowitz & Stegun 7.1.26,
@@ -2727,28 +2466,10 @@ mod tests {
     use crate::qtts_format::{crc32_ieee, QTTS_HEADER_LEN, QTTS_MAGIC, QTTS_VERSION};
     use std::io::Write;
     use voice_contract::ModelSource;
+    use crate::nn::slice_as_bytes;
     use voice_hal::arena::align_up;
-    use voice_hal::quant::f16_from_f32;
+    use voice_hal::quant::{f16_from_f32, f16_to_f32};
     use voice_hal::{ClusterRole, DeviceProfile};
-
-    #[test]
-    fn float_views_reject_dimension_and_byte_overflow() {
-        for shape in [
-            [usize::MAX, 2, 0, 0],
-            [usize::MAX / 2 + 1, 1, 0, 0],
-            [4, 4, 0, 0],
-        ] {
-            let mut view = FloatWeightView {
-                dtype: QuantDType::F16,
-                bytes: &[0; 8],
-                shape,
-                ndim: 2,
-            };
-            assert!(view.as_f16_slice().is_none());
-            view.dtype = QuantDType::F32;
-            assert!(view.as_f32_slice().is_none());
-        }
-    }
 
     fn test_pool() -> ClusterThreadPool {
         let profile = DeviceProfile::probe();
@@ -2850,9 +2571,7 @@ mod tests {
 
         // Also verify FP16 zero-copy path (tiled u16 transpose + sgemm_nt_f32_f16)
         let w_f16: Vec<u16> = w_f32.iter().map(|&v| f16_from_f32(v)).collect();
-        let w_f16_bytes: &[u8] = unsafe {
-            std::slice::from_raw_parts(w_f16.as_ptr() as *const u8, w_f16.len() * 2)
-        };
+        let w_f16_bytes = slice_as_bytes(&w_f16);
         let tc_f16 = TransConv1dWeights {
             weight: FloatWeightView {
                 dtype: QuantDType::F16,
@@ -2908,9 +2627,7 @@ mod tests {
             .map(|i| f16_from_f32((((i * 17 + 5) % 53) as f32 / 26.0) - 1.0))
             .collect();
         let bias: Vec<f32> = (0..c_out).map(|i| (i as f32) * 0.04 - 0.3).collect();
-        let w_bytes: &[u8] = unsafe {
-            std::slice::from_raw_parts(w_f16.as_ptr() as *const u8, w_f16.len() * 2)
-        };
+        let w_bytes = slice_as_bytes(&w_f16);
         let conv = Conv1dWeights {
             weight: FloatWeightView {
                 dtype: QuantDType::F16,
@@ -2953,9 +2670,7 @@ mod tests {
         let w1_f16: Vec<u16> = (0..c_out * c_in)
             .map(|i| f16_from_f32((((i * 23 + 11) % 47) as f32 / 23.0) - 1.0))
             .collect();
-        let w1_bytes: &[u8] = unsafe {
-            std::slice::from_raw_parts(w1_f16.as_ptr() as *const u8, w1_f16.len() * 2)
-        };
+        let w1_bytes = slice_as_bytes(&w1_f16);
         let conv1x1 = Conv1dWeights {
             weight: FloatWeightView {
                 dtype: QuantDType::F16,

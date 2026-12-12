@@ -1,6 +1,7 @@
 //! Code2Wav convolution weights. Both formats use the original v1 file layout.
 use super::packed::PackedTaps;
-use super::{FloatWeightView, QttsContainer, QuantDType, TtsError, RESUNIT_DILATIONS};
+use super::{QttsContainer, QuantDType, TtsError, RESUNIT_DILATIONS};
+use crate::nn::{bytes_as_slice, slice_as_bytes, FloatWeightView};
 use crate::qtts_format::crc32_ieee;
 use memmap2::Mmap;
 use std::collections::HashMap;
@@ -109,9 +110,8 @@ impl Code2WavTapCache {
             return None;
         }
         let bytes = self.fp16.mmap.get(e.start..e.end)?;
-        // SAFETY: u16 accepts all bit patterns. Reject misalignment or a partial word.
-        let (head, data, tail) = unsafe { bytes.align_to::<u16>() };
-        (head.is_empty() && tail.is_empty() && data.len() == expected).then_some(data)
+        let data = bytes_as_slice::<u16>(bytes)?;
+        (data.len() == expected).then_some(data)
     }
 
     pub(super) fn bind(
@@ -287,14 +287,9 @@ impl TapFile {
         }
         let w = self.mmap.get(e.start..e.end)?;
         let sc = self.mmap.get(e.scales.clone())?;
-        // SAFETY: all bit patterns are valid i8/f32. Both slices borrow this immutable mapping.
-        let (_, weights, _) = unsafe { w.align_to::<i8>() };
-        let (head, values, tail) = unsafe { sc.align_to::<f32>() };
-        if !head.is_empty()
-            || !tail.is_empty()
-            || values.len() != scales
-            || weights.len() != elements
-        {
+        let weights = bytes_as_slice::<i8>(w)?;
+        let values = bytes_as_slice::<f32>(sc)?;
+        if values.len() != scales || weights.len() != elements {
             return None;
         }
         Some(PackedTaps::Int8 {
@@ -445,8 +440,7 @@ impl PackScratch {
                 }
             }
         }
-        // SAFETY: initialized u16 words have no padding, and u8 has alignment one.
-        file.write_all(unsafe { self.fp16.align_to::<u8>() }.1)
+        file.write_all(slice_as_bytes(&self.fp16))
     }
 
     fn write_int8(&mut self, file: &mut File, s: &TapSpec<'_>, entry: &Entry) -> io::Result<()> {
@@ -476,12 +470,10 @@ impl PackScratch {
                 }
             }
             pack_b_w8_smmla(s.cout, s.cin, &self.tap, &mut self.packed);
-            // SAFETY: i8 and u8 have identical size and alignment.
-            file.write_all(unsafe { self.packed.align_to::<u8>() }.1)?;
+            file.write_all(slice_as_bytes(&self.packed))?;
         }
         file.seek(SeekFrom::Start(entry.scales.start as u64))?;
-        // SAFETY: initialized f32 values have no padding, and u8 has alignment one.
-        file.write_all(unsafe { self.scales.align_to::<u8>() }.1)
+        file.write_all(slice_as_bytes(&self.scales))
     }
 }
 

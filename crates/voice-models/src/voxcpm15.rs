@@ -36,16 +36,20 @@ use voice_contract::{
 };
 use voice_hal::dsp::{f32_to_pcm16_le, SonicStreamScaler};
 use voice_hal::ops::{
-    has_arm_i8mm_w8a8, matmul_q8_g32_view, pack_b_w8_smmla, quantize_rows_i8, rmsnorm,
-    rmsnorm_batch, sgemm_nt_f32_f16, sgemm_nt_f32_f32, sgemm_nt_w8a8, silu_mul,
+    has_arm_i8mm_w8a8, pack_b_w8_smmla, quantize_rows_i8, rmsnorm, rmsnorm_batch,
+    sgemm_nt_f32_f16, sgemm_nt_f32_f32, sgemm_nt_w8a8, silu_mul,
     snake_beta_inplace_time_major, snake_beta_time_major,
 };
-use voice_hal::quant::{bf16_to_f32, f16_to_f32, CanonicalQ8G32View, QuantDType};
+use voice_hal::quant::f16_to_f32;
 use voice_hal::{
     ClusterRole, ClusterThreadPool, DeviceProfile, IsaTier, KleidiCpuBackend, RepackCache,
-    RepackedQ4View, StaticArena,
+    StaticArena,
 };
 
+use crate::nn::{
+    extract_trans_conv1d_tap_f16, EmbeddingTable, FloatWeightView, LinearWeight, SplitMix64,
+    SPLITMIX64_GAMMA,
+};
 use crate::qtts_format::QttsContainer;
 use crate::runtime::decoder::{AudioVaeStage, DecoderFactory, DecoderSession};
 use crate::runtime::profile::{Stage, StageTimer};
@@ -860,74 +864,6 @@ impl LongRopeTable {
 // 4. Zero-Copy Weight Wrappers & Unified `MiniCpmBlock` (48 layers total!)
 // ============================================================================
 
-/// Zero-copy linear weight dispatch (`Q4_0_G32` from `.repack` or `Q8_0_G32` from `.qtts`).
-#[derive(Clone, Copy)]
-enum LinearWeight<'a> {
-    Q4(RepackedQ4View<'a>),
-    Q8(CanonicalQ8G32View<'a>),
-}
-
-impl<'a> LinearWeight<'a> {
-    fn load(
-        container: &'a QttsContainer,
-        repack: &'a RepackCache,
-        name: &str,
-    ) -> Result<Self, TtsError> {
-        let (entry, _) = container
-            .tensor_bytes(name)
-            .ok_or_else(|| TtsError::InvalidModel(format!("missing VoxCPM tensor: {name}")))?;
-        match entry.dtype {
-            QuantDType::Q4_0G32 => {
-                let view = repack.get(name).ok_or_else(|| {
-                    TtsError::InvalidModel(format!("missing repacked Q4 tensor: {name}"))
-                })?;
-                if entry.ndim != 2 || entry.shape[..2] != [view.n as u64, view.k as u64] {
-                    return Err(TtsError::InvalidModel(format!(
-                        "repacked dimensions differ for {name}"
-                    )));
-                }
-                Ok(Self::Q4(view))
-            }
-            QuantDType::Q8_0G32 => Ok(Self::Q8(container.tensor_q8_view(name)?)),
-            other => Err(TtsError::InvalidModel(format!(
-                "VoxCPM linear weight {name} expected Q4_0G32 or Q8_0G32, got {other:?}"
-            ))),
-        }
-    }
-
-    fn matches(&self, rows: usize, cols: usize) -> bool {
-        let k = match self {
-            Self::Q4(v) => v.k,
-            Self::Q8(v) => v.k,
-        };
-        self.n() == rows && k == cols && rows > 0 && cols > 0
-    }
-
-    #[inline]
-    fn n(&self) -> usize {
-        match self {
-            Self::Q4(v) => v.n,
-            Self::Q8(v) => v.n,
-        }
-    }
-
-    #[inline]
-    fn matmul(
-        &self,
-        backend: &KleidiCpuBackend,
-        pool: &ClusterThreadPool,
-        arena: &StaticArena,
-        m: usize,
-        lhs: &[f32],
-        dst: &mut [f32],
-    ) {
-        match *self {
-            Self::Q4(v) => backend.matmul_q4_g32(pool, arena, m, lhs, v, dst),
-            Self::Q8(v) => matmul_q8_g32_view(pool, m, lhs, v, dst),
-        }
-    }
-}
-
 struct BiasedLinear<'a> {
     weight: LinearWeight<'a>,
     bias: Vec<f32>,
@@ -967,42 +903,6 @@ impl<'a> BiasedLinear<'a> {
             for j in 0..n {
                 r[j] += self.bias[j];
             }
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct F16Embedding<'a> {
-    rows: usize,
-    dim: usize,
-    bytes: &'a [u8],
-}
-
-impl<'a> F16Embedding<'a> {
-    fn load(container: &'a QttsContainer, name: &str) -> Result<Self, TtsError> {
-        let (entry, bytes) = container
-            .tensor_bytes(name)
-            .ok_or_else(|| TtsError::InvalidModel(format!("missing embedding tensor: {name}")))?;
-        if entry.dtype != QuantDType::F16 || entry.ndim != 2 {
-            return Err(TtsError::InvalidModel(format!(
-                "embedding {name} expected 2D F16, got {:?} ndim={}",
-                entry.dtype, entry.ndim
-            )));
-        }
-        Ok(Self {
-            rows: entry.shape[0] as usize,
-            dim: entry.shape[1] as usize,
-            bytes,
-        })
-    }
-
-    #[inline]
-    fn lookup_scaled(&self, idx: usize, scale: f32, dst: &mut [f32]) {
-        let id = idx.min(self.rows.saturating_sub(1));
-        let start = id * self.dim * 2;
-        let row = &self.bytes[start..start + self.dim * 2];
-        for (i, ch) in row.chunks_exact(2).enumerate() {
-            dst[i] = f16_to_f32(u16::from_le_bytes([ch[0], ch[1]])) * scale;
         }
     }
 }
@@ -2383,32 +2283,17 @@ pub fn fill_deterministic_gaussian(seed: u64, scale: f32, out: &mut [f32]) {
 
 /// Deterministic SplitMix64 + Box-Muller Gaussian PRNG (reproducible per seed).
 struct RngState {
-    state: u64,
+    rng: SplitMix64,
     spare: Option<f32>,
 }
 
 impl RngState {
     fn new(seed: u64) -> Self {
         Self {
-            state: seed.wrapping_add(0x9E37_79B9_7F4A_7C15),
+            // Preserve the historical initial advance before the first draw.
+            rng: SplitMix64::new(seed.wrapping_add(SPLITMIX64_GAMMA)),
             spare: None,
         }
-    }
-
-    #[inline]
-    fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    #[inline]
-    fn next_uniform_open(&mut self) -> f64 {
-        // Uniform in (0, 1) with 53-bit precision
-        let u = (self.next_u64() >> 11) as f64 * (1.0 / ((1u64 << 53) as f64));
-        u.clamp(1e-12, 1.0 - 1e-12)
     }
 
     #[inline]
@@ -2416,8 +2301,8 @@ impl RngState {
         if let Some(s) = self.spare.take() {
             return s;
         }
-        let u1 = self.next_uniform_open();
-        let u2 = self.next_uniform_open();
+        let u1 = self.rng.next_uniform_open();
+        let u2 = self.rng.next_uniform_open();
         let r = (-2.0 * u1.ln()).sqrt();
         let theta = 2.0 * std::f64::consts::PI * u2;
         self.spare = Some((r * theta.sin()) as f32);
@@ -2428,124 +2313,6 @@ impl RngState {
 // ============================================================================
 // 6. 44.1 kHz Causal `AudioVAE` Decoder (NEON FP16 GEMM + Snake1d + Stateful)
 // ============================================================================
-
-#[derive(Clone, Copy)]
-struct FloatWeightView<'a> {
-    dtype: QuantDType,
-    bytes: &'a [u8],
-    shape: [usize; 4],
-    ndim: usize,
-}
-
-impl<'a> FloatWeightView<'a> {
-    fn from_qtts(container: &'a QttsContainer, name: &str) -> Result<Self, TtsError> {
-        let (entry, bytes) = container
-            .tensor_bytes(name)
-            .ok_or_else(|| TtsError::InvalidModel(format!("missing AudioVAE tensor: {name}")))?;
-        match entry.dtype {
-            QuantDType::F16 | QuantDType::F32 | QuantDType::Bf16 => {}
-            other => {
-                return Err(TtsError::InvalidModel(format!(
-                    "AudioVAE tensor {name} expected F16/F32/BF16, got {other:?}"
-                )));
-            }
-        }
-        let view = Self {
-            dtype: entry.dtype,
-            bytes,
-            shape: [
-                entry.shape[0] as usize,
-                entry.shape[1] as usize,
-                entry.shape[2] as usize,
-                entry.shape[3] as usize,
-            ],
-            ndim: entry.ndim as usize,
-        };
-        let width = if view.dtype == QuantDType::F32 { 4 } else { 2 };
-        if view.checked_elements(width).is_none() {
-            return Err(TtsError::InvalidModel(format!(
-                "invalid float tensor extent for {name}"
-            )));
-        }
-        Ok(view)
-    }
-
-    fn checked_elements(&self, width: usize) -> Option<usize> {
-        let n = self
-            .shape
-            .get(..self.ndim)?
-            .iter()
-            .try_fold(1usize, |n, &d| n.checked_mul(d))?;
-        let bytes = n.checked_mul(width)?;
-        (self.ndim > 0 && n != 0 && bytes <= isize::MAX as usize && bytes <= self.bytes.len())
-            .then_some(n)
-    }
-
-    #[inline]
-    fn num_elems(&self) -> usize {
-        let mut n = 1usize;
-        for d in 0..self.ndim.min(4) {
-            n *= self.shape[d];
-        }
-        n
-    }
-
-    #[inline]
-    fn get_f32(&self, idx: usize) -> f32 {
-        match self.dtype {
-            QuantDType::F16 => {
-                let off = idx * 2;
-                f16_to_f32(u16::from_le_bytes([self.bytes[off], self.bytes[off + 1]]))
-            }
-            QuantDType::F32 => {
-                let off = idx * 4;
-                f32::from_le_bytes([
-                    self.bytes[off],
-                    self.bytes[off + 1],
-                    self.bytes[off + 2],
-                    self.bytes[off + 3],
-                ])
-            }
-            QuantDType::Bf16 => {
-                let off = idx * 2;
-                bf16_to_f32(u16::from_le_bytes([self.bytes[off], self.bytes[off + 1]]))
-            }
-            _ => unreachable!(),
-        }
-    }
-
-    #[inline]
-    fn as_f16_slice(&self) -> Option<&'a [u16]> {
-        if self.dtype != QuantDType::F16 {
-            return None;
-        }
-        let n = self.checked_elements(2)?;
-        if (self.bytes.as_ptr() as usize) % 2 != 0 {
-            return None;
-        }
-        Some(unsafe { std::slice::from_raw_parts(self.bytes.as_ptr() as *const u16, n) })
-    }
-
-    #[inline]
-    fn as_f32_slice(&self) -> Option<&'a [f32]> {
-        if self.dtype != QuantDType::F32 {
-            return None;
-        }
-        let n = self.checked_elements(4)?;
-        if (self.bytes.as_ptr() as usize) % 4 != 0 {
-            return None;
-        }
-        Some(unsafe { std::slice::from_raw_parts(self.bytes.as_ptr() as *const f32, n) })
-    }
-
-    fn decode_all_into(&self, dst: &mut Vec<f32>) {
-        let n = self.num_elems();
-        dst.resize(n, 0.0);
-        for i in 0..n {
-            dst[i] = self.get_f32(i);
-        }
-    }
-}
 
 /// Precomputed `Snake1d` parameters (`y = x + (1 / (alpha + 1e-9)) * sin^2(alpha * x)`),
 /// directly reusing `voice_hal::ops::snake_beta_time_major` NEON kernel!
@@ -2645,34 +2412,26 @@ impl DepthwiseConv1d {
         debug_assert_eq!(input.len(), t_len * c);
         debug_assert_eq!(out.len(), t_len * c);
         debug_assert_eq!(hist.len(), pad * c);
-        if t_len == 0 {
+        if t_len == 0 || c == 0 {
             return;
         }
 
-        let in_addr = input.as_ptr() as usize;
-        let hist_addr = hist.as_ptr() as usize;
-        let w_addr = self.weight_kc.as_ptr() as usize;
-        let b_addr = self.bias.as_ptr() as usize;
-        let out_addr = out.as_mut_ptr() as usize;
-
+        let hist_ref: &[f32] = hist;
+        let w_kc = &self.weight_kc;
+        let bias = &self.bias;
         let grain = (4096 / c.max(1)).clamp(4, 256);
-        pool.parallel_for(t_len, grain, |t_start, t_end| {
-            let inp = unsafe { std::slice::from_raw_parts(in_addr as *const f32, t_len * c) };
-            let hst = unsafe { std::slice::from_raw_parts(hist_addr as *const f32, pad * c) };
-            let w_kc = unsafe { std::slice::from_raw_parts(w_addr as *const f32, k_size * c) };
-            let bias = unsafe { std::slice::from_raw_parts(b_addr as *const f32, c) };
-            for t in t_start..t_end {
-                let dst = unsafe {
-                    std::slice::from_raw_parts_mut((out_addr as *mut f32).add(t * c), c)
-                };
+        pool.parallel_chunks_mut(out, grain * c, |chunk_idx, out_chunk| {
+            let t_start = chunk_idx * grain;
+            for (dt, dst) in out_chunk.chunks_exact_mut(c).enumerate() {
+                let t = t_start + dt;
                 dst.copy_from_slice(bias);
                 for k in 0..k_size {
                     let tap = (k_size - 1 - k) * dil;
                     let src_row = if t >= tap {
-                        &inp[(t - tap) * c..(t - tap + 1) * c]
+                        &input[(t - tap) * c..(t - tap + 1) * c]
                     } else {
                         let h_idx = pad - (tap - t);
-                        &hst[h_idx * c..(h_idx + 1) * c]
+                        &hist_ref[h_idx * c..(h_idx + 1) * c]
                     };
                     let w_row = &w_kc[k * c..(k + 1) * c];
                     for ch in 0..c {
@@ -3262,55 +3021,6 @@ impl<'a> CausalTransConv1d<'a> {
     }
 }
 
-/// Cache-tiled parallel transpose of tap `k` from PyTorch ConvTranspose1d `[c_in, c_out, k_size]`
-/// FP16 weights into `[c_out, c_in]` raw `u16`.
-fn extract_trans_conv1d_tap_f16(
-    pool: &ClusterThreadPool,
-    w_all: &[u16],
-    c_in: usize,
-    c_out: usize,
-    k_size: usize,
-    k: usize,
-    dst: &mut [u16],
-) {
-    const TILE: usize = 32;
-    let src_addr = w_all.as_ptr() as usize;
-    let dst_addr = dst.as_mut_ptr() as usize;
-    let total_src = c_in * c_out * k_size;
-    let grain = ((c_out / pool.num_threads().max(1)) / TILE * TILE).max(TILE);
-
-    pool.parallel_for(c_out, grain, |oc_range_start, oc_range_end| {
-        let src = unsafe { std::slice::from_raw_parts(src_addr as *const u16, total_src) };
-        let mut tile_buf = [0u16; TILE * TILE];
-
-        let mut oc0 = oc_range_start;
-        while oc0 < oc_range_end {
-            let oc_len = (oc_range_end - oc0).min(TILE);
-            let mut ic0 = 0usize;
-            while ic0 < c_in {
-                let ic_len = (c_in - ic0).min(TILE);
-                for di in 0..ic_len {
-                    let row_base = ((ic0 + di) * c_out + oc0) * k_size + k;
-                    for do_ in 0..oc_len {
-                        tile_buf[do_ * TILE + di] = src[row_base + do_ * k_size];
-                    }
-                }
-                for do_ in 0..oc_len {
-                    let dst_row = unsafe {
-                        std::slice::from_raw_parts_mut(
-                            (dst_addr as *mut u16).add((oc0 + do_) * c_in + ic0),
-                            ic_len,
-                        )
-                    };
-                    dst_row.copy_from_slice(&tile_buf[do_ * TILE..do_ * TILE + ic_len]);
-                }
-                ic0 += TILE;
-            }
-            oc0 += TILE;
-        }
-    });
-}
-
 /// Final `CausalConv1d(64 -> 1, k=7, d=1)` unpacked as `[7, 64]` for direct dot product.
 struct FinalAudioConv1d {
     weight_kc: Vec<f32>, // [7, 64]
@@ -3368,39 +3078,30 @@ impl FinalAudioConv1d {
             return;
         }
 
-        let in_addr = input.as_ptr() as usize;
-        let hist_addr = hist.as_ptr() as usize;
-        let w_addr = self.weight_kc.as_ptr() as usize;
-        let out_addr = out.as_mut_ptr() as usize;
+        let hist_ref: &[f32] = hist;
+        let w_kc = &self.weight_kc;
         let bias = self.bias;
 
-        let grain = 256usize;
-        pool.parallel_for(t_len, grain, |t_start, t_end| {
-            let inp = unsafe { std::slice::from_raw_parts(in_addr as *const f32, t_len * c) };
-            let hst = unsafe { std::slice::from_raw_parts(hist_addr as *const f32, pad * c) };
-            let w_kc = unsafe { std::slice::from_raw_parts(w_addr as *const f32, k_size * c) };
-            let dst = unsafe {
-                std::slice::from_raw_parts_mut(
-                    (out_addr as *mut f32).add(t_start),
-                    t_end - t_start,
-                )
-            };
-            for t in t_start..t_end {
+        const GRAIN: usize = 256;
+        pool.parallel_chunks_mut(out, GRAIN, |chunk_idx, dst| {
+            let t_start = chunk_idx * GRAIN;
+            for (dt, out_sample) in dst.iter_mut().enumerate() {
+                let t = t_start + dt;
                 let mut acc = bias;
                 for k in 0..k_size {
                     let tap = k_size - 1 - k;
                     let src_row = if t >= tap {
-                        &inp[(t - tap) * c..(t - tap + 1) * c]
+                        &input[(t - tap) * c..(t - tap + 1) * c]
                     } else {
                         let h_idx = pad - (tap - t);
-                        &hst[h_idx * c..(h_idx + 1) * c]
+                        &hist_ref[h_idx * c..(h_idx + 1) * c]
                     };
                     let w_row = &w_kc[k * c..(k + 1) * c];
                     for ic in 0..c {
                         acc += src_row[ic] * w_row[ic];
                     }
                 }
-                dst[t - t_start] = acc.tanh();
+                *out_sample = acc.tanh();
             }
         });
 
@@ -4090,7 +3791,7 @@ pub struct VoxCpm15Engine<'a> {
     pub tokenizer: Arc<VoxCpmTokenizer>,
     backend: KleidiCpuBackend,
     rope: LongRopeTable,
-    embed_tokens: F16Embedding<'a>,
+    embed_tokens: EmbeddingTable<'a>,
     base_lm: MiniCpmBackbone<'a>,
     residual_lm: MiniCpmBackbone<'a>,
     /// CPU `LocEnc` weights (`feat_encoder.*` + `enc_to_lm_proj`): `None` when `external_loc_enc_b1`
@@ -4177,7 +3878,7 @@ impl<'a> VoxCpm15Engine<'a> {
             &dims.short_factor,
         );
 
-        let embed_tokens = F16Embedding::load(container, "base_lm.embed_tokens.weight")?;
+        let embed_tokens = EmbeddingTable::load(container, "base_lm.embed_tokens.weight")?;
         let base_lm = MiniCpmBackbone::load(
             container,
             repack,

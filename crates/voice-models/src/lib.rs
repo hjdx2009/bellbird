@@ -7,6 +7,7 @@
 pub mod code2wav;
 mod diagnostics;
 pub mod mock;
+pub(crate) mod nn;
 pub mod qtts_format;
 pub mod qwen3_ar;
 pub mod qwen3_tokenizer;

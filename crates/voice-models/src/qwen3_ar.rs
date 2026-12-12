@@ -9,15 +9,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use voice_contract::{CancelToken, TtsError};
-use voice_hal::ops::{
-    gqa_short_seq_attn, matmul_q8_g32_view, rmsnorm, rmsnorm_batch, rmsnorm_inplace, silu_mul,
-    RopeTable,
-};
-use voice_hal::quant::{f16_to_f32, CanonicalQ8G32View, QuantDType};
-use voice_hal::{
-    ClusterThreadPool, IsaTier, KleidiCpuBackend, RepackCache, RepackedQ4View, StaticArena,
-};
+use voice_hal::ops::{gqa_short_seq_attn, rmsnorm, rmsnorm_batch, rmsnorm_inplace, silu_mul, RopeTable};
+use voice_hal::{ClusterThreadPool, IsaTier, KleidiCpuBackend, RepackCache, StaticArena};
 
+use crate::nn::{EmbeddingTable, LinearWeight, SplitMix64};
 use crate::qtts_format::QttsContainer;
 use crate::qwen3_tokenizer::Qwen3Tokenizer;
 
@@ -147,108 +142,6 @@ pub struct ArGenerateOutput {
     pub speaker_id: Option<u32>,
     pub language_id: Option<u32>,
     pub timing: ArTimingStats,
-}
-
-/// Zero-copy linear weight dispatch (`Q4_0_G32` from `.repack` or `Q8_0_G32` from `.qtts`).
-#[derive(Clone, Copy)]
-enum LinearWeight<'a> {
-    Q4(RepackedQ4View<'a>),
-    Q8(CanonicalQ8G32View<'a>),
-}
-
-impl<'a> LinearWeight<'a> {
-    fn matches(&self, rows: usize, cols: usize) -> bool {
-        let k = match self {
-            Self::Q4(v) => v.k,
-            Self::Q8(v) => v.k,
-        };
-        self.n() == rows && k == cols && rows > 0 && cols > 0
-    }
-
-    #[inline]
-    fn n(&self) -> usize {
-        match self {
-            Self::Q4(v) => v.n,
-            Self::Q8(v) => v.n,
-        }
-    }
-
-    #[inline]
-    fn matmul(
-        &self,
-        backend: &KleidiCpuBackend,
-        pool: &ClusterThreadPool,
-        arena: &StaticArena,
-        m: usize,
-        lhs: &[f32],
-        dst: &mut [f32],
-    ) {
-        match *self {
-            Self::Q4(v) => backend.matmul_q4_g32(pool, arena, m, lhs, v, dst),
-            Self::Q8(v) => matmul_q8_g32_view(pool, m, lhs, v, dst),
-        }
-    }
-}
-
-/// Zero-copy embedding table (`F16` for `text_embedding`, `Q8_0_G32` for `codec_embedding`).
-#[derive(Clone, Copy)]
-enum EmbeddingTable<'a> {
-    F16 {
-        rows: usize,
-        dim: usize,
-        bytes: &'a [u8],
-    },
-    Q8(CanonicalQ8G32View<'a>),
-}
-
-impl<'a> EmbeddingTable<'a> {
-    #[inline]
-    fn rows(&self) -> usize {
-        match self {
-            Self::F16 { rows, .. } => *rows,
-            Self::Q8(v) => v.n,
-        }
-    }
-
-    #[inline]
-    fn dim(&self) -> usize {
-        match self {
-            Self::F16 { dim, .. } => *dim,
-            Self::Q8(v) => v.k,
-        }
-    }
-
-    #[inline]
-    fn lookup(&self, idx: usize, dst: &mut [f32]) {
-        debug_assert!(idx < self.rows());
-        debug_assert_eq!(dst.len(), self.dim());
-        match *self {
-            Self::F16 { dim, bytes, .. } => {
-                let start = idx * dim * 2;
-                let row_bytes = &bytes[start..start + dim * 2];
-                for (i, chunk) in row_bytes.chunks_exact(2).enumerate() {
-                    dst[i] = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
-                }
-            }
-            Self::Q8(v) => v.dequantize_row(idx, dst),
-        }
-    }
-
-    #[inline]
-    fn add_lookup(&self, idx: usize, dst: &mut [f32]) {
-        debug_assert!(idx < self.rows());
-        debug_assert_eq!(dst.len(), self.dim());
-        match *self {
-            Self::F16 { dim, bytes, .. } => {
-                let start = idx * dim * 2;
-                let row_bytes = &bytes[start..start + dim * 2];
-                for (i, chunk) in row_bytes.chunks_exact(2).enumerate() {
-                    dst[i] += f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
-                }
-            }
-            Self::Q8(v) => v.add_dequantized_row(idx, dst),
-        }
-    }
 }
 
 struct DecoderLayerWeights<'a> {
@@ -460,16 +353,24 @@ impl<'a> Qwen3ArEngine<'a> {
         shared: &Qwen3ArSharedCache,
     ) -> Result<Self, TtsError> {
         let tokenizer = Arc::clone(&shared.tokenizer);
-        let text_embedding = load_embedding(container, "talker.model.text_embedding.weight")?;
+        let text_embedding = EmbeddingTable::load(container, "talker.model.text_embedding.weight")?;
         let talker_codec_embedding =
-            load_embedding(container, "talker.model.codec_embedding.weight")?;
-        let talker_codec_head = load_linear(container, repack, "talker.codec_head.weight")?;
+            EmbeddingTable::load(container, "talker.model.codec_embedding.weight")?;
+        let talker_codec_head = LinearWeight::load(container, repack, "talker.codec_head.weight")?;
         let talker_final_norm = container.tensor_f32_vec("talker.model.norm.weight")?;
 
         let text_projection = TextProjectionWeights {
-            fc1_w: load_linear(container, repack, "talker.text_projection.linear_fc1.weight")?,
+            fc1_w: LinearWeight::load(
+                container,
+                repack,
+                "talker.text_projection.linear_fc1.weight",
+            )?,
             fc1_b: container.tensor_f32_vec("talker.text_projection.linear_fc1.bias")?,
-            fc2_w: load_linear(container, repack, "talker.text_projection.linear_fc2.weight")?,
+            fc2_w: LinearWeight::load(
+                container,
+                repack,
+                "talker.text_projection.linear_fc2.weight",
+            )?,
             fc2_b: container.tensor_f32_vec("talker.text_projection.linear_fc2.bias")?,
         };
 
@@ -538,7 +439,7 @@ impl<'a> Qwen3ArEngine<'a> {
             .tensor_bytes("talker.code_predictor.small_to_mtp_projection.weight")
             .is_some()
         {
-            let w = load_linear(
+            let w = LinearWeight::load(
                 container,
                 repack,
                 "talker.code_predictor.small_to_mtp_projection.weight",
@@ -561,8 +462,8 @@ impl<'a> Qwen3ArEngine<'a> {
             if container.tensor_bytes(&h_name).is_none() {
                 break;
             }
-            lm_heads.push(load_linear(container, repack, &h_name)?);
-            codec_embeddings.push(load_embedding(container, &e_name)?);
+            lm_heads.push(LinearWeight::load(container, repack, &h_name)?);
+            codec_embeddings.push(EmbeddingTable::load(container, &e_name)?);
         }
         if lm_heads.is_empty() {
             return Err(TtsError::InvalidModel(
@@ -1979,9 +1880,6 @@ impl<'a> Qwen3ArEngine<'a> {
         let q_dim = num_heads * head_dim;
         let kv_dim = num_kv_heads * head_dim;
 
-        let mut k_ptrs = [0usize; MAX_AR_BATCH_SIZE];
-        let mut v_ptrs = [0usize; MAX_AR_BATCH_SIZE];
-
         for (layer_idx, layer) in self.talker_layers.iter().enumerate() {
             if let Some(tok) = cancel {
                 if tok.is_cancelled() {
@@ -2032,16 +1930,22 @@ impl<'a> Qwen3ArEngine<'a> {
                     v_cache[dst_off..dst_off + head_dim]
                         .copy_from_slice(&v_row[kh * head_dim..(kh + 1) * head_dim]);
                 }
-                k_ptrs[ti] = k_cache.as_ptr() as usize;
-                v_ptrs[ti] = v_cache.as_ptr() as usize;
+            }
+
+            let mut k_slices: [&[f32]; MAX_AR_BATCH_SIZE] = [&[]; MAX_AR_BATCH_SIZE];
+            let mut v_slices: [&[f32]; MAX_AR_BATCH_SIZE] = [&[]; MAX_AR_BATCH_SIZE];
+            for ti in 0..m {
+                let b = lane_ids[ti];
+                k_slices[ti] = &lane_k_caches[b][layer_idx];
+                v_slices[ti] = &lane_v_caches[b][layer_idx];
             }
 
             // 4. Batched GQA Attention across all `(lane, head)` pairs in parallel
             gqa_causal_attn_head_major_batched(
                 pool,
                 q_buf,
-                &k_ptrs[..m],
-                &v_ptrs[..m],
+                &k_slices[..m],
+                &v_slices[..m],
                 lane_ids,
                 lane_pos,
                 lane_max_seqs,
@@ -2918,8 +2822,8 @@ fn attention_scores<'a>(
 fn gqa_causal_attn_head_major_batched(
     pool: &ClusterThreadPool,
     q: &[f32],
-    k_ptrs: &[usize],
-    v_ptrs: &[usize],
+    k_caches: &[&[f32]],
+    v_caches: &[&[f32]],
     lane_ids: &[usize],
     lane_pos: &[usize],
     lane_max_seqs: &[usize],
@@ -2929,22 +2833,22 @@ fn gqa_causal_attn_head_major_batched(
     out: &mut [f32],
 ) {
     let m = lane_ids.len();
+    if m == 0 || num_heads == 0 || head_dim == 0 {
+        return;
+    }
     let group_size = num_heads / num_kv_heads;
     let inv_sqrt_d = 1.0f32 / (head_dim as f32).sqrt();
     let q_dim = num_heads * head_dim;
     let max_seq_len = lane_pos.iter().copied().max().unwrap_or(0) + 1;
 
-    let q_addr = q.as_ptr() as usize;
-    let out_addr = out.as_mut_ptr() as usize;
-
-    pool.parallel_for(m * num_heads, 2, |item_start, item_end| {
+    pool.parallel_chunks_mut(&mut out[..m * q_dim], 2 * head_dim, |chunk_idx, out_chunk| {
         let mut stack = [0.0; STACK_SCORES];
         let mut spill = Vec::new();
         let scores = attention_scores(max_seq_len, &mut stack, &mut spill);
-        let q_ptr = q_addr as *const f32;
-        let o_ptr = out_addr as *mut f32;
+        let item_start = chunk_idx * 2;
 
-        for idx in item_start..item_end {
+        for (local_idx, o_head) in out_chunk.chunks_exact_mut(head_dim).enumerate() {
+            let idx = item_start + local_idx;
             let ti = idx / num_heads;
             let h = idx % num_heads;
             let kv_h = h / group_size;
@@ -2952,21 +2856,13 @@ fn gqa_causal_attn_head_major_batched(
             let seq_len = lane_pos[ti] + 1;
             let max_seq_b = lane_max_seqs[b];
             let kv_base = kv_h * max_seq_b * head_dim;
-            let k_ptr = k_ptrs[ti] as *const f32;
-            let v_ptr = v_ptrs[ti] as *const f32;
-
-            let q_head = unsafe {
-                std::slice::from_raw_parts(q_ptr.add(ti * q_dim + h * head_dim), head_dim)
-            };
-            let o_head = unsafe {
-                std::slice::from_raw_parts_mut(o_ptr.add(ti * q_dim + h * head_dim), head_dim)
-            };
+            let k_cache = k_caches[ti];
+            let v_cache = v_caches[ti];
+            let q_head = &q[idx * head_dim..(idx + 1) * head_dim];
 
             let mut max_score = f32::NEG_INFINITY;
             for tk in 0..seq_len {
-                let k_head = unsafe {
-                    std::slice::from_raw_parts(k_ptr.add(kv_base + tk * head_dim), head_dim)
-                };
+                let k_head = &k_cache[kv_base + tk * head_dim..kv_base + (tk + 1) * head_dim];
                 let mut dot = 0.0f32;
                 for d in 0..head_dim {
                     dot += q_head[d] * k_head[d];
@@ -2989,9 +2885,7 @@ fn gqa_causal_attn_head_major_batched(
             o_head.fill(0.0);
             for tk in 0..seq_len {
                 let w = scores[tk] * inv_sum;
-                let v_head = unsafe {
-                    std::slice::from_raw_parts(v_ptr.add(kv_base + tk * head_dim), head_dim)
-                };
+                let v_head = &v_cache[kv_base + tk * head_dim..kv_base + (tk + 1) * head_dim];
                 for d in 0..head_dim {
                     o_head[d] += w * v_head[d];
                 }
@@ -3016,133 +2910,61 @@ fn gqa_causal_attn_head_major(
     head_dim: usize,
     out: &mut [f32],
 ) {
+    if m == 0 || num_heads == 0 || head_dim == 0 {
+        return;
+    }
     let group_size = num_heads / num_kv_heads;
     let inv_sqrt_d = 1.0f32 / (head_dim as f32).sqrt();
     let q_dim = num_heads * head_dim;
 
-    let q_addr = q.as_ptr() as usize;
-    let k_addr = k_cache.as_ptr() as usize;
-    let v_addr = v_cache.as_ptr() as usize;
-    let out_addr = out.as_mut_ptr() as usize;
-
-    pool.parallel_for(num_heads, 2, |h_start, h_end| {
+    pool.parallel_chunks_mut(&mut out[..m * q_dim], 2 * head_dim, |chunk_idx, out_chunk| {
         let max_len = pos_start + m;
         let mut stack = [0.0; STACK_SCORES];
         let mut spill = Vec::new();
         let scores = attention_scores(max_len, &mut stack, &mut spill);
-        let q_ptr = q_addr as *const f32;
-        let k_ptr = k_addr as *const f32;
-        let v_ptr = v_addr as *const f32;
-        let o_ptr = out_addr as *mut f32;
+        let item_start = chunk_idx * 2;
 
-        for h in h_start..h_end {
+        for (local_idx, o_head) in out_chunk.chunks_exact_mut(head_dim).enumerate() {
+            let idx = item_start + local_idx;
+            let tq = idx / num_heads;
+            let h = idx % num_heads;
             let kv_h = h / group_size;
             let kv_base = kv_h * max_seq * head_dim;
+            let seq_len = pos_start + tq + 1;
+            let q_head = &q[idx * head_dim..(idx + 1) * head_dim];
 
-            for tq in 0..m {
-                let seq_len = pos_start + tq + 1;
-                let q_head = unsafe {
-                    std::slice::from_raw_parts(q_ptr.add(tq * q_dim + h * head_dim), head_dim)
-                };
-                let o_head = unsafe {
-                    std::slice::from_raw_parts_mut(o_ptr.add(tq * q_dim + h * head_dim), head_dim)
-                };
-
-                let mut max_score = f32::NEG_INFINITY;
-                for tk in 0..seq_len {
-                    let k_head = unsafe {
-                        std::slice::from_raw_parts(k_ptr.add(kv_base + tk * head_dim), head_dim)
-                    };
-                    let mut dot = 0.0f32;
-                    for d in 0..head_dim {
-                        dot += q_head[d] * k_head[d];
-                    }
-                    let sc = dot * inv_sqrt_d;
-                    scores[tk] = sc;
-                    if sc > max_score {
-                        max_score = sc;
-                    }
+            let mut max_score = f32::NEG_INFINITY;
+            for tk in 0..seq_len {
+                let k_head = &k_cache[kv_base + tk * head_dim..kv_base + (tk + 1) * head_dim];
+                let mut dot = 0.0f32;
+                for d in 0..head_dim {
+                    dot += q_head[d] * k_head[d];
                 }
-
-                let mut sum_exp = 0.0f32;
-                for tk in 0..seq_len {
-                    let e = (scores[tk] - max_score).exp();
-                    scores[tk] = e;
-                    sum_exp += e;
+                let sc = dot * inv_sqrt_d;
+                scores[tk] = sc;
+                if sc > max_score {
+                    max_score = sc;
                 }
-                let inv_sum = 1.0f32 / sum_exp;
+            }
 
-                o_head.fill(0.0);
-                for tk in 0..seq_len {
-                    let w = scores[tk] * inv_sum;
-                    let v_head = unsafe {
-                        std::slice::from_raw_parts(v_ptr.add(kv_base + tk * head_dim), head_dim)
-                    };
-                    for d in 0..head_dim {
-                        o_head[d] += w * v_head[d];
-                    }
+            let mut sum_exp = 0.0f32;
+            for tk in 0..seq_len {
+                let e = (scores[tk] - max_score).exp();
+                scores[tk] = e;
+                sum_exp += e;
+            }
+            let inv_sum = 1.0f32 / sum_exp;
+
+            o_head.fill(0.0);
+            for tk in 0..seq_len {
+                let w = scores[tk] * inv_sum;
+                let v_head = &v_cache[kv_base + tk * head_dim..kv_base + (tk + 1) * head_dim];
+                for d in 0..head_dim {
+                    o_head[d] += w * v_head[d];
                 }
             }
         }
     });
-}
-
-fn load_linear<'a>(
-    container: &'a QttsContainer,
-    repack: &'a RepackCache,
-    name: &str,
-) -> Result<LinearWeight<'a>, TtsError> {
-    let (entry, _) = container
-        .tensor_bytes(name)
-        .ok_or_else(|| TtsError::InvalidModel(format!("missing linear tensor: {name}")))?;
-    match entry.dtype {
-        QuantDType::Q4_0G32 => {
-            let view = repack.get(name).ok_or_else(|| {
-                TtsError::InvalidModel(format!("missing repacked Q4 tensor in RepackCache: {name}"))
-            })?;
-            if entry.ndim != 2 || entry.shape[..2] != [view.n as u64, view.k as u64] {
-                return Err(TtsError::InvalidModel(format!(
-                    "repacked dimensions differ for {name}"
-                )));
-            }
-            Ok(LinearWeight::Q4(view))
-        }
-        QuantDType::Q8_0G32 => Ok(LinearWeight::Q8(container.tensor_q8_view(name)?)),
-        other => Err(TtsError::InvalidModel(format!(
-            "unsupported linear weight dtype {other:?} for {name}"
-        ))),
-    }
-}
-
-fn load_embedding<'a>(
-    container: &'a QttsContainer,
-    name: &str,
-) -> Result<EmbeddingTable<'a>, TtsError> {
-    let (entry, bytes) = container
-        .tensor_bytes(name)
-        .ok_or_else(|| TtsError::InvalidModel(format!("missing embedding tensor: {name}")))?;
-    if entry.ndim != 2 {
-        return Err(TtsError::InvalidModel(format!(
-            "embedding {name} must be 2D, got ndim={}",
-            entry.ndim
-        )));
-    }
-    let rows = entry.shape[0] as usize;
-    let dim = entry.shape[1] as usize;
-    match entry.dtype {
-        QuantDType::F16 => {
-            if rows.checked_mul(dim).and_then(|n| n.checked_mul(2)) != Some(bytes.len()) {
-                return Err(TtsError::InvalidModel(format!(
-                    "truncated F16 embedding {name}"
-                )));
-            }
-            Ok(EmbeddingTable::F16 { rows, dim, bytes })
-        }
-        QuantDType::Q8_0G32 => Ok(EmbeddingTable::Q8(container.tensor_q8_view(name)?)),
-        other => Err(TtsError::InvalidModel(format!(
-            "unsupported embedding dtype {other:?} for {name}"
-        ))),
-    }
 }
 
 fn load_decoder_layer<'a>(
@@ -3156,13 +2978,13 @@ fn load_decoder_layer<'a>(
             .tensor_f32_vec(&format!("{prefix}.post_attention_layernorm.weight"))?,
         q_norm: container.tensor_f32_vec(&format!("{prefix}.self_attn.q_norm.weight"))?,
         k_norm: container.tensor_f32_vec(&format!("{prefix}.self_attn.k_norm.weight"))?,
-        q_proj: load_linear(container, repack, &format!("{prefix}.self_attn.q_proj.weight"))?,
-        k_proj: load_linear(container, repack, &format!("{prefix}.self_attn.k_proj.weight"))?,
-        v_proj: load_linear(container, repack, &format!("{prefix}.self_attn.v_proj.weight"))?,
-        o_proj: load_linear(container, repack, &format!("{prefix}.self_attn.o_proj.weight"))?,
-        gate_proj: load_linear(container, repack, &format!("{prefix}.mlp.gate_proj.weight"))?,
-        up_proj: load_linear(container, repack, &format!("{prefix}.mlp.up_proj.weight"))?,
-        down_proj: load_linear(container, repack, &format!("{prefix}.mlp.down_proj.weight"))?,
+        q_proj: LinearWeight::load(container, repack, &format!("{prefix}.self_attn.q_proj.weight"))?,
+        k_proj: LinearWeight::load(container, repack, &format!("{prefix}.self_attn.k_proj.weight"))?,
+        v_proj: LinearWeight::load(container, repack, &format!("{prefix}.self_attn.v_proj.weight"))?,
+        o_proj: LinearWeight::load(container, repack, &format!("{prefix}.self_attn.o_proj.weight"))?,
+        gate_proj: LinearWeight::load(container, repack, &format!("{prefix}.mlp.gate_proj.weight"))?,
+        up_proj: LinearWeight::load(container, repack, &format!("{prefix}.mlp.up_proj.weight"))?,
+        down_proj: LinearWeight::load(container, repack, &format!("{prefix}.mlp.down_proj.weight"))?,
     })
 }
 
@@ -3370,31 +3192,6 @@ fn argmax(logits: &[f32]) -> u32 {
     best_i as u32
 }
 
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self {
-            state: seed.wrapping_add(0x9E37_79B9_7F4A_7C15),
-        }
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        let mut z = self.state;
-        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    fn next_f32(&mut self) -> f32 {
-        let u = (self.next_u64() >> 40) as f32;
-        u / ((1u32 << 24) as f32)
-    }
-}
-
 fn default_speaker_ids() -> HashMap<String, u32> {
     HashMap::from([
         ("serena".into(), 3066),
@@ -3453,7 +3250,7 @@ mod tests {
     use std::io::Write;
     use voice_contract::ModelSource;
     use voice_hal::arena::align_up;
-    use voice_hal::quant::{f16_from_f32, CanonicalQ4G32, CanonicalQ8G32};
+    use voice_hal::quant::{f16_from_f32, CanonicalQ4G32, CanonicalQ8G32, QuantDType};
     use voice_hal::{ClusterRole, DeviceProfile};
 
     #[test]
