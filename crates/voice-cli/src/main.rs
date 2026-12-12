@@ -8,6 +8,8 @@
 //! - `voice-cli synth --qtts <path> --repack-dir <dir> --text <txt> [--speaker uncle_fu] [--mode auto|single|paragraph] [--rate 1.0] --out <file.wav>`
 //! - `voice-cli bench-paragraph --qtts <path> --repack-dir <dir> [--text <paragraph>] [--batch-size 4] [--out <file.wav>]`
 
+mod bench_stage;
+
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -42,6 +44,13 @@ fn main() {
     match cmd {
         "smoke" => run_smoke(),
         "bench-cp" => run_bench_cp(&args[2..]),
+        "bench-stage" => match bench_stage::run(&args[2..]) {
+            Ok(report) => println!("{report}"),
+            Err(error) => {
+                eprintln!("bench-stage: {error}\n{}", bench_stage::USAGE);
+                std::process::exit(2);
+            }
+        },
         "inspect-qtts" => run_inspect_qtts(&args[2..]),
         "synth-codes" => run_synth_codes(&args[2..]),
         "synth" => run_synth(&args[2..]),
@@ -54,6 +63,7 @@ fn main() {
             eprintln!("Usage:");
             eprintln!("  voice-cli smoke");
             eprintln!("  voice-cli profile");
+            eprintln!("  {}", bench_stage::USAGE);
             eprintln!("  voice-cli bench-cp [--batch 1|4] [--threads N] [--frames F] [--warmup W]");
             eprintln!("  voice-cli inspect-qtts <file.qtts> [--repack-dir <dir>]");
             eprintln!("  voice-cli synth-codes --qtts <file.qtts> --repack-dir <dir> --text <text> [--speaker uncle_fu] [--language chinese] [--max-frames 80] [--threads N] [--out-codes <file.bin>] [--greedy] [--streaming-text] [--seed 42]");

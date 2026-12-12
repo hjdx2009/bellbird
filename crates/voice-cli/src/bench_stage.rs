@@ -1,0 +1,396 @@
+//! Independent stage replay. Only the call producing each owned output is timed.
+use std::error::Error;
+use std::time::Instant;
+
+use serde_json::{json, Value};
+use voice_contract::{CancelToken, ModelSource, AUDIO_SAMPLE_RATE};
+use voice_hal::{dsp::SonicTimeScaler, ClusterRole, ClusterThreadPool, DeviceProfile};
+use voice_models::code2wav::{Code2WavDecoder, Code2WavTapCache};
+use voice_models::qtts_format::{ModelArch, QttsContainer};
+use voice_models::qwen3_ar::{ArGenerateConfig, Qwen3ArEngine};
+use voice_models::qwen3_tts::split_balanced_sentences;
+use voice_models::runtime::decoder::{AudioVaeStage, Code2WavStage, StreamingDecoder};
+use voice_models::voxcpm15::{AudioVaeDecoder, VoxCpm15Dims};
+use voice_models::voxcpm15::{StreamingResampler, VoxCpm15Engine, VoxCpmGenerateConfig};
+
+pub const USAGE: &str = "voice-cli bench-stage --stage frontend|qwen-ar|vox-ar|code2wav|audiovae|resample|sonic [--qtts PATH] [--repack-dir DIR (required for AR)] [--warmup 0..100] [--rounds 1..1000] [--frames 1..256] [--threads 1..64]";
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+struct Options<'a> {
+    stage: &'a str,
+    qtts: Option<&'a str>,
+    repack: Option<&'a str>,
+    warmup: usize,
+    rounds: usize,
+    frames: usize,
+    threads: usize,
+}
+
+fn parse(args: &[String]) -> Result<Options<'_>> {
+    let mut opts = Options {
+        stage: "",
+        qtts: None,
+        repack: None,
+        warmup: 1,
+        rounds: 5,
+        frames: 12,
+        threads: 4,
+    };
+    let mut seen = std::collections::HashSet::new();
+    for pair in args.chunks(2) {
+        let [key, value] = pair else {
+            return Err("missing option value".into());
+        };
+        if !seen.insert(key) || value.is_empty() || value.starts_with("--") {
+            return Err("duplicate option or missing value".into());
+        }
+        match key.as_str() {
+            "--stage" => opts.stage = value,
+            "--repack-dir" => opts.repack = Some(value),
+            "--qtts" => opts.qtts = Some(value),
+            "--warmup" => opts.warmup = value.parse()?,
+            "--rounds" => opts.rounds = value.parse()?,
+            "--frames" => opts.frames = value.parse()?,
+            "--threads" => opts.threads = value.parse()?,
+            _ => return Err("unknown option".into()),
+        }
+    }
+    if opts.warmup > 100
+        || !(1..=1000).contains(&opts.rounds)
+        || !(1..=256).contains(&opts.frames)
+        || !(1..=64).contains(&opts.threads)
+    {
+        return Err("benchmark parameter out of range".into());
+    }
+    match opts.stage {
+        "qwen-ar" | "vox-ar" if opts.repack.is_none() || opts.qtts.is_none() => {
+            Err("AR requires --qtts and --repack-dir".into())
+        }
+        "code2wav" | "audiovae" if opts.qtts.is_none() => Err("decoder requires --qtts".into()),
+        "code2wav" | "audiovae" | "frontend" | "sonic" | "resample" | "qwen-ar" | "vox-ar" => {
+            Ok(opts)
+        }
+        _ => Err("missing or unsupported stage".into()),
+    }
+}
+
+// FNV-1a over little-endian float bits or NUL-separated UTF-8 sentences.
+fn checksum(bytes: impl Iterator<Item = u8>) -> u64 {
+    bytes.fold(0xcbf29ce484222325, |h, b| {
+        (h ^ b as u64).wrapping_mul(0x100000001b3)
+    })
+}
+
+fn float_checksum(pcm: &[f32]) -> Result<u64> {
+    if !pcm.iter().all(|x| x.is_finite()) {
+        return Err("non-finite output".into());
+    }
+    Ok(checksum(pcm.iter().flat_map(|x| x.to_le_bytes())))
+}
+
+fn percentile(sorted: &[f64], percent: usize) -> f64 {
+    sorted[(sorted.len() * percent).div_ceil(100) - 1]
+}
+
+impl Options<'_> {
+    fn measure<T>(
+        &self,
+        backend: &str,
+        threads: usize,
+        input_unit: &str,
+        output_unit: &str,
+        mut replay: impl FnMut() -> Result<(Instant, Vec<T>)>,
+        digest: impl Fn(&[T]) -> Result<u64>,
+    ) -> Result<Value> {
+        let mut times = Vec::with_capacity(self.rounds);
+        let mut first_call_ms = 0.;
+        let mut reference = (0, 0);
+        let mut deterministic = true;
+        for i in 0..self.warmup + self.rounds {
+            let (start, output) = replay()?;
+            let ms = start.elapsed().as_secs_f64() * 1000.;
+            if output.is_empty() {
+                return Err("empty stage output".into());
+            }
+            let signature = (output.len(), digest(&output)?);
+            if i == 0 {
+                first_call_ms = ms;
+                reference = signature;
+            }
+            deterministic &= signature == reference;
+            if i >= self.warmup {
+                times.push(ms);
+            }
+        }
+        let first_ms = times[0];
+        times.sort_unstable_by(f64::total_cmp);
+        Ok(json!({
+            "stage":self.stage, "backend":backend, "warmup":self.warmup,
+            "rounds":self.rounds, "samples":times.len(), "frames":self.frames,
+            "input_unit":input_unit, "output_unit":output_unit, "output_count":reference.0,
+            "threads_requested":self.threads, "threads":threads,
+            "first_call_ms":first_call_ms, "first_ms":first_ms,
+            "p50_ms":percentile(&times,50), "p95_ms":percentile(&times,95),
+            "checksum":format!("{:016x}",reference.1), "deterministic":deterministic,
+        }))
+    }
+
+    fn decoder<I: ?Sized>(
+        &self,
+        mut stage: impl StreamingDecoder<I>,
+        input: &I,
+        unit: &str,
+    ) -> Result<Value> {
+        let pool = ClusterThreadPool::for_role(
+            &DeviceProfile::probe(),
+            ClusterRole::AllNonLittle,
+            Some(self.threads),
+        );
+        let cancel = CancelToken::new();
+        self.measure(
+            stage.backend(),
+            pool.num_threads(),
+            unit,
+            "pcm_samples",
+            || {
+                stage.reset();
+                Ok((Instant::now(), stage.decode(input, &pool, &cancel)?))
+            },
+            float_checksum,
+        )
+    }
+}
+
+pub fn run(args: &[String]) -> Result<Value> {
+    let opts = parse(args)?;
+    match opts.stage {
+        "frontend" => {
+            let text = super::DEFAULT_AUDIOBOOK_PARAGRAPH.repeat(opts.frames);
+            opts.measure(
+                "cpu",
+                1,
+                "paragraphs",
+                "sentences",
+                || Ok((Instant::now(), split_balanced_sentences(&text))),
+                |sentences| {
+                    Ok(checksum(
+                        sentences.iter().flat_map(|s| s.bytes().chain([0])),
+                    ))
+                },
+            )
+        }
+        "resample" => {
+            let input: Vec<_> = (0..opts.frames * 882)
+                .map(|i| (i as f32 * std::f32::consts::TAU * 220. / 44100.).sin() * 0.25)
+                .collect();
+            opts.measure(
+                "cpu",
+                1,
+                "20ms_pcm_44100hz",
+                "pcm_samples",
+                || {
+                    let mut stage = StreamingResampler::new(44100, AUDIO_SAMPLE_RATE);
+                    Ok((Instant::now(), stage.push(&input, true)))
+                },
+                float_checksum,
+            )
+        }
+        "sonic" => {
+            let sr = AUDIO_SAMPLE_RATE as usize;
+            let scaler = SonicTimeScaler::new(sr);
+            let input: Vec<_> = (0..opts.frames * sr / 50)
+                .map(|i| (i as f32 * std::f32::consts::TAU * 220. / sr as f32).sin() * 0.25)
+                .collect();
+            opts.measure(
+                "cpu",
+                1,
+                "20ms_pcm_24khz",
+                "pcm_samples",
+                || Ok((Instant::now(), scaler.process(&input, 1.25))),
+                float_checksum,
+            )
+        }
+        _ => {
+            let path = opts.qtts.ok_or("missing model")?;
+            let container = QttsContainer::open(&ModelSource::FilePath(path.into()))?;
+            match (opts.stage, container.arch()) {
+                ("qwen-ar", ModelArch::Qwen3Tts) | ("vox-ar", ModelArch::VoxCpm15) => {
+                    let profile = DeviceProfile::probe();
+                    let cache = container.open_or_build_repack_cache(
+                        std::path::Path::new(opts.repack.ok_or("missing --repack-dir")?),
+                        profile.isa_tier,
+                    )?;
+                    let pool = ClusterThreadPool::for_role(
+                        &profile,
+                        ClusterRole::AllNonLittle,
+                        Some(opts.threads),
+                    );
+                    let text = "窗外的银杏叶又落了一层。".to_owned();
+                    if opts.stage == "qwen-ar" {
+                        let ar = Qwen3ArEngine::load(&container, &cache, profile.isa_tier)?;
+                        let cfg = ArGenerateConfig {
+                            text,
+                            min_frames: opts.frames,
+                            max_frames: opts.frames,
+                            ..Default::default()
+                        };
+                        opts.measure(
+                            "cpu",
+                            pool.num_threads(),
+                            "rvq_frames",
+                            "rvq_frames",
+                            || Ok((Instant::now(), ar.generate_codes(&pool, &cfg)?.frames)),
+                            |frames| {
+                                Ok(checksum(
+                                    frames.iter().flatten().flat_map(|code| code.to_le_bytes()),
+                                ))
+                            },
+                        )
+                    } else {
+                        let ar = VoxCpm15Engine::load(&container, &cache, profile.isa_tier)?;
+                        let cfg = VoxCpmGenerateConfig {
+                            text,
+                            min_len: opts.frames - 1,
+                            max_len: opts.frames,
+                            retry_badcase: false,
+                            ..Default::default()
+                        };
+                        let cancel = CancelToken::new();
+                        opts.measure(
+                            "cpu",
+                            pool.num_threads(),
+                            "latent_patches",
+                            "latent_values",
+                            || {
+                                Ok((
+                                    Instant::now(),
+                                    ar.generate_latents_streaming(&pool, &cfg, &cancel, |_, _| {
+                                        Ok(())
+                                    })?
+                                    .0,
+                                ))
+                            },
+                            float_checksum,
+                        )
+                    }
+                }
+                ("code2wav", ModelArch::Qwen3Tts) => {
+                    let taps = opts
+                        .repack
+                        .map(|dir| {
+                            Code2WavTapCache::open_or_build(&container, std::path::Path::new(dir))
+                        })
+                        .transpose()?;
+                    let decoder = Code2WavDecoder::load_with_tap_cache(&container, taps.as_ref())?;
+                    let size = decoder.dims.codebook_size;
+                    if decoder.dims.num_codebooks != 16 || !(1..=65536).contains(&size) {
+                        return Err("unsupported codebook dimensions".into());
+                    }
+                    let codes: Vec<[u16; 16]> = (0..opts.frames)
+                        .map(|i| std::array::from_fn(|j| ((i * 997 + j * 31) % size) as u16))
+                        .collect();
+                    let mut report =
+                        opts.decoder(Code2WavStage::new(&decoder), codes.as_slice(), "rvq_frames")?;
+                    report["tap_cache"] = json!(taps.is_some());
+                    Ok(report)
+                }
+                ("audiovae", ModelArch::VoxCpm15) => {
+                    let dims = VoxCpm15Dims::from_qtts(&container)?;
+                    let decoder = AudioVaeDecoder::load(&container, &dims)?;
+                    if !(1..=4096).contains(&decoder.latent_dim) {
+                        return Err("unsupported latent width".into());
+                    }
+                    let latents: Vec<_> = (0..opts.frames * decoder.latent_dim)
+                        .map(|i| ((i * 37 % 257) as f32 - 128.) / 128.)
+                        .collect();
+                    opts.decoder(
+                        AudioVaeStage::new(&decoder),
+                        latents.as_slice(),
+                        "latent_frames",
+                    )
+                }
+                _ => Err("model architecture does not match stage".into()),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(s: &str) -> Vec<String> {
+        s.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn rejects_invalid_or_unbounded_replays() {
+        for input in [
+            "",
+            "--stage unknown",
+            "--stage qwen-ar --qtts file",
+            "--stage vox-ar --repack-dir cache",
+            "--stage code2wav",
+            "--stage audiovae --qtts",
+            "--stage sonic --rounds 0",
+            "--stage sonic --threads 65",
+            "--stage sonic --frames 257",
+            "--stage sonic --frames -1",
+            "--stage sonic --warmup 101",
+            "--stage sonic --rounds 1001",
+            "--stage frontend --text private",
+            "--stage sonic --stage frontend",
+        ] {
+            assert!(parse(&args(input)).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn nearest_rank_includes_small_samples() {
+        assert_eq!(percentile(&[3.], 95), 3.);
+        let values: Vec<_> = (1..=20).map(f64::from).collect();
+        assert_eq!(percentile(&values, 50), 10.);
+        assert_eq!(percentile(&values, 95), 19.);
+    }
+
+    #[test]
+    fn standalone_stages_report_only_metrics() {
+        for stage in ["frontend", "sonic", "resample"] {
+            let report = run(&args(&format!(
+                "--stage {stage} --frames 1 --warmup 1 --rounds 3 --threads 2"
+            )))
+            .unwrap();
+            assert_eq!(report["stage"], stage);
+            assert_eq!(report["samples"], 3);
+            assert_eq!(report["warmup"], 1);
+            assert_eq!(report["deterministic"], true);
+            assert_eq!(report["threads"], 1);
+            assert!(report["output_count"].as_u64().unwrap() > 0);
+            assert!(!report.to_string().contains("夜色"));
+        }
+    }
+
+    #[test]
+    fn detects_drift_and_invalid_pcm() {
+        let input = args("--stage sonic --warmup 0 --rounds 2");
+        let opts = parse(&input).unwrap();
+        let mut calls = 0;
+        let report = opts
+            .measure(
+                "cpu",
+                1,
+                "frames",
+                "samples",
+                || {
+                    calls += 1;
+                    Ok((Instant::now(), vec![calls as f32]))
+                },
+                float_checksum,
+            )
+            .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(report["deterministic"], false);
+        assert_eq!(report["first_call_ms"], report["first_ms"]);
+        assert!(float_checksum(&[f32::NAN]).is_err());
+    }
+}
