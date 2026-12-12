@@ -17,16 +17,16 @@
 
 # Bellbird
 
-> **Studio-grade neural TTS, right on your phone — 100% offline.**
+> **Open speech LLMs, right on your phone — 100% offline.**
 > *雏凤清于老凤声 — "The young phoenix sings clearer than the old."*
 
-**Bellbird** is a tiny (**`1.2 MB`**) on-device neural voice engine written in Rust, paired with a quiet, Braun-inspired **Android System TTS app**. Install it once, select **Bellbird** as your system speech engine, and turn **Legado**, **Moon+ Reader**, **WeRead**, or any Android reader into an offline audiobook studio — no cloud APIs, no network permissions, no manual voice packs.
+**Bellbird** is a tiny (**`1.2 MB`**) on-device Rust TTS engine, paired with a quiet, Braun-inspired **Android System TTS app**. Install it once, select **Bellbird** as your system speech engine, and listen offline in **Legado**, **Moon+ Reader**, **WeRead**, or any Android reader — no cloud APIs, no network permissions, no manual voice packs.
 
 ---
 
 ## Why Bellbird
 
-- **One Tiny Engine, Multiple Flagship Models** — A single `1.2 MB` Rust library behind a frozen 6-API C-ABI dynamically runs both **Qwen3-TTS-12Hz-1.7B** (multi-voice audiobooks) and **OpenBMB VoxCPM 1.5** (44.1 kHz lightweight studio voice) from compact, device-independent `.qtts` packages.
+- **One Tiny Engine, Multiple Speech LLMs** — A single `1.2 MB` Rust library behind a frozen 6-API C-ABI dynamically runs both **Qwen3-TTS-12Hz-1.7B** (multi-voice audiobooks) and **OpenBMB VoxCPM 1.5** (44.1 kHz lightweight expressive voice) from compact, device-independent `.qtts` packages.
 - **Built for Long-Form Audiobooks** — Synthesizes **faster than real-time** on mobile (`1.88×` on Qwen3-TTS 1.7B, `2.23×` on VoxCPM 1.5), stays cool over long chapters (`50°C` sustained), resumes in `< 1 ms`, and runs background playback through a **216-line native Kotlin `TextToSpeechService`** without ever waking the UI engine.
 - **Zero-Friction & Private by Design** — Weights bundle directly inside the APK via zero-copy `mmap`, with zero `INTERNET` permission and native Android 15+ 16KB page alignment.
 
