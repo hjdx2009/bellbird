@@ -184,7 +184,7 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 500));
     expect(
-      find.byKey(const ValueKey('default_mark_zh_story_warm')),
+      find.byKey(const ValueKey('selected_zh_narrator_calm')),
       findsOneWidget,
     );
     await _saveRepaintBoundary(tester, boundaryKey, 'playing_picker.png');
@@ -209,13 +209,6 @@ void main() {
     await _saveRepaintBoundary(tester, boundaryKey, 'scrubbing.png');
     await drag.cancel();
     await tester.pumpAndSettle();
-
-    // Capture both default states without changing the line, voice or palette.
-    await _saveRepaintBoundary(tester, boundaryKey, 'default_unselected.png');
-    await tester.tap(find.byKey(const Key('default_voice_pill')));
-    await tester.pumpAndSettle();
-    expect(find.text('默认音色'), findsOneWidget);
-    await _saveRepaintBoundary(tester, boundaryKey, 'default_selected.png');
 
     // 3. Unenabled System TTS Prompt Bar state (温润女播音 · 未启用引导态)
     final fakeUnenabled = FakeVoicePlatformBridge(systemDefaultTts: false);
@@ -292,8 +285,16 @@ void main() {
       boundaryKey,
       '04_voice_picker_sheet.png',
     );
-    await tester.tapAt(const Offset(20, 40));
-    await tester.pumpAndSettle();
+    await tapKey('preview_zh_narrator_calm');
+    expect(fakeUnenabled.defaultVoiceId, 'zh_story_warm');
+    expect(find.text('试听中'), findsOneWidget);
+    await _saveRepaintBoundary(tester, boundaryKey, 'compare.png');
+    await tapKey('choose_zh_narrator_calm');
+    expect(fakeUnenabled.defaultVoiceId, 'zh_narrator_calm');
+    await _saveRepaintBoundary(tester, boundaryKey, 'chosen.png');
+    await tapKey('voice_list_btn');
+    await _saveRepaintBoundary(tester, boundaryKey, 'chosen_picker.png');
+    await tapKey('choose_zh_story_warm');
 
     await tester.tap(find.byKey(const Key('system_settings_btn')));
     await tester.pumpAndSettle();

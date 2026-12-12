@@ -1,10 +1,11 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/foundation.dart';
 
 import '../models/voice_models.dart';
 import '../models/reading_setup.dart';
 import '../theme/morandi_palettes.dart';
-import 'default_voice_action.dart';
+
 import 'player_symbol.dart';
 
 const Color _sheetBg = Color(0xFF16171F);
@@ -12,141 +13,135 @@ const Color _sheetCardBg = Color(0x16FFFFFF);
 const Color _sheetInk = Color(0xFFF8F2F0);
 const Color _sheetMuted = Color(0xFFCCBEBC);
 
-/// The home screen has a dedicated settings button, so this sheet only handles voices.
-Future<void> showVoiceListSheet({
+/// The play target only auditions. The name returns the choice to the home screen.
+Future<VoiceItem?> showVoiceListSheet({
   required BuildContext context,
   required List<VoiceItem> voices,
-  required VoiceItem currentVoice,
-  required String defaultVoiceId,
-  required ValueChanged<VoiceItem> onSelectVoice,
-  required ValueChanged<VoiceItem> onSetDefaultVoice,
+  required VoiceItem selected,
+  required ValueListenable<String?> playingId,
+  required ValueChanged<VoiceItem> onPreview,
 }) {
-  return showModalBottomSheet<void>(
+  return showModalBottomSheet<VoiceItem>(
     context: context,
     backgroundColor: Colors.transparent,
     isScrollControlled: true,
-    builder: (ctx) {
-      final palette = currentVoice.palette;
-      return _SheetContainer(
-        tint: palette.surfaceFlat,
-        title: '选择音色',
-        trailingText: '轻点试听',
-        child: Column(
+    builder: (ctx) => _SheetContainer(
+      tint: selected.palette.surfaceFlat,
+      title: '选择音色',
+      trailingText: '点名称选用',
+      child: ValueListenableBuilder<String?>(
+        valueListenable: playingId,
+        builder: (context, playing, _) => Column(
           mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             for (final voice in voices)
               _VoiceSheetRow(
                 voice: voice,
-                isCurrent: voice.voiceId == currentVoice.voiceId,
-                isDefault: voice.voiceId == defaultVoiceId,
-                onTap: () {
-                  onSelectVoice(voice);
-                  Navigator.of(ctx).pop();
-                },
-                onSetDefault: () {
-                  onSetDefaultVoice(voice);
-                  Navigator.of(ctx).pop();
-                },
+                selected: voice.voiceId == selected.voiceId,
+                playing: voice.voiceId == playing,
+                onPreview: () => onPreview(voice),
+                onChoose: () => Navigator.pop(ctx, voice),
               ),
           ],
         ),
-      );
-    },
+      ),
+    ),
   );
 }
 
 class _VoiceSheetRow extends StatelessWidget {
   const _VoiceSheetRow({
     required this.voice,
-    required this.isCurrent,
-    required this.isDefault,
-    required this.onTap,
-    required this.onSetDefault,
+    required this.selected,
+    required this.playing,
+    required this.onPreview,
+    required this.onChoose,
   });
 
   final VoiceItem voice;
-  final bool isCurrent;
-  final bool isDefault;
-  final VoidCallback onTap;
-  final VoidCallback onSetDefault;
+  final bool selected;
+  final bool playing;
+  final VoidCallback onPreview;
+  final VoidCallback onChoose;
 
   @override
   Widget build(BuildContext context) {
     final accent = voice.palette.accent;
-    final text = isCurrent ? accent : _sheetInk;
     return Material(
-      color: isCurrent ? accent.withValues(alpha: 0.09) : Colors.transparent,
+      color: selected ? accent.withValues(alpha: 0.09) : Colors.transparent,
       borderRadius: BorderRadius.circular(18),
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 10),
+        padding: const EdgeInsets.only(left: 4),
         child: Row(
           children: [
+            IconButton(
+              key: ValueKey('preview_${voice.voiceId}'),
+              tooltip: playing ? '停止试听' : '试听${voice.title}',
+              onPressed: onPreview,
+              padding: const EdgeInsets.all(6),
+              icon: Container(
+                width: 36,
+                height: 36,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: accent.withValues(alpha: playing ? 0.95 : 0.12),
+                ),
+                alignment: Alignment.center,
+                child: playing
+                    ? PlayerIcon(
+                        PlayerSymbol.waveform,
+                        color: voice.palette.surfaceBottom,
+                        size: 21,
+                      )
+                    : Icon(Icons.play_arrow_rounded, color: accent, size: 23),
+              ),
+            ),
             Expanded(
               child: Semantics(
-                selected: isCurrent,
+                selected: selected,
                 button: true,
+                hint: '选用音色',
                 child: InkWell(
-                  onTap: onTap,
+                  key: ValueKey('choose_${voice.voiceId}'),
+                  onTap: onChoose,
                   borderRadius: BorderRadius.circular(16),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 16),
-                    child: Row(
-                      children: [
-                        Container(
-                          width: 36,
-                          height: 36,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: accent.withValues(
-                              alpha: isCurrent ? 0.95 : 0.12,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(minHeight: 68),
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(8, 10, 16, 10),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              voice.title,
+                              style: TextStyle(
+                                color: selected ? accent : _sheetInk,
+                                fontSize: 15.5,
+                                fontWeight: selected
+                                    ? FontWeight.w600
+                                    : FontWeight.w400,
+                              ),
                             ),
                           ),
-                          alignment: Alignment.center,
-                          child: isCurrent
-                              ? PlayerIcon(
-                                  PlayerSymbol.waveform,
-                                  color: voice.palette.surfaceBottom,
-                                  size: 21,
-                                )
-                              : Icon(
-                                  Icons.play_arrow_rounded,
-                                  color: accent,
-                                  size: 22,
-                                ),
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Text(
-                            voice.title,
-                            style: TextStyle(
-                              color: text,
-                              fontSize: 15.5,
-                              fontWeight: isCurrent
-                                  ? FontWeight.w600
-                                  : FontWeight.w400,
+                          if (playing && !selected)
+                            Text(
+                              '试听中',
+                              style: TextStyle(color: accent, fontSize: 12),
                             ),
-                          ),
-                        ),
-                      ],
+                          if (selected)
+                            Icon(
+                              Icons.check_rounded,
+                              key: ValueKey('selected_${voice.voiceId}'),
+                              color: accent,
+                              size: 22,
+                              semanticLabel: '已选用',
+                            ),
+                        ],
+                      ),
                     ),
                   ),
                 ),
               ),
-            ),
-            const SizedBox(width: 8),
-            DefaultVoiceAction(
-              key: ValueKey(
-                isDefault
-                    ? 'default_mark_${voice.voiceId}'
-                    : 'set_default_${voice.voiceId}',
-              ),
-              isDefault: isDefault,
-              color: isDefault || isCurrent
-                  ? accent
-                  : _sheetInk.withValues(alpha: 0.64),
-              accent: accent,
-              onSetDefault: onSetDefault,
             ),
           ],
         ),

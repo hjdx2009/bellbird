@@ -8,6 +8,65 @@ import 'package:qwen_voice/theme/morandi_palettes.dart';
 import 'fake_voice_platform_bridge.dart';
 
 void main() {
+  testWidgets(
+    'Preview buttons compare voices without saving, dismissal stops the sample',
+    (tester) async {
+      final fake = FakeVoicePlatformBridge();
+      await tester.pumpWidget(MaterialApp(home: BraunVoiceHome(bridge: fake)));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('voice_list_btn')));
+      await tester.pumpAndSettle();
+      Future<void> sample(String id) async {
+        await tester.tap(find.byKey(ValueKey('preview_$id')));
+        await tester.pumpAndSettle();
+      }
+
+      await sample('zh_narrator_calm');
+      final text = fake.lastPreviewText;
+      final start = fake.lastStart;
+      expect(fake.lastPreviewVoiceId, 'zh_narrator_calm');
+      await sample('zh_youth_clear');
+      expect(fake.lastPreviewVoiceId, 'zh_youth_clear');
+      expect(fake.lastPreviewText, text);
+      expect(fake.lastStart, start);
+      expect(fake.defaultVoiceId, 'zh_story_warm');
+      expect(
+        find.byKey(const ValueKey('selected_zh_story_warm')),
+        findsOneWidget,
+      );
+      expect(find.text('试听中'), findsOneWidget);
+      await sample('zh_youth_clear');
+      expect(fake.stopCount, 1);
+      expect(find.text('试听中'), findsNothing);
+      await sample('zh_narrator_calm');
+      await tester.drag(find.text('选择音色'), const Offset(0, 500));
+      await tester.pumpAndSettle();
+      expect(find.text('选择音色'), findsNothing);
+      expect(fake.stopCount, 2);
+      expect(fake.defaultVoiceId, 'zh_story_warm');
+      expect(find.text('温润女播音'), findsOneWidget);
+    },
+  );
+
+  testWidgets('A home swipe persists the voice across a fresh home instance', (
+    tester,
+  ) async {
+    final fake = FakeVoicePlatformBridge();
+    await tester.pumpWidget(MaterialApp(home: BraunVoiceHome(bridge: fake)));
+    await tester.pumpAndSettle();
+    await tester.fling(find.text('像一封迟迟没有寄出的旧信'), const Offset(-200, 0), 900);
+    await tester.pumpAndSettle();
+    expect(fake.defaultVoiceId, 'zh_narrator_calm');
+    await tester.pumpWidget(
+      MaterialApp(
+        home: BraunVoiceHome(key: const ValueKey('new'), bridge: fake),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('沉稳男旁白'), findsOneWidget);
+    expect(fake.lastPreviewVoiceId, isNull);
+  });
+
   testWidgets('Same-language voice switches replay the selected line', (
     tester,
   ) async {
@@ -45,8 +104,8 @@ void main() {
       expect(find.byKey(const Key('hyperos_menu_btn')), findsNothing);
       expect(find.text('温润女播音'), findsOneWidget);
       expect(find.text('文学 · 都市'), findsNothing);
-      expect(find.byIcon(Icons.check_rounded), findsOneWidget);
-      expect(find.text('默认音色'), findsOneWidget);
+      expect(find.byIcon(Icons.check_rounded), findsNothing);
+      expect(find.text('默认音色'), findsNothing);
       expect(find.text('设为默认'), findsNothing);
       expect(find.byIcon(Icons.keyboard_arrow_down_rounded), findsOneWidget);
       expect(find.text('启用 Bellbird 朗读'), findsOneWidget);
@@ -66,7 +125,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('沉稳男旁白'), findsOneWidget);
       expect(find.text('悬疑 · 历史'), findsNothing);
-      expect(find.text('设为默认'), findsOneWidget);
+      expect(fake.defaultVoiceId, 'zh_narrator_calm');
 
       // 3b. Tapping the Voice Title directly opens the Voice List Sheet & lets user pick "清朗青年音"
       await tester.tap(find.byKey(const Key('voice_title_picker_trigger')));
@@ -80,27 +139,12 @@ void main() {
         find.byKey(const ValueKey('voice_title_zh_youth_clear')),
         findsOneWidget,
       );
-      await tester.tap(find.byKey(const Key('play_pause_btn')));
-      await tester.pumpAndSettle();
-
-      // Switch back to "沉稳男旁白" to verify default lock
+      expect(fake.defaultVoiceId, 'zh_youth_clear');
+      expect(fake.lastPreviewVoiceId, isNull);
       await tester.tap(find.byKey(const Key('prev_voice_btn')));
       await tester.pumpAndSettle();
-      expect(find.text('沉稳男旁白'), findsOneWidget);
-
-      expect(
-        tester.getTopLeft(find.text('设为默认')).dy,
-        greaterThan(tester.getBottomLeft(find.text('沉稳男旁白')).dy),
-      );
-      expect(find.byIcon(Icons.radio_button_unchecked), findsOneWidget);
-      final actionPosition = tester.getTopLeft(find.text('设为默认'));
-      await tester.tap(find.byKey(const Key('default_voice_pill')));
-      await tester.pumpAndSettle();
       expect(fake.defaultVoiceId, 'zh_narrator_calm');
-      expect(find.byIcon(Icons.check_rounded), findsOneWidget);
-
-      expect(tester.getTopLeft(find.text('默认音色')), actionPosition);
-      expect(find.byIcon(Icons.radio_button_unchecked), findsNothing);
+      expect(find.text('沉稳男旁白'), findsOneWidget);
       expect(find.text('设为默认'), findsNothing);
 
       // 5. Cycle speed 1.25× -> 1.5×
@@ -165,17 +209,15 @@ void main() {
       await tester.tap(find.byKey(const Key('voice_list_btn')));
       await tester.pumpAndSettle();
       expect(find.text('选择音色'), findsOneWidget);
-      expect(find.text('轻点试听'), findsOneWidget);
+      expect(find.text('点名称选用'), findsOneWidget);
       expect(
-        find.byKey(const ValueKey('default_mark_zh_story_warm')),
+        find.byKey(const ValueKey('selected_zh_story_warm')),
         findsOneWidget,
       );
-      await tester.tap(
-        find.byKey(const ValueKey('set_default_zh_narrator_calm')),
-      );
+      await tester.tap(find.byKey(const ValueKey('choose_zh_narrator_calm')));
       await tester.pumpAndSettle();
       expect(fake.defaultVoiceId, 'zh_narrator_calm');
-      expect(find.byIcon(Icons.check_rounded), findsOneWidget);
+      expect(find.byIcon(Icons.check_rounded), findsNothing);
 
       await tester.tap(find.byKey(const Key('system_settings_btn')));
       await tester.pumpAndSettle();

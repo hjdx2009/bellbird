@@ -33,7 +33,9 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
 
   List<VoiceItem> _voices = VoiceItem.fallbackDefaults();
   int _voiceIndex = 0;
-  String _defaultVoiceId = 'zh_story_warm';
+  final _auditionId = ValueNotifier<String?>(null);
+  bool _sheetPlaying = false;
+  bool _savingVoice = false;
   final _reading = ReadingSetupState();
   Timer? _confirmationTimer;
   Future<SettingsDestination>? _launch;
@@ -74,6 +76,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     WidgetsBinding.instance.removeObserver(this);
     _confirmationTimer?.cancel();
     _playbackSub?.cancel();
+    _auditionId.dispose();
     _bridge.stopPreview();
     super.dispose();
   }
@@ -82,7 +85,8 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _refreshSystemTtsStatus();
-    } else if (state == AppLifecycleState.paused && _isPlaying) {
+    } else if (state == AppLifecycleState.paused &&
+        (_isPlaying || _sheetPlaying)) {
       _stopPreview();
     }
   }
@@ -91,6 +95,12 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     _playbackSub = _bridge.playbackEvents.listen(
       (event) {
         if (!mounted) return;
+        final sample = _sheetPlaying;
+        if (event.completed || !event.playing) {
+          _sheetPlaying = false;
+          _auditionId.value = null;
+        }
+        if (sample) return;
         setState(() {
           _isPlaying = event.playing;
           _amplitude = event.playing ? event.amplitude : 0.0;
@@ -141,9 +151,6 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       _engineStatus = engineStatus;
       _voices = voices;
       _voiceIndex = initialIdx;
-      _defaultVoiceId = matchedIdx >= 0
-          ? savedDefaultVoiceId
-          : activeVoice.voiceId;
       _reading.refresh(setup, modelReady: engineStatus.ready);
       _speechRate = _snapSpeed(savedRate);
       _fromPalette = activeVoice.palette;
@@ -255,59 +262,48 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
 
   Future<void> _switchVoiceByDelta(int delta) async {
     if (_voices.length <= 1) return;
-    final nextIdx = (_voiceIndex + delta + _voices.length) % _voices.length;
+    final nextIdx = (_voiceIndex + delta) % _voices.length;
     await _selectVoiceAt(nextIdx);
   }
 
-  Future<void> _selectVoiceAt(
-    int newIndex, {
-    bool startAudition = false,
-  }) async {
-    if (newIndex < 0 || newIndex >= _voices.length) return;
-    final wasPlaying = _isPlaying;
-    final nextVoice = _voices[newIndex];
-    final keepPassage =
-        _passage.isCustom || nextVoice.languageTag == _currentVoice.languageTag;
-    final resumeFrom = wasPlaying && keepPassage
-        ? _timeline.startOf(_activeLineIndex())
-        : 0.0;
-    final prevPalette = _currentVoice.palette;
+  bool _canReusePassage(VoiceItem voice) =>
+      _passage.isCustom || voice.languageTag == _currentVoice.languageTag;
 
-    if (wasPlaying) {
-      await _bridge.stopPreview();
+  Future<void> _selectVoiceAt(int index) async {
+    if (index == _voiceIndex || _savingVoice) return;
+    final next = _voices[index];
+    _savingVoice = true;
+    try {
+      await _bridge.setDefaultVoiceId(next.voiceId);
+    } on PlatformException {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('音色保存失败，请重试')));
+      }
+      return;
+    } finally {
+      _savingVoice = false;
     }
-
     if (!mounted) return;
     HapticFeedback.selectionClick();
-
+    final keep = _canReusePassage(next);
+    final playing = _isPlaying;
+    final resume = playing && keep
+        ? _timeline.startOf(_activeLineIndex())
+        : 0.0;
     setState(() {
-      _fromPalette = prevPalette;
-      _voiceIndex = newIndex;
-      _isPlaying = false;
-      _progress = 0.0;
-      if (!keepPassage) {
+      _fromPalette = _currentVoice.palette;
+      _voiceIndex = index;
+      _progress = 0;
+      if (!keep) {
         _timeline = PassageTimeline(
-          SamplePassage.defaultForVoice(nextVoice.voiceId),
+          SamplePassage.defaultForVoice(next.voiceId),
         );
       }
       _recomputeEstimatedSeconds();
     });
-
-    if (startAudition || wasPlaying) {
-      await _startPreview(startProgress: resumeFrom);
-    }
-  }
-
-  Future<void> _setAsDefaultVoice(VoiceItem voice) async {
-    HapticFeedback.mediumImpact();
-    try {
-      await _bridge.setDefaultVoiceId(voice.voiceId);
-      if (mounted) setState(() => _defaultVoiceId = voice.voiceId);
-    } on PlatformException {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('默认音色保存失败，请重试')));
-    }
+    // Native startPreview replaces the previous track atomically.
+    if (playing) await _startPreview(startProgress: resume);
   }
 
   Future<void> _cycleSpeed() async {
@@ -366,26 +362,56 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     await _startPreview(startProgress: _timeline.startOf(lineIndex));
   }
 
-  void _openVoiceSheet() {
-    showVoiceListSheet(
+  Future<void> _openVoiceSheet() async {
+    // All samples in this comparison start at the same line, even as audio advances.
+    final start = _timeline.startOf(_activeLineIndex());
+    _auditionId.value = _isPlaying ? _currentVoice.voiceId : null;
+    final choice = await showVoiceListSheet(
       context: context,
       voices: _voices,
-      currentVoice: _currentVoice,
-      defaultVoiceId: _defaultVoiceId,
-      onSelectVoice: (voice) {
-        final idx = _voices.indexWhere((v) => v.voiceId == voice.voiceId);
-        if (idx >= 0) {
-          _selectVoiceAt(idx, startAudition: true);
-        }
-      },
-      onSetDefaultVoice: (voice) {
-        final idx = _voices.indexWhere((v) => v.voiceId == voice.voiceId);
-        if (idx >= 0 && idx != _voiceIndex) {
-          _selectVoiceAt(idx);
-        }
-        _setAsDefaultVoice(voice);
-      },
+      selected: _currentVoice,
+      playingId: _auditionId,
+      onPreview: (voice) => _previewInSheet(voice, start),
     );
+    if (!mounted) return;
+    final sampled = _sheetPlaying;
+    _sheetPlaying = false;
+    _auditionId.value = null;
+    if (sampled) await _bridge.stopPreview();
+    if (!mounted || choice == null) return;
+    final index = _voices.indexWhere((v) => v.voiceId == choice.voiceId);
+    if (index >= 0) await _selectVoiceAt(index);
+  }
+
+  Future<void> _previewInSheet(VoiceItem voice, double start) async {
+    if (!_engineStatus.ready) return;
+    HapticFeedback.selectionClick();
+    if (_auditionId.value == voice.voiceId) {
+      _auditionId.value = null;
+      _sheetPlaying = false;
+      await _stopPreview();
+      return;
+    }
+    final keep = _canReusePassage(voice);
+    _sheetPlaying = true;
+    _auditionId.value = voice.voiceId;
+    // Freeze the home transcript while listening to an unsaved sample.
+    setState(() => _isPlaying = false);
+    try {
+      await _bridge.startPreview(
+        voiceId: voice.voiceId,
+        text: keep
+            ? _timeline.text
+            : SamplePassage.defaultForVoice(voice.voiceId).fullText,
+        speechRate: _speechRate,
+        startProgress: keep ? start.clamp(0.0, 0.92) : 0,
+      );
+    } on PlatformException {
+      if (mounted && _auditionId.value == voice.voiceId) {
+        _sheetPlaying = false;
+        _auditionId.value = null;
+      }
+    }
   }
 
   void _openExcerptSheet() {
@@ -466,12 +492,10 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
                         VoiceHeader(
                           palette: pal,
                           voice: _currentVoice,
-                          isDefault: _currentVoice.voiceId == _defaultVoiceId,
                           compact: compact,
                           playing: _isPlaying,
                           amplitude: _amplitude,
                           onSelect: _openVoiceSheet,
-                          onSetDefault: () => _setAsDefaultVoice(_currentVoice),
                         ),
                         Expanded(child: _buildReader(pal)),
                         PlayerControls(
