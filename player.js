@@ -1,4 +1,4 @@
-const tracks = [
+const chineseTracks = [
   {
     name: "温润女播音",
     title: "秋风旧信",
@@ -75,13 +75,92 @@ const tracks = [
     ],
   },
 ];
+const englishTracks = [
+  {
+    name: "Ryan",
+    title: "Harbor Dawn",
+    lines: [
+      "Across the quiet harbor at dawn,",
+      "the first light touched the sails.",
+      "A cool breeze drifted from the pier,",
+      "carrying the chime of a bell.",
+      "On deck, an old chart lay open,",
+      "waiting for the tide to turn",
+      "and a new chapter to begin.",
+    ],
+    url: "audio/en-harbor.mp3",
+    times: [0, 2.55, 4.96, 8.48, 10.36, 13.36, 15.1, 17.4],
+    colors: ["#426e89", "#112a40", "#a2d8f3"],
+    peaks: [
+      36, 37, 57, 49, 54, 41, 54, 49, 47, 49, 51, 44, 41, 48, 49, 45, 28, 14,
+      10, 27, 28, 52, 59, 27, 51, 49, 32, 55, 28, 39, 33, 39, 33, 25, 25, 20,
+      10, 41, 38, 32, 35, 40, 36, 38, 38, 39, 32, 33, 34, 39, 40, 40, 45, 44,
+      44, 36, 36, 36, 26, 16, 10, 36, 43, 45, 40, 36, 30, 49, 48, 45, 34, 43,
+      44, 22, 10, 11, 58, 53, 56, 35, 26, 16, 14, 47, 33, 65, 47, 31, 72, 48,
+      32, 58, 62, 40, 30, 20, 10, 39, 52, 60, 50, 49, 67, 73, 44, 44, 64, 55,
+      36, 10, 19, 56, 45, 53, 50, 47, 48, 48, 47, 41, 40, 43, 38, 39, 27, 19,
+    ],
+  },
+  {
+    name: "Serena",
+    title: "Autumn Letters",
+    lines: [
+      "An old letter fell from the book.",
+      "I knew the shape of every word",
+      "before I read a single line.",
+      "Outside, the leaves were turning.",
+      "For a moment,",
+      "it was summer,",
+      "and we were young again.",
+    ],
+    url: "audio/en-autumn.mp3",
+    times: [0, 2.57, 5.02, 7.29, 10.0, 11.06, 12.14, 13.52],
+    colors: ["#895f67", "#30212b", "#ffc3b0"],
+    peaks: [
+      41, 57, 39, 64, 49, 36, 52, 52, 48, 46, 36, 18, 42, 43, 38, 35, 39, 39,
+      39, 47, 41, 24, 19, 10, 10, 55, 43, 38, 37, 43, 36, 45, 45, 33, 43, 41,
+      13, 47, 44, 41, 48, 51, 39, 37, 24, 13, 10, 14, 34, 52, 54, 48, 44, 37,
+      36, 32, 42, 34, 38, 28, 41, 39, 32, 31, 28, 23, 11, 10, 10, 53, 37, 47,
+      45, 41, 37, 30, 11, 10, 10, 42, 44, 43, 42, 50, 46, 44, 39, 35, 35, 36,
+      29, 22, 10, 10, 27, 52, 42, 38, 33, 37, 28, 25, 11, 10, 42, 48, 43, 44,
+      39, 35, 30, 21, 10, 10, 50, 43, 52, 50, 47, 54, 32, 38, 41, 32, 23, 18,
+    ],
+  },
+  {
+    name: "Vivian",
+    title: "Midnight Call",
+    lines: [
+      "At midnight the rain stopped.",
+      "A light came on across the street.",
+      "I watched a shadow cross the glass.",
+      "Then the telephone rang.",
+      "I picked it up and waited.",
+      "A voice I knew whispered,",
+      '"Leave the door open."',
+    ],
+    url: "audio/en-midnight.mp3",
+    times: [0, 2.85, 5.8, 10.43, 12.99, 16.44, 18.62, 20.44],
+    colors: ["#50786e", "#162f2d", "#b4e4c9"],
+    peaks: [
+      60, 58, 41, 41, 41, 37, 31, 22, 42, 40, 44, 43, 42, 50, 43, 28, 32, 18,
+      42, 51, 48, 37, 47, 49, 42, 35, 24, 11, 18, 49, 47, 60, 62, 53, 34, 16,
+      39, 51, 57, 52, 48, 48, 52, 51, 35, 32, 20, 11, 11, 11, 23, 53, 55, 49,
+      48, 13, 11, 11, 38, 54, 56, 41, 41, 41, 19, 18, 51, 42, 31, 34, 42, 41,
+      43, 43, 40, 37, 35, 28, 23, 12, 35, 67, 54, 47, 45, 54, 72, 62, 22, 59,
+      56, 52, 26, 23, 11, 11, 71, 59, 67, 45, 20, 10, 47, 56, 60, 49, 46, 56,
+      52, 44, 54, 49, 27, 19, 10, 74, 57, 57, 51, 56, 52, 50, 44, 38, 34, 33,
+    ],
+  },
+];
 const $ = (s) => document.querySelector(s);
 const en = new URLSearchParams(location.search).get("lang") === "en";
+const tracks = en ? englishTracks : chineseTracks;
 if (en) {
+  $("#lines").lang = "en";
   document.documentElement.lang = "en";
   document.title = "Bellbird · Give every book a voice.";
   $("meta[name=description]").content =
-    "Free, open-source offline text to speech for Android. Hear three Mandarin samples generated on a phone.";
+    "Free, open-source offline text to speech for Android. Listen to three English samples from Bellbird.";
   const switcher = $("#locale");
   switcher.textContent = "简体中文";
   switcher.lang = switcher.hreflang = "zh-CN";
@@ -89,7 +168,7 @@ if (en) {
   $("#slogan").innerHTML = "Give every <br>book a voice.";
   $("#home p").textContent = "Free, open-source offline narration for Android";
   $("#listen span").textContent = "Hear a sample";
-  $("#listen").setAttribute("aria-label", "Play a Mandarin sample");
+  $("#listen").setAttribute("aria-label", "Play an English sample");
   $("#back").lastChild.textContent = "Home";
   $("nav .setup").lastChild.textContent = "Get Android app";
   $(".actions .setup").lastElementChild.textContent = " Android app";
@@ -101,7 +180,7 @@ if (en) {
   $("#download ol").innerHTML =
     "<li><b>Choose a bundled APK</b><br>Pick qwen3-1.7b for multiple voices or voxcpm15 for the smaller download. The shell build has no model.</li><li><b>Enable Bellbird</b><br>In Android’s text-to-speech settings, choose Bellbird as your preferred engine.</li><li><b>Open your reader</b><br>Choose system text-to-speech in a compatible reading app.</li>";
   $("#download small").textContent =
-    "These Mandarin samples were synthesized on a phone.";
+    "English samples were generated offline with the Bellbird engine.";
   $("#download .primary").textContent = "Check GitHub Releases ↗";
   $("#picker strong").textContent = "Choose a voice";
   document
@@ -118,12 +197,6 @@ if (en) {
   })) {
     $(selector).setAttribute("aria-label", label);
   }
-  const names = ["Warm voice", "Calm narrator", "Young voice"];
-  const titles = ["Autumn Letters", "Midnight Lane", "Above the Clouds"];
-  tracks.forEach((track, i) => {
-    track.name = names[i];
-    track.title = titles[i];
-  });
 }
 const audio = $("audio"),
   screenEl = $(".screen"),
@@ -304,7 +377,7 @@ function home() {
 function transition(isHome) {
   function swap() {
     screenEl.classList.toggle("gallery", isHome);
-    window.dispatchEvent(new Event("viewchange"));
+
     window.scrollTo(0, 0);
     $(isHome ? "#listen" : ".toggle").focus({ preventScroll: true });
   }
@@ -312,7 +385,10 @@ function transition(isHome) {
     document.startViewTransition &&
     !matchMedia("(prefers-reduced-motion: reduce)").matches
   ) {
-    document.startViewTransition(swap);
+    // A quick back gesture can supersede a transition before its first frame.
+    document.startViewTransition(swap).ready.catch((err) => {
+      if (err.name !== "AbortError") throw err;
+    });
   } else swap();
 }
 $("#back").onclick = () => history.back();

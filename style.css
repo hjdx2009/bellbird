@@ -718,3 +718,102 @@ html[lang="en"] #home p {
     animation: none;
   }
 }
+
+/* Only the three small silhouettes move. The terrain stays on its static canvas. */
+.flock {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: -1;
+  color: #fff9ee99;
+}
+.flock svg {
+  position: absolute;
+  width: 34px;
+  height: auto;
+  left: 79%;
+  top: 24%;
+  rotate: -12deg;
+  translate: -50% -50%;
+  --offset: -1.1s;
+}
+.flock svg:nth-child(2) {
+  width: 23px;
+  left: 82%;
+  top: 21%;
+  rotate: 7deg;
+  --offset: -4.3s;
+}
+.flock svg:last-child {
+  width: 17px;
+  left: 77%;
+  top: 27.5%;
+  rotate: -6deg;
+  --offset: -6.6s;
+}
+@media (max-width: 810px) {
+  body:not(.gallery) .flock {
+    display: none;
+  }
+  .flock {
+    transform: translateY(-10%);
+  }
+  .flock svg {
+    scale: 0.56;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .flock svg {
+    animation: drift 13s ease-in-out var(--offset) infinite alternate;
+  }
+  .flock path {
+    transform-origin: 50% 60%;
+    animation: wing 7.8s ease-in-out var(--offset) infinite;
+    --down: -26deg;
+    --up: 9deg;
+  }
+  .flock path + path {
+    --down: 26deg;
+    --up: -9deg;
+  }
+}
+@keyframes drift {
+  from {
+    transform: translate(-1.3vw, 4px);
+  }
+  55% {
+    transform: translate(0.6vw, -8px);
+  }
+  to {
+    transform: translate(1.8vw, 1px);
+  }
+}
+@keyframes wing {
+  0%,
+  10%,
+  29%,
+  100% {
+    transform: skewY(0deg);
+  }
+  13%,
+  21% {
+    transform: skewY(var(--down));
+  }
+  17%,
+  25% {
+    transform: skewY(var(--up));
+  }
+}
+html[lang="en"] #lines button {
+  letter-spacing: 0;
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: clamp(16px, min(4.65vw, 3.55vh), 38px);
+  max-width: 88vw;
+  white-space: normal;
+  line-height: 1.2;
+  text-wrap: balance;
+}
+html[lang="en"] #lines button.active {
+  transform: scale(1.05);
+}

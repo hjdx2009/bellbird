@@ -55,24 +55,6 @@ function landscape() {
     ctx.fill();
   });
   ctx.globalAlpha = 1;
-  if (!mobile || document.body.classList.contains("gallery")) {
-    ctx.fillStyle = "#fff9ee90";
-    for (const [x, y, s, r] of [
-      [0.79, 0.41, 1, -0.21],
-      [0.82, 0.38, 0.68, 0.13],
-      [0.77, 0.445, 0.51, -0.1],
-    ]) {
-      ctx.save();
-      ctx.translate(w * x, h * (y - (mobile ? 0.27 : 0.17)));
-      const scale = mobile ? s * 0.52 : s;
-      ctx.scale(scale, scale);
-      ctx.rotate(r);
-      ctx.fill(
-        new Path2D("M-14 -4 Q-5 -5 0 0 Q5 -8 15 -8 Q5 -6 0 4 Q-5 -2 -14 -4"),
-      );
-      ctx.restore();
-    }
-  }
   const noise = ctx.createImageData(160, 160);
   for (let i = 0; i < noise.data.length; i += 4) {
     noise.data[i] =
@@ -88,4 +70,3 @@ function landscape() {
   ctx.fillRect(0, 0, w, h);
 }
 new ResizeObserver(landscape).observe(document.body);
-window.addEventListener("viewchange", landscape);
