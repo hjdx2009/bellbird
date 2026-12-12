@@ -34,12 +34,13 @@ fun main() {
     check(status("甲🌙乙") == EngineBridge.STATUS_OK) { "JNI rejected emoji" }
     check(status("甲𠮷乙") == EngineBridge.STATUS_OK) { "JNI rejected supplementary Han" }
 
-    // Non-speakable fast short-circuit cases.
-    for (emptyCase in listOf("🌙👩🏽‍💻", "❤️☺❤", "🔥\n🎉", "====\n……", "   ")) {
+    // Non-speakable fast short-circuit cases (including keycap-only emoji).
+    for (emptyCase in listOf("🌙👩🏽‍💻", "❤️☺❤", "🔥\n🎉", "1️⃣ 2⃣ #️⃣ *️⃣", "====\n……", "   ")) {
         check(spokenText(emptyCase).isEmpty()) { "Expected empty for [$emptyCase]" }
     }
-    // Speakable inputs pass through intact for unified Rust `text_frontend` preprocessing.
-    for (passThrough in listOf("甲🌙乙", "hello🌍world", "𠮷野家🌸", "第12章，37.5℃")) {
+    // Speakable inputs (including Unicode Letter_Number/Other_Number like ① and Ⅲ) pass through
+    // intact for unified Rust `text_frontend` preprocessing.
+    for (passThrough in listOf("甲🌙乙", "hello🌍world", "𠮷野家🌸", "第12章，37.5℃", "①", "Ⅲ")) {
         check(spokenText(passThrough) == passThrough) { "Unexpected mutation of [$passThrough]" }
         check(status(passThrough) == EngineBridge.STATUS_OK) { "JNI rejected [$passThrough]" }
     }

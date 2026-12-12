@@ -270,3 +270,88 @@ fn original_byte_ranges_survive_expansion_and_cleaning() {
         prev_end = s.source.end;
     }
 }
+
+#[test]
+fn review_regressions_p1_and_p2() {
+    // P1-1: malformed `![1]` followed later by `[Map](map.png)` must never delete prose between them.
+    assert_eq!(
+        split_sentences("Stop![1] He ran away. [Map](map.png)"),
+        ["Stop![1] He ran away.", "Map"]
+    );
+    assert_eq!(
+        split_sentences("前文[1]正常内容不能丢，后面还有[参考](https://example.com)。"),
+        ["前文[1]正常内容不能丢，后面还有参考。"]
+    );
+
+    // P1-2: Unicode Letter_Number / Other_Number (`①`, `Ⅲ`) are speakable; keycaps are empty.
+    assert_eq!(split_sentences("①"), ["①"]);
+    assert_eq!(split_sentences("Ⅲ"), ["Ⅲ"]);
+    assert!(split_sentences("1️⃣ 2⃣ #️⃣ *️⃣").is_empty());
+
+    // P1-4: numeric ranges with temperature / percentage units keep `到` meaning.
+    assert_eq!(split_sentences("温度10～20℃。"), ["温度十到二十摄氏度。"]);
+    assert_eq!(split_sentences("温度-5～10℃。"), ["温度零下五到十摄氏度。"]);
+    assert_eq!(split_sentences("温度10℃～20℃。"), ["温度十摄氏度到二十摄氏度。"]);
+    assert_eq!(split_sentences("增长10%～20%。"), ["增长百分之十到百分之二十。"]);
+    assert_eq!(split_sentences("增长10～20%。"), ["增长百分之十到百分之二十。"]);
+
+    // P1-5: atomic punctuation runs never split mid-ellipsis across offsets 8, 10, 42, 64.
+    assert_eq!(
+        split_sentences("He paused... then left."),
+        ["He paused... then left."]
+    );
+    for prefix_len in [8usize, 10, 42, 64] {
+        let input = format!("{}......继续走。", "甲".repeat(prefix_len));
+        let parts = split_sentences(&input);
+        assert!(
+            parts.iter().all(|p| !p.starts_with('.')),
+            "ellipsis split at prefix_len={prefix_len}: {parts:?}"
+        );
+        let joined: String = parts.concat();
+        assert!(joined.contains("继续走。"), "lost tail at prefix_len={prefix_len}: {parts:?}");
+    }
+
+    // P1-6: symmetric ASCII quotes never merge adjacent dialogue utterances.
+    assert_eq!(split_sentences("\"Go\" \"Now\""), ["\"Go\" \"Now\""]);
+    assert_eq!(split_sentences("'Yes' 'No'"), ["'Yes' 'No'"]);
+
+    // P2: technical acronyms & English titles preserved; long CN chapter numerals; invisible gap.
+    assert_eq!(
+        split_sentences("I asked Dr. Smith about ASP.NET and VB.NET."),
+        ["I asked Dr. Smith about ASP.NET and VB.NET."]
+    );
+    assert_eq!(
+        split_sentences("第一千二百三十四章 初遇"),
+        ["第一千二百三十四章，初遇。"]
+    );
+    assert_eq!(split_sentences("12\u{200B}34"), ["12 34"]);
+}
+
+#[test]
+fn malformed_markup_and_long_inputs_preserve_invariants() {
+    let long_spaces = format!("{}正文。", " ".repeat(2000));
+    let long_brackets = format!("{}[ok](https://example.com)", "[".repeat(1000));
+    let long_combining = format!("a{}b", "\u{0301}".repeat(500));
+    let long_stars = format!("{}结尾。", "**".repeat(500));
+    let cases = [
+        long_spaces.as_str(),
+        long_brackets.as_str(),
+        long_combining.as_str(),
+        long_stars.as_str(),
+        "![broken[nest](x) 保留正文。\n\n【未闭合正文",
+        "👨‍👩‍👧‍👦\u{FE0F}\u{200D}\u{00AD}\u{202E}测试\u{2028}继续",
+    ];
+    for input in cases {
+        let parts = split_with_ranges(input);
+        let mut prev_end = 0usize;
+        for s in &parts {
+            assert!(input.is_char_boundary(s.source.start));
+            assert!(input.is_char_boundary(s.source.end));
+            assert!(s.source.start >= prev_end);
+            assert!(s.source.start <= s.source.end);
+            assert!(s.source.end <= input.len());
+            assert!(!s.spoken.is_empty());
+            prev_end = s.source.end;
+        }
+    }
+}

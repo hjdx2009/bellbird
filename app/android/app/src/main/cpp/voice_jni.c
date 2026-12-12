@@ -24,7 +24,10 @@ static char* jstring_to_utf8(JNIEnv* env, jstring jstr) {
         return NULL;
     }
     const jchar* chars = (*env)->GetStringChars(env, jstr, NULL);
-    if (!chars) {
+    if (!chars || (*env)->ExceptionCheck(env)) {
+        if (chars) {
+            (*env)->ReleaseStringChars(env, jstr, chars);
+        }
         return NULL;
     }
     char* out = (char*)malloc((size_t)len * 3 + 1);
@@ -36,6 +39,8 @@ static char* jstring_to_utf8(JNIEnv* env, jstring jstr) {
     for (jsize i = 0; i < len; ++i) {
         uint32_t u = (uint32_t)chars[i];
         if (u == 0) {
+            // Preserve a separator instead of fusing tokens across an embedded NUL.
+            out[w++] = ' ';
             continue;
         }
         if (u >= 0xD800u && u <= 0xDBFFu) {
@@ -205,26 +210,44 @@ Java_io_bellbird_tts_EngineBridge_nativeSynthesizeStream(
     }
 
     char* text = jstring_to_utf8(env, j_text);
-    const char* voice_id = (*env)->GetStringUTFChars(env, j_voice_id, NULL);
-    VoiceStreamHandle* handle = NULL;
-    VoiceStatus status = VOICE_ERR_INTERNAL;
-
-    if (text && voice_id) {
-        status = voice_synthesize_stream(
-            text,
-            voice_id,
-            (float)speech_rate,
-            (const VoiceCancelToken*)(uintptr_t)cancel_token_ptr,
-            &handle
-        );
+    if (!text || (*env)->ExceptionCheck(env)) {
+        free(text);
+        if (!(*env)->ExceptionCheck(env) && j_out_status &&
+            (*env)->GetArrayLength(env, j_out_status) >= 1) {
+            jint err = (jint)VOICE_ERR_INTERNAL;
+            (*env)->SetIntArrayRegion(env, j_out_status, 0, 1, &err);
+        }
+        return 0;
     }
+
+    const char* voice_id = (*env)->GetStringUTFChars(env, j_voice_id, NULL);
+    if (!voice_id || (*env)->ExceptionCheck(env)) {
+        free(text);
+        if (voice_id) {
+            (*env)->ReleaseStringUTFChars(env, j_voice_id, voice_id);
+        }
+        if (!(*env)->ExceptionCheck(env) && j_out_status &&
+            (*env)->GetArrayLength(env, j_out_status) >= 1) {
+            jint err = (jint)VOICE_ERR_INTERNAL;
+            (*env)->SetIntArrayRegion(env, j_out_status, 0, 1, &err);
+        }
+        return 0;
+    }
+
+    VoiceStreamHandle* handle = NULL;
+    VoiceStatus status = voice_synthesize_stream(
+        text,
+        voice_id,
+        (float)speech_rate,
+        (const VoiceCancelToken*)(uintptr_t)cancel_token_ptr,
+        &handle
+    );
 
     free(text);
-    if (voice_id) {
-        (*env)->ReleaseStringUTFChars(env, j_voice_id, voice_id);
-    }
+    (*env)->ReleaseStringUTFChars(env, j_voice_id, voice_id);
 
-    if (j_out_status && (*env)->GetArrayLength(env, j_out_status) >= 1) {
+    if (!(*env)->ExceptionCheck(env) && j_out_status &&
+        (*env)->GetArrayLength(env, j_out_status) >= 1) {
         jint st = (jint)status;
         (*env)->SetIntArrayRegion(env, j_out_status, 0, 1, &st);
     }

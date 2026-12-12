@@ -53,8 +53,8 @@ fn is_emoji_grapheme(cluster: &str) -> bool {
         | EmojiStatus::EmojiOther
         | EmojiStatus::EmojiOtherAndEmojiComponent
         | EmojiStatus::NonEmojiButEmojiComponent => {
-            // Mirrors Android SpokenText.kt: SMP emoji (> 0xFFFF), ❤, ☺, regional flag pairs,
-            // or text-default emoji upgraded by VS16 (\uFE0F), ZWJ (\u200D), or skin-tone modifier.
+            // Treat SMP emoji (> 0xFFFF), ❤, ☺, regional flag pairs, and text-default emoji
+            // upgraded by VS16 (\uFE0F), ZWJ (\u200D), or skin-tone modifier as emoji.
             (first as u32) > 0xFFFF
                 || matches!(first, '❤' | '☺')
                 || is_regional_indicator(first)
@@ -67,6 +67,6 @@ fn is_emoji_grapheme(cluster: &str) -> bool {
                     )
                 })
         }
-        EmojiStatus::NonEmoji | _ => false,
+        _ => false,
     }
 }
