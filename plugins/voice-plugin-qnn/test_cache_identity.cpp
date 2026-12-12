@@ -1,0 +1,103 @@
+// Host regression test for PR #1 Review Item 1:
+// Verifies FIPS 180-4 SHA-256 and proves switching W8A16 -> W8A8 -> W8A16 in one shared
+// cache directory yields distinct graph-bound cache entries and selects the exact active graph.
+#include "cache_identity.h"
+
+#include <cassert>
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <string>
+
+static void write_file(const std::string& path, const std::string& body) {
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    assert(f.good());
+    f.write(body.data(), static_cast<std::streamsize>(body.size()));
+    assert(f.good());
+}
+
+static std::string read_file(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    assert(f.good());
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+
+int main() {
+    // 1. Standard FIPS 180-4 SHA-256 test vectors
+    {
+        voice_qnn::Sha256 h;
+        assert(h.final_hex() == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    }
+    {
+        voice_qnn::Sha256 h;
+        const uint8_t msg[3] = {'a', 'b', 'c'};
+        h.update(msg, 3);
+        assert(h.final_hex() == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    // 2. Shared cache directory regression: W8A16 -> W8A8 -> W8A16
+    const std::string tmp = "/tmp/voice_qnn_cache_id_test_" + std::to_string(::getpid());
+    const std::string rdir = tmp + "/runtime";
+    const std::string cdir = tmp + "/cache";
+    assert(::mkdir(tmp.c_str(), 0755) == 0);
+    assert(::mkdir(rdir.c_str(), 0755) == 0);
+    assert(::mkdir(cdir.c_str(), 0755) == 0);
+
+    const std::string qnn_so = rdir + "/libQnnHtp.so";
+    write_file(qnn_so, "QNN_HTP_RUNTIME_2.42.0_MOCK_BYTES");
+
+    const uint8_t fp[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    const std::string sg = "voxcpm2.locdit.b1";
+    const std::string onnx_path = rdir + "/" + sg + ".onnx";
+
+    // Step A: W8A16 export -> cache miss -> write W8A16 context
+    write_file(onnx_path, "ONNX_GRAPH_PAYLOAD_W8A16_QUANT_RECIPE_V1");
+    const std::string id_w8a16_a =
+        voice_qnn::compute_graph_export_identity(rdir, fp, sg, 79, 20, onnx_path);
+    assert(id_w8a16_a.size() == 16);
+    const std::string ctx_w8a16_a =
+        cdir + "/" + voice_qnn::build_qnn_cache_filename(fp, sg, 79, id_w8a16_a);
+    assert(!voice_qnn::file_readable_regular(ctx_w8a16_a));
+    write_file(ctx_w8a16_a, "COMPILED_CTX_W8A16");
+
+    // Step B: Switch same path to W8A8 export in SAME cache dir -> MUST miss W8A16 & get distinct key
+    write_file(onnx_path, "ONNX_GRAPH_PAYLOAD_W8A8_QUANT_RECIPE_V1");
+    const std::string id_w8a8 =
+        voice_qnn::compute_graph_export_identity(rdir, fp, sg, 79, 20, onnx_path);
+    assert(id_w8a8.size() == 16);
+    assert(id_w8a8 != id_w8a16_a);
+    const std::string ctx_w8a8 =
+        cdir + "/" + voice_qnn::build_qnn_cache_filename(fp, sg, 79, id_w8a8);
+    assert(ctx_w8a8 != ctx_w8a16_a);
+    assert(!voice_qnn::file_readable_regular(ctx_w8a8));
+    write_file(ctx_w8a8, "COMPILED_CTX_W8A8");
+    assert(read_file(ctx_w8a8) == "COMPILED_CTX_W8A8");
+
+    // Step C: Switch back to W8A16 -> MUST hit original W8A16 cache, NOT W8A8!
+    write_file(onnx_path, "ONNX_GRAPH_PAYLOAD_W8A16_QUANT_RECIPE_V1");
+    const std::string id_w8a16_b =
+        voice_qnn::compute_graph_export_identity(rdir, fp, sg, 79, 20, onnx_path);
+    assert(id_w8a16_b == id_w8a16_a);
+    const std::string ctx_w8a16_b =
+        cdir + "/" + voice_qnn::build_qnn_cache_filename(fp, sg, 79, id_w8a16_b);
+    assert(voice_qnn::file_readable_regular(ctx_w8a16_b));
+    assert(read_file(ctx_w8a16_b) == "COMPILED_CTX_W8A16");
+
+    // Step D: Adding external weights `.onnx.data` or upgrading QNN runtime invalidates cache key
+    write_file(onnx_path + ".data", "EXTERNAL_WEIGHTS_BLOB_V1");
+    const std::string id_ext =
+        voice_qnn::compute_graph_export_identity(rdir, fp, sg, 79, 20, onnx_path);
+    assert(id_ext != id_w8a16_a);
+
+    write_file(qnn_so, "QNN_HTP_RUNTIME_2.45.0_UPGRADED");
+    const std::string id_new_rt =
+        voice_qnn::compute_graph_export_identity(rdir, fp, sg, 79, 20, onnx_path);
+    assert(id_new_rt != id_ext);
+
+    // Cleanup temp files
+    std::string rm_cmd = "rm -rf " + tmp;
+    (void)std::system(rm_cmd.c_str());
+    std::cout << "test_cache_identity: ALL PASSED (W8A16=" << id_w8a16_a << ", W8A8=" << id_w8a8
+              << ", ext=" << id_ext << ")\n";
+    return 0;
+}

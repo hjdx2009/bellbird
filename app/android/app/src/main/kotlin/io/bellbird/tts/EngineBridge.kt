@@ -3,6 +3,7 @@ package io.bellbird.tts
 import android.content.Context
 import android.os.Build
 import android.os.PowerManager
+import android.system.Os
 import android.util.Log
 import org.json.JSONArray
 import java.io.File
@@ -25,6 +26,7 @@ object EngineBridge {
 
     private val PREFERRED_MODEL_NAMES = listOf(
         "model.qtts",
+        "voxcpm2.qtts",
         "qwen3_1.7b_customvoice.qtts",
         "voxcpm_1.5.qtts",
     )
@@ -112,11 +114,65 @@ object EngineBridge {
         return preferred + remaining
     }
 
+    /**
+     * If the optional QNN HTP accelerator plugin is packaged in this APK's `nativeLibraryDir`,
+     * stage any bundled `assets/htp/*.onnx` subgraphs into `cacheDir` and opt in via
+     * `VOICE_ACCEL_PLUGIN_DIR`. Standard CPU builds without the plugin do nothing.
+     */
+    private fun configureOptionalHtpPlugin(appCtx: Context) {
+        val nativeDir = appCtx.applicationInfo.nativeLibraryDir ?: return
+        val pluginSo = File(nativeDir, "libvoice_plugin_qnn.so")
+        if (!pluginSo.isFile) return
+
+        val htpAssets = try {
+            appCtx.assets.list("htp")
+                ?.filter { it.endsWith(".onnx", ignoreCase = true) }
+                .orEmpty()
+        } catch (e: IOException) {
+            Log.w(TAG, "Failed to list assets/htp: ${e.message}")
+            emptyList()
+        }
+        for (name in htpAssets) {
+            val dst = File(appCtx.cacheDir, name)
+            val expectedLen = try {
+                appCtx.assets.openFd("htp/$name").use { it.length }
+            } catch (_: IOException) {
+                -1L
+            }
+            if (dst.isFile && dst.length() > 0L && (expectedLen < 0L || dst.length() == expectedLen)) {
+                continue
+            }
+            val tmp = File(appCtx.cacheDir, "$name.tmp")
+            try {
+                appCtx.assets.open("htp/$name").use { input ->
+                    tmp.outputStream().use { output -> input.copyTo(output, 1024 * 1024) }
+                }
+                if (dst.exists()) dst.delete()
+                if (!tmp.renameTo(dst)) {
+                    tmp.delete()
+                    Log.w(TAG, "Failed to rename staged HTP graph $name")
+                } else {
+                    Log.i(TAG, "Staged HTP graph asset: ${dst.absolutePath} (${dst.length()} bytes)")
+                }
+            } catch (e: IOException) {
+                tmp.delete()
+                Log.w(TAG, "Failed to stage HTP graph $name: ${e.message}")
+            }
+        }
+        try {
+            Os.setenv("VOICE_ACCEL_PLUGIN_DIR", nativeDir, true)
+            Log.i(TAG, "Opted in to optional QNN HTP plugin dir: $nativeDir")
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to set VOICE_ACCEL_PLUGIN_DIR: ${e.message}")
+        }
+    }
+
     fun ensureInitialized(context: Context): Boolean {
         if (initialized) return true
         synchronized(initLock) {
             if (initialized) return true
             val appCtx = context.applicationContext
+            configureOptionalHtpPlugin(appCtx)
             val cacheDir = appCtx.cacheDir.absolutePath
             var firstFailure: String? = null
 

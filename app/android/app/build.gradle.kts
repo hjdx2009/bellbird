@@ -36,14 +36,16 @@ android {
     }
 
     androidResources {
-        // Store built-in .qtts weights uncompressed for zero-copy mmap via AssetFileDescriptor.
-        noCompress += "qtts"
+        // Store built-in .qtts weights & optional HTP .onnx graphs uncompressed for fast zero-copy/staging access.
+        noCompress += listOf("qtts", "onnx")
     }
 
+    val hasQnnPlugin = file("src/main/jniLibs/arm64-v8a/libvoice_plugin_qnn.so").exists()
     packaging {
         jniLibs {
-            // Keep .so libraries uncompressed & 16KB page-aligned for Android 15+ (Xiaomi 15).
-            useLegacyPackaging = false
+            // Standard builds stay uncompressed & 16KB page-aligned in APK; optional QNN HTP plugin
+            // builds extract .so to nativeLibraryDir so Hexagon CDSP FastRPC can read Skel/Stub on disk.
+            useLegacyPackaging = hasQnnPlugin
         }
     }
 

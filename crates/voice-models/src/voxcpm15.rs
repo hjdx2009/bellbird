@@ -4146,9 +4146,7 @@ impl<'a> VoxCpm15Engine<'a> {
         let bundle = VoxCpmHtpBundle {
             profile: ExecutionProfile::CpuOnly,
             loc_dit_b1: external_loc_dit,
-            loc_dit_b4: None,
-            loc_enc_b1: None,
-            loc_enc_b4: None,
+            ..Default::default()
         };
         Self::load_with_bundle(container, repack, isa, shared, &bundle)
     }

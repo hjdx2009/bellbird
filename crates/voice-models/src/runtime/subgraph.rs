@@ -8,17 +8,18 @@
 //! - Zero-overhead fallback to `CpuOnly` whenever NPU hardware, plugin `.so`, or cached context
 //!   is unavailable.
 
-use std::ffi::c_char;
+use std::ffi::CStr;
 use std::fmt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use voice_contract::{CancelToken, ThermalLevel, TtsError};
 use voice_hal::plugin_abi::{
-    AccelInfo, AccelPerfHint, AccelPluginLibrary, AccelRunParams, AccelSubgraphHandle,
-    AccelTensorIn, AccelTensorOut,
+    AccelInfo, AccelPerfHint, AccelPluginLibrary, AccelRunParams, AccelSubgraphHandle, TensorIn,
+    TensorOut,
 };
-use voice_hal::{ClusterThreadPool, DeviceProfile};
+use voice_hal::{ClusterThreadPool, DeviceProfile, NpuCapability};
 
 /// Closed execution profile: only silicon-validated combinations are representable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -238,24 +239,101 @@ fn validate_patch_solve_io(
     Ok(mu.len() / input.batch_size)
 }
 
+/// Shared runtime health latch for an accelerator backend.
+///
+/// If a running HTP subgraph fails, the latch is poisoned so subsequent synthesis requests
+/// automatically stay on CPU rather than retrying a failing NPU backend.
+#[derive(Debug, Default)]
+pub struct AccelBackendHealth {
+    poisoned: AtomicBool,
+}
+
+impl AccelBackendHealth {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned.load(Ordering::Acquire)
+    }
+
+    pub fn poison(&self) {
+        self.poisoned.store(true, Ordering::Release);
+    }
+}
+
+/// Pure profile selection decision (HAL-authoritative; never upgrades or infers an arch from
+/// packaged plugin libraries).
+///
+/// Returns `(ExecutionProfile, reason)` where `reason` is `"ok"` on HTP activation or a concise
+/// diagnostic fallback reason when staying on `ExecutionProfile::CpuOnly`.
+pub fn select_execution_profile(
+    hal_npu: NpuCapability,
+    plugin_probe: Result<u16, &str>,
+    graph_open_ok: bool,
+    backend_poisoned: bool,
+) -> (ExecutionProfile, &'static str) {
+    if backend_poisoned {
+        return (ExecutionProfile::CpuOnly, "backend_poisoned");
+    }
+    let Some(hal_arch) = hal_npu.qualcomm_arch() else {
+        return (ExecutionProfile::CpuOnly, "unknown_or_non_qualcomm_device");
+    };
+    if !hal_npu.fast_rpc_accessible {
+        return (ExecutionProfile::CpuOnly, "fast_rpc_inaccessible");
+    }
+    let plugin_arch = match plugin_probe {
+        Ok(a) if a > 0 => a,
+        Ok(_) => return (ExecutionProfile::CpuOnly, "plugin_arch_unknown"),
+        Err(_) => return (ExecutionProfile::CpuOnly, "plugin_probe_failed"),
+    };
+    if plugin_arch != hal_arch {
+        return (ExecutionProfile::CpuOnly, "arch_conflict");
+    }
+    if !graph_open_ok {
+        return (ExecutionProfile::CpuOnly, "graph_init_failed");
+    }
+    (
+        ExecutionProfile::HybridHtpLocDiT {
+            hexagon_arch: hal_arch,
+        },
+        "ok",
+    )
+}
+
 /// Accelerator plugin-backed `PatchDiffusionSolver` (`voice_accel_v1` C-ABI).
 pub struct PluginLocDiTSolver {
     handle: AccelSubgraphHandle,
     info: AccelInfo,
     model_fp: [u8; 16],
     supported_batches: Vec<usize>,
+    health: Arc<AccelBackendHealth>,
 }
 
 impl PluginLocDiTSolver {
     pub fn new(handle: AccelSubgraphHandle, model_fp: [u8; 16]) -> Self {
         let max_b = (handle.info().max_batch as usize).max(1);
-        Self::with_max_batch(handle, model_fp, max_b)
+        Self::with_max_batch_and_health(handle, model_fp, max_b, Arc::new(AccelBackendHealth::new()))
     }
 
     pub fn with_max_batch(
         handle: AccelSubgraphHandle,
         model_fp: [u8; 16],
         max_batch: usize,
+    ) -> Self {
+        Self::with_max_batch_and_health(
+            handle,
+            model_fp,
+            max_batch,
+            Arc::new(AccelBackendHealth::new()),
+        )
+    }
+
+    pub fn with_max_batch_and_health(
+        handle: AccelSubgraphHandle,
+        model_fp: [u8; 16],
+        max_batch: usize,
+        health: Arc<AccelBackendHealth>,
     ) -> Self {
         let info = handle.info().clone();
         let max_b = max_batch.max(1);
@@ -265,6 +343,7 @@ impl PluginLocDiTSolver {
             info,
             model_fp,
             supported_batches,
+            health,
         }
     }
 
@@ -274,6 +353,10 @@ impl PluginLocDiTSolver {
 
     pub fn model_fingerprint(&self) -> [u8; 16] {
         self.model_fp
+    }
+
+    pub fn is_poisoned(&self) -> bool {
+        self.health.is_poisoned()
     }
 }
 
@@ -318,42 +401,43 @@ impl PatchDiffusionSolver for PluginLocDiTSolver {
             input.perf_hint.to_abi(),
         );
 
+        if self.health.is_poisoned() {
+            return Err(TtsError::Internal(format!(
+                "LocDiT plugin `{}` disabled after prior backend failure",
+                self.info.backend_name
+            )));
+        }
+
+        let name_mu = CStr::from_bytes_with_nul(b"mu\0").expect("static NUL");
+        let name_cond = CStr::from_bytes_with_nul(b"prefix_cond\0").expect("static NUL");
+        let name_noise = CStr::from_bytes_with_nul(b"init_noise\0").expect("static NUL");
+        let name_out = CStr::from_bytes_with_nul(b"out_patch\0").expect("static NUL");
+
         let inputs = [
-            AccelTensorIn {
-                name: b"mu\0".as_ptr() as *const c_char,
-                data: mu.as_ptr(),
-                rank: 2,
-                dims: [b_u32, mu_dim_u32, 0, 0],
-            },
-            AccelTensorIn {
-                name: b"prefix_cond\0".as_ptr() as *const c_char,
-                data: input.prefix_cond.as_ptr(),
-                rank: 3,
-                dims: [b_u32, p_u32, d_u32, 0],
-            },
-            AccelTensorIn {
-                name: b"init_noise\0".as_ptr() as *const c_char,
-                data: input.init_noise.as_ptr(),
-                rank: 3,
-                dims: [b_u32, p_u32, d_u32, 0],
-            },
+            TensorIn::new(name_mu, mu, 2, [b_u32, mu_dim_u32, 0, 0]),
+            TensorIn::new(name_cond, input.prefix_cond, 3, [b_u32, p_u32, d_u32, 0]),
+            TensorIn::new(name_noise, input.init_noise, 3, [b_u32, p_u32, d_u32, 0]),
         ];
+        let mut outputs = [TensorOut::new(
+            name_out,
+            out_patches,
+            3,
+            [b_u32, p_u32, d_u32, 0],
+        )];
 
-        let outputs = [AccelTensorOut {
-            name: b"out_patch\0".as_ptr() as *const c_char,
-            data: out_patches.as_mut_ptr(),
-            rank: 3,
-            dims: [b_u32, p_u32, d_u32, 0],
-        }];
-
-        self.handle
-            .run(&params, &inputs, &outputs)
-            .map_err(|e| TtsError::Internal(format!("LocDiT plugin `{}` error: {e}", self.info.backend_name)))?;
+        if let Err(e) = self.handle.run(&params, &inputs, &mut outputs) {
+            self.health.poison();
+            return Err(TtsError::Internal(format!(
+                "LocDiT plugin `{}` error: {e}",
+                self.info.backend_name
+            )));
+        }
 
         if cancel.is_cancelled() {
             return Err(TtsError::Cancelled);
         }
         if !out_patches.iter().all(|v| v.is_finite()) {
+            self.health.poison();
             return Err(TtsError::Internal(format!(
                 "LocDiT plugin `{}` produced non-finite output",
                 self.info.backend_name
@@ -379,14 +463,20 @@ pub fn resolve_voxcpm_profile(
         return (ExecutionProfile::CpuOnly, None);
     };
 
-    if profile.npu.qualcomm_arch().is_none() && !profile.npu.fast_rpc_accessible {
+    let Some(hal_arch) = profile.npu.qualcomm_arch() else {
         eprintln!(
-            "[voice-hetero] no Qualcomm Hexagon NPU / FastRPC detected; falling back to CpuOnly"
+            "[voice-hetero] HAL did not identify a supported Qualcomm Hexagon SoC; staying on CpuOnly"
+        );
+        return (ExecutionProfile::CpuOnly, None);
+    };
+    if !profile.npu.fast_rpc_accessible {
+        eprintln!(
+            "[voice-hetero] FastRPC is not accessible on this device; staying on CpuOnly"
         );
         return (ExecutionProfile::CpuOnly, None);
     }
 
-    let lib = match AccelPluginLibrary::load(dir) {
+    let lib = match AccelPluginLibrary::load_for_arch(dir, Some(hal_arch)) {
         Ok(lib) => Arc::new(lib),
         Err(err) => {
             eprintln!("[voice-hetero] plugin load failed ({err}); falling back to CpuOnly");
@@ -394,17 +484,16 @@ pub fn resolve_voxcpm_profile(
         }
     };
 
-    let hexagon_arch = if lib.info().hexagon_arch > 0 {
-        lib.info().hexagon_arch
-    } else if let Some(arch) = profile.npu.qualcomm_arch() {
-        arch
-    } else {
-        eprintln!(
-            "[voice-hetero] plugin `{}` reported hexagon_arch=0; falling back to CpuOnly",
-            lib.info().backend_name
-        );
+    let (ep, reason) = select_execution_profile(
+        profile.npu,
+        Ok(lib.info().hexagon_arch),
+        true,
+        false,
+    );
+    if !ep.offloads_loc_dit() {
+        eprintln!("[voice-hetero] profile selection declined HTP ({reason}); staying on CpuOnly");
         return (ExecutionProfile::CpuOnly, None);
-    };
+    }
 
     let handle = match AccelSubgraphHandle::open(lib, dir, cache_dir, model_fp, subgraph_id) {
         Ok(h) => h,
@@ -417,10 +506,7 @@ pub fn resolve_voxcpm_profile(
     };
 
     let solver: Arc<dyn PatchDiffusionSolver> = Arc::new(PluginLocDiTSolver::new(handle, model_fp));
-    (
-        ExecutionProfile::HybridHtpLocDiT { hexagon_arch },
-        Some(solver),
-    )
+    (ep, Some(solver))
 }
 
 /// Complete intent-level input for encoding `batch_size` acoustic patches `[B, P, D]`
@@ -517,12 +603,18 @@ pub struct PluginPatchEncoder {
     info: AccelInfo,
     model_fp: [u8; 16],
     max_batch: usize,
+    health: Arc<AccelBackendHealth>,
 }
 
 impl PluginPatchEncoder {
     pub fn new(handle: AccelSubgraphHandle, model_fp: [u8; 16]) -> Self {
         let max_b = (handle.info().max_batch as usize).max(1);
-        Self::with_max_batch(handle, model_fp, max_b)
+        Self::with_max_batch_and_health(
+            handle,
+            model_fp,
+            max_b,
+            Arc::new(AccelBackendHealth::new()),
+        )
     }
 
     pub fn with_max_batch(
@@ -530,12 +622,27 @@ impl PluginPatchEncoder {
         model_fp: [u8; 16],
         max_batch: usize,
     ) -> Self {
+        Self::with_max_batch_and_health(
+            handle,
+            model_fp,
+            max_batch,
+            Arc::new(AccelBackendHealth::new()),
+        )
+    }
+
+    pub fn with_max_batch_and_health(
+        handle: AccelSubgraphHandle,
+        model_fp: [u8; 16],
+        max_batch: usize,
+        health: Arc<AccelBackendHealth>,
+    ) -> Self {
         let info = handle.info().clone();
         Self {
             handle,
             info,
             model_fp,
             max_batch: max_batch.max(1),
+            health,
         }
     }
 
@@ -577,31 +684,43 @@ impl PatchEncoder for PluginPatchEncoder {
         let h_u32 = u32::try_from(h_lm)
             .map_err(|_| TtsError::InvalidArgument("h_lm exceeds u32".into()))?;
 
-        let params = AccelRunParams::new(b_u32, 1, 1.0, false, input.perf_hint.to_abi());
-        let inputs = [AccelTensorIn {
-            name: b"patch_feat\0".as_ptr() as *const c_char,
-            data: input.patch_feat.as_ptr(),
-            rank: 3,
-            dims: [b_u32, p_u32, d_u32, 0],
-        }];
-        let outputs = [AccelTensorOut {
-            name: b"lm_embed\0".as_ptr() as *const c_char,
-            data: out_lm_embed.as_mut_ptr(),
-            rank: 2,
-            dims: [b_u32, h_u32, 0, 0],
-        }];
+        if self.health.is_poisoned() {
+            return Err(TtsError::Internal(format!(
+                "LocEnc plugin `{}` disabled after prior backend failure",
+                self.info.backend_name
+            )));
+        }
 
-        self.handle.run(&params, &inputs, &outputs).map_err(|e| {
-            TtsError::Internal(format!(
+        let name_in = CStr::from_bytes_with_nul(b"patch_feat\0").expect("static NUL");
+        let name_out = CStr::from_bytes_with_nul(b"lm_embed\0").expect("static NUL");
+
+        let params = AccelRunParams::new(b_u32, 1, 1.0, false, input.perf_hint.to_abi());
+        let inputs = [TensorIn::new(
+            name_in,
+            input.patch_feat,
+            3,
+            [b_u32, p_u32, d_u32, 0],
+        )];
+        let mut outputs = [TensorOut::new(
+            name_out,
+            out_lm_embed,
+            2,
+            [b_u32, h_u32, 0, 0],
+        )];
+
+        if let Err(e) = self.handle.run(&params, &inputs, &mut outputs) {
+            self.health.poison();
+            return Err(TtsError::Internal(format!(
                 "LocEnc plugin `{}` error: {e}",
                 self.info.backend_name
-            ))
-        })?;
+            )));
+        }
 
         if cancel.is_cancelled() {
             return Err(TtsError::Cancelled);
         }
         if !out_lm_embed.iter().all(|v| v.is_finite()) {
+            self.health.poison();
             return Err(TtsError::Internal(format!(
                 "LocEnc plugin `{}` produced non-finite output",
                 self.info.backend_name
@@ -620,6 +739,7 @@ pub struct VoxCpmHtpBundle {
     pub loc_dit_b4: Option<Arc<dyn PatchDiffusionSolver>>,
     pub loc_enc_b1: Option<Arc<dyn PatchEncoder>>,
     pub loc_enc_b4: Option<Arc<dyn PatchEncoder>>,
+    pub health: Arc<AccelBackendHealth>,
 }
 
 impl VoxCpmHtpBundle {
@@ -629,12 +749,7 @@ impl VoxCpmHtpBundle {
 }
 
 /// Resolve optional HTP subgraph handles for VoxCPM (`locdit.b1`, plus optional `locdit.b4`,
-/// `locenc.b1`, and `locenc.b4`), keeping `ExecutionProfile` strictly closed.
-///
-/// - Opens `"{prefix}.locdit.b1"` whenever `plugin_dir` is provided and HTP is available.
-/// - If `enable_batch4`, also tries `"{prefix}.locdit.b4"` (graceful `None` if absent).
-/// - If `enable_locenc`, also tries `"{prefix}.locenc.b1"` (and `"{prefix}.locenc.b4"` when
-///   `enable_batch4`), gracefully returning `None` for any absent subgraph.
+/// `locenc.b1`, and `locenc.b4`), keeping `ExecutionProfile` strictly closed and HAL-authoritative.
 pub fn resolve_voxcpm_htp_bundle(
     profile: &DeviceProfile,
     plugin_dir: Option<&Path>,
@@ -648,14 +763,18 @@ pub fn resolve_voxcpm_htp_bundle(
         return VoxCpmHtpBundle::cpu_only();
     };
 
-    if profile.npu.qualcomm_arch().is_none() && !profile.npu.fast_rpc_accessible {
+    let Some(hal_arch) = profile.npu.qualcomm_arch() else {
         eprintln!(
-            "[voice-hetero] no Qualcomm Hexagon NPU / FastRPC detected; falling back to CpuOnly"
+            "[voice-hetero] HAL did not identify a supported Qualcomm Hexagon SoC; staying on CpuOnly"
         );
+        return VoxCpmHtpBundle::cpu_only();
+    };
+    if !profile.npu.fast_rpc_accessible {
+        eprintln!("[voice-hetero] FastRPC is not accessible on this device; staying on CpuOnly");
         return VoxCpmHtpBundle::cpu_only();
     }
 
-    let lib = match AccelPluginLibrary::load(dir) {
+    let lib = match AccelPluginLibrary::load_for_arch(dir, Some(hal_arch)) {
         Ok(lib) => Arc::new(lib),
         Err(err) => {
             eprintln!("[voice-hetero] plugin load failed ({err}); falling back to CpuOnly");
@@ -663,18 +782,18 @@ pub fn resolve_voxcpm_htp_bundle(
         }
     };
 
-    let hexagon_arch = if lib.info().hexagon_arch > 0 {
-        lib.info().hexagon_arch
-    } else if let Some(arch) = profile.npu.qualcomm_arch() {
-        arch
-    } else {
-        eprintln!(
-            "[voice-hetero] plugin `{}` reported hexagon_arch=0; falling back to CpuOnly",
-            lib.info().backend_name
-        );
+    let (ep, reason) = select_execution_profile(
+        profile.npu,
+        Ok(lib.info().hexagon_arch),
+        true,
+        false,
+    );
+    if !ep.offloads_loc_dit() {
+        eprintln!("[voice-hetero] profile selection declined HTP ({reason}); staying on CpuOnly");
         return VoxCpmHtpBundle::cpu_only();
-    };
+    }
 
+    let health = Arc::new(AccelBackendHealth::new());
     let prefix = if is_v2 { "voxcpm2" } else { "voxcpm15" };
     let locdit_b1_id = format!("{prefix}.locdit.b1");
     let loc_dit_b1_handle =
@@ -687,15 +806,27 @@ pub fn resolve_voxcpm_htp_bundle(
                 return VoxCpmHtpBundle::cpu_only();
             }
         };
-    let loc_dit_b1: Arc<dyn PatchDiffusionSolver> =
-        Arc::new(PluginLocDiTSolver::with_max_batch(loc_dit_b1_handle, model_fp, 1));
+    let loc_dit_b1: Arc<dyn PatchDiffusionSolver> = Arc::new(
+        PluginLocDiTSolver::with_max_batch_and_health(
+            loc_dit_b1_handle,
+            model_fp,
+            1,
+            Arc::clone(&health),
+        ),
+    );
 
     let loc_dit_b4 = if enable_batch4 {
         let locdit_b4_id = format!("{prefix}.locdit.b4");
         match AccelSubgraphHandle::open(Arc::clone(&lib), dir, cache_dir, model_fp, &locdit_b4_id) {
             Ok(h) => {
-                let solver: Arc<dyn PatchDiffusionSolver> =
-                    Arc::new(PluginLocDiTSolver::with_max_batch(h, model_fp, 4));
+                let solver: Arc<dyn PatchDiffusionSolver> = Arc::new(
+                    PluginLocDiTSolver::with_max_batch_and_health(
+                        h,
+                        model_fp,
+                        4,
+                        Arc::clone(&health),
+                    ),
+                );
                 Some(solver)
             }
             Err(err) => {
@@ -713,8 +844,14 @@ pub fn resolve_voxcpm_htp_bundle(
         let locenc_b1_id = format!("{prefix}.locenc.b1");
         match AccelSubgraphHandle::open(Arc::clone(&lib), dir, cache_dir, model_fp, &locenc_b1_id) {
             Ok(h) => {
-                let enc: Arc<dyn PatchEncoder> =
-                    Arc::new(PluginPatchEncoder::with_max_batch(h, model_fp, 1));
+                let enc: Arc<dyn PatchEncoder> = Arc::new(
+                    PluginPatchEncoder::with_max_batch_and_health(
+                        h,
+                        model_fp,
+                        1,
+                        Arc::clone(&health),
+                    ),
+                );
                 Some(enc)
             }
             Err(err) => {
@@ -732,8 +869,14 @@ pub fn resolve_voxcpm_htp_bundle(
         let locenc_b4_id = format!("{prefix}.locenc.b4");
         match AccelSubgraphHandle::open(Arc::clone(&lib), dir, cache_dir, model_fp, &locenc_b4_id) {
             Ok(h) => {
-                let enc: Arc<dyn PatchEncoder> =
-                    Arc::new(PluginPatchEncoder::with_max_batch(h, model_fp, 4));
+                let enc: Arc<dyn PatchEncoder> = Arc::new(
+                    PluginPatchEncoder::with_max_batch_and_health(
+                        h,
+                        model_fp,
+                        4,
+                        Arc::clone(&health),
+                    ),
+                );
                 Some(enc)
             }
             Err(err) => {
@@ -748,11 +891,12 @@ pub fn resolve_voxcpm_htp_bundle(
     };
 
     VoxCpmHtpBundle {
-        profile: ExecutionProfile::HybridHtpLocDiT { hexagon_arch },
+        profile: ep,
         loc_dit_b1: Some(loc_dit_b1),
         loc_dit_b4,
         loc_enc_b1,
         loc_enc_b4,
+        health,
     }
 }
 
@@ -1023,5 +1167,52 @@ mod tests {
         assert_eq!(b2.profile, ExecutionProfile::CpuOnly);
         assert!(b2.loc_dit_b1.is_none());
         assert!(b2.loc_enc_b1.is_none());
+    }
+
+    #[test]
+    fn pr1_device_compatibility_and_poison_regression_matrix() {
+        // Case 1: v69 device identified via Android SoC property (sysfs unreadable) + v69/v81 bundle -> selects v69, never v81.
+        let hal_v69_arch = NpuCapability::resolve_qualcomm_arch(Some("SM8475"), None, None);
+        assert_eq!(hal_v69_arch, Some(69));
+        let hal_v69 = NpuCapability {
+            vendor: NpuVendor::QualcommHexagon { arch: 69 },
+            fast_rpc_accessible: true,
+        };
+        let (ep, reason) = select_execution_profile(hal_v69, Ok(69), true, false);
+        assert_eq!(ep, ExecutionProfile::HybridHtpLocDiT { hexagon_arch: 69 });
+        assert_eq!(reason, "ok");
+
+        // Case 2: v69 device + v81-only bundle -> probe mismatch / conflict -> CpuOnly.
+        let (ep, reason) = select_execution_profile(hal_v69, Err("missing v69 pair"), true, false);
+        assert_eq!(ep, ExecutionProfile::CpuOnly);
+        assert_eq!(reason, "plugin_probe_failed");
+
+        // Case 3: Conflicting probe results (HAL v69 vs plugin v81) -> CpuOnly (never trust newer bundled lib).
+        let (ep, reason) = select_execution_profile(hal_v69, Ok(81), true, false);
+        assert_eq!(ep, ExecutionProfile::CpuOnly);
+        assert_eq!(reason, "arch_conflict");
+
+        // Case 4: Unknown / non-Qualcomm device (e.g. MediaTek / x86) -> CpuOnly.
+        let unknown = NpuCapability {
+            vendor: NpuVendor::None,
+            fast_rpc_accessible: true,
+        };
+        let (ep, reason) = select_execution_profile(unknown, Ok(79), true, false);
+        assert_eq!(ep, ExecutionProfile::CpuOnly);
+        assert_eq!(reason, "unknown_or_non_qualcomm_device");
+
+        // Case 5: Failed graph initialization -> CpuOnly.
+        let (ep, reason) = select_execution_profile(hal_v69, Ok(69), false, false);
+        assert_eq!(ep, ExecutionProfile::CpuOnly);
+        assert_eq!(reason, "graph_init_failed");
+
+        // Case 6: Poisoned backend after runtime error -> CpuOnly on subsequent request.
+        let health = AccelBackendHealth::new();
+        assert!(!health.is_poisoned());
+        health.poison();
+        assert!(health.is_poisoned());
+        let (ep, reason) = select_execution_profile(hal_v69, Ok(69), true, health.is_poisoned());
+        assert_eq!(ep, ExecutionProfile::CpuOnly);
+        assert_eq!(reason, "backend_poisoned");
     }
 }

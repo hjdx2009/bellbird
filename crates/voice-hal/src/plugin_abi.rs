@@ -127,6 +127,52 @@ impl AccelInfo {
     }
 }
 
+/// Safe borrowed input tensor descriptor for [`AccelSubgraphHandle::run`].
+///
+/// Guarantees valid NUL-terminated `name`, live slice storage, and exact element-count validation
+/// before crossing the C-ABI boundary.
+#[derive(Debug, Clone, Copy)]
+pub struct TensorIn<'a> {
+    pub name: &'a CStr,
+    pub data: &'a [f32],
+    pub rank: u32,
+    pub dims: [u32; 4],
+}
+
+impl<'a> TensorIn<'a> {
+    pub const fn new(name: &'a CStr, data: &'a [f32], rank: u32, dims: [u32; 4]) -> Self {
+        Self {
+            name,
+            data,
+            rank,
+            dims,
+        }
+    }
+}
+
+/// Safe borrowed mutable output tensor descriptor for [`AccelSubgraphHandle::run`].
+///
+/// Guarantees exclusive mutable access to `data`, valid NUL-terminated `name`, and exact
+/// element-count validation before crossing the C-ABI boundary.
+#[derive(Debug)]
+pub struct TensorOut<'a> {
+    pub name: &'a CStr,
+    pub data: &'a mut [f32],
+    pub rank: u32,
+    pub dims: [u32; 4],
+}
+
+impl<'a> TensorOut<'a> {
+    pub fn new(name: &'a CStr, data: &'a mut [f32], rank: u32, dims: [u32; 4]) -> Self {
+        Self {
+            name,
+            data,
+            rank,
+            dims,
+        }
+    }
+}
+
 /// Raw C-ABI struct matching `VoiceTensorIn` in `voice_accel_plugin.h`.
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
@@ -232,6 +278,15 @@ impl AccelPluginLibrary {
     /// Lazily `dlopen` `libvoice_plugin_qnn.so` inside `plugin_dir`, resolve the 6 C-ABI
     /// entry points, and verify `voice_accel_probe` + `VOICE_ACCEL_ABI_VERSION == 1`.
     pub fn load(plugin_dir: &Path) -> Result<Self, String> {
+        Self::load_for_arch(plugin_dir, None)
+    }
+
+    /// Load `libvoice_plugin_qnn.so` targeting a HAL-authoritative Hexagon `expected_arch`.
+    ///
+    /// When `expected_arch` is `Some(arch)`, exports `VOICE_QNN_TARGET_ARCH=<arch>` before
+    /// probing so the plugin only validates that exact runtime pair (never guessing a newer chip
+    /// from packaged stub libraries) and rejects any conflicting arch reported by the plugin.
+    pub fn load_for_arch(plugin_dir: &Path, expected_arch: Option<u16>) -> Result<Self, String> {
         let so_path = plugin_dir.join(QNN_PLUGIN_FILENAME);
         if !so_path.is_file() {
             return Err(format!(
@@ -241,11 +296,21 @@ impl AccelPluginLibrary {
         }
         #[cfg(not(unix))]
         {
-            let _ = so_path;
+            let _ = (so_path, expected_arch);
             return Err("dynamic accelerator plugins are only supported on Unix targets".to_string());
         }
         #[cfg(unix)]
         {
+            if let Some(arch) = expected_arch {
+                // Communicate HAL-authoritative target arch to the plugin probe without altering
+                // the frozen 6-function C-ABI signature.
+                let arch_str = arch.to_string();
+                if let (Ok(k), Ok(v)) = (CString::new("VOICE_QNN_TARGET_ARCH"), CString::new(arch_str)) {
+                    unsafe {
+                        libc::setenv(k.as_ptr(), v.as_ptr(), 1);
+                    }
+                }
+            }
             let c_so = path_to_cstring(&so_path)?;
             let c_runtime_dir = path_to_cstring(plugin_dir)?;
             // Safety: `c_so` is a NUL-terminated path to an existing shared object.
@@ -341,6 +406,17 @@ impl AccelPluginLibrary {
                     return Err(err);
                 }
             };
+            if let Some(req_arch) = expected_arch {
+                if info.hexagon_arch != req_arch {
+                    unsafe {
+                        libc::dlclose(dl_handle);
+                    }
+                    return Err(format!(
+                        "plugin `{}` reported hexagon_arch=v{} which conflicts with HAL device arch v{req_arch}",
+                        info.backend_name, info.hexagon_arch
+                    ));
+                }
+            }
 
             Ok(Self {
                 dl_handle,
@@ -472,8 +548,33 @@ impl AccelSubgraphHandle {
         self.lib.info()
     }
 
-    /// Execute the static subgraph synchronously with validated C-ABI tensor descriptors.
+    /// Execute the static subgraph synchronously using safe borrowed tensor slices.
+    ///
+    /// Validates every tensor rank, shape overflow, and exact slice length against its shape
+    /// before constructing raw C-ABI descriptors internally for the duration of the synchronous
+    /// plugin call.
     pub fn run(
+        &self,
+        params: &AccelRunParams,
+        inputs: &[TensorIn<'_>],
+        outputs: &mut [TensorOut<'_>],
+    ) -> Result<(), String> {
+        let (raw_in, raw_out) = build_checked_raw_descriptors(params, inputs, outputs)?;
+        // Safety: `raw_in` and `raw_out` borrow exclusively from `inputs` and `outputs`, whose
+        // NUL-terminated `CStr` names and exact-length slices remain live and non-aliasing for
+        // the entire synchronous `voice_accel_run` call.
+        unsafe { self.run_raw(params, &raw_in, &raw_out) }
+    }
+
+    /// Execute the static subgraph synchronously with raw C-ABI tensor descriptors.
+    ///
+    /// # Safety
+    /// Every `AccelTensorIn` and `AccelTensorOut` must satisfy all of:
+    /// - `name` points to a valid NUL-terminated C string for the duration of the call.
+    /// - `data` points to valid storage of at least `product(dims[..rank])` `f32` elements
+    ///   (readable for inputs, exclusively writable and non-aliasing for outputs) for the
+    ///   entire synchronous call.
+    pub unsafe fn run_raw(
         &self,
         params: &AccelRunParams,
         inputs: &[AccelTensorIn],
@@ -484,16 +585,14 @@ impl AccelSubgraphHandle {
             .run_lock
             .lock()
             .map_err(|_| "accelerator handle mutex poisoned".to_string())?;
-        let rc = unsafe {
-            (self.lib.fn_run)(
-                self.raw,
-                params as *const AccelRunParams,
-                inputs.as_ptr(),
-                inputs.len() as u32,
-                outputs.as_ptr(),
-                outputs.len() as u32,
-            )
-        };
+        let rc = (self.lib.fn_run)(
+            self.raw,
+            params as *const AccelRunParams,
+            inputs.as_ptr(),
+            inputs.len() as u32,
+            outputs.as_ptr(),
+            outputs.len() as u32,
+        );
         if rc != VOICE_ACCEL_OK {
             let detail = read_last_error(self.lib.fn_last_error, self.raw);
             return Err(format!("voice_accel_run failed (rc={rc}): {detail}"));
@@ -512,6 +611,67 @@ impl AccelSubgraphHandle {
         self.lib
             .prepare_cache(runtime_dir, source_path, out_ctx_path, opt_level)
     }
+}
+
+pub(crate) fn build_checked_raw_descriptors(
+    params: &AccelRunParams,
+    inputs: &[TensorIn<'_>],
+    outputs: &mut [TensorOut<'_>],
+) -> Result<(Vec<AccelTensorIn>, Vec<AccelTensorOut>), String> {
+    if params.batch_size == 0 {
+        return Err("AccelRunParams.batch_size must be >= 1".to_string());
+    }
+    if inputs.is_empty() {
+        return Err("voice_accel_run requires at least one input tensor".to_string());
+    }
+    if outputs.is_empty() {
+        return Err("voice_accel_run requires at least one output tensor".to_string());
+    }
+    let mut raw_in = Vec::with_capacity(inputs.len());
+    for (idx, t) in inputs.iter().enumerate() {
+        if t.name.to_bytes().is_empty() {
+            return Err(format!("input tensor [{idx}] has empty name"));
+        }
+        if t.rank == 0 || t.rank > 4 {
+            return Err(format!("input tensor [{idx}] has invalid rank {}", t.rank));
+        }
+        let elems = checked_tensor_elems(t.rank, &t.dims)?;
+        if t.data.len() != elems {
+            return Err(format!(
+                "input tensor [{idx}] slice len {} != shape product {elems}",
+                t.data.len()
+            ));
+        }
+        raw_in.push(AccelTensorIn {
+            name: t.name.as_ptr(),
+            data: t.data.as_ptr(),
+            rank: t.rank,
+            dims: t.dims,
+        });
+    }
+    let mut raw_out = Vec::with_capacity(outputs.len());
+    for (idx, t) in outputs.iter_mut().enumerate() {
+        if t.name.to_bytes().is_empty() {
+            return Err(format!("output tensor [{idx}] has empty name"));
+        }
+        if t.rank == 0 || t.rank > 4 {
+            return Err(format!("output tensor [{idx}] has invalid rank {}", t.rank));
+        }
+        let elems = checked_tensor_elems(t.rank, &t.dims)?;
+        if t.data.len() != elems {
+            return Err(format!(
+                "output tensor [{idx}] slice len {} != shape product {elems}",
+                t.data.len()
+            ));
+        }
+        raw_out.push(AccelTensorOut {
+            name: t.name.as_ptr(),
+            data: t.data.as_mut_ptr(),
+            rank: t.rank,
+            dims: t.dims,
+        });
+    }
+    Ok((raw_in, raw_out))
 }
 
 pub(crate) fn validate_run_descriptors(
@@ -708,5 +868,59 @@ mod tests {
         };
         assert_eq!(cap.qualcomm_arch(), Some(69));
         assert_eq!(NpuCapability::default().qualcomm_arch(), None);
+
+        // Single-source-of-truth arch resolution rules
+        assert_eq!(
+            NpuCapability::resolve_qualcomm_arch(Some("SM8475"), None, None),
+            Some(69)
+        );
+        assert_eq!(
+            NpuCapability::resolve_qualcomm_arch(Some("SM8475"), None, Some("530")),
+            Some(69)
+        );
+        // Conflicting signals (e.g. model=SM8475 vs soc_id=618) must return None (stay on CPU)
+        assert_eq!(
+            NpuCapability::resolve_qualcomm_arch(Some("SM8475"), None, Some("618")),
+            None
+        );
+        // Unknown / non-Qualcomm SoC or unverified ID 603 must return None
+        assert_eq!(NpuCapability::resolve_qualcomm_arch(Some("MT6989"), None, None), None);
+        assert_eq!(NpuCapability::resolve_qualcomm_arch(None, None, Some("603")), None);
+        assert_eq!(NpuCapability::resolve_qualcomm_arch(None, None, Some("639")), Some(79));
+    }
+
+    #[test]
+    fn safe_tensor_wrapper_validates_exact_slice_lengths() {
+        let name_in = CString::new("mu").unwrap();
+        let name_out = CString::new("out_patch").unwrap();
+        let params = AccelRunParams::new(1, 6, 2.0, true, AccelPerfHint::Sustained);
+
+        let in_data = [1.0f32; 4];
+        let mut out_data = [0.0f32; 4];
+
+        // Exact length matches shape [1, 4]
+        let ok = build_checked_raw_descriptors(
+            &params,
+            &[TensorIn::new(&name_in, &in_data, 2, [1, 4, 0, 0])],
+            &mut [TensorOut::new(&name_out, &mut out_data, 2, [1, 4, 0, 0])],
+        );
+        assert!(ok.is_ok());
+
+        // Short input slice must fail safely before crossing FFI
+        let bad_in = build_checked_raw_descriptors(
+            &params,
+            &[TensorIn::new(&name_in, &in_data[..3], 2, [1, 4, 0, 0])],
+            &mut [TensorOut::new(&name_out, &mut out_data, 2, [1, 4, 0, 0])],
+        );
+        assert!(bad_in.unwrap_err().contains("slice len 3 != shape product 4"));
+
+        // Short output slice must fail safely before crossing FFI
+        let mut short_out = [0.0f32; 2];
+        let bad_out = build_checked_raw_descriptors(
+            &params,
+            &[TensorIn::new(&name_in, &in_data, 2, [1, 4, 0, 0])],
+            &mut [TensorOut::new(&name_out, &mut short_out, 2, [1, 4, 0, 0])],
+        );
+        assert!(bad_out.unwrap_err().contains("slice len 2 != shape product 4"));
     }
 }

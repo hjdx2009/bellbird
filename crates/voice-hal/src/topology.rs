@@ -225,15 +225,45 @@ impl NpuCapability {
             // SM8650 / Snapdragon 8 Gen 3 -> Hexagon v75
             557 | 577 => Some(75),
             // SM8750 / Snapdragon 8 Elite -> Hexagon v79
-            618 => Some(79),
+            618 | 639 => Some(79),
             // SM8850 / Snapdragon 8 Elite Gen 5 -> Hexagon v81
             660 => Some(81),
             _ => None,
         }
     }
 
-    /// Extract Hexagon arch from vendor stub library filenames such as
+    /// Resolve the authoritative Qualcomm Hexagon architecture from hardware identity signals
+    /// (`ro.soc.model`, `/sys/devices/soc0/machine`, `/sys/devices/soc0/soc_id`).
+    ///
+    /// Rules (single source of truth in HAL):
+    /// - Returns `None` when hardware signals are missing or unrecognized (never guesses a chip
+    ///   architecture from packaged stub library filenames).
+    /// - Returns `None` when two hardware identity sources disagree (conflicting evidence stays on CPU).
+    pub fn resolve_qualcomm_arch(
+        soc_model: Option<&str>,
+        soc_machine: Option<&str>,
+        soc_id: Option<&str>,
+    ) -> Option<u16> {
+        let from_model = soc_model.and_then(Self::parse_qualcomm_soc_model);
+        let from_machine = soc_machine.and_then(Self::parse_qualcomm_soc_model);
+        let from_id = soc_id.and_then(Self::parse_qualcomm_soc_id);
+
+        let mut resolved: Option<u16> = None;
+        for candidate in [from_model, from_machine, from_id].into_iter().flatten() {
+            if let Some(prev) = resolved {
+                if prev != candidate {
+                    return None;
+                }
+            } else {
+                resolved = Some(candidate);
+            }
+        }
+        resolved
+    }
+
+    /// Availability-hint helper for vendor stub library filenames such as
     /// `libSnpeHtpV69Stub.so`, `libSnpeHtpV79Stub.so`, or `libQnnHtpV75Stub.so`.
+    /// Never used to infer the host chip architecture.
     pub fn parse_htp_stub_filename(name: &str) -> Option<u16> {
         let rest = name
             .strip_prefix("libSnpeHtpV")
@@ -911,34 +941,14 @@ fn read_android_soc_model() -> Option<String> {
 }
 
 fn probe_qualcomm_hexagon_arch() -> Option<u16> {
-    if let Some(model) = read_android_soc_model() {
-        if let Some(arch) = NpuCapability::parse_qualcomm_soc_model(&model) {
-            return Some(arch);
-        }
-    }
-    for sysfs_path in ["/sys/devices/soc0/machine", "/sys/devices/soc0/soc_id"] {
-        if let Ok(raw) = std::fs::read_to_string(sysfs_path) {
-            if let Some(arch) = NpuCapability::parse_qualcomm_soc_model(&raw)
-                .or_else(|| NpuCapability::parse_qualcomm_soc_id(&raw))
-            {
-                return Some(arch);
-            }
-        }
-    }
-    if let Ok(entries) = std::fs::read_dir("/vendor/lib64") {
-        let mut best: Option<u16> = None;
-        for entry in entries.flatten() {
-            if let Some(name) = entry.file_name().to_str() {
-                if let Some(arch) = NpuCapability::parse_htp_stub_filename(name) {
-                    best = Some(best.map_or(arch, |prev| prev.max(arch)));
-                }
-            }
-        }
-        if best.is_some() {
-            return best;
-        }
-    }
-    None
+    let soc_model = read_android_soc_model();
+    let soc_machine = std::fs::read_to_string("/sys/devices/soc0/machine").ok();
+    let soc_id = std::fs::read_to_string("/sys/devices/soc0/soc_id").ok();
+    NpuCapability::resolve_qualcomm_arch(
+        soc_model.as_deref(),
+        soc_machine.as_deref(),
+        soc_id.as_deref(),
+    )
 }
 
 /// Probe runtime CPU ISA features.

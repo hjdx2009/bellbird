@@ -9,6 +9,7 @@
 //   4. "voxcpm2.locenc.b4"  (batch_size in 1..=4, zero-padded unused lanes)
 
 #include "voice_accel_plugin.h"
+#include "cache_identity.h"
 
 #include <onnxruntime_cxx_api.h>
 #include <onnxruntime_run_options_config_keys.h>
@@ -122,36 +123,17 @@ std::string join_path(const std::string& dir, const std::string& name) {
     return dir + "/" + name;
 }
 
-void configure_adsp_env(const std::string& runtime_dir) {
-    std::string adsp = runtime_dir + ";/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp;/dsp";
+void configure_adsp_env(const std::string& runtime_dir, const std::string& extra_dir = std::string()) {
+    std::string adsp = runtime_dir;
+    if (!extra_dir.empty() && extra_dir != runtime_dir) {
+        adsp += ";" + extra_dir;
+    }
+    adsp += ";/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp;/dsp";
     ::setenv("ADSP_LIBRARY_PATH", adsp.c_str(), 1);
 }
 
-// Map Qualcomm Linux soc_id (when readable) to preferred Hexagon HTP arch.
-// Returns 0 if unknown or unreadable.
-uint16_t detect_soc_preferred_arch() {
-    std::ifstream f("/sys/devices/soc0/soc_id");
-    int soc_id = 0;
-    if (!(f >> soc_id)) return 0;
-    switch (soc_id) {
-        case 457:  // SM8450 (8 Gen 1)
-        case 530:  // SM8475 (8+ Gen 1 / K60)
-        case 531:  // SM8475P
-            return 69;
-        case 519:  // SM8550 (8 Gen 2)
-        case 536:
-            return 73;
-        case 557:  // SM8650 (8 Gen 3)
-        case 603:
-            return 75;
-        case 618:  // SM8750 (8 Elite / Xiaomi 15)
-        case 639:
-            return 79;
-        case 660:  // SM8850 (8 Elite Gen 5)
-            return 81;
-        default:
-            return 0;
-    }
+bool is_known_hexagon_arch(uint16_t arch) {
+    return arch == 69 || arch == 73 || arch == 75 || arch == 79 || arch == 81;
 }
 
 bool has_htp_arch_libs(const std::string& runtime_dir, uint16_t arch) {
@@ -162,18 +144,40 @@ bool has_htp_arch_libs(const std::string& runtime_dir, uint16_t arch) {
     return file_readable(join_path(runtime_dir, stub)) && file_readable(join_path(runtime_dir, skel));
 }
 
-uint16_t detect_runtime_htp_arch(const std::string& runtime_dir) {
-    uint16_t soc_arch = detect_soc_preferred_arch();
-    if (soc_arch != 0 && has_htp_arch_libs(runtime_dir, soc_arch)) {
-        return soc_arch;
-    }
-    static constexpr uint16_t kSupportedArches[] = {81, 79, 75, 73, 69};
-    for (uint16_t arch : kSupportedArches) {
-        if (has_htp_arch_libs(runtime_dir, arch)) {
-            return arch;
+// Hardware identification is owned exclusively by Rust HAL (`voice-hal`), which passes the
+// authoritative Hexagon arch via `VOICE_QNN_TARGET_ARCH`. Never infer or upgrade to a newer
+// chip from packaged Stub/Skel filenames.
+uint16_t resolve_requested_htp_arch(const std::string& runtime_dir, std::string* err_out) {
+    const char* target_env = std::getenv("VOICE_QNN_TARGET_ARCH");
+    if (target_env == nullptr || target_env[0] == '\0') {
+        if (err_out) {
+            *err_out = "VOICE_QNN_TARGET_ARCH is not set by HAL; refusing to guess Hexagon arch from bundled libraries";
         }
+        return 0;
     }
-    return 0;
+    char* endp = nullptr;
+    const unsigned long parsed = std::strtoul(target_env, &endp, 10);
+    if (endp == target_env || *endp != '\0' || parsed > 65535ul) {
+        if (err_out) {
+            *err_out = std::string("invalid VOICE_QNN_TARGET_ARCH: ") + target_env;
+        }
+        return 0;
+    }
+    const uint16_t arch = static_cast<uint16_t>(parsed);
+    if (!is_known_hexagon_arch(arch)) {
+        if (err_out) {
+            *err_out = "unsupported Hexagon arch v" + std::to_string(static_cast<unsigned>(arch));
+        }
+        return 0;
+    }
+    if (!has_htp_arch_libs(runtime_dir, arch)) {
+        if (err_out) {
+            *err_out = "missing libQnnHtpV" + std::to_string(static_cast<unsigned>(arch)) +
+                       "{Stub,Skel}.so in runtime_dir: " + runtime_dir;
+        }
+        return 0;
+    }
+    return arch;
 }
 
 std::string hex_fingerprint(const uint8_t fp[16]) {
@@ -310,9 +314,8 @@ int32_t probe_internal(const char* runtime_dir, VoiceAccelInfo* out_info, std::s
         return VOICE_ACCEL_ERR_UNSUP;
     }
 
-    const uint16_t arch = detect_runtime_htp_arch(rdir);
+    const uint16_t arch = resolve_requested_htp_arch(rdir, err_out);
     if (arch == 0) {
-        if (err_out) *err_out = "missing matching libQnnHtpV<arch>{Stub,Skel}.so in runtime_dir: " + rdir;
         return VOICE_ACCEL_ERR_UNSUP;
     }
 
@@ -696,54 +699,65 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open(
     const std::string cdir = (cache_dir != nullptr) ? std::string(cache_dir) : std::string();
     const std::string fp_hex = hex_fingerprint(model_fp);
 
-    configure_adsp_env(rdir);
-
-    std::string ctx_cache_path;
-    if (!cdir.empty()) {
-        char fname[256];
-        std::snprintf(fname, sizeof(fname), "%s_%s_v%u_v1.qnnctx",
-                      fp_hex.c_str(), sg.c_str(), static_cast<unsigned>(info.hexagon_arch));
-        ctx_cache_path = join_path(cdir, fname);
-    }
+    configure_adsp_env(rdir, cdir);
 
     const std::string rt_ctx = join_path(rdir, sg + ".ctx.onnx");
+    const std::string cdir_ctx = cdir.empty() ? std::string() : join_path(cdir, sg + ".ctx.onnx");
     const std::string rt_onnx = join_path(rdir, sg + ".onnx");
     const std::string cdir_onnx = cdir.empty() ? std::string() : join_path(cdir, sg + ".onnx");
 
-    std::string load_path;
-    if (!ctx_cache_path.empty() && file_nonempty(ctx_cache_path)) {
-        load_path = ctx_cache_path;
-    } else if (file_nonempty(rt_ctx)) {
-        load_path = rt_ctx;
-    } else {
-        std::string src_onnx;
-        if (file_nonempty(rt_onnx)) {
-            src_onnx = rt_onnx;
-        } else if (!cdir_onnx.empty() && file_nonempty(cdir_onnx)) {
-            src_onnx = cdir_onnx;
-        }
+    // Locate the active source ONNX graph (if shipped) so we can bind the compiled QNN context
+    // cache strictly to the exact graph bytes + external weights + arch + runtime identity.
+    std::string src_onnx;
+    if (file_nonempty(rt_onnx)) {
+        src_onnx = rt_onnx;
+    } else if (!cdir_onnx.empty() && file_nonempty(cdir_onnx)) {
+        src_onnx = cdir_onnx;
+    }
 
-        if (src_onnx.empty()) {
-            set_global_error("voice_accel_open: no cached context or source ONNX found for subgraph '" + sg +
-                             "' (checked " + ctx_cache_path + ", " + rt_ctx + ", " + rt_onnx + ")");
+    std::string load_path;
+    if (!src_onnx.empty()) {
+        const std::string graph_id = voice_qnn::compute_graph_export_identity(
+            rdir, model_fp, sg, info.hexagon_arch, static_cast<uint32_t>(ORT_API_VERSION), src_onnx);
+        if (graph_id.empty()) {
+            set_global_error("voice_accel_open: failed to hash source ONNX graph: " + src_onnx);
             return VOICE_ACCEL_ERR_IO;
         }
 
-        if ((info.flags & VOICE_ACCEL_FLAG_PREPARE) == 0u) {
-            set_global_error("voice_accel_open: only uncompiled ONNX found (" + src_onnx +
-                             ") but libQnnHtpPrepare.so is missing in " + rdir);
-            return VOICE_ACCEL_ERR_UNSUP;
-        }
-
-        if (!ctx_cache_path.empty()) {
-            int32_t crc = voice_accel_prepare_cache(rdir.c_str(), src_onnx.c_str(), ctx_cache_path.c_str(), 3u);
-            if (crc != VOICE_ACCEL_OK) {
-                return crc;
+        if (!cdir.empty()) {
+            const std::string fname =
+                voice_qnn::build_qnn_cache_filename(model_fp, sg, info.hexagon_arch, graph_id);
+            const std::string ctx_cache_path = join_path(cdir, fname);
+            if (file_nonempty(ctx_cache_path)) {
+                load_path = ctx_cache_path;
+            } else {
+                if ((info.flags & VOICE_ACCEL_FLAG_PREPARE) == 0u) {
+                    set_global_error("voice_accel_open: cache miss for graph identity " + graph_id +
+                                     " (" + src_onnx + ") and libQnnHtpPrepare.so is missing in " + rdir);
+                    return VOICE_ACCEL_ERR_UNSUP;
+                }
+                int32_t crc = voice_accel_prepare_cache(rdir.c_str(), src_onnx.c_str(), ctx_cache_path.c_str(), 3u);
+                if (crc != VOICE_ACCEL_OK) {
+                    return crc;
+                }
+                load_path = ctx_cache_path;
             }
-            load_path = ctx_cache_path;
         } else {
+            if ((info.flags & VOICE_ACCEL_FLAG_PREPARE) == 0u) {
+                set_global_error("voice_accel_open: uncompiled ONNX (" + src_onnx +
+                                 ") requires libQnnHtpPrepare.so in " + rdir);
+                return VOICE_ACCEL_ERR_UNSUP;
+            }
             load_path = src_onnx;
         }
+    } else if (file_nonempty(rt_ctx)) {
+        load_path = rt_ctx;
+    } else if (!cdir_ctx.empty() && file_nonempty(cdir_ctx)) {
+        load_path = cdir_ctx;
+    } else {
+        set_global_error("voice_accel_open: no source ONNX or precompiled context found for subgraph '" + sg +
+                         "' (checked " + rt_onnx + ", " + cdir_onnx + ", " + rt_ctx + ", " + cdir_ctx + ")");
+        return VOICE_ACCEL_ERR_IO;
     }
 
     try {
