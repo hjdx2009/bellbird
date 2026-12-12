@@ -49,13 +49,16 @@ void main() {
       expect(find.text('默认音色'), findsOneWidget);
       expect(find.text('设为默认'), findsNothing);
       expect(find.byIcon(Icons.keyboard_arrow_down_rounded), findsOneWidget);
-      expect(find.text('设为系统默认语音'), findsOneWidget);
+      expect(find.text('启用 Bellbird 朗读'), findsOneWidget);
       expect(find.byKey(const Key('open_tts_settings_btn')), findsOneWidget);
       // Verify zero 24kHz jargon on home screen
       expect(find.textContaining('24kHz'), findsNothing);
 
       await tester.tap(find.byKey(const Key('open_tts_settings_btn')));
-      await tester.pump();
+      await tester.pumpAndSettle();
+      expect(fake.openedTtsSettings, isFalse);
+      await tester.tap(find.text('前往系统设置'));
+      await tester.pumpAndSettle();
       expect(fake.openedTtsSettings, isTrue);
 
       // 3. Control Inversion: Tap Next (`⏭`) switches to next voice ("沉稳男旁白")
@@ -127,7 +130,7 @@ void main() {
       expect(find.byTooltip('编辑试听文本'), findsOneWidget);
       await tester.tap(find.byTooltip('系统语音与息屏设置'));
       await tester.pumpAndSettle();
-      expect(find.text('语音与息屏设置'), findsOneWidget);
+      expect(find.text('语音设置'), findsOneWidget);
       await tester.tapAt(const Offset(5, 5));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('excerpt_editor_trigger')));
@@ -176,12 +179,12 @@ void main() {
 
       await tester.tap(find.byKey(const Key('system_settings_btn')));
       await tester.pumpAndSettle();
-      expect(find.text('语音与息屏设置'), findsOneWidget);
-      expect(find.text('省电策略'), findsOneWidget);
+      expect(find.text('语音设置'), findsOneWidget);
+      expect(find.text('电池设置'), findsOneWidget);
       expect(find.text('后台自启动'), findsOneWidget);
       expect(find.text('Bellbird v1.0'), findsOneWidget);
 
-      await tester.tap(find.text('省电策略'));
+      await tester.tap(find.text('电池设置'));
       await tester.pump();
       expect(fake.openedBatterySettings, isTrue);
 

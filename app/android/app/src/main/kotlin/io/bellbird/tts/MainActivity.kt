@@ -53,9 +53,13 @@ class MainActivity : FlutterActivity() {
                             runOnUiThread { result.success(json) }
                         }, "BellbirdListVoices").start()
                     }
-                    "isDefaultTtsEngine" -> {
-                        result.success(VoicePreferences.isDefaultSystemTts(applicationContext))
-                    }
+                    "readingSetup" -> result.success(
+                        mapOf(
+                            "enabled" to VoicePreferences.isDefaultSystemTts(applicationContext),
+                            "opened" to VoicePreferences.hasOpenedSetup(applicationContext),
+                            "autoStart" to autoStartIntents().any(::canOpen),
+                        ),
+                    )
                     "getDefaultVoiceId" -> {
                         result.success(VoicePreferences.getDefaultVoiceId(applicationContext))
                     }
@@ -75,17 +79,19 @@ class MainActivity : FlutterActivity() {
                         result.success(null)
                     }
                     "openTtsSettings" -> {
-                        openTtsSettings()
-                        result.success(null)
+                        val general = call.argument<Boolean>("general") == true
+                        val destination = if (general) Settings.ACTION_SETTINGS else "com.android.settings.TTS_SETTINGS"
+                        val opened = launchFirstResolvable(listOf(Intent(destination)))
+                        if (opened) VoicePreferences.markSetupOpened(applicationContext)
+                        result.success(when {
+                            opened && general -> "general"
+                            opened -> "tts"
+                            !general && canOpen(Intent(Settings.ACTION_SETTINGS)) -> "manual"
+                            else -> "failed"
+                        })
                     }
-                    "openHyperOsBatterySettings" -> {
-                        openHyperOsBatterySettings()
-                        result.success(null)
-                    }
-                    "openHyperOsAutoStartSettings" -> {
-                        openHyperOsAutoStartSettings()
-                        result.success(null)
-                    }
+                    "openHyperOsBatterySettings" -> result.success(openHyperOsBatterySettings())
+                    "openHyperOsAutoStartSettings" -> result.success(launchFirstResolvable(autoStartIntents()))
                     "startPreview" -> {
                         val voiceId = call.argument<String>("voiceId")
                             ?: VoicePreferences.getDefaultVoiceId(applicationContext)
@@ -118,16 +124,13 @@ class MainActivity : FlutterActivity() {
         super.onDestroy()
     }
 
-    private fun openTtsSettings() {
-        val candidates = listOf(
-            Intent("com.android.settings.TTS_SETTINGS"),
-            Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS),
-            Intent(Settings.ACTION_SETTINGS),
-        )
-        launchFirstResolvable(candidates)
+    private fun canOpen(intent: Intent): Boolean {
+        val info = packageManager.resolveActivity(intent, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)
+            ?.activityInfo ?: return false
+        return info.exported && info.enabled
     }
 
-    private fun openHyperOsBatterySettings() {
+    private fun openHyperOsBatterySettings(): Boolean {
         val candidates = listOf(
             Intent().apply {
                 component = ComponentName(
@@ -141,37 +144,34 @@ class MainActivity : FlutterActivity() {
             Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
             appDetailsIntent(),
         )
-        launchFirstResolvable(candidates)
+        return launchFirstResolvable(candidates)
     }
 
-    private fun openHyperOsAutoStartSettings() {
-        val candidates = listOf(
-            Intent().apply {
-                component = ComponentName(
-                    "com.miui.securitycenter",
-                    "com.miui.permcenter.autostart.AutoStartManagementActivity",
-                )
-            },
-            Intent("miui.intent.action.OP_AUTO_START"),
-            appDetailsIntent(),
-        )
-        launchFirstResolvable(candidates)
-    }
+    private fun autoStartIntents() = listOf(
+        Intent().apply {
+            component = ComponentName(
+                "com.miui.securitycenter",
+                "com.miui.permcenter.autostart.AutoStartManagementActivity",
+            )
+        },
+        Intent("miui.intent.action.OP_AUTO_START"),
+    )
 
     private fun appDetailsIntent(): Intent =
         Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
             data = Uri.fromParts("package", packageName, null)
         }
 
-    private fun launchFirstResolvable(intents: List<Intent>) {
+    private fun launchFirstResolvable(intents: List<Intent>): Boolean {
         for (intent in intents) {
             try {
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 startActivity(intent)
-                return
+                return true
             } catch (_: Exception) {
                 // Try next fallback intent
             }
         }
+        return false
     }
 }

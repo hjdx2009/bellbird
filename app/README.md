@@ -26,4 +26,10 @@ flutter build apk --debug --target-platform android-arm64
 - [PassageTimeline](lib/models/passage_timeline.dart) 在选段变化时缓存每行的 UTF-16 起点。游标按行等分，Android 试听按全文字符比例定位。变更分行方式时，需同时检查 [进度换算测试](test/passage_timeline_test.dart) 和 [PreviewPlayer](android/app/src/main/kotlin/io/bellbird/tts/PreviewPlayer.kt) 的截取逻辑。
 - [ReadingWindow](lib/widgets/reading_window.dart) 负责高亮、滚动和渐隐。界面使用引擎返回的估算进度，实际朗读节奏可能与高亮略有偏差。
 
-在 `app/` 下执行 `flutter test test/render_snapshots_test.dart` 可将 11 个状态渲染到 `build/review/`。测试模拟 392 × 872 dp、1.16 倍字号和系统栏。在 Linux 上复核定稿时使用 `/usr/share/fonts/opentype/noto/` 下的 Noto Sans CJK 常规体和粗体。不同字体或 Flutter 版本可能影响像素对比。
+在 `app/` 下执行 `flutter test test/render_snapshots_test.dart` 会将播放器截图写入 `build/review/`，系统朗读流程的 9 张截图位于 `build/review/setup/`。测试模拟 392 × 872 dp、1.16 倍字号和系统栏。在 Linux 上复核定稿时使用 `/usr/share/fonts/opentype/noto/` 下的 Noto Sans CJK 常规体和粗体。不同字体或 Flutter 版本可能影响像素对比。
+
+## 系统朗读启用
+
+[ReadingSetupState](lib/models/reading_setup.dart) 区分系统默认引擎、上次设置跳转与短暂的成功提示。Android 仅在实际打开设置时记住引导已完成。正常恢复前台会刷新状态，只有主动配置后复查到 Bellbird 且模型可用才显示成功。阅读应用是否使用系统朗读仍需真机验证。
+
+[流程测试](test/reading_setup_test.dart) 模拟系统设置直达、手动搜索、跳转失败、读取异常及外部切换。设备验证时还要确认 ROM 的页面名称、后台设置入口和第三方应用的实际发声。

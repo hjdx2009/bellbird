@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import '../models/voice_models.dart';
+import '../models/reading_setup.dart';
 import '../theme/morandi_palettes.dart';
 import 'default_voice_action.dart';
 import 'player_symbol.dart';
@@ -402,70 +403,94 @@ class _PassageRow extends StatelessWidget {
   }
 }
 
-/// System TTS settings and HyperOS background playback guidance.
-Future<void> showHyperOsInfoSheet({
+enum ReadingSettingsAction { system, guide, retry }
+
+Future<ReadingSettingsAction?> showReadingSettings({
   required BuildContext context,
   required MorandiPalette palette,
-  required bool isSystemDefaultTts,
-  required VoidCallback onOpenTtsSettings,
-  required VoidCallback onOpenBatterySettings,
-  required VoidCallback onOpenAutoStartSettings,
+  required ReadingSetup setup,
+  required Future<bool> Function() openBattery,
+  required Future<bool> Function() openAutoStart,
 }) {
-  return showModalBottomSheet<void>(
+  return showModalBottomSheet<ReadingSettingsAction>(
     context: context,
     backgroundColor: Colors.transparent,
     isScrollControlled: true,
     builder: (ctx) {
+      Future<void> openHelp(Future<bool> Function() launch) async {
+        if (!await launch() && ctx.mounted) {
+          Navigator.pop(ctx);
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('无法打开，请在系统设置中查找 Bellbird 的应用信息')),
+          );
+        }
+      }
+
+      final accent = palette.accent;
       return _SheetContainer(
         tint: palette.surfaceFlat,
-        title: '语音与息屏设置',
+        title: '语音设置',
         child: Column(
-          mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            _ActionStepCard(
-              stepNum: '01',
-              title: '省电策略',
-              subtitle: '选择「无限制」，减少锁屏中断',
-              accent: palette.accent,
-              onTap: () {
-                HapticFeedback.lightImpact();
-                onOpenBatterySettings();
+            _SettingsRow(
+              icon: setup.enabled == true
+                  ? Icons.check_rounded
+                  : Icons.record_voice_over_outlined,
+              title: '系统朗读',
+              subtitle: switch (setup.enabled) {
+                true => '当前使用 Bellbird',
+                false => '选择 Bellbird 作为首选引擎',
+                null => '暂时无法确认，轻点重新检测',
               },
+              accent: accent,
+              onTap: () => Navigator.pop(
+                ctx,
+                setup.enabled == null
+                    ? ReadingSettingsAction.retry
+                    : ReadingSettingsAction.system,
+              ),
             ),
-            const SizedBox(height: 9),
-            _ActionStepCard(
-              stepNum: '02',
-              title: '后台自启动',
-              subtitle: '允许阅读应用唤醒 Bellbird',
-              accent: palette.accent,
-              onTap: () {
-                HapticFeedback.lightImpact();
-                onOpenAutoStartSettings();
-              },
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton.icon(
+                onPressed: () =>
+                    Navigator.pop(ctx, ReadingSettingsAction.guide),
+                style: TextButton.styleFrom(foregroundColor: accent),
+                icon: const Icon(Icons.help_outline_rounded, size: 16),
+                label: const Text('查看启用指南'),
+              ),
             ),
-            const SizedBox(height: 9),
-            _ActionStepCard(
-              stepNum: 'TTS',
-              title: '系统默认语音',
-              subtitle: isSystemDefaultTts
-                  ? '当前使用 Bellbird'
-                  : '在系统设置中选择 Bellbird',
-              accent: palette.accent,
-              onTap: () {
-                HapticFeedback.lightImpact();
-                onOpenTtsSettings();
-              },
+            Divider(height: 24, color: _sheetInk.withValues(alpha: 0.10)),
+            const Padding(
+              padding: EdgeInsets.only(top: 4, bottom: 12),
+              child: Text(
+                '息屏朗读中断？',
+                style: TextStyle(color: _sheetMuted, fontSize: 13),
+              ),
             ),
+            _SettingsRow(
+              icon: Icons.battery_charging_full_rounded,
+              title: '电池设置',
+              subtitle: '检查 Bellbird 的后台耗电限制',
+              accent: accent,
+              onTap: () => openHelp(openBattery),
+            ),
+            if (setup.autoStart) ...[
+              const SizedBox(height: 9),
+              _SettingsRow(
+                icon: Icons.power_settings_new_rounded,
+                title: '后台自启动',
+                subtitle: '允许阅读应用唤醒 Bellbird',
+                accent: accent,
+                onTap: () => openHelp(openAutoStart),
+              ),
+            ],
             const SizedBox(height: 16),
             const Center(
               child: Text(
                 'Bellbird v1.0',
-                style: TextStyle(
-                  color: Color(0xFFBAAEB2),
-                  fontSize: 11.5,
-                  letterSpacing: 0.3,
-                ),
+                style: TextStyle(color: _sheetMuted, fontSize: 11.5),
               ),
             ),
           ],
@@ -475,16 +500,129 @@ Future<void> showHyperOsInfoSheet({
   );
 }
 
-class _ActionStepCard extends StatelessWidget {
-  const _ActionStepCard({
-    required this.stepNum,
+/// True only after an explicit tap. Dismissing the sheet never opens Android.
+Future<bool?> showReadingGuide({
+  required BuildContext context,
+  required MorandiPalette palette,
+  SettingsDestination? fallback,
+}) {
+  final failed = fallback == SettingsDestination.failed;
+  final manual = fallback == SettingsDestination.manual;
+  final steps = [
+    if (failed || manual)
+      ('搜索「文字转语音」', '打开手机设置，在搜索框输入关键词')
+    else
+      ('找到「首选引擎」', '在「文字转语音」设置中选择引擎'),
+    ('选择 Bellbird', '按提示确认，再返回 Bellbird'),
+    ('打开阅读应用', '在朗读设置中选择「系统朗读」'),
+  ];
+  return showModalBottomSheet<bool>(
+    context: context,
+    backgroundColor: Colors.transparent,
+    isScrollControlled: true,
+    builder: (ctx) => _SheetContainer(
+      tint: palette.surfaceFlat,
+      title: failed
+          ? '无法打开设置'
+          : manual
+          ? '手动查找朗读设置'
+          : '启用 Bellbird 朗读',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            failed
+                ? '可以按以下步骤手动设置，或重新尝试。'
+                : manual
+                ? '未能直达朗读设置，请在系统设置中搜索。'
+                : '在阅读应用中使用你选好的音色。',
+            style: const TextStyle(color: _sheetMuted, fontSize: 14),
+          ),
+          const SizedBox(height: 14),
+          for (final (i, step) in steps.indexed)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 12),
+              child: Row(
+                children: [
+                  Container(
+                    width: 32,
+                    height: 32,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: palette.accent.withValues(alpha: 0.12),
+                    ),
+                    child: Text(
+                      '${i + 1}',
+                      style: TextStyle(
+                        color: palette.accent,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 15),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          step.$1,
+                          style: const TextStyle(
+                            color: _sheetInk,
+                            fontSize: 16,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                        const SizedBox(height: 3),
+                        Text(
+                          step.$2,
+                          style: const TextStyle(
+                            color: _sheetMuted,
+                            fontSize: 12.5,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          const SizedBox(height: 18),
+          FilledButton(
+            key: const Key('launch_reading_settings'),
+            style: FilledButton.styleFrom(
+              foregroundColor: palette.surfaceBottom,
+              backgroundColor: palette.accent,
+              minimumSize: const Size.fromHeight(50),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(16),
+              ),
+            ),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(
+              failed
+                  ? '重试'
+                  : manual
+                  ? '打开系统设置首页'
+                  : '前往系统设置',
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
+class _SettingsRow extends StatelessWidget {
+  const _SettingsRow({
+    required this.icon,
     required this.title,
     required this.subtitle,
     required this.accent,
     required this.onTap,
   });
 
-  final String stepNum;
+  final IconData icon;
   final String title;
   final String subtitle;
   final Color accent;
@@ -514,15 +652,7 @@ class _ActionStepCard extends StatelessWidget {
                   borderRadius: BorderRadius.circular(10),
                 ),
                 alignment: Alignment.center,
-                child: Text(
-                  stepNum,
-                  style: TextStyle(
-                    color: accent,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                  ),
-                ),
+                child: Icon(icon, color: accent, size: 20),
               ),
               const SizedBox(width: 12),
               Expanded(
@@ -598,16 +728,17 @@ class _SheetContainer extends StatelessWidget {
             const SizedBox(height: 16),
             Row(
               children: [
-                Text(
-                  title,
-                  style: const TextStyle(
-                    color: _sheetInk,
-                    fontSize: 18,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: -0.3,
+                Expanded(
+                  child: Text(
+                    title,
+                    style: const TextStyle(
+                      color: _sheetInk,
+                      fontSize: 18,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: -0.3,
+                    ),
                   ),
                 ),
-                const Spacer(),
                 if (trailingText case final hint?)
                   Text(
                     hint,

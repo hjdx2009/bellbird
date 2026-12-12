@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../models/passage_timeline.dart';
 import '../models/voice_models.dart';
+import '../models/reading_setup.dart';
 import '../services/tts_platform_channel.dart';
 import '../theme/morandi_palettes.dart';
 import '../widgets/bottom_sheets.dart';
@@ -33,7 +34,11 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   List<VoiceItem> _voices = VoiceItem.fallbackDefaults();
   int _voiceIndex = 0;
   String _defaultVoiceId = 'zh_story_warm';
-  bool _isSystemDefaultTts = false;
+  final _reading = ReadingSetupState();
+  Timer? _confirmationTimer;
+  Future<SettingsDestination>? _launch;
+  bool _configuring = false;
+  int _refreshRevision = 0;
   double _speechRate = 1.25;
   EngineStatus _engineStatus = const EngineStatus(ready: true);
 
@@ -67,6 +72,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _confirmationTimer?.cancel();
     _playbackSub?.cancel();
     _bridge.stopPreview();
     super.dispose();
@@ -110,13 +116,13 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     final (
       engineStatus,
       loadedVoices,
-      isDefaultEngine,
+      setup,
       savedDefaultVoiceId,
       savedRate,
     ) = await (
       _bridge.getEngineStatus(),
       _bridge.listVoices(),
-      _bridge.isDefaultTtsEngine(),
+      _bridge.readingSetup(),
       _bridge.getDefaultVoiceId(),
       _bridge.getSpeechRate(),
     ).wait;
@@ -138,7 +144,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       _defaultVoiceId = matchedIdx >= 0
           ? savedDefaultVoiceId
           : activeVoice.voiceId;
-      _isSystemDefaultTts = isDefaultEngine;
+      _reading.refresh(setup, modelReady: engineStatus.ready);
       _speechRate = _snapSpeed(savedRate);
       _fromPalette = activeVoice.palette;
       if (!_passage.isCustom) {
@@ -151,22 +157,75 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   }
 
   Future<void> _refreshSystemTtsStatus() async {
-    final (enabled, status) = await (
-      _bridge.isDefaultTtsEngine(),
+    final revision = ++_refreshRevision;
+    // A rapid return can race the method-channel response.
+    await _launch;
+    if (!mounted || revision != _refreshRevision) return;
+    final (setup, status) = await (
+      _bridge.readingSetup(),
       _bridge.getEngineStatus(),
     ).wait;
-    if (!mounted) return;
+    if (!mounted || revision != _refreshRevision) return;
     final becameReady = !_engineStatus.ready && status.ready;
-    if (enabled != _isSystemDefaultTts ||
-        status.ready != _engineStatus.ready ||
-        status.error != _engineStatus.error) {
-      setState(() {
-        _isSystemDefaultTts = enabled;
-        _engineStatus = status;
+    setState(() {
+      _engineStatus = status;
+      _reading.refresh(setup, modelReady: status.ready);
+    });
+    _confirmationTimer?.cancel();
+    if (_reading.prompt == ReadingPrompt.confirmed) {
+      _confirmationTimer = Timer(const Duration(seconds: 3), () {
+        if (mounted) setState(_reading.dismissConfirmation);
       });
     }
-    if (becameReady) {
-      await _hydrateFromNative();
+    if (becameReady) await _hydrateFromNative();
+  }
+
+  Future<SettingsDestination> _launchSettings(bool general) async {
+    final route = await _bridge.openTtsSettings(general: general);
+    if (route == SettingsDestination.tts ||
+        route == SettingsDestination.general) {
+      _reading.openedSettings();
+    }
+    return route;
+  }
+
+  Future<void> _enableReading({bool showGuide = false}) async {
+    if (_configuring) return;
+    _configuring = true;
+    try {
+      if (!showGuide && _reading.prompt == ReadingPrompt.unknown) {
+        await _refreshSystemTtsStatus();
+        if (!mounted || _reading.prompt != ReadingPrompt.unknown) return;
+        showGuide = true;
+      }
+      final setup = _reading.snapshot;
+      if (showGuide || (!setup.opened && setup.enabled != true)) {
+        final proceed = await showReadingGuide(
+          context: context,
+          palette: _currentVoice.palette,
+        );
+        if (!mounted || proceed != true) return;
+      }
+      var general = false;
+      while (mounted) {
+        _launch = _launchSettings(general);
+        final route = await _launch;
+        if (!mounted ||
+            route == SettingsDestination.tts ||
+            route == SettingsDestination.general) {
+          return;
+        }
+        final retry = await showReadingGuide(
+          context: context,
+          palette: _currentVoice.palette,
+          fallback: route,
+        );
+        if (retry != true) return;
+        general = route == SettingsDestination.manual;
+      }
+    } finally {
+      _launch = null;
+      _configuring = false;
     }
   }
 
@@ -345,15 +404,16 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     );
   }
 
-  void _openHyperOsSheet() {
-    showHyperOsInfoSheet(
+  Future<void> _openSettings() async {
+    final action = await showReadingSettings(
       context: context,
       palette: _currentVoice.palette,
-      isSystemDefaultTts: _isSystemDefaultTts,
-      onOpenTtsSettings: _bridge.openTtsSettings,
-      onOpenBatterySettings: _bridge.openHyperOsBatterySettings,
-      onOpenAutoStartSettings: _bridge.openHyperOsAutoStartSettings,
+      setup: _reading.snapshot,
+      openBattery: _bridge.openHyperOsBatterySettings,
+      openAutoStart: _bridge.openHyperOsAutoStartSettings,
     );
+    if (!mounted || action == null) return;
+    await _enableReading(showGuide: action == ReadingSettingsAction.guide);
   }
 
   int _activeLineIndex() {
@@ -420,10 +480,10 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
                           playing: _isPlaying,
                           speed: _formatSpeed(_speechRate),
                           engineStatus: _engineStatus,
-                          isSystemDefault: _isSystemDefaultTts,
+                          prompt: _reading.prompt,
                           onEdit: _openExcerptSheet,
-                          onSettings: _openHyperOsSheet,
-                          onEnable: _bridge.openTtsSettings,
+                          onSettings: _openSettings,
+                          onEnable: _enableReading,
                           onSpeed: _cycleSpeed,
                           onSkip: _switchVoiceByDelta,
                           onPlay: _togglePlayPause,

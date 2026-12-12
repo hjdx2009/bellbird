@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../models/voice_models.dart';
+import '../models/reading_setup.dart';
 import '../theme/morandi_palettes.dart';
 import 'braun_play_button.dart';
 import 'player_symbol.dart';
@@ -13,7 +14,7 @@ class PlayerControls extends StatelessWidget {
     required this.playing,
     required this.speed,
     required this.engineStatus,
-    required this.isSystemDefault,
+    required this.prompt,
     required this.onEdit,
     required this.onSettings,
     required this.onEnable,
@@ -28,7 +29,7 @@ class PlayerControls extends StatelessWidget {
   final bool playing;
   final String speed;
   final EngineStatus engineStatus;
-  final bool isSystemDefault;
+  final ReadingPrompt prompt;
   final VoidCallback onEdit;
   final VoidCallback onSettings;
   final VoidCallback onEnable;
@@ -65,6 +66,73 @@ class PlayerControls extends StatelessWidget {
     );
   }
 
+  Widget _setupPrompt() {
+    if (!engineStatus.ready || prompt == ReadingPrompt.hidden) {
+      return const SizedBox.shrink();
+    }
+    if (prompt == ReadingPrompt.confirmed) {
+      return Semantics(
+        liveRegion: true,
+        child: FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.check_rounded, size: 17, color: palette.accent),
+                  const SizedBox(width: 4),
+                  Text(
+                    '已启用 Bellbird',
+                    style: TextStyle(
+                      color: palette.ink,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              Text(
+                '在阅读应用中选择「系统朗读」',
+                style: TextStyle(color: palette.inkSecondary, fontSize: 12),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    final label = switch (prompt) {
+      ReadingPrompt.resume => '继续启用 Bellbird',
+      ReadingPrompt.unknown => '未能确认 · 重新检测',
+      _ => '启用 Bellbird 朗读',
+    };
+    return Center(
+      key: const Key('enable_system_tts_bar'),
+      child: TextButton(
+        key: const Key('open_tts_settings_btn'),
+        onPressed: onEnable,
+        style: TextButton.styleFrom(foregroundColor: palette.inkSecondary),
+        child: FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(label, style: const TextStyle(fontSize: 13)),
+              const SizedBox(width: 2),
+              Icon(
+                Icons.chevron_right_rounded,
+                size: 18,
+                color: palette.accent,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildTools(MorandiPalette pal) {
     final color = pal.ink.withValues(alpha: 0.49);
     return Padding(
@@ -81,36 +149,10 @@ class PlayerControls extends StatelessWidget {
           ),
           Expanded(
             flex: 3,
-            child: isSystemDefault || !engineStatus.ready
-                ? const SizedBox.shrink()
-                : Center(
-                    key: const Key('enable_system_tts_bar'),
-                    child: TextButton(
-                      key: const Key('open_tts_settings_btn'),
-                      onPressed: onEnable,
-                      style: TextButton.styleFrom(
-                        foregroundColor: pal.inkSecondary,
-                      ),
-                      child: FittedBox(
-                        fit: BoxFit.scaleDown,
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            const Text(
-                              '设为系统默认语音',
-                              style: TextStyle(fontSize: 13),
-                            ),
-                            const SizedBox(width: 2),
-                            Icon(
-                              Icons.chevron_right_rounded,
-                              size: 18,
-                              color: pal.accent,
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
+            child: AnimatedSwitcher(
+              duration: const Duration(milliseconds: 240),
+              child: _setupPrompt(),
+            ),
           ),
           Expanded(
             child: IconButton(

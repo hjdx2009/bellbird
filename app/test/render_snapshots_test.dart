@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'package:qwen_voice/models/reading_setup.dart';
 import 'package:qwen_voice/screens/braun_voice_home.dart';
 
 import 'fake_voice_platform_bridge.dart';
@@ -238,6 +239,50 @@ void main() {
       boundaryKey,
       '03_unenabled_tts_prompt.png',
     );
+
+    Future<void> capture(String name) =>
+        _saveRepaintBoundary(tester, boundaryKey, 'setup/$name.png');
+    Future<void> tapKey(String name) async {
+      await tester.tap(find.byKey(Key(name)));
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> resume() async {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+    }
+
+    await capture('01_home');
+    await tapKey('open_tts_settings_btn');
+    await capture('02_guide');
+    await tapKey('launch_reading_settings');
+    await resume();
+    await capture('03_continue');
+    fakeUnenabled.destination = SettingsDestination.manual;
+    await tapKey('open_tts_settings_btn');
+    await capture('04_manual');
+    fakeUnenabled.destination = SettingsDestination.failed;
+    await tapKey('launch_reading_settings');
+    await capture('05_failure');
+    fakeUnenabled.destination = SettingsDestination.tts;
+    await tapKey('launch_reading_settings');
+    fakeUnenabled.systemDefaultTts = null;
+    await resume();
+    await capture('06_unknown');
+    fakeUnenabled.systemDefaultTts = true;
+    await tapKey('open_tts_settings_btn');
+    expect(find.text('已启用 Bellbird'), findsOneWidget);
+    await capture('07_success');
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
+    await capture('08_ready');
+    await tapKey('system_settings_btn');
+    await capture('09_settings');
+    await tester.tapAt(const Offset(20, 40));
+    await tester.pumpAndSettle();
+    fakeUnenabled.systemDefaultTts = false;
+    await resume();
 
     // Open the voice selector from the title.
     await tester.tap(find.byKey(const Key('voice_title_picker_trigger')));

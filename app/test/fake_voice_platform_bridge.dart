@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:qwen_voice/models/voice_models.dart';
+import 'package:qwen_voice/models/reading_setup.dart';
 import 'package:qwen_voice/services/tts_platform_channel.dart';
 
 class FakeVoicePlatformBridge implements VoicePlatformBridge {
@@ -15,7 +16,11 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
     ),
   });
 
-  bool systemDefaultTts;
+  bool? systemDefaultTts;
+  bool autoStartAvailable = true;
+  bool guideOpened = false;
+  bool openedGeneral = false;
+  SettingsDestination destination = SettingsDestination.tts;
   String defaultVoiceId;
   double speechRate;
   List<VoiceItem>? voices;
@@ -42,7 +47,11 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
       voices ?? VoiceItem.fallbackDefaults();
 
   @override
-  Future<bool> isDefaultTtsEngine() async => systemDefaultTts;
+  Future<ReadingSetup> readingSetup() async => ReadingSetup(
+    enabled: systemDefaultTts,
+    opened: guideOpened,
+    autoStart: autoStartAvailable,
+  );
 
   @override
   Future<String> getDefaultVoiceId() async => defaultVoiceId;
@@ -61,18 +70,26 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   }
 
   @override
-  Future<void> openTtsSettings() async {
+  Future<SettingsDestination> openTtsSettings({bool general = false}) async {
     openedTtsSettings = true;
+    openedGeneral = general;
+    if (destination == SettingsDestination.tts ||
+        destination == SettingsDestination.general) {
+      guideOpened = true;
+    }
+    return destination;
   }
 
   @override
-  Future<void> openHyperOsBatterySettings() async {
+  Future<bool> openHyperOsBatterySettings() async {
     openedBatterySettings = true;
+    return true;
   }
 
   @override
-  Future<void> openHyperOsAutoStartSettings() async {
+  Future<bool> openHyperOsAutoStartSettings() async {
     openedAutoStartSettings = true;
+    return true;
   }
 
   @override
