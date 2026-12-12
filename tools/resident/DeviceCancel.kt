@@ -37,6 +37,7 @@ fun main(args: Array<String>) {
                 check(token != 0L)
                 synchronized(lock) { active.setLong(owner, token) }
                 val stream = start(token, i)
+                if (owner === preview) check(EngineBridge.nativeEnableAudiobookBuffer(stream) == 0)
                 if (i % 100 == 0) Thread.sleep(30) // also cancel after the worker has begun prefill
                 val t = System.nanoTime()
                 val stop = pool.submit {

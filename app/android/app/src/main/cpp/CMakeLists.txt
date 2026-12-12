@@ -11,5 +11,5 @@ set_target_properties(voice_engine PROPERTIES
 
 add_library(voice_jni SHARED voice_jni.c)
 target_include_directories(voice_jni PRIVATE "${CONTRACT_INCLUDE}")
-target_link_options(voice_jni PRIVATE "-Wl,-z,max-page-size=16384")
+target_link_options(voice_jni PRIVATE "-Wl,-z,defs" "-Wl,-z,max-page-size=16384")
 target_link_libraries(voice_jni PRIVATE voice_engine log)

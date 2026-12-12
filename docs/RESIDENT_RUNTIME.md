@@ -10,7 +10,7 @@
 
 ## 按流选择预存和背压
 
-Qwen 与 Vox 共用 [Rust 流](../crates/voice-models/src/runtime/stream.rs)。默认首块可读即返回，未读 PCM 预算为 3 秒（可通过 VOICE_PCM_BUDGET_SECS 在 3 到 60 秒内调整）。系统 TTS 和离线调用继续使用这个模式。Android 应用内预览在开流后、首读前通过 nativeEnableAudiobookBuffer 选择听书模式。需配套重建 libvoice_engine.so，公共 voice_* 接口不变。
+Qwen 与 Vox 共用 [Rust 流](../crates/voice-models/src/runtime/stream.rs)。默认首块可读即返回，未读 PCM 预算为 3 秒（可通过 VOICE_PCM_BUDGET_SECS 在 3 到 60 秒内调整）。系统 TTS 和离线调用继续使用这个模式。Android 应用内预览在开流后、首读前通过 nativeEnableAudiobookBuffer 选择听书模式。JNI 入口由 libvoice_jni.so 提供，通过私有 C 函数 bellbird_stream_enable_audiobook 连接引擎。请用 app/scripts/build_native.sh 配套重建两个库，公共 voice_* 接口不变。
 
 - 听书模式以变速后 PCM 的采样数计算，目标预存 5 秒，最多排队约 15 秒（720,000 字节）。当下个块放不下时，等队列降至 5 秒且放得下再恢复。空队列允许单个超大块。64 条消息的上限仍然有效。
 - 首读只等一次。短句结束、错误、队列先满或生产者已在等待时提前放行，取消可打断等待。首读之后播放器只需填充自身的小音轨。内部队列不含客户端已取走的音频，无法表示扬声器剩余时长。

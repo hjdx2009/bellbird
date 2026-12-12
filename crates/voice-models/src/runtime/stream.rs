@@ -78,8 +78,12 @@ impl Default for PcmBudget {
 }
 
 impl PcmBudget {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, BudgetState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn reserve(&self, n: usize, cancel: &CancelToken) -> Result<(), TtsError> {
-        let mut q = self.state.lock().unwrap();
+        let mut q = self.lock_state();
         loop {
             if cancel.is_cancelled() {
                 return Err(TtsError::Cancelled);
@@ -89,10 +93,15 @@ impl PcmBudget {
                 incoming: duration(n),
                 paused: q.paused,
             };
-            if q.bytes == 0
-                || (duration(q.bytes.saturating_add(n)) <= q.config.capacity
-                    && !q.config.policy.should_wait(state))
-            {
+            let fits = duration(q.bytes.saturating_add(n)) <= q.config.capacity;
+            // A faulty custom policy must not poison the lock or unwind through FFI.
+            let wait = q.bytes != 0
+                && (!fits
+                    || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        q.config.policy.should_wait(state)
+                    }))
+                    .map_err(|_| TtsError::Internal("backpressure policy panicked".into()))?);
+            if !wait {
                 q.bytes += n;
                 q.paused = false;
                 self.changed.notify_all();
@@ -106,24 +115,24 @@ impl PcmBudget {
             q = self
                 .changed
                 .wait_timeout(q, Duration::from_millis(10))
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
     }
 
     fn release(&self, n: usize) {
-        let mut q = self.state.lock().unwrap();
+        let mut q = self.lock_state();
         q.bytes = q.bytes.saturating_sub(n);
         self.changed.notify_all();
     }
 
     fn release_start(&self) {
-        self.state.lock().unwrap().release_start = true;
+        self.lock_state().release_start = true;
         self.changed.notify_all();
     }
 
     fn wait_for_start(&self, cancel: &CancelToken, worker: &JoinHandle<()>) {
-        let mut q = self.state.lock().unwrap();
+        let mut q = self.lock_state();
         // A producer blocked on either limit needs the reader to make progress.
         // A finished worker may have queued a short utterance, error or no Done.
         while duration(q.bytes) < q.config.startup
@@ -135,7 +144,7 @@ impl PcmBudget {
             q = self
                 .changed
                 .wait_timeout(q, Duration::from_millis(10))
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
     }
@@ -260,7 +269,7 @@ impl PcmStream for WorkerPcmStream {
         if self.started {
             return Err(TtsError::InvalidArgument("stream already started".into()));
         }
-        let mut q = self.budget.state.lock().unwrap();
+        let mut q = self.budget.lock_state();
         q.config = config;
         q.paused = false;
         self.budget.changed.notify_all();
@@ -464,6 +473,29 @@ mod tests {
         let mut stream = WorkerPcmStream::new(rx, cancel, worker).with_budget(budget);
         stream.configure_buffering(config).unwrap();
         stream
+    }
+
+    #[test]
+    fn faulty_policy_returns_error_and_does_not_poison_the_reader() {
+        use crate::runtime::buffering::BackpressurePolicy;
+        struct Fault;
+        impl BackpressurePolicy for Fault {
+            fn should_wait(&self, _: BufferState) -> bool {
+                panic!("injected policy fault")
+            }
+        }
+        let budget = PcmBudget::default();
+        budget.lock_state().config =
+            Buffering::new(Duration::ZERO, Duration::from_secs(1), Fault).unwrap();
+        let token = CancelToken::new();
+        budget.reserve(2, &token).unwrap();
+        assert!(matches!(
+            budget.reserve(2, &token),
+            Err(TtsError::Internal(_))
+        ));
+        assert!(!budget.state.is_poisoned());
+        budget.release(2);
+        assert_eq!(budget.lock_state().bytes, 0);
     }
 
     #[test]

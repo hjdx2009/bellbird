@@ -35,6 +35,7 @@ impl BackpressurePolicy for FixedBudget {
 }
 
 /// After hitting capacity, drain down to the low watermark before refilling.
+/// A resume point at or above capacity is equivalent to FixedBudget.
 pub struct Watermark {
     pub resume_at: Duration,
 }

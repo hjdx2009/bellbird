@@ -3,6 +3,18 @@
 #include <stddef.h>
 #include "voice_engine.h"
 
+// Private companion to voice_engine.h, linked with the matching engine build.
+extern VoiceStatus bellbird_stream_enable_audiobook(VoiceStreamHandle* handle);
+
+JNIEXPORT jint JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeEnableAudiobookBuffer(
+    JNIEnv* env, jclass clazz, jlong stream_ptr
+) {
+    (void)env;
+    (void)clazz;
+    return (jint)bellbird_stream_enable_audiobook((VoiceStreamHandle*)(uintptr_t)stream_ptr);
+}
+
 JNIEXPORT jint JNICALL
 Java_io_bellbird_tts_EngineBridge_nativeInitFromPath(
     JNIEnv* env,

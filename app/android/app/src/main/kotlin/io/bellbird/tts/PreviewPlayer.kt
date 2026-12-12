@@ -180,6 +180,7 @@ class PreviewPlayer(
                         var offset = 0
                         while (offset < bytesWritten && generation.get() == myGen) {
                             val written = track.write(pcmBytes, offset, bytesWritten - offset, AudioTrack.WRITE_BLOCKING)
+                            if (generation.get() != myGen) return@Thread
                             check(written > 0) { "AudioTrack write failed: $written" }
                             offset += written
                             totalWrittenBytes += written

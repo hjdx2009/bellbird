@@ -114,6 +114,13 @@ verify_16kb_alignment "${DIST_DIR}/libvoice_engine.so"
 verify_16kb_alignment "${DIST_DIR}/voice-cli"
 
 echo ""
+echo "==> Checking private stream adapter and JNI separation"
+engine_symbols=$("${LLVM_NM}" -D --defined-only "${DIST_DIR}/libvoice_engine.so" | awk '{print $3}')
+if ! grep -qx bellbird_stream_enable_audiobook <<<"$engine_symbols" || grep -q '^Java_' <<<"$engine_symbols"; then
+    echo "ERROR: Missing stream adapter or JNI symbols in engine" >&2
+    exit 1
+fi
+
 echo "==> Exported voice_* C-ABI symbols"
 EXPORTED_SYMS=$("${LLVM_NM}" -D --defined-only "${DIST_DIR}/libvoice_engine.so" | awk '$3 ~ /^voice_/ {print $3}' | sort)
 echo "${EXPORTED_SYMS}"

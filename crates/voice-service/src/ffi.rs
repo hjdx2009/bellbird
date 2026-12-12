@@ -192,24 +192,21 @@ pub unsafe extern "C" fn voice_synthesize_stream(
     }
 }
 
-/// Android-only preview opt-in. No change to the portable voice_* ABI.
+/// Private adapter for the app bridge, outside the public voice_* API.
 ///
 /// # Safety
-/// The caller exclusively owns a live StreamHandle from voice_synthesize_stream
-/// and must not read from or free it concurrently with this call.
-#[cfg(target_os = "android")]
+/// A non-null handle must be live and exclusively owned by the calling thread.
 #[no_mangle]
-pub unsafe extern "system" fn Java_io_bellbird_tts_EngineBridge_nativeEnableAudiobookBuffer(
-    _env: *mut std::ffi::c_void,
-    _class: *mut std::ffi::c_void,
-    handle: i64,
-) -> i32 {
-    let Some(stream) = (handle as *mut StreamHandle).as_mut() else {
-        return VoiceStatus::ErrInvalidArg as i32;
+pub unsafe extern "C" fn bellbird_stream_enable_audiobook(
+    handle: *mut StreamHandle,
+) -> VoiceStatus {
+    let Some(stream) = handle.as_mut() else {
+        return VoiceStatus::ErrInvalidArg;
     };
-    match stream.inner.configure_buffering(voice_models::runtime::buffering::Buffering::audiobook()) {
-        Ok(()) => VoiceStatus::Ok as i32,
-        Err(e) => map_err(e) as i32,
+    let config = voice_models::runtime::buffering::Buffering::audiobook();
+    match stream.inner.configure_buffering(config) {
+        Ok(()) => VoiceStatus::Ok,
+        Err(e) => map_err(e),
     }
 }
 
@@ -272,6 +269,36 @@ pub extern "C" fn voice_notify_thermal_status(level: u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audiobook_adapter_checks_handle_and_propagates_stream_rejection() {
+        struct Started;
+        impl voice_models::PcmStream for Started {
+            fn configure_buffering(
+                &mut self,
+                _: voice_models::runtime::buffering::Buffering,
+            ) -> Result<(), TtsError> {
+                Err(TtsError::InvalidArgument("already reading".into()))
+            }
+            fn read_pcm_into(
+                &mut self,
+                _: &mut [u8],
+            ) -> Result<Option<voice_contract::ChunkMeta>, TtsError> {
+                unreachable!()
+            }
+        }
+        let mut stream = StreamHandle {
+            inner: Box::new(Started),
+        };
+        unsafe {
+            for handle in [ptr::null_mut(), &mut stream as *mut _] {
+                assert_eq!(
+                    bellbird_stream_enable_audiobook(handle),
+                    VoiceStatus::ErrInvalidArg
+                );
+            }
+        }
+    }
 
     #[test]
     fn rejects_nulls_and_bad_fd() {
@@ -370,6 +397,7 @@ mod tests {
                 ),
                 VoiceStatus::Ok
             );
+            assert_eq!(bellbird_stream_enable_audiobook(handle), VoiceStatus::Ok);
             voice_cancel(token);
             voice_cancel_token_free(token);
             let mut meta = VoiceChunkMeta {
