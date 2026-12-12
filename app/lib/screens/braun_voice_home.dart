@@ -243,16 +243,6 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     HapticFeedback.mediumImpact();
     setState(() => _defaultVoiceId = voice.voiceId);
     await _bridge.setDefaultVoiceId(voice.voiceId);
-    if (!mounted || _defaultVoiceId != voice.voiceId) return;
-    ScaffoldMessenger.of(context)
-      ..removeCurrentSnackBar()
-      ..showSnackBar(
-        SnackBar(
-          duration: const Duration(milliseconds: 1500),
-          behavior: SnackBarBehavior.floating,
-          content: Text('已将${voice.title}设为默认音色'),
-        ),
-      );
   }
 
   Future<void> _cycleSpeed() async {

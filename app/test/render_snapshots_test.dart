@@ -182,7 +182,10 @@ void main() {
     await tester.tap(find.byKey(const Key('voice_list_btn')));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 500));
-    expect(find.text('默认音色'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('default_mark_zh_story_warm')),
+      findsOneWidget,
+    );
     await _saveRepaintBoundary(tester, boundaryKey, 'playing_picker.png');
     await tester.tapAt(const Offset(20, 60));
     await tester.pump();
@@ -237,6 +240,12 @@ void main() {
       boundaryKey,
       '04_voice_picker_sheet.png',
     );
+    await tester.tapAt(const Offset(20, 40));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('system_settings_btn')));
+    await tester.pumpAndSettle();
+    await _saveRepaintBoundary(tester, boundaryKey, 'settings.png');
     await tester.tapAt(const Offset(20, 40));
     await tester.pumpAndSettle();
 

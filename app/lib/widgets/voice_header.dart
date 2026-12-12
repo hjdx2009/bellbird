@@ -63,6 +63,7 @@ class VoiceHeader extends StatelessWidget {
       children: [
         Semantics(
           button: true,
+          hint: '选择音色',
           child: GestureDetector(
             key: const Key('voice_title_picker_trigger'),
             behavior: HitTestBehavior.opaque,
@@ -92,51 +93,55 @@ class VoiceHeader extends StatelessWidget {
                       ),
                     ),
                   ),
-                  const SizedBox(width: 4),
-                  Icon(
-                    Icons.keyboard_arrow_down_rounded,
-                    size: 20,
-                    color: palette.ink.withValues(alpha: 0.70),
-                  ),
+                  const SizedBox(width: 5),
+                  if (isDefault)
+                    Icon(
+                      Icons.check_rounded,
+                      size: 20,
+                      color: palette.accent,
+                      semanticLabel: '默认音色',
+                    )
+                  else
+                    Icon(
+                      Icons.keyboard_arrow_down_rounded,
+                      size: 20,
+                      color: palette.ink.withValues(alpha: 0.70),
+                    ),
                 ],
               ),
             ),
           ),
         ),
-        TextButton(
-          key: const Key('default_voice_pill'),
-          onPressed: isDefault ? null : onSetDefault,
-          style: TextButton.styleFrom(
-            foregroundColor: palette.ink,
-            disabledForegroundColor: palette.ink.withValues(alpha: 0.80),
-            minimumSize: const Size(48, 48),
-            padding: EdgeInsets.zero,
-            alignment: Alignment.topLeft,
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (isDefault) ...[
-                Icon(Icons.check_rounded, size: 16, color: palette.accent),
-                const SizedBox(width: 4),
-              ],
-              Flexible(
-                child: Text(
-                  isDefault ? '已设为默认音色' : '设为默认音色',
-                  style: const TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w400,
+        SizedBox(
+          height: 48,
+          child: isDefault
+              ? null
+              : TextButton(
+                  key: const Key('default_voice_pill'),
+                  onPressed: onSetDefault,
+                  style: TextButton.styleFrom(
+                    foregroundColor: palette.ink,
+                    padding: EdgeInsets.zero,
+                    alignment: Alignment.topLeft,
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Text(
+                        '设为默认',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w400,
+                        ),
+                      ),
+                      Icon(
+                        Icons.chevron_right_rounded,
+                        size: 16,
+                        color: palette.accent,
+                      ),
+                    ],
                   ),
                 ),
-              ),
-              if (!isDefault)
-                Icon(
-                  Icons.chevron_right_rounded,
-                  size: 16,
-                  color: palette.accent,
-                ),
-            ],
-          ),
         ),
       ],
     );

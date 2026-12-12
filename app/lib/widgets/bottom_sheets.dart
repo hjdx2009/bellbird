@@ -27,7 +27,7 @@ Future<void> showVoiceListSheet({
       final palette = currentVoice.palette;
       return _SheetContainer(
         tint: palette.surfaceFlat,
-        title: '选择朗读音色',
+        title: '选择音色',
         trailingText: '轻点试听',
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -134,12 +134,12 @@ class _VoiceSheetRow extends StatelessWidget {
             ),
             const SizedBox(width: 8),
             if (isDefault)
-              Row(
-                children: [
-                  Icon(Icons.check_rounded, size: 16, color: accent),
-                  const SizedBox(width: 3),
-                  Text('默认音色', style: TextStyle(color: accent, fontSize: 12)),
-                ],
+              Icon(
+                Icons.check_rounded,
+                size: 21,
+                color: accent,
+                key: ValueKey('default_mark_${voice.voiceId}'),
+                semanticLabel: '默认音色',
               )
             else
               TextButton(
@@ -237,7 +237,6 @@ class _ExcerptEditorSheetContentState
       child: _SheetContainer(
         tint: widget.palette.surfaceFlat,
         title: '试听文本',
-        trailingText: '自定义或选段',
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -264,7 +263,7 @@ class _ExcerptEditorSheetContentState
                       height: 1.5,
                     ),
                     decoration: InputDecoration(
-                      hintText: '输入或粘贴任意小说句子，立即试听当前音色…',
+                      hintText: '输入或粘贴文字',
                       hintStyle: TextStyle(
                         color: _sheetMuted.withValues(alpha: 0.72),
                         fontSize: 14,
@@ -299,7 +298,7 @@ class _ExcerptEditorSheetContentState
                             fontWeight: FontWeight.w600,
                           ),
                         ),
-                        child: const Text('试听这段'),
+                        child: const Text('试听'),
                       ),
                     ],
                   ),
@@ -310,7 +309,7 @@ class _ExcerptEditorSheetContentState
             const Padding(
               padding: EdgeInsets.only(left: 2, bottom: 8),
               child: Text(
-                '精选小说试听段',
+                '精选片段',
                 style: TextStyle(
                   color: _sheetMuted,
                   fontSize: 12.5,
@@ -429,16 +428,15 @@ Future<void> showHyperOsInfoSheet({
     builder: (ctx) {
       return _SheetContainer(
         tint: palette.surfaceFlat,
-        title: '小米 HyperOS 息屏保活',
-        trailingText: isSystemDefaultTts ? '系统语音已就绪' : '待启用',
+        title: '语音与息屏设置',
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             _ActionStepCard(
               stepNum: '01',
-              title: '省电策略设为「无限制」',
-              subtitle: '避免息屏听书时系统挂起原生语音进程',
+              title: '省电策略',
+              subtitle: '选择「无限制」，减少锁屏中断',
               accent: palette.accent,
               onTap: () {
                 HapticFeedback.lightImpact();
@@ -448,8 +446,8 @@ Future<void> showHyperOsInfoSheet({
             const SizedBox(height: 9),
             _ActionStepCard(
               stepNum: '02',
-              title: '允许后台自启动',
-              subtitle: '切回阅读 App 时可直接无感唤醒本地播音',
+              title: '后台自启动',
+              subtitle: '允许阅读应用唤醒 Bellbird',
               accent: palette.accent,
               onTap: () {
                 HapticFeedback.lightImpact();
@@ -459,34 +457,20 @@ Future<void> showHyperOsInfoSheet({
             const SizedBox(height: 9),
             _ActionStepCard(
               stepNum: 'TTS',
-              title: isSystemDefaultTts ? '系统默认语音已启用' : '前往启用系统默认语音',
-              subtitle: '系统设置 · 文字转语音输出',
+              title: '系统默认语音',
+              subtitle: isSystemDefaultTts
+                  ? '当前使用 Bellbird'
+                  : '在系统设置中选择 Bellbird',
               accent: palette.accent,
               onTap: () {
                 HapticFeedback.lightImpact();
                 onOpenTtsSettings();
               },
             ),
-            const SizedBox(height: 14),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-              decoration: BoxDecoration(
-                color: palette.surfaceTop.withValues(alpha: 0.34),
-                borderRadius: BorderRadius.circular(12),
-              ),
-              child: const Text(
-                '纯原生后台音频内核，锁屏朗读时不启动界面引擎；息屏连播 1 小时约耗电 5%。',
-                style: TextStyle(
-                  color: _sheetMuted,
-                  fontSize: 12.2,
-                  height: 1.45,
-                ),
-              ),
-            ),
             const SizedBox(height: 16),
             const Center(
               child: Text(
-                'Bellbird · 本地离线语音引擎 · v1.0',
+                'Bellbird v1.0',
                 style: TextStyle(
                   color: Color(0xFFBAAEB2),
                   fontSize: 11.5,
@@ -588,13 +572,13 @@ class _SheetContainer extends StatelessWidget {
   const _SheetContainer({
     required this.tint,
     required this.title,
-    required this.trailingText,
+    this.trailingText,
     required this.child,
   });
 
   final String title;
   final Color tint;
-  final String trailingText;
+  final String? trailingText;
   final Widget child;
 
   @override
@@ -634,14 +618,15 @@ class _SheetContainer extends StatelessWidget {
                   ),
                 ),
                 const Spacer(),
-                Text(
-                  trailingText,
-                  style: const TextStyle(
-                    color: _sheetMuted,
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w500,
+                if (trailingText case final hint?)
+                  Text(
+                    hint,
+                    style: const TextStyle(
+                      color: _sheetMuted,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w500,
+                    ),
                   ),
-                ),
               ],
             ),
             const SizedBox(height: 14),

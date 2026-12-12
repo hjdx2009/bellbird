@@ -45,7 +45,8 @@ void main() {
       expect(find.byKey(const Key('hyperos_menu_btn')), findsNothing);
       expect(find.text('温润女播音'), findsOneWidget);
       expect(find.text('文学 · 都市'), findsNothing);
-      expect(find.text('已设为默认音色'), findsOneWidget);
+      expect(find.byIcon(Icons.check_rounded), findsOneWidget);
+      expect(find.text('已设为默认音色'), findsNothing);
       expect(find.text('设为系统默认语音'), findsOneWidget);
       expect(find.byKey(const Key('open_tts_settings_btn')), findsOneWidget);
       // Verify zero 24kHz jargon on home screen
@@ -60,12 +61,12 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('沉稳男旁白'), findsOneWidget);
       expect(find.text('悬疑 · 历史'), findsNothing);
-      expect(find.text('设为默认音色'), findsOneWidget);
+      expect(find.text('设为默认'), findsOneWidget);
 
       // 3b. Tapping the Voice Title directly opens the Voice List Sheet & lets user pick "清朗青年音"
       await tester.tap(find.byKey(const Key('voice_title_picker_trigger')));
       await tester.pumpAndSettle();
-      expect(find.text('选择朗读音色'), findsOneWidget);
+      expect(find.text('选择音色'), findsOneWidget);
       expect(find.textContaining('烟粉陶灰'), findsNothing);
       await tester.tap(find.text('清朗青年音'));
       await tester.pump(const Duration(milliseconds: 400));
@@ -83,14 +84,14 @@ void main() {
       expect(find.text('沉稳男旁白'), findsOneWidget);
 
       expect(
-        tester.getTopLeft(find.text('设为默认音色')).dy,
+        tester.getTopLeft(find.text('设为默认')).dy,
         greaterThan(tester.getBottomLeft(find.text('沉稳男旁白')).dy),
       );
       // Set the auditioned voice as the default.
       await tester.tap(find.byKey(const Key('default_voice_pill')));
       await tester.pumpAndSettle();
       expect(fake.defaultVoiceId, 'zh_narrator_calm');
-      expect(find.text('已设为默认音色'), findsOneWidget);
+      expect(find.byIcon(Icons.check_rounded), findsOneWidget);
 
       // 5. Cycle speed 1.25× -> 1.5×
       expect(find.text('1.25×'), findsOneWidget);
@@ -119,7 +120,7 @@ void main() {
       expect(find.byTooltip('编辑试听文本'), findsOneWidget);
       await tester.tap(find.byTooltip('系统语音与息屏设置'));
       await tester.pumpAndSettle();
-      expect(find.text('小米 HyperOS 息屏保活'), findsOneWidget);
+      expect(find.text('语音与息屏设置'), findsOneWidget);
       await tester.tapAt(const Offset(5, 5));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('excerpt_editor_trigger')));
@@ -153,28 +154,31 @@ void main() {
       // The default action is independent of the audition target.
       await tester.tap(find.byKey(const Key('voice_list_btn')));
       await tester.pumpAndSettle();
-      expect(find.text('选择朗读音色'), findsOneWidget);
+      expect(find.text('选择音色'), findsOneWidget);
       expect(find.text('轻点试听'), findsOneWidget);
-      expect(find.text('默认音色'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('default_mark_zh_story_warm')),
+        findsOneWidget,
+      );
       await tester.tap(
         find.byKey(const ValueKey('set_default_zh_narrator_calm')),
       );
       await tester.pumpAndSettle();
       expect(fake.defaultVoiceId, 'zh_narrator_calm');
-      expect(find.text('已设为默认音色'), findsOneWidget);
+      expect(find.byIcon(Icons.check_rounded), findsOneWidget);
 
       await tester.tap(find.byKey(const Key('system_settings_btn')));
       await tester.pumpAndSettle();
-      expect(find.text('小米 HyperOS 息屏保活'), findsOneWidget);
-      expect(find.text('省电策略设为「无限制」'), findsOneWidget);
-      expect(find.text('允许后台自启动'), findsOneWidget);
-      expect(find.text('Bellbird · 本地离线语音引擎 · v1.0'), findsOneWidget);
+      expect(find.text('语音与息屏设置'), findsOneWidget);
+      expect(find.text('省电策略'), findsOneWidget);
+      expect(find.text('后台自启动'), findsOneWidget);
+      expect(find.text('Bellbird v1.0'), findsOneWidget);
 
-      await tester.tap(find.text('省电策略设为「无限制」'));
+      await tester.tap(find.text('省电策略'));
       await tester.pump();
       expect(fake.openedBatterySettings, isTrue);
 
-      await tester.tap(find.text('允许后台自启动'));
+      await tester.tap(find.text('后台自启动'));
       await tester.pump();
       expect(fake.openedAutoStartSettings, isTrue);
     },
