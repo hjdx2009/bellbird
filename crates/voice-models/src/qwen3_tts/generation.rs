@@ -2,16 +2,6 @@
 //! The decoder runs inline. Its time and the downstream wait are distinct.
 use super::*;
 
-fn thermal_max_threads(level: ThermalLevel, hot: bool) -> usize {
-    if hot || level >= ThermalLevel::Severe {
-        2
-    } else if level == ThermalLevel::Moderate {
-        4
-    } else {
-        8
-    }
-}
-
 struct EmitCtx<'a, E> {
     decoder: DecoderSession<'a, CodeFrames>,
     pool: &'a ClusterThreadPool,
@@ -138,11 +128,13 @@ impl<E: FnMut(&[f32]) -> Result<(), TtsError>> EmitCtx<'_, E> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn execute_audiobook<E>(
     ar: &Qwen3ArEngine<'_>,
     c2w: &Code2WavDecoder<'_>,
     factory: Option<&DecoderFactory<CodeFrames>>,
     profile: &DeviceProfile,
+    thermal_status: Option<&AtomicU8>,
     opts: &ParagraphSynthOptions,
     cancel: &CancelToken,
     on_pcm_chunk: E,
@@ -169,7 +161,7 @@ where
     }
 
     let live_level = || {
-        ar.thermal_status.as_ref().map_or(opts.thermal, |status| {
+        thermal_status.map_or(opts.thermal, |status| {
             ThermalLevel::from(status.load(Ordering::Acquire))
         })
     };
@@ -314,7 +306,7 @@ where
     let s1_out = {
         let s1_ar_cap = ar_b1_threads.min(thermal_max_threads(live_level(), false));
         let _ar_guard = unified_pool.scoped_worker_cap(s1_ar_cap);
-        ar.generate_codes_cancellable(&unified_pool, &s1_cfg, Some(cancel), |frame| {
+        ar.generate_codes_with_thermal(&unified_pool, &s1_cfg, Some(cancel), thermal_status, |frame| {
             s1_all_frames.push(frame);
             let pending = s1_all_frames.len() - s1_emitted;
             let threshold = stream_chunk_threshold(s1_emitted, true, false, rate);
@@ -420,7 +412,12 @@ where
                     .min(thermal_max_threads(level, headroom_hot));
                 let out = {
                     let _ar_guard = unified_pool.scoped_worker_cap(b1_cap);
-                    ar.generate_codes_cancellable(&unified_pool, cfg, Some(cancel), |frame| {
+                    ar.generate_codes_with_thermal(
+                        &unified_pool,
+                        cfg,
+                        Some(cancel),
+                        thermal_status,
+                        |frame| {
                         all_f.push(frame);
                         let pending = all_f.len() - emitted;
                         let threshold = stream_chunk_threshold(emitted, false, false, rate);
@@ -471,10 +468,11 @@ where
                     .min(thermal_max_threads(level, headroom_hot));
                 let outs = {
                     let _ar_guard = unified_pool.scoped_worker_cap(b4_cap);
-                    ar.generate_codes_batch_streaming(
+                    ar.generate_codes_batch_with_thermal(
                         &unified_pool,
                         &batch_cfgs,
                         Some(cancel),
+                        thermal_status,
                         |ev| match ev {
                             BatchStreamEvent::Frame(lane_idx, frame) => {
                                 lane_bufs[lane_idx].push(frame);

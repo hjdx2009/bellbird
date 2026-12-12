@@ -67,6 +67,13 @@ fn thermal_thread_selection_scales_down_under_pressure() {
             },
         ],
     );
+    assert_eq!(thermal_max_threads(ThermalLevel::None, false), 8);
+    assert_eq!(thermal_max_threads(ThermalLevel::Light, false), 8);
+    assert_eq!(thermal_max_threads(ThermalLevel::Moderate, false), 4);
+    assert_eq!(thermal_max_threads(ThermalLevel::Severe, false), 2);
+    assert_eq!(thermal_max_threads(ThermalLevel::Critical, false), 2);
+    assert_eq!(thermal_max_threads(ThermalLevel::None, true), 2);
+
     assert_eq!(select_ar_threads_for_batch(&sm8750, ThermalLevel::None, 1), 6);
     assert_eq!(select_ar_threads_for_batch(&sm8750, ThermalLevel::None, 4), 4);
     assert_eq!(select_ar_threads_for_batch(&sm8750, ThermalLevel::Severe, 4), 2);
@@ -510,10 +517,100 @@ fn qwen3_pipeline_streams_pcm_with_sonic_and_fast_cancel() {
     }
     assert!(para_bytes > 0, "expected non-zero paragraph stream PCM");
 
-    // A replacement must reach the real streaming path, including its terminal error.
+    // Concurrent streams on the same pipeline safely share the single immutable `Arc<PreparedQwen>`
+    // with zero rebinding and independent per-stream state.
     drop(para_stream);
     drop(stream2);
     drop(stream);
+    let drain_i16 = |mut s: Box<dyn PcmStream>| -> Vec<i16> {
+        let mut local = vec![0u8; 4096];
+        let mut out = Vec::new();
+        while let Some(meta) = s.read_pcm_into(&mut local).expect("concurrent read ok") {
+            for pair in local[..meta.bytes_written as usize].chunks_exact(2) {
+                out.push(i16::from_le_bytes([pair[0], pair[1]]));
+            }
+            if meta.is_final {
+                break;
+            }
+        }
+        out
+    };
+    {
+        let a = pipeline.synthesize_stream(
+            SynthesisRequest { text: "你好".into(), voice_id: "zh_narrator_calm".into(), speech_rate: 1.0 },
+            CancelToken::new(), ThermalLevel::None,
+        ).expect("open concurrent stream A");
+        let b = pipeline.synthesize_stream(
+            SynthesisRequest { text: "再见".into(), voice_id: "zh_story_warm".into(), speech_rate: 1.25 },
+            CancelToken::new(), ThermalLevel::Light,
+        ).expect("open concurrent stream B");
+        let (pcm_a, pcm_b) = std::thread::scope(|s| {
+            let ha = s.spawn(|| drain_i16(a));
+            let hb = s.spawn(|| drain_i16(b));
+            (ha.join().unwrap(), hb.join().unwrap())
+        });
+        assert!(!pcm_a.is_empty() && !pcm_b.is_empty());
+    }
+    // Rendezvous barrier proves simultaneous execution on one `Arc<PreparedQwen>` (`strong_count == 4`)
+    // with independent per-stream decoder state.
+    {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Barrier, Weak};
+        struct Rendezvous(usize, f32, Option<Arc<Barrier>>, Weak<PreparedQwen>, Arc<AtomicUsize>);
+        impl crate::runtime::decoder::StreamingDecoder<CodeFrames> for Rendezvous {
+            fn backend(&self) -> &'static str { "test_rendezvous" }
+            fn reset(&mut self) {}
+            fn decode(&mut self, codes: &CodeFrames, _: &ClusterThreadPool, _: &CancelToken)
+                -> Result<Vec<f32>, TtsError> {
+                if let Some(b) = self.2.take() {
+                    b.wait();
+                    self.4.fetch_max(self.3.strong_count(), Ordering::AcqRel);
+                    b.wait();
+                }
+                Ok(vec![self.1; codes.len() * self.0])
+            }
+        }
+        let hop = pipeline.load_stats.code2wav_dims.total_upsample_rate;
+        let barrier = Arc::new(Barrier::new(2));
+        let next_id = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::new(AtomicUsize::new(0));
+        let weak = Arc::downgrade(&pipeline.prepared);
+        let shared_pipe = Qwen3TtsPipeline {
+            decoder_factory: Some(Arc::new({
+                let (b, n, o, w) = (Arc::clone(&barrier), Arc::clone(&next_id), Arc::clone(&observed), weak);
+                move || {
+                    let s = if n.fetch_add(1, Ordering::AcqRel) == 0 { 0.25 } else { -0.25 };
+                    Ok(Box::new(Rendezvous(hop, s, Some(Arc::clone(&b)), w.clone(), Arc::clone(&o))))
+                }
+            })),
+            prepared: Arc::clone(&pipeline.prepared),
+            thermal_status: pipeline.thermal_status.clone(),
+            profile: pipeline.profile.clone(),
+            voices: pipeline.voices.clone(),
+            load_stats: pipeline.load_stats.clone(),
+        };
+        let sa = shared_pipe.synthesize_stream(
+            SynthesisRequest { text: "你好".into(), voice_id: "zh_narrator_calm".into(), speech_rate: 1.0 },
+            CancelToken::new(), ThermalLevel::None,
+        ).unwrap();
+        let sb = shared_pipe.synthesize_stream(
+            SynthesisRequest { text: "你好".into(), voice_id: "zh_story_warm".into(), speech_rate: 1.0 },
+            CancelToken::new(), ThermalLevel::None,
+        ).unwrap();
+        let (pa, pb) = std::thread::scope(|s| {
+            let ha = s.spawn(|| drain_i16(sa));
+            let hb = s.spawn(|| drain_i16(sb));
+            (ha.join().unwrap(), hb.join().unwrap())
+        });
+        assert_eq!(observed.load(Ordering::Acquire), 4);
+        assert!(!pa.is_empty() && pa.iter().all(|&v| v == pa[0]));
+        assert!(!pb.is_empty() && pb.iter().all(|&v| v == pb[0]));
+        assert_eq!(pa[0], -pb[0]);
+        drop(shared_pipe);
+        assert_eq!(Arc::strong_count(&pipeline.prepared), 1);
+    }
+
+    // A replacement must reach the real streaming path, including its terminal error.
     struct Silence(usize);
     impl crate::runtime::decoder::StreamingDecoder<CodeFrames> for Silence {
         fn backend(&self) -> &'static str { "test_silence" }

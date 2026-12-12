@@ -5,6 +5,7 @@
 //!   and `mmap`'d `.repack` (`Q4_0_G32` Arm KleidiAI `SME2`/`i8mm`/`dotprod` or portable fallback).
 
 use std::collections::HashMap;
+use std::sync::atomic::AtomicU8;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -318,7 +319,6 @@ impl TalkerWorkspace {
 /// `QttsContainer` (`mmap`) and `RepackCache` (`mmap`).
 pub struct Qwen3ArEngine<'a> {
     idle_talker: Mutex<Option<TalkerWorkspace>>,
-    pub(crate) thermal_status: Option<Arc<std::sync::atomic::AtomicU8>>,
     pub dims: Qwen3ArDims,
     pub tokenizer: Arc<Qwen3Tokenizer>,
     backend: KleidiCpuBackend,
@@ -556,7 +556,6 @@ impl<'a> Qwen3ArEngine<'a> {
 
         Ok(Self {
             idle_talker: Mutex::new(None),
-            thermal_status: None,
             dims,
             tokenizer,
             backend: KleidiCpuBackend::new(isa),
@@ -991,6 +990,20 @@ impl<'a> Qwen3ArEngine<'a> {
         pool: &ClusterThreadPool,
         requests: &[ArGenerateConfig],
         cancel: Option<&CancelToken>,
+        on_event: F,
+    ) -> Result<Vec<ArGenerateOutput>, TtsError>
+    where
+        F: FnMut(BatchStreamEvent<'_>) -> Result<(), TtsError>,
+    {
+        self.generate_codes_batch_with_thermal(pool, requests, cancel, None, on_event)
+    }
+
+    pub(crate) fn generate_codes_batch_with_thermal<F>(
+        &self,
+        pool: &ClusterThreadPool,
+        requests: &[ArGenerateConfig],
+        cancel: Option<&CancelToken>,
+        thermal_status: Option<&AtomicU8>,
         mut on_event: F,
     ) -> Result<Vec<ArGenerateOutput>, TtsError>
     where
@@ -1004,33 +1017,31 @@ impl<'a> Qwen3ArEngine<'a> {
                 return Err(TtsError::Cancelled);
             }
         }
-        if requests.len() == 1 {
-            let out = self.generate_codes_cancellable(pool, &requests[0], cancel, |frame| {
-                on_event(BatchStreamEvent::Frame(0, frame))
-            })?;
-            on_event(BatchStreamEvent::LaneComplete(0, &out.frames))?;
-            return Ok(vec![out]);
-        }
 
         // Process in groups of at most `MAX_AR_BATCH_SIZE` (4) to stay inside the L2 sweet spot.
         let mut all_outputs = Vec::with_capacity(requests.len());
         for (chunk_idx, chunk) in requests.chunks(MAX_AR_BATCH_SIZE).enumerate() {
             let base = chunk_idx * MAX_AR_BATCH_SIZE;
             if chunk.len() == 1 {
-                let out = self.generate_codes_cancellable(pool, &chunk[0], cancel, |frame| {
-                    on_event(BatchStreamEvent::Frame(base, frame))
-                })?;
+                let out = self.generate_codes_with_thermal(
+                    pool,
+                    &chunk[0],
+                    cancel,
+                    thermal_status,
+                    |frame| on_event(BatchStreamEvent::Frame(base, frame)),
+                )?;
                 on_event(BatchStreamEvent::LaneComplete(base, &out.frames))?;
                 all_outputs.push(out);
             } else {
-                let mut group = self.run_batch_group(pool, chunk, cancel, |ev| match ev {
-                    BatchStreamEvent::Frame(local_idx, frame) => {
-                        on_event(BatchStreamEvent::Frame(base + local_idx, frame))
-                    }
-                    BatchStreamEvent::LaneComplete(local_idx, frames) => {
-                        on_event(BatchStreamEvent::LaneComplete(base + local_idx, frames))
-                    }
-                })?;
+                let mut group =
+                    self.run_batch_group(pool, chunk, cancel, thermal_status, |ev| match ev {
+                        BatchStreamEvent::Frame(local_idx, frame) => {
+                            on_event(BatchStreamEvent::Frame(base + local_idx, frame))
+                        }
+                        BatchStreamEvent::LaneComplete(local_idx, frames) => {
+                            on_event(BatchStreamEvent::LaneComplete(base + local_idx, frames))
+                        }
+                    })?;
                 all_outputs.append(&mut group);
             }
         }
@@ -1042,6 +1053,7 @@ impl<'a> Qwen3ArEngine<'a> {
         pool: &ClusterThreadPool,
         requests: &[ArGenerateConfig],
         cancel: Option<&CancelToken>,
+        thermal_status: Option<&AtomicU8>,
         mut on_event: F,
     ) -> Result<Vec<ArGenerateOutput>, TtsError>
     where
@@ -1244,8 +1256,7 @@ impl<'a> Qwen3ArEngine<'a> {
                 }
             }
             active_cp.clear();
-            let pool =
-                crate::runtime::thermal::frame_pool(pool, &mut limited, self.thermal_status.as_deref());
+            let pool = crate::runtime::thermal::frame_pool(pool, &mut limited, thermal_status);
             for b in 0..batch {
                 if !finished[b] {
                     active_cp.push(b);
@@ -1425,6 +1436,20 @@ impl<'a> Qwen3ArEngine<'a> {
         pool: &ClusterThreadPool,
         cfg: &ArGenerateConfig,
         cancel: Option<&CancelToken>,
+        on_frame: F,
+    ) -> Result<ArGenerateOutput, TtsError>
+    where
+        F: FnMut([u16; NUM_CODEBOOKS]) -> Result<(), TtsError>,
+    {
+        self.generate_codes_with_thermal(pool, cfg, cancel, None, on_frame)
+    }
+
+    pub(crate) fn generate_codes_with_thermal<F>(
+        &self,
+        pool: &ClusterThreadPool,
+        cfg: &ArGenerateConfig,
+        cancel: Option<&CancelToken>,
+        thermal_status: Option<&AtomicU8>,
         mut on_frame: F,
     ) -> Result<ArGenerateOutput, TtsError>
     where
@@ -1579,8 +1604,7 @@ impl<'a> Qwen3ArEngine<'a> {
 
         let mut limited = None;
         for step in 0..cfg.max_frames {
-            let pool =
-                crate::runtime::thermal::frame_pool(pool, &mut limited, self.thermal_status.as_deref());
+            let pool = crate::runtime::thermal::frame_pool(pool, &mut limited, thermal_status);
             if let Some(tok) = cancel {
                 if tok.is_cancelled() {
                     return Err(TtsError::Cancelled);

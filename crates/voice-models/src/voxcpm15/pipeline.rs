@@ -22,17 +22,20 @@ self_cell::self_cell! {
     }
 }
 
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<PreparedVox>();
+};
+
 /// Production `VoxCPM 1.5` pipeline implementing the unified `VoicePipeline` trait.
 ///
 /// Serves the frozen `24 kHz` `voice-contract` C-ABI via stateful `44.1 kHz -> 24 kHz`
 /// windowed-sinc resampling while running AR+LocDiT on Perf cores and causal AudioVAE on Prime cores.
 pub struct VoxCpm15Pipeline {
     decoder_factory: Option<DecoderFactory<[f32]>>,
-    prepared: Arc<Mutex<PreparedVox>>,
+    prepared: Arc<std::sync::RwLock<Arc<PreparedVox>>>,
     htp_health: Arc<AccelBackendHealth>,
     thermal_status: Option<Arc<AtomicU8>>,
-    container: Arc<QttsContainer>,
-    repack: Arc<RepackCache>,
     shared: Arc<VoxCpmSharedCache>,
     profile: DeviceProfile,
     voices: Vec<VoiceInfo>,
@@ -108,25 +111,11 @@ impl VoxCpm15Pipeline {
             VoxCpmHtpBundle::cpu_only()
         };
         let htp_health = Arc::clone(&htp_bundle.health);
-        let prepared =
-            PreparedVox::try_new((container.clone(), repack.clone()), |(model, cache)| {
-                VoxCpm15Engine::load_with_bundle(
-                    model,
-                    cache,
-                    profile.isa_tier,
-                    &shared,
-                    &htp_bundle,
-                )
-            })?;
-        let dims = prepared.borrow_dependent().dims.clone();
-        let load_stats = VoxCpmLoadStats {
-            open_ms,
-            repack_ms,
-            repack_cache_hit,
-            dims: dims.clone(),
-        };
-
         let mut voices = container.voices();
+        let prepared = PreparedVox::try_new((container, repack), |(model, cache)| {
+            VoxCpm15Engine::load_with_bundle(model, cache, profile.isa_tier, &shared, &htp_bundle)
+        })?;
+        let dims = prepared.borrow_dependent().dims.clone();
         if voices.is_empty() {
             let display_name = if dims.is_v2 {
                 "VoxCPM2 默认音色 (48kHz)"
@@ -140,14 +129,18 @@ impl VoxCpm15Pipeline {
                 preview_text: "夜色如墨，风穿过青石长街，远处的灯笼在雨雾里轻轻摇晃。".into(),
             });
         }
+        let load_stats = VoxCpmLoadStats {
+            open_ms,
+            repack_ms,
+            repack_cache_hit,
+            dims,
+        };
 
         Ok(Self {
             decoder_factory: None,
-            prepared: Arc::new(Mutex::new(prepared)),
+            prepared: Arc::new(std::sync::RwLock::new(Arc::new(prepared))),
             htp_health,
             thermal_status: None,
-            container,
-            repack,
             shared,
             profile,
             voices,
@@ -189,10 +182,8 @@ impl VoicePipeline for VoxCpm15Pipeline {
             return Err(TtsError::UnknownVoice(voice_id));
         }
         let decoder_factory = self.decoder_factory.clone();
-        let prepared = self.prepared.clone();
+        let prepared = Arc::clone(&self.prepared);
         let htp_health = Arc::clone(&self.htp_health);
-        let container = Arc::clone(&self.container);
-        let repack = Arc::clone(&self.repack);
         let shared = Arc::clone(&self.shared);
         let profile = self.profile.clone();
         let status = self
@@ -213,394 +204,344 @@ impl VoicePipeline for VoxCpm15Pipeline {
                 if cancel_worker.is_cancelled() {
                     return;
                 }
-                // A concurrent second stream must never wait behind a stalled reader.
-                // Use an independent temporary binding if the resident one is busy.
-                let binding = Instant::now();
-                let run = |eng: &mut VoxCpm15Engine<'_>, reused: bool| {
-                    let bind_us = binding.elapsed().as_micros();
-                    eng.thermal_status = Some(status.clone());
-                    let level = || ThermalLevel::from(status.load(Ordering::Acquire));
-                    let (ar_threads, voc_threads) =
-                        crate::runtime::thermal::select_thermal_threads(&profile, level());
-                    let mut ar_pool = ClusterThreadPool::for_role(
-                        &profile,
-                        ClusterRole::PerfSteady,
-                        Some(ar_threads),
-                    );
-                    let mut voc_pool = ClusterThreadPool::for_role(
-                        &profile,
-                        ClusterRole::VocoderAsync,
-                        Some(voc_threads),
-                    );
-
-                    let sentences =
-                        StageTimer::new(Stage::Frontend, "cpu").measure(|| split_sentences(&text));
-                    crate::diagnostics::log(|| {
-                        format!(
-                            "stage=vox sentences={} reused={reused} bind_us={bind_us}",
-                            sentences.len()
-                        )
-                    });
-                    if sentences.is_empty() {
-                        let _ = send_item_cancellable(&tx, StreamItem::Done, &cancel_worker);
-                        return;
-                    }
-
-                    enum VocMsg {
-                        Patch(Vec<f32>),
-                        SentenceBreak,
-                    }
-
-                    let (patch_tx, patch_rx) =
-                        mpsc::sync_channel::<VocMsg>(VOCODER_JOB_QUEUE_CAPACITY);
-                    let p_frames = eng.dims.patch_size;
-                    let native_sr = eng.dims.sample_rate;
-                    let failed = Arc::new(AtomicBool::new(false));
-                    let failed_voc = Arc::clone(&failed);
-                    let ar_done_flag = AtomicBool::new(false);
-
-                    let res = std::thread::scope(|s| {
-                        let tx_voc = tx.clone();
-                        let cancel_voc = cancel_worker.clone();
-                        let audio_vae = &eng.audio_vae;
-                        let factory = decoder_factory.as_ref();
-
-                        let profile_ref = &profile;
-                        let ar_done_ref = &ar_done_flag;
-                        let voc_handle = s.spawn(move || -> Result<(), TtsError> {
-                            let mut decoder = DecoderSession::new(
-                                factory,
-                                || Box::new(AudioVaeStage::new(audio_vae)),
-                                audio_vae.hop_length,
-                                Stage::AudioVae,
-                            )?;
-                            let mut resample = StageTimer::new(Stage::Resample, "cpu");
-                            let mut sonic = StageTimer::new(Stage::Sonic, "cpu");
-                            let mut send = StageTimer::new(Stage::PcmSend, "cpu");
-                            let mut resampler =
-                                StreamingResampler::new(native_sr, AUDIO_SAMPLE_RATE);
-                            let mut scaler = SonicStreamScaler::new(AUDIO_SAMPLE_RATE as usize);
-                            let use_rate = (speech_rate - 1.0).abs() >= 1e-3;
-                            let pause_samples =
-                                (AUDIO_SAMPLE_RATE as usize * INTER_SENTENCE_PAUSE_MS) / 1000;
-                            let silence_bytes = vec![0u8; pause_samples * AUDIO_BYTES_PER_SAMPLE];
-                            let mut emitted_first = false;
-
-                            let mut batch_buf: Vec<f32> = Vec::new();
-
-                            let mut emit_24k = |samples_24k: &[f32]| -> bool {
-                                if samples_24k.is_empty() {
-                                    return true;
-                                }
-                                let mut bytes =
-                                    vec![0u8; samples_24k.len() * AUDIO_BYTES_PER_SAMPLE];
-                                let n = f32_to_pcm16_le(samples_24k, &mut bytes);
-                                bytes.truncate(n);
-                                send.measure(|| {
-                                    send_item_cancellable(
-                                        &tx_voc,
-                                        StreamItem::PcmBytes(bytes),
-                                        &cancel_voc,
-                                    )
-                                })
-                            };
-
-                            while let Ok(msg) = patch_rx.recv() {
-                                if cancel_voc.is_cancelled() || failed_voc.load(Ordering::Acquire) {
-                                    return Err(TtsError::Cancelled);
-                                }
-                                match msg {
-                                    VocMsg::SentenceBreak => {
-                                        // Flush resampler & Sonic tails cleanly before inter-sentence pause
-                                        let tail_24k =
-                                            resample.measure(|| resampler.push(&[], true));
-                                        let out_tail = if use_rate {
-                                            let mut s = sonic
-                                                .measure(|| scaler.push(&tail_24k, speech_rate));
-                                            s.extend_from_slice(
-                                                &sonic.measure(|| scaler.flush(speech_rate)),
-                                            );
-                                            s
-                                        } else {
-                                            tail_24k
-                                        };
-                                        if !emit_24k(&out_tail) {
-                                            return Err(TtsError::Cancelled);
-                                        }
-                                        if !silence_bytes.is_empty()
-                                            && !send_item_cancellable(
-                                                &tx_voc,
-                                                StreamItem::PcmBytes(silence_bytes.clone()),
-                                                &cancel_voc,
-                                            )
-                                        {
-                                            return Err(TtsError::Cancelled);
-                                        }
-                                        decoder.reset();
-                                        resampler =
-                                            StreamingResampler::new(native_sr, AUDIO_SAMPLE_RATE);
-                                    }
-                                    VocMsg::Patch(patch) => {
-                                        batch_buf.clear();
-                                        batch_buf.extend_from_slice(&patch);
-                                        let mut batched_patches = 1usize;
-                                        let mut hit_break = false;
-                                        if emitted_first {
-                                            while batched_patches < 4 {
-                                                match patch_rx.try_recv() {
-                                                    Ok(VocMsg::Patch(next_p)) => {
-                                                        batch_buf.extend_from_slice(&next_p);
-                                                        batched_patches += 1;
-                                                    }
-                                                    Ok(VocMsg::SentenceBreak) => {
-                                                        hit_break = true;
-                                                        break;
-                                                    }
-                                                    Err(_) => break,
-                                                }
-                                            }
-                                        }
-                                        crate::runtime::thermal::refresh_vocoder_pool(
-                                            &mut voc_pool,
-                                            profile_ref,
-                                            level(),
-                                            ar_done_ref.load(Ordering::Acquire),
-                                            true,
-                                            None,
-                                        );
-                                        let active_pool = &voc_pool;
-                                        let pcm_44k = decoder.decode(
-                                            &batch_buf,
-                                            batched_patches * p_frames,
-                                            active_pool,
-                                            &cancel_voc,
-                                        )?;
-                                        let pcm_24k =
-                                            resample.measure(|| resampler.push(&pcm_44k, false));
-                                        let out_24k = if use_rate {
-                                            sonic.measure(|| scaler.push(&pcm_24k, speech_rate))
-                                        } else {
-                                            pcm_24k
-                                        };
-                                        if !emit_24k(&out_24k) {
-                                            return Err(TtsError::Cancelled);
-                                        }
-                                        emitted_first = true;
-                                        if hit_break {
-                                            let tail_24k =
-                                                resample.measure(|| resampler.push(&[], true));
-                                            let out_tail = if use_rate {
-                                                let mut s = sonic.measure(|| {
-                                                    scaler.push(&tail_24k, speech_rate)
-                                                });
-                                                s.extend_from_slice(
-                                                    &sonic.measure(|| scaler.flush(speech_rate)),
-                                                );
-                                                s
-                                            } else {
-                                                tail_24k
-                                            };
-                                            if !emit_24k(&out_tail) {
-                                                return Err(TtsError::Cancelled);
-                                            }
-                                            if !silence_bytes.is_empty()
-                                                && !send_item_cancellable(
-                                                    &tx_voc,
-                                                    StreamItem::PcmBytes(silence_bytes.clone()),
-                                                    &cancel_voc,
-                                                )
-                                            {
-                                                return Err(TtsError::Cancelled);
-                                            }
-                                            decoder.reset();
-                                            resampler = StreamingResampler::new(
-                                                native_sr,
-                                                AUDIO_SAMPLE_RATE,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Flush remaining resampler & Sonic tails cleanly
-                            let tail_24k = resample.measure(|| resampler.push(&[], true));
-                            let out_tail = if use_rate {
-                                let mut s = sonic.measure(|| scaler.push(&tail_24k, speech_rate));
-                                s.extend_from_slice(&sonic.measure(|| scaler.flush(speech_rate)));
-                                s
-                            } else {
-                                tail_24k
-                            };
-                            let _ = emit_24k(&out_tail);
-                            Ok(())
-                        });
-
-                        // Stream every sentence with persistent voice-locking prompt!
-                        let mut ar_res: Result<(), TtsError> = Ok(());
-                        let mut active_prompt = None;
-
-                        for (s_idx, sentence) in sentences.iter().enumerate() {
-                            if cancel_worker.is_cancelled() {
-                                ar_res = Err(TtsError::Cancelled);
-                                break;
-                            }
-                            if s_idx > 0 && patch_tx.send(VocMsg::SentenceBreak).is_err() {
-                                ar_res = Err(TtsError::Cancelled);
-                                break;
-                            }
-                            let (threads, _) =
-                                crate::runtime::thermal::select_thermal_threads(&profile, level());
-                            if ar_pool.num_threads() != threads {
-                                ar_pool = ClusterThreadPool::for_role(
-                                    &profile,
-                                    ClusterRole::PerfSteady,
-                                    Some(threads),
-                                );
-                            }
-                            if active_prompt.is_none() {
-                                active_prompt = shared
-                                    .prompts
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .get(&voice_id)
-                                    .cloned();
-                            }
-                            let cfg = VoxCpmGenerateConfig {
-                                text: sentence.clone(),
-                                retry_badcase: false, // Streaming mode yields immediately
-                                seed: 42u64.wrapping_add(s_idx as u64),
-                                prompt: active_prompt.clone(),
-                                perf_hint: PerfHint::from_thermal(level()),
-                                ..Default::default()
-                            };
-                            let mut captured_patches: Vec<Vec<f32>> = Vec::new();
-                            let need_lock = active_prompt.is_none();
-                            let step_res = eng.generate_latents_streaming(
-                                &ar_pool,
-                                &cfg,
-                                &cancel_worker,
-                                |_idx, patch| {
-                                    if need_lock && captured_patches.len() <= 80 {
-                                        captured_patches.push(patch.to_vec());
-                                    }
-                                    if patch_tx.send(VocMsg::Patch(patch.to_vec())).is_err() {
-                                        return Err(TtsError::Cancelled);
-                                    }
-                                    Ok(())
-                                },
-                            );
-                            match step_res {
-                                Ok((_latents, stopped, _tok_n, _pre_ms, _ar_ms)) => {
-                                    // Lock the speaker timbre on the first cleanly finished sentence
-                                    // (6..=80 patches, ~1..12.8s) and pre-encode its `LocEnc` embeddings
-                                    // ONCE so ALL subsequent sentences & calls share 100% identical voice!
-                                    if active_prompt.is_none()
-                                        && stopped
-                                        && (6..=80).contains(&captured_patches.len())
-                                    {
-                                        let cached_embeds = match eng.preencode_prompt_patches(
-                                            &ar_pool,
-                                            &captured_patches,
-                                            &cancel_worker,
-                                        ) {
-                                            Ok(embeds) => Some(embeds),
-                                            Err(err) => {
-                                                ar_res = Err(err);
-                                                break;
-                                            }
-                                        };
-                                        let vp = VoxCpmVoicePrompt {
-                                            prompt_text: sentence.clone(),
-                                            prompt_patches: captured_patches,
-                                            cached_feat_embeds: cached_embeds,
-                                        };
-                                        // Concurrent cold starts must adopt the same winning prompt.
-                                        active_prompt = Some(shared.publish_prompt(&voice_id, vp));
-                                    }
-                                }
-                                Err(e) => {
-                                    ar_res = Err(e);
-                                    break;
-                                }
-                            }
-                        }
-
-                        if ar_res.is_err() {
-                            failed.store(true, Ordering::Release);
-                        }
-                        drop(ar_pool);
-                        ar_done_ref.store(true, Ordering::Release);
-                        drop(patch_tx);
-
-                        let voc_res = voc_handle.join().unwrap_or_else(|_| {
-                            Err(TtsError::Internal("AudioVAE thread panicked".into()))
-                        });
-                        match (ar_res, voc_res) {
-                            (Err(TtsError::Cancelled), Err(err)) => Err(err),
-                            (ar, voc) => ar.and(voc),
-                        }
-                    });
-
-                    match res {
-                        Ok(()) => {
-                            let _ = send_item_cancellable(&tx, StreamItem::Done, &cancel_worker);
-                        }
-                        Err(e) => {
-                            let _ =
-                                send_item_cancellable(&tx, StreamItem::Error(e), &cancel_worker);
-                        }
-                    }
-                };
-                if let Ok(mut cached) = prepared.try_lock() {
-                    // If a prior stream poisoned the external HTP backend, transparently rebuild
-                    // the resident binding on CPU so subsequent requests never retry a failing NPU.
-                    let needs_cpu_recovery = htp_health.is_poisoned()
-                        && cached
+                let resident = {
+                    let current = Arc::clone(&prepared.read().unwrap_or_else(|e| e.into_inner()));
+                    if htp_health.is_poisoned()
+                        && current
                             .borrow_dependent()
                             .execution_profile()
-                            .offloads_loc_dit();
-                    if needs_cpu_recovery {
-                        eprintln!(
-                            "[voice-hetero] HTP backend poisoned on prior request; recovering resident engine onto CpuOnly"
-                        );
-                        match PreparedVox::try_new(
-                            (container.clone(), repack.clone()),
-                            |(model, cache)| {
-                                VoxCpm15Engine::load_with_shared(
-                                    model,
-                                    cache,
-                                    profile.isa_tier,
-                                    &shared,
+                            .offloads_loc_dit()
+                    {
+                        let mut slot = prepared.write().unwrap_or_else(|e| e.into_inner());
+                        if slot.borrow_dependent().execution_profile().offloads_loc_dit() {
+                            eprintln!(
+                                "[voice-hetero] HTP backend poisoned on prior request; recovering resident engine onto CpuOnly"
+                            );
+                            let (container, repack) = slot.borrow_owner();
+                            match PreparedVox::try_new(
+                                (Arc::clone(container), Arc::clone(repack)),
+                                |(model, cache)| {
+                                    VoxCpm15Engine::load_with_shared(
+                                        model,
+                                        cache,
+                                        profile.isa_tier,
+                                        &shared,
+                                    )
+                                },
+                            ) {
+                                Ok(cpu_resident) => *slot = Arc::new(cpu_resident),
+                                Err(e) => {
+                                    let _ = send_item_cancellable(
+                                        &tx,
+                                        StreamItem::Error(e),
+                                        &cancel_worker,
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                        Arc::clone(&slot)
+                    } else {
+                        current
+                    }
+                };
+                let eng = resident.borrow_dependent();
+                let level = || ThermalLevel::from(status.load(Ordering::Acquire));
+                let (ar_threads, voc_threads) =
+                    crate::runtime::thermal::select_thermal_threads(&profile, level());
+                let mut ar_pool = ClusterThreadPool::for_role(
+                    &profile,
+                    ClusterRole::PerfSteady,
+                    Some(ar_threads),
+                );
+                let mut voc_pool = ClusterThreadPool::for_role(
+                    &profile,
+                    ClusterRole::VocoderAsync,
+                    Some(voc_threads),
+                );
+
+                let sentences =
+                    StageTimer::new(Stage::Frontend, "cpu").measure(|| split_sentences(&text));
+                crate::diagnostics::log(|| {
+                    format!(
+                        "stage=vox sentences={} reused=true bind_us=0",
+                        sentences.len()
+                    )
+                });
+                if sentences.is_empty() {
+                    let _ = send_item_cancellable(&tx, StreamItem::Done, &cancel_worker);
+                    return;
+                }
+
+                enum VocMsg {
+                    Patch(Vec<f32>),
+                    SentenceBreak,
+                }
+
+                let (patch_tx, patch_rx) =
+                    mpsc::sync_channel::<VocMsg>(VOCODER_JOB_QUEUE_CAPACITY);
+                let p_frames = eng.dims.patch_size;
+                let native_sr = eng.dims.sample_rate;
+                let failed = Arc::new(AtomicBool::new(false));
+                let failed_voc = Arc::clone(&failed);
+                let ar_done_flag = AtomicBool::new(false);
+
+                let res = std::thread::scope(|s| {
+                    let tx_voc = tx.clone();
+                    let cancel_voc = cancel_worker.clone();
+                    let audio_vae = &eng.audio_vae;
+                    let factory = decoder_factory.as_ref();
+
+                    let profile_ref = &profile;
+                    let ar_done_ref = &ar_done_flag;
+                    let voc_handle = s.spawn(move || -> Result<(), TtsError> {
+                        let mut decoder = DecoderSession::new(
+                            factory,
+                            || Box::new(AudioVaeStage::new(audio_vae)),
+                            audio_vae.hop_length,
+                            Stage::AudioVae,
+                        )?;
+                        let mut resample = StageTimer::new(Stage::Resample, "cpu");
+                        let mut sonic = StageTimer::new(Stage::Sonic, "cpu");
+                        let mut send = StageTimer::new(Stage::PcmSend, "cpu");
+                        let mut resampler =
+                            StreamingResampler::new(native_sr, AUDIO_SAMPLE_RATE);
+                        let mut scaler = SonicStreamScaler::new(AUDIO_SAMPLE_RATE as usize);
+                        let use_rate = (speech_rate - 1.0).abs() >= 1e-3;
+                        let pause_samples =
+                            (AUDIO_SAMPLE_RATE as usize * INTER_SENTENCE_PAUSE_MS) / 1000;
+                        let silence_bytes = vec![0u8; pause_samples * AUDIO_BYTES_PER_SAMPLE];
+                        let mut emitted_first = false;
+
+                        let mut batch_buf: Vec<f32> = Vec::new();
+
+                        let mut emit_24k = |samples_24k: &[f32]| -> bool {
+                            if samples_24k.is_empty() {
+                                return true;
+                            }
+                            let mut bytes =
+                                vec![0u8; samples_24k.len() * AUDIO_BYTES_PER_SAMPLE];
+                            let n = f32_to_pcm16_le(samples_24k, &mut bytes);
+                            bytes.truncate(n);
+                            send.measure(|| {
+                                send_item_cancellable(
+                                    &tx_voc,
+                                    StreamItem::PcmBytes(bytes),
+                                    &cancel_voc,
                                 )
-                            },
-                        ) {
-                            Ok(cpu_resident) => *cached = cpu_resident,
-                            Err(e) => {
-                                let _ = send_item_cancellable(
-                                    &tx,
-                                    StreamItem::Error(e),
-                                    &cancel_worker,
+                            })
+                        };
+
+                        let flush_tail =
+                            |resampler: &mut StreamingResampler,
+                             resample: &mut StageTimer,
+                             scaler: &mut SonicStreamScaler,
+                             sonic: &mut StageTimer,
+                             emit_24k: &mut dyn FnMut(&[f32]) -> bool|
+                             -> bool {
+                                let tail_24k = resample.measure(|| resampler.push(&[], true));
+                                let out_tail = if use_rate {
+                                    let mut s = sonic.measure(|| scaler.push(&tail_24k, speech_rate));
+                                    s.extend_from_slice(&sonic.measure(|| scaler.flush(speech_rate)));
+                                    s
+                                } else {
+                                    tail_24k
+                                };
+                                emit_24k(&out_tail)
+                            };
+
+                        while let Ok(msg) = patch_rx.recv() {
+                            if cancel_voc.is_cancelled() || failed_voc.load(Ordering::Acquire) {
+                                return Err(TtsError::Cancelled);
+                            }
+                            let mut hit_break = matches!(msg, VocMsg::SentenceBreak);
+                            if let VocMsg::Patch(patch) = msg {
+                                batch_buf.clear();
+                                batch_buf.extend_from_slice(&patch);
+                                let mut batched_patches = 1usize;
+                                if emitted_first {
+                                    while batched_patches < 4 {
+                                        match patch_rx.try_recv() {
+                                            Ok(VocMsg::Patch(next_p)) => {
+                                                batch_buf.extend_from_slice(&next_p);
+                                                batched_patches += 1;
+                                            }
+                                            Ok(VocMsg::SentenceBreak) => {
+                                                hit_break = true;
+                                                break;
+                                            }
+                                            Err(_) => break,
+                                        }
+                                    }
+                                }
+                                crate::runtime::thermal::refresh_vocoder_pool(
+                                    &mut voc_pool,
+                                    profile_ref,
+                                    level(),
+                                    ar_done_ref.load(Ordering::Acquire),
+                                    true,
+                                    None,
                                 );
-                                return;
+                                let pcm_44k = decoder.decode(
+                                    &batch_buf,
+                                    batched_patches * p_frames,
+                                    &voc_pool,
+                                    &cancel_voc,
+                                )?;
+                                let pcm_24k = resample.measure(|| resampler.push(&pcm_44k, false));
+                                let out_24k = if use_rate {
+                                    sonic.measure(|| scaler.push(&pcm_24k, speech_rate))
+                                } else {
+                                    pcm_24k
+                                };
+                                if !emit_24k(&out_24k) {
+                                    return Err(TtsError::Cancelled);
+                                }
+                                emitted_first = true;
+                            }
+                            if hit_break {
+                                if !flush_tail(
+                                    &mut resampler,
+                                    &mut resample,
+                                    &mut scaler,
+                                    &mut sonic,
+                                    &mut emit_24k,
+                                ) || (!silence_bytes.is_empty()
+                                    && !send_item_cancellable(
+                                        &tx_voc,
+                                        StreamItem::PcmBytes(silence_bytes.clone()),
+                                        &cancel_voc,
+                                    ))
+                                {
+                                    return Err(TtsError::Cancelled);
+                                }
+                                decoder.reset();
+                                resampler = StreamingResampler::new(native_sr, AUDIO_SAMPLE_RATE);
+                            }
+                        }
+
+                        let _ = flush_tail(
+                            &mut resampler,
+                            &mut resample,
+                            &mut scaler,
+                            &mut sonic,
+                            &mut emit_24k,
+                        );
+                        Ok(())
+                    });
+
+                    // Stream every sentence with persistent voice-locking prompt!
+                    let mut ar_res: Result<(), TtsError> = Ok(());
+                    let mut active_prompt = None;
+
+                    for (s_idx, sentence) in sentences.iter().enumerate() {
+                        if cancel_worker.is_cancelled() {
+                            ar_res = Err(TtsError::Cancelled);
+                            break;
+                        }
+                        if s_idx > 0 && patch_tx.send(VocMsg::SentenceBreak).is_err() {
+                            ar_res = Err(TtsError::Cancelled);
+                            break;
+                        }
+                        let (threads, _) =
+                            crate::runtime::thermal::select_thermal_threads(&profile, level());
+                        if ar_pool.num_threads() != threads {
+                            ar_pool = ClusterThreadPool::for_role(
+                                &profile,
+                                ClusterRole::PerfSteady,
+                                Some(threads),
+                            );
+                        }
+                        if active_prompt.is_none() {
+                            active_prompt = shared
+                                .prompts
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(&voice_id)
+                                .cloned();
+                        }
+                        let cfg = VoxCpmGenerateConfig {
+                            text: sentence.clone(),
+                            retry_badcase: false, // Streaming mode yields immediately
+                            seed: 42u64.wrapping_add(s_idx as u64),
+                            prompt: active_prompt.clone(),
+                            perf_hint: PerfHint::from_thermal(level()),
+                            ..Default::default()
+                        };
+                        let mut captured_patches: Vec<Vec<f32>> = Vec::new();
+                        let need_lock = active_prompt.is_none();
+                        let step_res = eng.generate_latents_with_thermal(
+                            &ar_pool,
+                            &cfg,
+                            &cancel_worker,
+                            Some(&status),
+                            |_idx, patch| {
+                                if need_lock && captured_patches.len() <= 80 {
+                                    captured_patches.push(patch.to_vec());
+                                }
+                                if patch_tx.send(VocMsg::Patch(patch.to_vec())).is_err() {
+                                    return Err(TtsError::Cancelled);
+                                }
+                                Ok(())
+                            },
+                        );
+                        match step_res {
+                            Ok((_latents, stopped, _tok_n, _pre_ms, _ar_ms)) => {
+                                // Lock the speaker timbre on the first cleanly finished sentence
+                                // (6..=80 patches, ~1..12.8s) and pre-encode its `LocEnc` embeddings
+                                // ONCE so ALL subsequent sentences & calls share 100% identical voice!
+                                if active_prompt.is_none()
+                                    && stopped
+                                    && (6..=80).contains(&captured_patches.len())
+                                {
+                                    let cached_embeds = match eng.preencode_prompt_patches(
+                                        &ar_pool,
+                                        &captured_patches,
+                                        &cancel_worker,
+                                    ) {
+                                        Ok(embeds) => Some(embeds),
+                                        Err(err) => {
+                                            ar_res = Err(err);
+                                            break;
+                                        }
+                                    };
+                                    let vp = VoxCpmVoicePrompt {
+                                        prompt_text: sentence.clone(),
+                                        prompt_patches: captured_patches,
+                                        cached_feat_embeds: cached_embeds,
+                                    };
+                                    // Concurrent cold starts must adopt the same winning prompt.
+                                    active_prompt = Some(shared.publish_prompt(&voice_id, vp));
+                                }
+                            }
+                            Err(e) => {
+                                ar_res = Err(e);
+                                break;
                             }
                         }
                     }
-                    cached.with_dependent_mut(|_, eng| {
-                        run(eng, true);
-                        eng.thermal_status = None;
+                    if ar_res.is_err() {
+                        failed.store(true, Ordering::Release);
+                    }
+                    drop(ar_pool);
+                    ar_done_ref.store(true, Ordering::Release);
+                    drop(patch_tx);
+
+                    let voc_res = voc_handle.join().unwrap_or_else(|_| {
+                        Err(TtsError::Internal("AudioVAE thread panicked".into()))
                     });
-                } else {
-                    match VoxCpm15Engine::load_with_shared(
-                        &container,
-                        &repack,
-                        profile.isa_tier,
-                        &shared,
-                    ) {
-                        Ok(mut eng) => run(&mut eng, false),
-                        Err(e) => {
-                            let _ =
-                                send_item_cancellable(&tx, StreamItem::Error(e), &cancel_worker);
-                        }
+                    match (ar_res, voc_res) {
+                        (Err(TtsError::Cancelled), Err(err)) => Err(err),
+                        (ar, voc) => ar.and(voc),
+                    }
+                });
+
+                match res {
+                    Ok(()) => {
+                        let _ = send_item_cancellable(&tx, StreamItem::Done, &cancel_worker);
+                    }
+                    Err(e) => {
+                        let _ = send_item_cancellable(&tx, StreamItem::Error(e), &cancel_worker);
                     }
                 }
             })

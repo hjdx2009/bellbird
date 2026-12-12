@@ -28,8 +28,8 @@ use voice_hal::{
 use crate::code2wav::{Code2WavDecoder, Code2WavDims, Code2WavPrecision, Code2WavTapCache};
 use crate::qtts_format::QttsContainer;
 use crate::qwen3_ar::{
-    ArGenerateConfig, BatchStreamEvent, Qwen3ArDims, Qwen3ArEngine, Qwen3ArSharedCache,
-    MAX_AR_BATCH_SIZE, NUM_CODEBOOKS,
+    ArGenerateConfig, BatchStreamEvent, Qwen3ArDims, Qwen3ArEngine, MAX_AR_BATCH_SIZE,
+    NUM_CODEBOOKS,
 };
 use crate::runtime::decoder::{Code2WavStage, CodeFrames, DecoderFactory, DecoderSession};
 use crate::runtime::profile::{Stage, StageTimer};
@@ -37,8 +37,9 @@ use crate::runtime::stream::{
     StreamItem, StreamSender, WorkerPcmStream, WorkerPermit, STREAM_CHANNEL_CAPACITY,
 };
 #[cfg(test)]
-use crate::runtime::thermal::{frame_pool, refresh_vocoder_pool};
-pub use crate::runtime::{thermal::select_thermal_threads, INTER_SENTENCE_PAUSE_MS};
+use crate::runtime::thermal::{frame_pool, refresh_vocoder_pool, select_thermal_threads};
+use crate::runtime::thermal::{select_ar_threads_for_batch, thermal_max_threads};
+pub use crate::runtime::INTER_SENTENCE_PAUSE_MS;
 use crate::{PcmStream, VoicePipeline};
 mod generation;
 mod policy;
@@ -64,30 +65,6 @@ pub fn select_batch_size(
         .effective_batch_size(thermal)
         .min(MAX_AR_BATCH_SIZE)
         .min(sentence_count)
-}
-
-/// Select thermal-adaptive AR thread count for a specific batch size.
-///
-/// On SM8750 (2×Prime + 6×Perf):
-/// - `batch_size == 1`: up to 6 Perf cores (fastest GEMV for S1 low-TTFA streaming).
-/// - `batch_size >= 2`: capped at **4 Perf cores** (empirical M2 L2 sweet spot for `i8mm` TinyGEMM).
-pub fn select_ar_threads_for_batch(
-    profile: &DeviceProfile,
-    thermal: ThermalLevel,
-    batch_size: usize,
-) -> usize {
-    let avail = profile.ar_worker_cores_for_batch(batch_size).len().max(1);
-    match thermal {
-        ThermalLevel::None | ThermalLevel::Light => {
-            if batch_size >= 2 {
-                avail.clamp(1, 4)
-            } else {
-                avail.clamp(1, 6)
-            }
-        }
-        ThermalLevel::Moderate => avail.clamp(1, 4),
-        ThermalLevel::Severe | ThermalLevel::Critical => avail.clamp(1, 2),
-    }
 }
 
 #[cfg(test)]
@@ -229,15 +206,16 @@ self_cell::self_cell! {
     }
 }
 
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<PreparedQwen>();
+};
+
 /// Production `Qwen3-TTS-12Hz` end-to-end synthesis pipeline backed by zero-copy `.qtts` + `.repack`.
 pub struct Qwen3TtsPipeline {
     decoder_factory: Option<DecoderFactory<CodeFrames>>,
-    prepared: Arc<std::sync::Mutex<PreparedQwen>>,
+    prepared: Arc<PreparedQwen>,
     thermal_status: Option<Arc<AtomicU8>>,
-    container: Arc<QttsContainer>,
-    repack: Arc<RepackCache>,
-    c2w_taps: Arc<Code2WavTapCache>,
-    shared_ar: Arc<Qwen3ArSharedCache>,
     profile: DeviceProfile,
     voices: Vec<VoiceInfo>,
     pub load_stats: Qwen3LoadStats,
@@ -307,17 +285,11 @@ impl Qwen3TtsPipeline {
         let c2w_taps = Arc::new(Code2WavTapCache::open_with_precision(
             &container, cache_dir, precision,
         )?);
-        let shared_ar = Arc::new(Qwen3ArSharedCache::from_qtts(&container)?);
         let prepared = PreparedQwen::try_new(
-            (container.clone(), repack.clone(), c2w_taps.clone()),
+            (container, repack, c2w_taps),
             |(model, cache, taps)| -> Result<_, TtsError> {
                 Ok(QwenWeights {
-                    ar: Qwen3ArEngine::load_with_shared(
-                        model,
-                        cache,
-                        profile.isa_tier,
-                        &shared_ar,
-                    )?,
+                    ar: Qwen3ArEngine::load(model, cache, profile.isa_tier)?,
                     decoder: Code2WavDecoder::load_with_tap_cache(model, Some(taps))?,
                 })
             },
@@ -335,12 +307,8 @@ impl Qwen3TtsPipeline {
 
         Ok(Self {
             decoder_factory: None,
-            prepared: Arc::new(std::sync::Mutex::new(prepared)),
+            prepared: Arc::new(prepared),
             thermal_status: None,
-            container,
-            repack,
-            c2w_taps,
-            shared_ar,
             profile,
             voices,
             load_stats,
@@ -348,11 +316,11 @@ impl Qwen3TtsPipeline {
     }
 
     pub fn container(&self) -> &QttsContainer {
-        &self.container
+        &self.prepared.borrow_owner().0
     }
 
     pub fn repack_cache(&self) -> &RepackCache {
-        &self.repack
+        &self.prepared.borrow_owner().1
     }
 
     pub fn profile(&self) -> &DeviceProfile {
@@ -371,7 +339,7 @@ impl Qwen3TtsPipeline {
         }
         // Check if container metadata declares additional custom speaker IDs
         let low = voice_id.trim().to_ascii_lowercase();
-        if self.container.metadata.speaker_ids.contains_key(&low) {
+        if self.container().metadata.speaker_ids.contains_key(&low) {
             return Ok((low, lang.to_string()));
         }
         Err(TtsError::UnknownVoice(voice_id.to_string()))
@@ -403,11 +371,7 @@ impl VoicePipeline for Qwen3TtsPipeline {
         let rate = req.clamped_rate();
 
         let decoder_factory = self.decoder_factory.clone();
-        let prepared = self.prepared.clone();
-        let container = Arc::clone(&self.container);
-        let repack = Arc::clone(&self.repack);
-        let c2w_taps = Arc::clone(&self.c2w_taps);
-        let shared_ar = Arc::clone(&self.shared_ar);
+        let prepared = Arc::clone(&self.prepared);
         let profile = self.profile.clone();
         let status = self
             .thermal_status
@@ -424,49 +388,24 @@ impl VoicePipeline for Qwen3TtsPipeline {
             .name("qwen3-tts-stream".into())
             .spawn(move || {
                 let _permit = permit;
-                let binding = Instant::now();
-                let run =
-                    |ar: &mut Qwen3ArEngine<'_>, decoder: &Code2WavDecoder<'_>, reused: bool| {
-                        let bind_us = binding.elapsed().as_micros();
-                        crate::diagnostics::log(|| {
-                            format!("stage=qwen_bind reused={reused} bind_us={bind_us}")
-                        });
-                        ar.thermal_status = Some(status.clone());
-                        let result = synthesize_streaming_inner(
-                            ar,
-                            decoder,
-                            decoder_factory.as_ref(),
-                            &profile,
-                            status.clone(),
-                            &text,
-                            &speaker,
-                            &language,
-                            rate,
-                            &worker_cancel,
-                            &tx,
-                        );
-                        ar.thermal_status = None;
-                        result
-                    };
                 let result = if worker_cancel.is_cancelled() {
                     Err(TtsError::Cancelled)
-                } else if let Ok(mut cached) = prepared.try_lock() {
-                    cached.with_dependent_mut(|_, weights| {
-                        run(&mut weights.ar, &weights.decoder, true)
-                    })
                 } else {
-                    // Do not block another admitted stream behind a stalled PCM consumer.
-                    (|| {
-                        let mut ar = Qwen3ArEngine::load_with_shared(
-                            &container,
-                            &repack,
-                            profile.isa_tier,
-                            &shared_ar,
-                        )?;
-                        let decoder =
-                            Code2WavDecoder::load_with_tap_cache(&container, Some(&c2w_taps))?;
-                        run(&mut ar, &decoder, false)
-                    })()
+                    crate::diagnostics::log(|| "stage=qwen_bind reused=true bind_us=0".into());
+                    let weights = prepared.borrow_dependent();
+                    synthesize_streaming_inner(
+                        &weights.ar,
+                        &weights.decoder,
+                        decoder_factory.as_ref(),
+                        &profile,
+                        &status,
+                        &text,
+                        &speaker,
+                        &language,
+                        rate,
+                        &worker_cancel,
+                        &tx,
+                    )
                 };
                 let terminal = match result {
                     Ok(()) => StreamItem::Done,
@@ -584,7 +523,7 @@ pub fn synthesize_paragraph_f32(
     cancel: &CancelToken,
 ) -> Result<(Vec<f32>, ParagraphSynthStats), TtsError> {
     let mut pcm_out: Vec<f32> = Vec::new();
-    let stats = execute_audiobook(ar, c2w, None, profile, opts, cancel, |chunk| {
+    let stats = execute_audiobook(ar, c2w, None, profile, None, opts, cancel, |chunk| {
         pcm_out.extend_from_slice(chunk);
         Ok(())
     })?;
@@ -597,7 +536,7 @@ fn synthesize_streaming_inner(
     c2w: &Code2WavDecoder<'_>,
     factory: Option<&DecoderFactory<CodeFrames>>,
     profile: &DeviceProfile,
-    status: Arc<AtomicU8>,
+    status: &AtomicU8,
     text: &str,
     speaker: &str,
     language: &str,
@@ -619,7 +558,15 @@ fn synthesize_streaming_inner(
     };
 
     let mut send = StageTimer::new(Stage::PcmSend, "cpu");
-    let stats = execute_audiobook(ar, c2w, factory, profile, &opts, cancel, |pcm_chunk| {
+    let stats = execute_audiobook(
+        ar,
+        c2w,
+        factory,
+        profile,
+        Some(status),
+        &opts,
+        cancel,
+        |pcm_chunk| {
         if pcm_chunk.is_empty() {
             return Ok(());
         }

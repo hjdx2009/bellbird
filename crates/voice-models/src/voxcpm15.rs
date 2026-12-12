@@ -3785,7 +3785,6 @@ fn read_peak_rss_mb_proc() -> f64 {
 
 /// Zero-copy `VoxCPM 1.5` / `VoxCPM2` inference engine borrowing weights from `QttsContainer` & `RepackCache`.
 pub struct VoxCpm15Engine<'a> {
-    thermal_status: Option<Arc<AtomicU8>>,
     execution_profile: ExecutionProfile,
     pub dims: VoxCpm15Dims,
     pub tokenizer: Arc<VoxCpmTokenizer>,
@@ -3955,7 +3954,6 @@ impl<'a> VoxCpm15Engine<'a> {
         let audio_vae = AudioVaeDecoder::load(container, &dims)?;
 
         Ok(Self {
-            thermal_status: None,
             execution_profile: bundle.profile,
             dims,
             tokenizer,
@@ -4167,8 +4165,27 @@ impl<'a> VoxCpm15Engine<'a> {
     where
         F: FnMut(usize, &[f32]) -> Result<(), TtsError>,
     {
-        let (latents, stopped, tok_n, brk) =
-            self.generate_latents_streaming_detailed(pool, cfg, cancel, on_patch)?;
+        self.generate_latents_with_thermal(pool, cfg, cancel, None, on_patch)
+    }
+
+    pub(crate) fn generate_latents_with_thermal<F>(
+        &self,
+        pool: &ClusterThreadPool,
+        cfg: &VoxCpmGenerateConfig,
+        cancel: &CancelToken,
+        thermal_status: Option<&AtomicU8>,
+        on_patch: F,
+    ) -> Result<(Vec<f32>, bool, usize, f64, f64), TtsError>
+    where
+        F: FnMut(usize, &[f32]) -> Result<(), TtsError>,
+    {
+        let (latents, stopped, tok_n, brk) = self.generate_latents_streaming_detailed_with_thermal(
+            pool,
+            cfg,
+            cancel,
+            thermal_status,
+            on_patch,
+        )?;
         Ok((latents, stopped, tok_n, brk.prefill_ms, brk.ar_dit_ms))
     }
 
@@ -4179,6 +4196,20 @@ impl<'a> VoxCpm15Engine<'a> {
         pool: &ClusterThreadPool,
         cfg: &VoxCpmGenerateConfig,
         cancel: &CancelToken,
+        on_patch: F,
+    ) -> Result<(Vec<f32>, bool, usize, VoxCpmStageBreakdown), TtsError>
+    where
+        F: FnMut(usize, &[f32]) -> Result<(), TtsError>,
+    {
+        self.generate_latents_streaming_detailed_with_thermal(pool, cfg, cancel, None, on_patch)
+    }
+
+    fn generate_latents_streaming_detailed_with_thermal<F>(
+        &self,
+        pool: &ClusterThreadPool,
+        cfg: &VoxCpmGenerateConfig,
+        cancel: &CancelToken,
+        thermal_status: Option<&AtomicU8>,
         mut on_patch: F,
     ) -> Result<(Vec<f32>, bool, usize, VoxCpmStageBreakdown), TtsError>
     where
@@ -4384,8 +4415,7 @@ impl<'a> VoxCpm15Engine<'a> {
 
         let mut limited = None;
         for step in 0..effective_max_len {
-            let pool =
-                crate::runtime::thermal::frame_pool(pool, &mut limited, self.thermal_status.as_deref());
+            let pool = crate::runtime::thermal::frame_pool(pool, &mut limited, thermal_status);
             if cancel.is_cancelled() {
                 return Err(TtsError::Cancelled);
             }
@@ -4416,9 +4446,7 @@ impl<'a> VoxCpm15Engine<'a> {
             for v in init_noise.iter_mut() {
                 *v = rng.next_normal() * cfg.temperature;
             }
-            let active_perf_hint = match self
-                .thermal_status
-                .as_deref()
+            let active_perf_hint = match thermal_status
                 .map(|s| ThermalLevel::from(s.load(Ordering::Acquire)))
             {
                 Some(t) if t >= ThermalLevel::Moderate => PerfHint::Eco,
@@ -5203,16 +5231,9 @@ impl<'a> VoxCpm15Engine<'a> {
                         let pool = crate::runtime::thermal::frame_pool(
                             &ar_pool,
                             &mut limited,
-                            self.thermal_status.as_deref(),
+                            None,
                         );
-                        let active_perf_hint = match self
-                            .thermal_status
-                            .as_deref()
-                            .map(|st| ThermalLevel::from(st.load(Ordering::Acquire)))
-                        {
-                            Some(t) if t >= ThermalLevel::Moderate => PerfHint::Eco,
-                            _ => cfg.perf_hint,
-                        };
+                        let active_perf_hint = cfg.perf_hint;
                         let n_act = active.len();
 
                         // 1. Batched mu_batch [n_act, mu_dim] via lm_to_dit_proj & res_to_dit_proj
