@@ -1,7 +1,83 @@
 #include <jni.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include "voice_engine.h"
+
+// Convert a Java UTF-16 string to standard RFC 3629 UTF-8 instead of JNI Modified UTF-8
+// (CESU-8), so supplementary characters (emoji, CJK Extension B such as U+20BB7) always pass
+// Rust UTF-8 validation across both Android ART and desktop JVMs. Embedded NULs are replaced
+// with spaces and lone surrogates are replaced with U+FFFD.
+static char* jstring_to_utf8(JNIEnv* env, jstring jstr) {
+    jsize len = (*env)->GetStringLength(env, jstr);
+    if (len < 0) {
+        return NULL;
+    }
+    if (len == 0) {
+        char* empty = (char*)malloc(1);
+        if (empty) {
+            empty[0] = '\0';
+        }
+        return empty;
+    }
+    if ((size_t)len > (SIZE_MAX - 1) / 3) {
+        return NULL;
+    }
+    const jchar* chars = (*env)->GetStringChars(env, jstr, NULL);
+    if (!chars || (*env)->ExceptionCheck(env)) {
+        if (chars) {
+            (*env)->ReleaseStringChars(env, jstr, chars);
+        }
+        return NULL;
+    }
+    char* out = (char*)malloc((size_t)len * 3 + 1);
+    if (!out) {
+        (*env)->ReleaseStringChars(env, jstr, chars);
+        return NULL;
+    }
+    size_t w = 0;
+    for (jsize i = 0; i < len; ++i) {
+        uint32_t u = (uint32_t)chars[i];
+        if (u == 0) {
+            // Preserve a separator instead of fusing tokens across an embedded NUL.
+            out[w++] = ' ';
+            continue;
+        }
+        if (u >= 0xD800u && u <= 0xDBFFu) {
+            if (i + 1 < len) {
+                uint32_t low = (uint32_t)chars[i + 1];
+                if (low >= 0xDC00u && low <= 0xDFFFu) {
+                    uint32_t cp = 0x10000u + (((u - 0xD800u) << 10) | (low - 0xDC00u));
+                    ++i;
+                    out[w++] = (char)(0xF0u | (cp >> 18));
+                    out[w++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+                    out[w++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+                    out[w++] = (char)(0x80u | (cp & 0x3Fu));
+                    continue;
+                }
+            }
+            out[w++] = (char)0xEFu;
+            out[w++] = (char)0xBFu;
+            out[w++] = (char)0xBDu;
+        } else if (u >= 0xDC00u && u <= 0xDFFFu) {
+            out[w++] = (char)0xEFu;
+            out[w++] = (char)0xBFu;
+            out[w++] = (char)0xBDu;
+        } else if (u < 0x80u) {
+            out[w++] = (char)u;
+        } else if (u < 0x800u) {
+            out[w++] = (char)(0xC0u | (u >> 6));
+            out[w++] = (char)(0x80u | (u & 0x3Fu));
+        } else {
+            out[w++] = (char)(0xE0u | (u >> 12));
+            out[w++] = (char)(0x80u | ((u >> 6) & 0x3Fu));
+            out[w++] = (char)(0x80u | (u & 0x3Fu));
+        }
+    }
+    out[w] = '\0';
+    (*env)->ReleaseStringChars(env, jstr, chars);
+    return out;
+}
 
 // Private companion to voice_engine.h, linked with the matching engine build.
 extern VoiceStatus bellbird_stream_enable_audiobook(VoiceStreamHandle* handle);
@@ -133,29 +209,45 @@ Java_io_bellbird_tts_EngineBridge_nativeSynthesizeStream(
         return 0;
     }
 
-    const char* text = (*env)->GetStringUTFChars(env, j_text, NULL);
+    char* text = jstring_to_utf8(env, j_text);
+    if (!text || (*env)->ExceptionCheck(env)) {
+        free(text);
+        if (!(*env)->ExceptionCheck(env) && j_out_status &&
+            (*env)->GetArrayLength(env, j_out_status) >= 1) {
+            jint err = (jint)VOICE_ERR_INTERNAL;
+            (*env)->SetIntArrayRegion(env, j_out_status, 0, 1, &err);
+        }
+        return 0;
+    }
+
     const char* voice_id = (*env)->GetStringUTFChars(env, j_voice_id, NULL);
+    if (!voice_id || (*env)->ExceptionCheck(env)) {
+        free(text);
+        if (voice_id) {
+            (*env)->ReleaseStringUTFChars(env, j_voice_id, voice_id);
+        }
+        if (!(*env)->ExceptionCheck(env) && j_out_status &&
+            (*env)->GetArrayLength(env, j_out_status) >= 1) {
+            jint err = (jint)VOICE_ERR_INTERNAL;
+            (*env)->SetIntArrayRegion(env, j_out_status, 0, 1, &err);
+        }
+        return 0;
+    }
+
     VoiceStreamHandle* handle = NULL;
-    VoiceStatus status = VOICE_ERR_INTERNAL;
+    VoiceStatus status = voice_synthesize_stream(
+        text,
+        voice_id,
+        (float)speech_rate,
+        (const VoiceCancelToken*)(uintptr_t)cancel_token_ptr,
+        &handle
+    );
 
-    if (text && voice_id) {
-        status = voice_synthesize_stream(
-            text,
-            voice_id,
-            (float)speech_rate,
-            (const VoiceCancelToken*)(uintptr_t)cancel_token_ptr,
-            &handle
-        );
-    }
+    free(text);
+    (*env)->ReleaseStringUTFChars(env, j_voice_id, voice_id);
 
-    if (text) {
-        (*env)->ReleaseStringUTFChars(env, j_text, text);
-    }
-    if (voice_id) {
-        (*env)->ReleaseStringUTFChars(env, j_voice_id, voice_id);
-    }
-
-    if (j_out_status && (*env)->GetArrayLength(env, j_out_status) >= 1) {
+    if (!(*env)->ExceptionCheck(env) && j_out_status &&
+        (*env)->GetArrayLength(env, j_out_status) >= 1) {
         jint st = (jint)status;
         (*env)->SetIntArrayRegion(env, j_out_status, 0, 1, &st);
     }

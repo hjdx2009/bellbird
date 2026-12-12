@@ -211,7 +211,8 @@ class PreviewPlayer(
                         )
                     }
                     if (isFinal) {
-                        completed = started && generation.get() == myGen
+                        // A clean zero-byte EOF (e.g. URL-only input stripped by Rust) is normal completion.
+                        completed = generation.get() == myGen
                         break
                     }
                 }
