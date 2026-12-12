@@ -372,11 +372,16 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    // 1. Pure Single Braun Faceplate Header (NO redundant top bar, NO `···` clutter)
-                    _buildFaceplateHeader(pal, isCurrentDefault),
-                    _InsetHairline(inkColor: pal.ink),
+                    // 1. Full-Width Pure Braun Acoustic-Wave Perforated Speaker Grille
+                    BraunTopSpeakerGrille(
+                      palette: pal,
+                      isPlaying: _isPlaying,
+                      amplitude: _amplitude,
+                      height: 134,
+                    ),
 
-                    // 2. Center Reading Hero Stage + Crystal-Clean Vertical Glass Vernier
+                    // 2. Cohesive Main Stage: Voice Title + Lyrics tightly anchored right below
+                    //    the speaker grille on left; Vertical Glass Vernier co-axially locked 1:1 to lyrics on right
                     Expanded(
                       child: GestureDetector(
                         behavior: HitTestBehavior.translucent,
@@ -393,35 +398,46 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
                           child: Row(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
-                              // Left: Confident Modern Heiti Lyrics + Subtle Tappable Excerpt Pill
+                              // Left: Voice Title + Default Pill tightly unified above 7 lyric lines
                               Expanded(
-                                child: _buildLyricsColumn(pal, activeLine),
+                                child: _buildLyricsColumn(
+                                  pal,
+                                  activeLine,
+                                  isCurrentDefault,
+                                ),
                               ),
                               const SizedBox(width: 10),
-                              // Right: Slim Crystal-Clean Vertical Glass Vernier
-                              Padding(
-                                padding: EdgeInsets.symmetric(
-                                  vertical: _isSystemDefaultTts ? 54 : 24,
-                                ),
-                                child: VerticalGlassVernier(
-                                  key: const Key('vertical_glass_vernier'),
-                                  palette: pal,
-                                  progress: visualProgress,
-                                  totalSeconds: _totalSeconds,
-                                  lineCount: _passage.lines.length,
-                                  onScrubStart: () {
-                                    setState(() => _isScrubbing = true);
-                                  },
-                                  onScrubUpdate: (p) {
-                                    setState(() => _progress = p);
-                                  },
-                                  onScrubEnd: (p) {
-                                    setState(() {
-                                      _isScrubbing = false;
-                                      _progress = p;
-                                    });
-                                    _startPreview(startProgress: p);
-                                  },
+                              // Right: Slim Crystal-Clean Vertical Glass Vernier mathematically
+                              // locked 1:1 to the 7-line lyrics block (Line 1 == 00:00, Line 7 == 00:11)
+                              Align(
+                                alignment: Alignment.topCenter,
+                                child: Padding(
+                                  padding: EdgeInsets.only(
+                                    top: _isSystemDefaultTts ? 82 : 74,
+                                  ),
+                                  child: SizedBox(
+                                    height: 332,
+                                    child: VerticalGlassVernier(
+                                      key: const Key('vertical_glass_vernier'),
+                                      palette: pal,
+                                      progress: visualProgress,
+                                      totalSeconds: _totalSeconds,
+                                      lineCount: _passage.lines.length,
+                                      onScrubStart: () {
+                                        setState(() => _isScrubbing = true);
+                                      },
+                                      onScrubUpdate: (p) {
+                                        setState(() => _progress = p);
+                                      },
+                                      onScrubEnd: (p) {
+                                        setState(() {
+                                          _isScrubbing = false;
+                                          _progress = p;
+                                        });
+                                        _startPreview(startProgress: p);
+                                      },
+                                    ),
+                                  ),
                                 ),
                               ),
                             ],
@@ -451,75 +467,61 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     );
   }
 
-  Widget _buildFaceplateHeader(MorandiPalette pal, bool isCurrentDefault) {
-    return BraunTopSpeakerFaceplate(
-      palette: pal,
-      isPlaying: _isPlaying,
-      amplitude: _amplitude,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(26, 36, 24, 18),
-        child: Align(
-          alignment: Alignment.centerLeft,
-          child: FractionallySizedBox(
-            widthFactor: 0.58,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+  Widget _buildVoiceHeaderInline(MorandiPalette pal, bool isCurrentDefault) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        GestureDetector(
+          key: const Key('voice_title_picker_trigger'),
+          behavior: HitTestBehavior.opaque,
+          onTap: () {
+            HapticFeedback.selectionClick();
+            _openVoiceSheet();
+          },
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 2),
+            child: Row(
               mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.center,
               children: [
-                GestureDetector(
-                  key: const Key('voice_title_picker_trigger'),
-                  behavior: HitTestBehavior.opaque,
-                  onTap: () {
-                    HapticFeedback.selectionClick();
-                    _openVoiceSheet();
-                  },
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 2),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.center,
-                      children: [
-                        Flexible(
-                          child: AnimatedSwitcher(
-                            duration: const Duration(milliseconds: 240),
-                            transitionBuilder: (child, anim) =>
-                                FadeTransition(opacity: anim, child: child),
-                            layoutBuilder: (current, previous) => Stack(
-                              alignment: Alignment.centerLeft,
-                              children: [...previous, ?current],
-                            ),
-                            child: Text(
-                              _currentVoice.title,
-                              key: ValueKey('voice_title_${_currentVoice.voiceId}'),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                color: pal.ink,
-                                fontSize: 27,
-                                fontWeight: FontWeight.w700,
-                                letterSpacing: -0.5,
-                                height: 1.15,
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 4),
-                        Icon(
-                          Icons.keyboard_arrow_down_rounded,
-                          size: 22,
-                          color: pal.ink.withValues(alpha: 0.36),
-                        ),
-                      ],
+                Flexible(
+                  child: AnimatedSwitcher(
+                    duration: const Duration(milliseconds: 240),
+                    transitionBuilder: (child, anim) =>
+                        FadeTransition(opacity: anim, child: child),
+                    layoutBuilder: (current, previous) => Stack(
+                      alignment: Alignment.centerLeft,
+                      children: [...previous, ?current],
+                    ),
+                    child: Text(
+                      _currentVoice.title,
+                      key: ValueKey('voice_title_${_currentVoice.voiceId}'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: pal.ink,
+                        fontSize: 27,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: -0.5,
+                        height: 1.15,
+                      ),
                     ),
                   ),
                 ),
-                const SizedBox(height: 10),
-                _buildDefaultVoicePill(pal, isCurrentDefault),
+                const SizedBox(width: 4),
+                Icon(
+                  Icons.keyboard_arrow_down_rounded,
+                  size: 22,
+                  color: pal.ink.withValues(alpha: 0.36),
+                ),
               ],
             ),
           ),
         ),
-      ),
+        const SizedBox(height: 8),
+        _buildDefaultVoicePill(pal, isCurrentDefault),
+      ],
     );
   }
 
@@ -580,7 +582,11 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     );
   }
 
-  Widget _buildLyricsColumn(MorandiPalette pal, int activeLine) {
+  Widget _buildLyricsColumn(
+    MorandiPalette pal,
+    int activeLine,
+    bool isCurrentDefault,
+  ) {
     final lines = _passage.lines;
     final baseFontFamily = Theme.of(context).textTheme.bodyMedium?.fontFamily;
 
@@ -658,21 +664,34 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       children: [
         Expanded(
           child: lines.length <= 7
-              ? Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    for (int i = 0; i < lines.length; i++) buildLineItem(i),
-                    const SizedBox(height: 16),
-                    excerptTag(),
-                  ],
+              ? LayoutBuilder(
+                  builder: (context, constraints) => SingleChildScrollView(
+                    physics: const ClampingScrollPhysics(),
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(minHeight: constraints.maxHeight),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisAlignment: MainAxisAlignment.start,
+                        children: [
+                          SizedBox(height: _isSystemDefaultTts ? 14 : 6),
+                          _buildVoiceHeaderInline(pal, isCurrentDefault),
+                          const SizedBox(height: 22),
+                          for (int i = 0; i < lines.length; i++) buildLineItem(i),
+                          const SizedBox(height: 18),
+                          excerptTag(),
+                        ],
+                      ),
+                    ),
+                  ),
                 )
               : Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
+                    _buildVoiceHeaderInline(pal, isCurrentDefault),
+                    const SizedBox(height: 16),
                     Expanded(
                       child: ListView.builder(
-                        padding: const EdgeInsets.symmetric(vertical: 8),
+                        padding: const EdgeInsets.symmetric(vertical: 6),
                         itemCount: lines.length,
                         itemBuilder: (_, i) => buildLineItem(i),
                       ),
@@ -787,24 +806,6 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
             },
           ),
         ],
-      ),
-    );
-  }
-}
-
-/// Single ultra-fine inset architectural hairline divider (0.6dp, zero double-line clutter).
-class _InsetHairline extends StatelessWidget {
-  const _InsetHairline({required this.inkColor});
-
-  final Color inkColor;
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 26),
-      child: Container(
-        height: 0.6,
-        color: inkColor.withValues(alpha: 0.09),
       ),
     );
   }
