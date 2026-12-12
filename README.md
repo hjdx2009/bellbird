@@ -30,23 +30,22 @@
 ## Why Bellbird
 
 - **One Tiny Engine, Multiple Speech LLMs** — Behind a frozen 6-API C-ABI, a single `1.3 MB` Rust library runs both **Qwen3-TTS-12Hz-1.7B** (primary multi-voice audiobook flagship) and **OpenBMB VoxCPM 1.5** (lightweight 44.1 kHz pipeline) from compact, device-independent `.qtts` packages.
-- **Built for Real Phones & Long-Form Listening** — Runs faster than real-time on flagship Android devices (**`1.88×`** on Qwen3-TTS 1.7B, **`2.23×`** on VoxCPM 1.5), adapts automatically to older tri-cluster phones like **Redmi K60** (Snapdragon 8+ Gen 1), verifies zero word-clipping via our automated **SenseVoice blind benchmark (`DEL = 0/76`)**, and runs background synthesis through a pure native Kotlin `BellbirdTtsService` without ever waking Flutter.
+- **Native background reading and stage benchmarks** — The Kotlin TTS service handles requests without starting Flutter. [Seven replay benchmarks](docs/STAGE_RUNTIME.md) isolate generation, decoding and audio processing.
 - **Private & Zero-Friction by Design** — Weights bundle directly inside the APK via zero-copy `mmap`, zero `INTERNET` permission, Android 15+ 16KB page aligned, and formally signed for seamless upgrades.
 
 ---
 
 ## Performance
 
-Measured on retail Android devices (offline on-device execution):
+These historical Xiaomi 15 runs measure offline synthesis. Real-time factor (RTF) is synthesis time divided by audio duration. Lower is faster.
 
-| Model & Device | Package Size | Speed (E2E RTF ↓) | First-Audio (TTFA) | Peak Memory (RSS) | Blind Deletion Audit |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **Qwen3-TTS 1.7B** · Xiaomi 15 (`B=4` audiobook) | **1.47 GiB** | **`1.88×`** *(RTF `0.533`)* | **`637 ms`** *(cached prefix)* | **`1.55 GB`** | **`0 / 76` (`0.0%`)** |
-| **Qwen3-TTS 1.7B** · Xiaomi 15 (`B=1` single) | **1.47 GiB** | **`1.36×`** *(RTF `0.738`)* | **`637 ms`** *(cached prefix)* | **`1.40 GB`** | **`0 / 76` (`0.0%`)** |
-| **VoxCPM 1.5** · Xiaomi 15 *(44.1 kHz, 6 / 10-step)* | **722 MB** | **`2.23×` / `1.49×`** *(RTF `0.448` / `0.672`)* | **`274` / `315 ms`** | **`624 MB`** | **`0 / 76` (`0.0%`)** |
-| **Multi-Device** · Redmi K60 *(Snapdragon 8+ Gen 1, Doze)* | **1.47 GiB / 722 MB** | `5L CP B=4`: **`9.70 ms/frame`** | **`543 ms`** *(VoxCPM)* | **`609 MB`** *(VoxCPM)* | **`0 / 76` (`0.0%`)** |
+| Model | Workload | Offline RTF | Speed vs. real time |
+|---|---|---:|---:|
+| Qwen3-TTS 1.7B | Five sentences, batched body (B4) | 0.533 | 1.88× |
+| Qwen3-TTS 1.7B | Single sentence (B1) | 0.738 | 1.36× |
+| VoxCPM 1.5 | 6 steps / 10 steps | 0.448 / 0.672 | 2.23× / 1.49× |
 
-*Sustained audiobook testing: `50.0°C` SoC thermal envelope over 30 sentences (`~35°C` battery peak in 1-hour soak), zero memory leak, and `< 33 ms` warm init via on-device `.repack` + `Code2WavTapCache`.*
+**Screen-off playback can still stall.** In two Xiaomi 15 runs at 1.25×, the simulated consumer recorded 17 underruns with M10. SenseVoice detected no deletions in either saved WAV (0/76 characters each). See the [test conditions and per-run data](docs/M10_EVALUATION.md).
 
 ---
 
@@ -70,19 +69,21 @@ libvoice_engine.so  (1.3 MB arm64-v8a · Android 15+ 16KB Aligned)
 | `tools/eval-bench/` | Five-layer blind SenseVoice deletion & live Android playback benchmark |
 | `app/` | Single-page Flutter UI, native Android `BellbirdTtsService` (`io.bellbird.tts`), and C-JNI bridge |
 | `site/` | Live bilingual listening demo published at [keanji-x.github.io/bellbird](https://keanji-x.github.io/bellbird/?lang=en) |
-| `docs/` | Architecture spec ([SPEC.md](docs/SPEC.md)), format ([QTTS_FORMAT.md](docs/QTTS_FORMAT.md)), and evals ([M10_EVALUATION.md](docs/M10_EVALUATION.md)) |
+| [`docs/`](docs/README.md) | Developer guide, [stage interfaces](docs/STAGE_RUNTIME.md), [model format](docs/QTTS_FORMAT.md), and [measurements](docs/M10_EVALUATION.md) |
 
 ---
 
 ## Quick Start
 
+For Rust checks and benchmarks without model weights, start with the [developer guide](docs/README.md). The verification script requires Rust, the Android NDK and Python 3.11+ with NumPy, pytest and PyTorch. Signed APK builds also require Flutter, the Android SDK and signing credentials.
+
 ```bash
-# 1. Run tests + Android arm64-v8a cross-build & 16KB page-alignment verification
-./scripts/verify-all.sh
+# 1. Run packer and Rust tests and build the Android inference backend
+VOICE_BACKEND=kleidiai-backend ./scripts/verify-all.sh
 
 # 2. Pack official weights into .qtts (Qwen3-TTS 1.7B or VoxCPM 1.5)
-python3 -m qtts_packer pack \
-  --model-dir /path/to/Qwen3-TTS-12Hz-1.7B-CustomVoice \
+PYTHONPATH=tools/qtts-packer python3 -m qtts_packer.cli pack \
+  --input /path/to/Qwen3-TTS-12Hz-1.7B-CustomVoice \
   --output target/models/qwen3_tts_1.7b_customvoice.qtts
 
 # 3. Build 16KB-aligned, signed Release APKs (qwen3 | voxcpm15 | shell | all)

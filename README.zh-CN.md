@@ -29,23 +29,22 @@
 ## 核心亮点
 
 - **一套 `1.3 MB` 极小内核，驱动两大旗舰语音大模型** — 通过冻结的 6-API C-ABI 与统一 `.qtts` 紧凑格式，同一份引擎动态驱动 **Qwen3-TTS-12Hz-1.7B**（主力多音色长篇有声书）与 **OpenBMB VoxCPM 1.5**（44.1 kHz 轻量管线）。
-- **为真实手机与长篇听书打磨** — 旗舰手机端可达 **`1.88× – 2.23×` 实时速度**，自适应兼容**红米 K60（骁龙 8+ Gen 1 三年前老机）**等多簇架构，通过 **SenseVoice 五层盲测（`DEL = 0/76` 零吞字）** 客观守住听感底线；息屏后台走纯原生 Kotlin `BellbirdTtsService`，绝不拉起 Flutter 引擎。
+- **后台朗读与分阶段诊断** — 原生 Kotlin 服务处理系统 TTS 请求，无需启动 Flutter。用 [七阶段回放](docs/STAGE_RUNTIME.md) 分别测量生成、解码和音频处理开销。
 - **开箱即用，彻底离线无打扰** — 权重零拷贝 `mmap` 内置、零 `INTERNET` 权限、完整兼容 Android 15+ 16KB 页对齐，配以克制安静的深色莫兰迪单页界面。
 
 ---
 
 ## 真机实测表现
 
-实测于零售版 Android 手机（完全离线本地运行）：
+以下是小米 15 早期版本的离线合成数据。RTF 为合成耗时除以音频时长，越低越快。
 
-| 模型与实测机型 | 模型包体积 | 合成速度（端到端 RTF ↓） | 首包出声（TTFA） | 峰值内存（RSS） | 盲测吞字率 |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **Qwen3-TTS 1.7B** · 小米 15（有声书 `B=4`） | **1.47 GiB** | **`1.88×` 实时** *（RTF `0.533`）* | **`637 ms`** *（热缓存）* | **`1.55 GB`** | **`0 / 76`（`0.0%`）** |
-| **Qwen3-TTS 1.7B** · 小米 15（单短句 `B=1`） | **1.47 GiB** | **`1.36×` 实时** *（RTF `0.738`）* | **`637 ms`** *（热缓存）* | **`1.40 GB`** | **`0 / 76`（`0.0%`）** |
-| **VoxCPM 1.5** · 小米 15 *（44.1 kHz · 6 / 10 步）* | **722 MB** | **`2.23×` / `1.49×`** *（RTF `0.448` / `0.672`）* | **`274` / `315 ms`** | **`624 MB`** | **`0 / 76`（`0.0%`）** |
-| **跨代老机** · 红米 K60 *（骁龙 8+ Gen 1 · 息屏 Doze）* | **1.47 GiB / 722 MB** | `5L CP B=4`：**`9.70 ms/帧`** | **`543 ms`** *（VoxCPM）* | **`609 MB`** *（VoxCPM）* | **`0 / 76`（`0.0%`）** |
+| 模型 | 负载 | 离线 RTF | 相对实时速度 |
+|---|---|---:|---:|
+| Qwen3-TTS 1.7B | 五句有声书，段内 B4 | 0.533 | 1.88× |
+| Qwen3-TTS 1.7B | 单句 B1 | 0.738 | 1.36× |
+| VoxCPM 1.5 | 6 步 / 10 步 | 0.448 / 0.672 | 2.23× / 1.49× |
 
-*长篇稳定性验证：连续 30 句 SoC 结温稳控 `50.0°C`（1 小时连续长测电池峰温 `35.0°C`）、零内存泄漏；端侧 `.repack` + `Code2WavTapCache` 零拷贝缓存热启 `< 33 ms`。*
+**息屏播放仍有欠载。** 在小米 15 的 1.25× 模拟消费测试中，M10 的两轮《秋风旧信》合计出现 17 次欠载。保存的两份 WAV 经 SenseVoice 检查均未检出漏字（每份 0/76）。详见 [对照条件与逐轮记录](docs/M10_EVALUATION.md)。
 
 ---
 
@@ -69,19 +68,21 @@ libvoice_engine.so  （1.3 MB arm64-v8a · Android 15+ 16KB 页对齐）
 | `tools/eval-bench/` | 五层 SenseVoice 盲测吞字与真机播放稳定性评测链 |
 | `app/` | 极简单页 Flutter UI、纯原生 Android 系统 TTS 壳（`io.bellbird.tts`）与 C-JNI 零拷贝桥 |
 | `site/` | 中英双语在线试听官网，部署于 [keanji-x.github.io/bellbird](https://keanji-x.github.io/bellbird/) |
-| `docs/` | 架构规格书（[SPEC.md](docs/SPEC.md)）、容器格式（[QTTS_FORMAT.md](docs/QTTS_FORMAT.md)）与实测评估（[M10_EVALUATION.md](docs/M10_EVALUATION.md)） |
+| [`docs/`](docs/README.md) | 开发导航、[阶段接口](docs/STAGE_RUNTIME.md)、[容器格式](docs/QTTS_FORMAT.md)与[实测数据](docs/M10_EVALUATION.md) |
 
 ---
 
 ## 快速构建
 
+只需测试 Rust 内核或运行无权重基准，可从[开发导航](docs/README.md)开始。下方完整验证需要 Rust、Android NDK，以及带有 NumPy、pytest 和 PyTorch 的 Python 3.11+ 环境。签名打包另需 Flutter、Android SDK 和签名配置。
+
 ```bash
-# 1. 运行全量单测与 Android arm64-v8a 16KB 页对齐校验
-./scripts/verify-all.sh
+# 1. 运行打包器和 Rust 测试，并交叉编译 Android 真实后端
+VOICE_BACKEND=kleidiai-backend ./scripts/verify-all.sh
 
 # 2. 打包官方权重为 .qtts（支持 Qwen3-TTS 1.7B 或 VoxCPM 1.5）
-python3 -m qtts_packer pack \
-  --model-dir /path/to/Qwen3-TTS-12Hz-1.7B-CustomVoice \
+PYTHONPATH=tools/qtts-packer python3 -m qtts_packer.cli pack \
+  --input /path/to/Qwen3-TTS-12Hz-1.7B-CustomVoice \
   --output target/models/qwen3_tts_1.7b_customvoice.qtts
 
 # 3. 一键编译 1.3 MB 引擎并打出 16KB 对齐、正式签名的 Release APK（qwen3 | voxcpm15 | shell | all）
