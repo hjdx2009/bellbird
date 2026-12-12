@@ -10,7 +10,7 @@
 use std::cell::{Cell, UnsafeCell};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -32,9 +32,20 @@ fn in_callback(pool: &SharedPool, f: impl FnOnce()) {
     f();
 }
 
-/// Default active spin iterations (~12k pause cycles ≈ 150–250 µs on mobile/desktop CPUs)
-/// before background workers park on `Condvar` for rapid C-state entry & audiobook battery savings.
+/// Default active spin iterations (~12k pause cycles ≈ 25–50 µs on mobile ARM64 CPUs)
+/// keeping intra-layer matmul barriers lock-free (preventing Android `schedutil` frequency drops)
+/// while still parking rapidly when idle. Set to `0` via `set_spin_iters(0)` during backpressure sleep.
 const DEFAULT_SPIN_ITERS: usize = 12_000;
+
+#[inline]
+fn pack_dispatch_state(epoch: u64, active_workers: usize) -> u64 {
+    (epoch << 16) | ((active_workers as u64) & 0xFFFF)
+}
+
+#[inline]
+fn unpack_dispatch_state(state: u64) -> (u64, usize) {
+    (state >> 16, (state & 0xFFFF) as usize)
+}
 
 /// Execution cluster role for worker affinity selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +79,48 @@ pub fn pin_current_thread_to_core(core_id: usize) -> bool {
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub fn pin_current_thread_to_core(_core_id: usize) -> bool {
     false
+}
+
+/// Attempt to pin the current OS thread to a cluster bitmask of CPU IDs (cooperative with
+/// Linux EAS / Qualcomm WALT / `core_ctl`, letting the OS migrate within the allowed big cluster).
+/// Returns `true` if `sched_setaffinity` succeeded.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn pin_current_thread_to_mask(core_ids: &[usize]) -> bool {
+    if core_ids.is_empty() {
+        return false;
+    }
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        let mut count = 0usize;
+        for &core_id in core_ids {
+            if core_id >= libc::CPU_SETSIZE as usize {
+                return false;
+            }
+            libc::CPU_SET(core_id, &mut set);
+            count += 1;
+        }
+        if count == 0 {
+            return false;
+        }
+        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) == 0
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub fn pin_current_thread_to_mask(_core_ids: &[usize]) -> bool {
+    false
+}
+
+/// Return current thread's OS TID (for Android ADPF `APerformanceHint_createSession`).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn current_thread_tid() -> i32 {
+    unsafe { libc::syscall(libc::SYS_gettid) as i32 }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub fn current_thread_tid() -> i32 {
+    0
 }
 
 /// Read back the current thread's CPU affinity mask on Linux/Android (for verification).
@@ -107,26 +160,40 @@ struct JobDesc {
 }
 
 struct SharedPool {
-    /// Monotonic dispatch epoch bumped by the caller on each `parallel_for` or shutdown.
-    epoch: CachePadded<AtomicUsize>,
-    /// Set to `true` by `Drop` prior to bumping `epoch`.
+    /// Packed `(epoch << 16) | active_workers` published atomically by caller.
+    /// Inactive workers (`worker_id >= active_workers`) skip `job` completely and park at 0% CPU.
+    dispatch_state: CachePadded<AtomicU64>,
+    /// Set to `true` by `Drop` prior to bumping `dispatch_state`.
     shutdown: CachePadded<AtomicBool>,
-    /// Count of background workers that have completed the current epoch.
+    /// Count of active background workers that have completed the current epoch.
     done_count: CachePadded<AtomicUsize>,
     /// Count of background workers currently parked (or entering park) on `wake_cv`.
     parked_workers: CachePadded<AtomicUsize>,
+    /// Bitmask of parked background workers (`bit w` set iff worker `w` is parked; avoids waking
+    /// inactive capped workers when `active_workers < n_threads`).
+    parked_mask: CachePadded<AtomicU64>,
     /// Diagnostic counter of cold-path `Mutex+Condvar` wakeups performed by callers.
     cold_wakeups: CachePadded<AtomicUsize>,
-    /// Lock-free job descriptor synchronized by `epoch` (caller->workers) and `done_count` (workers->caller).
+    /// Lock-free job descriptor synchronized by `dispatch_state` (caller->active workers) and `done_count` (active workers->caller).
     job: UnsafeCell<JobDesc>,
     affinity_failures: AtomicUsize,
     failed: AtomicBool,
     panic_payloads: Mutex<Vec<Box<dyn std::any::Any + Send>>>,
-    /// Cold-path sleep lock/condvar; untouched during active bursts when `parked_workers == 0`.
+    /// Cold-path sleep lock/condvar; untouched during active bursts when no active worker is parked.
     park_lock: Mutex<()>,
     wake_cv: Condvar,
-    /// Number of spin-loop pause iterations before parking.
-    spin_iters: usize,
+    /// Dynamic spin-loop pause iterations before parking (`0` for Eco zero-spin sleep).
+    spin_iters: AtomicUsize,
+    /// Dynamic cap on active workers per `parallel_for` (0 or >= total = uncapped).
+    max_active_workers: AtomicUsize,
+    /// Number of physical CPUs in the current cooperative `affinity_mask`.
+    /// Enforced in `parallel_for` so `active_threads <= mask_core_count` ALWAYS (zero oversubscription!).
+    mask_core_count: AtomicUsize,
+    /// Cooperative cluster affinity mask + version epoch (allows live Full <-> PerfEco switch).
+    affinity_mask: Mutex<Vec<usize>>,
+    mask_epoch: AtomicUsize,
+    /// Registered OS thread IDs (for Android ADPF `APerformanceHintManager`).
+    worker_tids: Mutex<Vec<i32>>,
 }
 
 // Safety: `job` is mutated exclusively by the serialized caller while all background workers
@@ -154,14 +221,31 @@ impl Drop for EpochWaitGuard<'_> {
     #[inline]
     fn drop(&mut self) {
         let mut spins = 0usize;
+        let max_spins = self.shared.spin_iters.load(Ordering::Relaxed);
         while self.shared.done_count.0.load(Ordering::Acquire) < self.expected_done {
-            if spins < self.shared.spin_iters {
+            if spins < max_spins {
                 std::hint::spin_loop();
                 spins += 1;
             } else {
                 thread::yield_now();
             }
         }
+    }
+}
+
+/// RAII guard temporarily capping active workers on a unified `ClusterThreadPool`
+/// (e.g., capping `Batch=4` Q4 TinyGEMM to 4 workers while letting `Code2Wav` use all workers).
+pub struct WorkerCapGuard<'a> {
+    shared: &'a SharedPool,
+    prev: usize,
+}
+
+impl Drop for WorkerCapGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.shared
+            .max_active_workers
+            .store(self.prev, Ordering::Release);
     }
 }
 
@@ -184,18 +268,61 @@ pub struct ClusterThreadPool {
     dispatch_busy: CachePadded<AtomicBool>,
 }
 
+/// Assigns `worker_id` (0 = caller, 1.. = background workers) a distinct physical core slot
+/// within `mask` (`mask[worker_id % mask.len()]`) to prevent Android EAS from energy-packing
+/// multiple barrier-synchronized spin workers onto the same CPU core (which causes 5-6x
+/// lock-holder preemption stalls). Falls back to the full `mask` if single-core pinning fails.
+fn pin_worker_slot_in_mask(worker_id: usize, mask: &[usize]) -> bool {
+    if mask.is_empty() {
+        return false;
+    }
+    let slot = mask[worker_id % mask.len()];
+    if pin_current_thread_to_mask(&[slot]) {
+        return true;
+    }
+    pin_current_thread_to_mask(mask)
+}
+
 impl ClusterThreadPool {
-    /// Build a pool sized and pinned according to `DeviceProfile` and `ClusterRole`.
+    /// Build a pool sized and masked according to `DeviceProfile` and `ClusterRole`.
+    /// Uses cooperative cluster-bitmask affinity intersected with live `Cpus_allowed` so the
+    /// OS scheduler can migrate across healthy cores inside the allowed big cluster.
     pub fn for_role(
         profile: &DeviceProfile,
         role: ClusterRole,
         max_threads: Option<usize>,
     ) -> Self {
         let mut cores = match role {
-            ClusterRole::PerfSteady => profile.steady_perf_cores(),
-            ClusterRole::PrimeBurst => profile.prime_cores(),
-            ClusterRole::VocoderAsync => profile.vocoder_worker_cores(),
-            ClusterRole::AllNonLittle => profile.all_non_little_cores(),
+            ClusterRole::PerfSteady => profile.cooperative_mask(true),
+            ClusterRole::PrimeBurst => {
+                let allowed = DeviceProfile::live_allowed_cpus();
+                let prime = profile.prime_cores();
+                if allowed.is_empty() {
+                    prime
+                } else {
+                    let f: Vec<usize> = prime.into_iter().filter(|c| allowed.contains(c)).collect();
+                    if f.is_empty() {
+                        profile.cooperative_mask_with_allowed(false, &allowed)
+                    } else {
+                        f
+                    }
+                }
+            }
+            ClusterRole::VocoderAsync => {
+                let allowed = DeviceProfile::live_allowed_cpus();
+                let voc = profile.vocoder_worker_cores();
+                if allowed.is_empty() {
+                    voc
+                } else {
+                    let f: Vec<usize> = voc.into_iter().filter(|c| allowed.contains(c)).collect();
+                    if f.is_empty() {
+                        profile.cooperative_mask_with_allowed(false, &allowed)
+                    } else {
+                        f
+                    }
+                }
+            }
+            ClusterRole::AllNonLittle => profile.cooperative_mask(false),
         };
         if let Some(limit) = max_threads {
             cores.truncate(limit.max(1));
@@ -206,9 +333,25 @@ impl ClusterThreadPool {
         Self::with_cores(role, cores)
     }
 
-    /// Build a pool pinned to explicit physical core IDs.
-    /// Core 0 of the slice is used by the calling thread during `parallel_for`,
-    /// while `cores[1..]` run persistent pinned background workers.
+    /// Build a unified pool with `num_threads` workers sharing a cooperative cluster bitmask
+    /// `affinity_mask` (all workers can run on any core in `affinity_mask`).
+    pub fn with_cluster_mask(
+        role: ClusterRole,
+        num_threads: usize,
+        affinity_mask: Vec<usize>,
+        spin_iters: usize,
+    ) -> Self {
+        let mask = if affinity_mask.is_empty() {
+            vec![0]
+        } else {
+            affinity_mask
+        };
+        let count = num_threads.max(1);
+        let core_ids: Vec<usize> = (0..count).map(|i| mask[i % mask.len()]).collect();
+        Self::with_mask_and_spin(role, core_ids, mask, spin_iters)
+    }
+
+    /// Build a pool whose workers share the cluster bitmask of `core_ids`.
     pub fn with_cores(role: ClusterRole, core_ids: Vec<usize>) -> Self {
         Self::with_cores_and_spin(role, core_ids, DEFAULT_SPIN_ITERS)
     }
@@ -219,13 +362,25 @@ impl ClusterThreadPool {
         } else {
             core_ids
         };
+        let mask = core_ids.clone();
+        Self::with_mask_and_spin(role, core_ids, mask, spin_iters)
+    }
+
+    fn with_mask_and_spin(
+        role: ClusterRole,
+        core_ids: Vec<usize>,
+        affinity_mask: Vec<usize>,
+        spin_iters: usize,
+    ) -> Self {
         let num_bg = core_ids.len().saturating_sub(1);
 
+        let mask_len = affinity_mask.len().max(1);
         let shared = Arc::new(SharedPool {
-            epoch: CachePadded(AtomicUsize::new(0)),
+            dispatch_state: CachePadded(AtomicU64::new(0)),
             shutdown: CachePadded(AtomicBool::new(false)),
             done_count: CachePadded(AtomicUsize::new(0)),
             parked_workers: CachePadded(AtomicUsize::new(0)),
+            parked_mask: CachePadded(AtomicU64::new(0)),
             cold_wakeups: CachePadded(AtomicUsize::new(0)),
             affinity_failures: AtomicUsize::new(0),
             failed: AtomicBool::new(false),
@@ -239,7 +394,12 @@ impl ClusterThreadPool {
             }),
             park_lock: Mutex::new(()),
             wake_cv: Condvar::new(),
-            spin_iters,
+            spin_iters: AtomicUsize::new(spin_iters),
+            max_active_workers: AtomicUsize::new(core_ids.len()),
+            mask_core_count: AtomicUsize::new(mask_len),
+            affinity_mask: Mutex::new(affinity_mask),
+            mask_epoch: AtomicUsize::new(1),
+            worker_tids: Mutex::new(Vec::with_capacity(num_bg)),
         });
 
         let mut workers = Vec::with_capacity(num_bg);
@@ -247,7 +407,7 @@ impl ClusterThreadPool {
             let core_id = core_ids[worker_idx + 1];
             let pool = Arc::clone(&shared);
             let handle = thread::Builder::new()
-                .name(format!("voice-{role:?}-c{core_id}"))
+                .name(format!("voice-{role:?}-w{}", worker_idx + 1))
                 .spawn(move || worker_loop(worker_idx + 1, core_id, pool))
                 .expect("spawn voice worker thread");
             workers.push(handle);
@@ -296,6 +456,65 @@ impl ClusterThreadPool {
         self.shared.cold_wakeups.0.load(Ordering::Relaxed)
     }
 
+    /// Dynamically adjust spin iterations (`0` = zero busy-spin Eco mode for screen-off battery).
+    pub fn set_spin_iters(&self, spin_iters: usize) {
+        self.shared.spin_iters.store(spin_iters, Ordering::Release);
+    }
+
+    /// Temporarily cap the number of active workers used by `parallel_for` (e.g., cap `Batch=4`
+    /// Q4 TinyGEMM to 4 workers on a single 6–8 core unified pool without respawning threads).
+    pub fn scoped_worker_cap(&self, max_workers: usize) -> WorkerCapGuard<'_> {
+        let clamped = max_workers.clamp(1, self.core_ids.len());
+        let prev = self
+            .shared
+            .max_active_workers
+            .swap(clamped, Ordering::AcqRel);
+        WorkerCapGuard {
+            shared: &self.shared,
+            prev,
+        }
+    }
+
+    /// Live-update the cooperative cluster bitmask applied to all background workers (and caller)
+    /// without destroying or respawning threads (e.g., Full Big `0-7` <-> Perf Eco `0-5`).
+    pub fn update_affinity_mask(&self, new_mask: &[usize]) {
+        if new_mask.is_empty() {
+            return;
+        }
+        {
+            let mut guard = self
+                .shared
+                .affinity_mask
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *guard == new_mask {
+                return;
+            }
+            guard.clear();
+            guard.extend_from_slice(new_mask);
+        }
+        self.shared
+            .mask_core_count
+            .store(new_mask.len().max(1), Ordering::Release);
+        self.shared.mask_epoch.fetch_add(1, Ordering::Release);
+        let _ = pin_worker_slot_in_mask(0, new_mask);
+    }
+
+    /// Snapshot OS thread IDs of background workers (plus optionally the caller) for Android ADPF.
+    pub fn worker_tids_with_caller(&self) -> Vec<i32> {
+        let mut out = self
+            .shared
+            .worker_tids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let caller = current_thread_tid();
+        if caller > 0 && !out.contains(&caller) {
+            out.push(caller);
+        }
+        out
+    }
+
     #[inline]
     fn acquire_dispatch_lock(&self) -> DispatchGuard<'_> {
         let mut spins = 0usize;
@@ -329,14 +548,24 @@ impl ClusterThreadPool {
         }
         let grain = grain.max(1);
         let n_threads = self.core_ids.len();
+        let mask_cap = self.shared.mask_core_count.load(Ordering::Acquire).max(1);
+        let worker_cap = self
+            .shared
+            .max_active_workers
+            .load(Ordering::Acquire)
+            .min(mask_cap)
+            .clamp(1, n_threads);
         let total_tiles = total_items.div_ceil(grain);
         let active = ACTIVE_POOL.get();
-        if std::ptr::eq(active, Arc::as_ptr(&self.shared)) || n_threads <= 1 || total_tiles <= 1 {
+        if std::ptr::eq(active, Arc::as_ptr(&self.shared))
+            || n_threads <= 1
+            || worker_cap <= 1
+            || total_tiles <= 1
+        {
             in_callback(&self.shared, || f(0, total_items));
             return;
         }
 
-        let num_bg = n_threads - 1;
         let _dispatch_guard = if active.is_null() {
             self.acquire_dispatch_lock()
         } else if self
@@ -352,7 +581,8 @@ impl ClusterThreadPool {
             return;
         };
         self.check_health(); // another caller may have failed while we waited
-        let active_threads = n_threads.min(total_tiles);
+        let active_threads = worker_cap.min(total_tiles);
+        let active_bg = active_threads - 1;
 
         unsafe fn trampoline<F: Fn(usize, usize) + Sync>(ctx: *const (), start: usize, end: usize) {
             let func = &*(ctx as *const F);
@@ -362,7 +592,8 @@ impl ClusterThreadPool {
         let ctx_ptr = (&f as *const F) as *const ();
 
         // Safety: `_dispatch_guard` serializes callers, and the previous epoch waited until
-        // all `num_bg` background workers finished reading `job` (`done_count == num_bg`).
+        // all active background workers of that epoch finished reading `job`. Inactive workers
+        // (`worker_id >= active_threads`) never dereference `job`.
         unsafe {
             let job = &mut *self.shared.job.get();
             job.func = Some(trampoline::<F>);
@@ -373,22 +604,38 @@ impl ClusterThreadPool {
         }
 
         self.shared.done_count.0.store(0, Ordering::Relaxed);
-        let next_epoch = self.shared.epoch.0.load(Ordering::Relaxed).wrapping_add(1);
-        // SeqCst pairs with worker's `parked_workers.fetch_add(1, SeqCst)` + `epoch.load(SeqCst)`
+        let prev_epoch = unpack_dispatch_state(self.shared.dispatch_state.0.load(Ordering::Relaxed)).0;
+        let next_epoch = prev_epoch.wrapping_add(1) & 0x0000_FFFF_FFFF_FFFF;
+        let next_epoch = if next_epoch == 0 { 1 } else { next_epoch };
+        // SeqCst pairs with worker's `parked_mask.fetch_or(..., SeqCst)` + `dispatch_state.load(SeqCst)`
         // to eliminate missed wakeups without taking any lock on the active hot path.
-        self.shared.epoch.0.store(next_epoch, Ordering::SeqCst);
+        self.shared
+            .dispatch_state
+            .0
+            .store(pack_dispatch_state(next_epoch, active_threads), Ordering::SeqCst);
 
-        // Cold-path wakeup ONLY if at least one worker parked after idle timeout.
-        if self.shared.parked_workers.0.load(Ordering::SeqCst) > 0 {
+        // Cold-path wakeup ONLY if at least one ACTIVE worker (`1..active_threads`) is parked!
+        // Inactive workers (`>= active_threads`) stay peacefully parked at 0% CPU.
+        let need_wake = if active_threads <= 64 {
+            let active_mask = if active_threads == 64 {
+                !1u64
+            } else {
+                ((1u64 << active_threads) - 1) & !1u64
+            };
+            (self.shared.parked_mask.0.load(Ordering::SeqCst) & active_mask) != 0
+        } else {
+            self.shared.parked_workers.0.load(Ordering::SeqCst) > 0
+        };
+        if need_wake {
             self.shared.cold_wakeups.0.fetch_add(1, Ordering::Relaxed);
             let _guard = self.shared.park_lock.lock().expect("pool park lock");
             self.shared.wake_cv.notify_all();
         }
 
-        // Wait guard guarantees all background workers finish reading `ctx_ptr` before return/unwind.
+        // Wait guard guarantees all active background workers finish reading `ctx_ptr` before return/unwind.
         let _wait_guard = EpochWaitGuard {
             shared: &self.shared,
-            expected_done: num_bg,
+            expected_done: active_bg,
         };
 
         // Caller thread executes slice 0 immediately (zero handoff latency!).
@@ -407,8 +654,12 @@ impl ClusterThreadPool {
 impl Drop for ClusterThreadPool {
     fn drop(&mut self) {
         self.shared.shutdown.0.store(true, Ordering::SeqCst);
-        let next_epoch = self.shared.epoch.0.load(Ordering::Relaxed).wrapping_add(1);
-        self.shared.epoch.0.store(next_epoch, Ordering::SeqCst);
+        let prev_epoch = unpack_dispatch_state(self.shared.dispatch_state.0.load(Ordering::Relaxed)).0;
+        let next_epoch = prev_epoch.wrapping_add(1) & 0x0000_FFFF_FFFF_FFFF;
+        self.shared.dispatch_state.0.store(
+            pack_dispatch_state(next_epoch, self.core_ids.len()),
+            Ordering::SeqCst,
+        );
         {
             let _guard = self.shared.park_lock.lock().expect("pool shutdown lock");
             self.shared.wake_cv.notify_all();
@@ -448,37 +699,80 @@ fn compute_slice(
     }
 }
 
-fn worker_loop(worker_id: usize, core_id: usize, shared: Arc<SharedPool>) {
-    if !pin_current_thread_to_core(core_id) {
-        shared.affinity_failures.fetch_add(1, Ordering::Relaxed);
+fn worker_loop(worker_id: usize, _core_id: usize, shared: Arc<SharedPool>) {
+    let tid = current_thread_tid();
+    if tid > 0 {
+        let mut tids = shared
+            .worker_tids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        tids.push(tid);
     }
-    let mut seen_epoch = 0usize;
+    let mut applied_mask_epoch = shared.mask_epoch.load(Ordering::Acquire);
+    {
+        let mask = shared
+            .affinity_mask
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if !pin_worker_slot_in_mask(worker_id, &mask) {
+            shared.affinity_failures.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let my_bit: u64 = if worker_id < 64 { 1u64 << worker_id } else { 0 };
+    let mut seen_epoch = 0u64;
 
     loop {
-        // 1. Hot lock-free spin phase (~60k pause cycles ≈ 1–2 ms) for consecutive micro-loop matmuls
-        let mut observed = shared.epoch.0.load(Ordering::Acquire);
-        if observed == seen_epoch {
-            for _ in 0..shared.spin_iters {
+        // 1. Hot lock-free spin phase (dynamically configurable; 0 in Eco/sleep mode)
+        let mut state = shared.dispatch_state.0.load(Ordering::Acquire);
+        let (mut obs_epoch, mut obs_active) = unpack_dispatch_state(state);
+        let mut need_work = obs_epoch != seen_epoch && worker_id < obs_active;
+
+        if !need_work && obs_epoch == seen_epoch {
+            let max_spins = shared.spin_iters.load(Ordering::Relaxed);
+            for _ in 0..max_spins {
                 std::hint::spin_loop();
-                observed = shared.epoch.0.load(Ordering::Acquire);
-                if observed != seen_epoch {
+                state = shared.dispatch_state.0.load(Ordering::Acquire);
+                let (e, a) = unpack_dispatch_state(state);
+                obs_epoch = e;
+                obs_active = a;
+                if obs_epoch != seen_epoch {
+                    need_work = worker_id < obs_active;
                     break;
                 }
             }
         }
 
-        // 2. Cold park phase for audiobook idle battery savings (zero CPU usage when idle)
-        if observed == seen_epoch {
+        // 2. Cold park phase: either spin expired (idle) OR this worker is capped out
+        // (`worker_id >= obs_active`, e.g., Eco 3-core mask on a 4-thread pool).
+        // Capped workers immediately park at 0% CPU without touching `job` or `done_count`!
+        if !need_work {
+            seen_epoch = obs_epoch;
             let mut guard = shared.park_lock.lock().expect("worker park lock");
+            if my_bit != 0 {
+                shared.parked_mask.0.fetch_or(my_bit, Ordering::SeqCst);
+            }
             shared.parked_workers.0.fetch_add(1, Ordering::SeqCst);
             loop {
-                observed = shared.epoch.0.load(Ordering::SeqCst);
-                if observed != seen_epoch || shared.shutdown.0.load(Ordering::Acquire) {
+                if shared.shutdown.0.load(Ordering::Acquire) {
                     break;
+                }
+                state = shared.dispatch_state.0.load(Ordering::SeqCst);
+                let (e, a) = unpack_dispatch_state(state);
+                obs_epoch = e;
+                obs_active = a;
+                if obs_epoch != seen_epoch {
+                    if worker_id < obs_active {
+                        break;
+                    }
+                    seen_epoch = obs_epoch;
                 }
                 guard = shared.wake_cv.wait(guard).expect("worker cv wait");
             }
             shared.parked_workers.0.fetch_sub(1, Ordering::Release);
+            if my_bit != 0 {
+                shared.parked_mask.0.fetch_and(!my_bit, Ordering::Release);
+            }
             drop(guard);
         }
 
@@ -486,11 +780,23 @@ fn worker_loop(worker_id: usize, core_id: usize, shared: Arc<SharedPool>) {
             return;
         }
 
-        seen_epoch = observed;
+        // Refresh distinct physical core slot if caller switched Full <-> PerfEco
+        let cur_mask_epoch = shared.mask_epoch.load(Ordering::Acquire);
+        if cur_mask_epoch != applied_mask_epoch {
+            let mask = shared
+                .affinity_mask
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let _ = pin_worker_slot_in_mask(worker_id, &mask);
+            applied_mask_epoch = cur_mask_epoch;
+        }
+
+        seen_epoch = obs_epoch;
         let _done_guard = WorkerDoneGuard(&shared.done_count.0);
 
-        // Safety: `epoch` Acquire/SeqCst load synchronizes-with caller's SeqCst store after writing `job`.
-        // Caller stays blocked in `EpochWaitGuard` until all `num_bg` workers drop `_done_guard`.
+        // Safety: `dispatch_state` Acquire/SeqCst load synchronizes-with caller's SeqCst store after writing `job`.
+        // Caller stays blocked in `EpochWaitGuard` until all `obs_active - 1` active workers drop `_done_guard`.
         let (func, ctx, total_items, grain, active_workers) = unsafe {
             let job = &*shared.job.get();
             (
@@ -524,7 +830,6 @@ fn worker_loop(worker_id: usize, core_id: usize, shared: Arc<SharedPool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicU64;
     use std::time::Duration;
 
     #[test]
@@ -714,5 +1019,50 @@ mod tests {
             assert!(waiter.join().unwrap());
         });
         assert!(!ran.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn unified_pool_scoped_cap_zero_spin_and_mask_update_work() {
+        let pool = ClusterThreadPool::with_cluster_mask(
+            ClusterRole::AllNonLittle,
+            4,
+            vec![0, 1, 2, 3],
+            64,
+        );
+        // Uncapped dispatch covers all 64 elements cleanly
+        let sum = AtomicUsize::new(0);
+        pool.parallel_for(64, 8, |s, e| {
+            sum.fetch_add(e - s, Ordering::Relaxed);
+        });
+        assert_eq!(sum.load(Ordering::Relaxed), 64);
+
+        // Scoped worker cap (e.g. cap=2, then cap=1) still covers 100% of range and restores
+        {
+            let _cap2 = pool.scoped_worker_cap(2);
+            let s2 = AtomicUsize::new(0);
+            pool.parallel_for(64, 8, |s, e| {
+                s2.fetch_add(e - s, Ordering::Relaxed);
+            });
+            assert_eq!(s2.load(Ordering::Relaxed), 64);
+        }
+        {
+            let _cap1 = pool.scoped_worker_cap(1);
+            let s1 = AtomicUsize::new(0);
+            pool.parallel_for(64, 8, |s, e| {
+                s1.fetch_add(e - s, Ordering::Relaxed);
+            });
+            assert_eq!(s1.load(Ordering::Relaxed), 64);
+        }
+
+        // Zero-spin Eco mode + dynamic cluster mask switch works without respawning threads
+        pool.set_spin_iters(0);
+        pool.update_affinity_mask(&[0, 1]);
+        let s3 = AtomicUsize::new(0);
+        pool.parallel_for(64, 8, |s, e| {
+            s3.fetch_add(e - s, Ordering::Relaxed);
+        });
+        assert_eq!(s3.load(Ordering::Relaxed), 64);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        assert!(!pool.worker_tids_with_caller().is_empty());
     }
 }

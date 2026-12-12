@@ -163,6 +163,8 @@ pub struct DeviceProfile {
 
 impl DeviceProfile {
     /// Discover host hardware topology and select optimal execution defaults.
+    /// Uses Linux EAS `cpu_capacity` (0..1024) + ARM64 `midr_el1` when available, falling back
+    /// to `cpuinfo_max_freq` clustering on non-Android/x86 systems.
     pub fn probe() -> Self {
         let avail = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -170,8 +172,9 @@ impl DeviceProfile {
         let cpu_ids = probe_linux_cpu_ids(avail);
         let logical_cores = cpu_ids.len().max(avail);
         let isa_features = probe_isa_features();
-        let clusters = probe_linux_cpu_clusters(&cpu_ids);
-        Self::from_discovered(
+        let (raw_clusters, cap_by_core, midr_by_core) = probe_linux_cpu_clusters(&cpu_ids);
+        let clusters = classify_clusters_with_signals(raw_clusters, &cap_by_core, &midr_by_core);
+        Self::from_classified(
             std::env::consts::ARCH,
             isa_features,
             logical_cores,
@@ -179,7 +182,7 @@ impl DeviceProfile {
         )
     }
 
-    /// Construct a `DeviceProfile` from already-discovered topology (useful for unit tests
+    /// Construct a `DeviceProfile` from already-discovered raw topology (useful for unit tests
     /// simulating Snapdragon 8 Elite SM8750, 8 Gen 3 SM8650, or mid-range SoCs).
     pub fn from_discovered(
         arch: &'static str,
@@ -187,8 +190,18 @@ impl DeviceProfile {
         logical_cores: usize,
         raw_clusters: Vec<CpuCluster>,
     ) -> Self {
-        let isa_tier = isa_features.best_tier();
         let clusters = classify_clusters(raw_clusters);
+        Self::from_classified(arch, isa_features, logical_cores, clusters)
+    }
+
+    /// Construct a `DeviceProfile` from already-classified clusters (e.g. `cpu_capacity` + `midr_el1`).
+    pub fn from_classified(
+        arch: &'static str,
+        isa_features: IsaFeatures,
+        logical_cores: usize,
+        clusters: Vec<CpuCluster>,
+    ) -> Self {
+        let isa_tier = isa_features.best_tier();
         let non_little_cores: usize = clusters
             .iter()
             .filter(|c| c.kind != ClusterKind::Little)
@@ -331,6 +344,236 @@ impl DeviceProfile {
     pub fn total_cluster_l2_kb(&self) -> u64 {
         self.clusters.iter().map(|c| c.l2_cache_kb).sum()
     }
+
+    /// Read live OS-allowed CPU IDs for the current process's cgroup `cpuset` (reflects dynamic
+    /// Android/HyperOS transitions such as `top-app 0-7` <-> `background 0-2` without being
+    /// polluted by our own thread-local `sched_setaffinity` calls!).
+    pub fn live_allowed_cpus() -> Vec<usize> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            if let Ok(rel_raw) = std::fs::read_to_string("/proc/self/cpuset") {
+                let rel = rel_raw.trim();
+                let suffix = if rel == "/" { "" } else { rel };
+                for candidate in [
+                    format!("/dev/cpuset{suffix}/cpus"),
+                    format!("/sys/fs/cgroup/cpuset{suffix}/cpuset.cpus.effective"),
+                    format!("/sys/fs/cgroup/cpuset{suffix}/cpuset.cpus"),
+                    format!("/sys/fs/cgroup{suffix}/cpuset.cpus.effective"),
+                ] {
+                    if let Ok(raw) = std::fs::read_to_string(&candidate) {
+                        let parsed = parse_cpu_list(&raw);
+                        if !parsed.is_empty() {
+                            return parsed;
+                        }
+                    }
+                }
+            }
+            if let Ok(raw) = std::fs::read_to_string("/sys/devices/system/cpu/online") {
+                let parsed = parse_cpu_list(&raw);
+                if !parsed.is_empty() {
+                    return parsed;
+                }
+            }
+            let mut out = Vec::new();
+            unsafe {
+                let mut set: libc::cpu_set_t = std::mem::zeroed();
+                libc::CPU_ZERO(&mut set);
+                if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set)
+                    == 0
+                {
+                    for cpu in 0..(libc::CPU_SETSIZE as usize) {
+                        if libc::CPU_ISSET(cpu, &set) {
+                            out.push(cpu);
+                        }
+                    }
+                }
+            }
+            out
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            Vec::new()
+        }
+    }
+
+    /// Cooperative 2-guardrail cluster bitmask:
+    /// 1. Always excludes `ClusterKind::Little` (prevents synchronous barrier stragglers).
+    /// 2. In `eco_perf_only` cruise mode, steers to the high-efficiency `Perf` cluster (>= 3 cores)
+    ///    so the OS does not waste 3x power boosting Prime cores during long playback.
+    /// 3. Always intersects with live OS-allowed CPUs (`allowed`) so we never fight `cpuset`/`core_ctl`.
+    pub fn cooperative_mask_with_allowed(&self, eco_perf_only: bool, allowed: &[usize]) -> Vec<usize> {
+        let preferred = if eco_perf_only {
+            self.steady_perf_cores()
+        } else {
+            self.all_non_little_cores()
+        };
+        if allowed.is_empty() {
+            return preferred;
+        }
+        let filtered: Vec<usize> = preferred
+            .iter()
+            .copied()
+            .filter(|c| allowed.contains(c))
+            .collect();
+        if !filtered.is_empty() {
+            return filtered;
+        }
+        // Fallback: if eco_perf_only was fully masked out, try any non-little allowed core
+        if eco_perf_only {
+            let any_big: Vec<usize> = self
+                .all_non_little_cores()
+                .into_iter()
+                .filter(|c| allowed.contains(c))
+                .collect();
+            if !any_big.is_empty() {
+                return any_big;
+            }
+        }
+        // Ultimate fallback (e.g. background cpuset restricted strictly to LITTLE 0-2):
+        // cooperate with the OS rather than failing `sched_setaffinity`!
+        allowed.to_vec()
+    }
+
+    /// Cooperative cluster bitmask intersected with live OS `cpuset` AND dynamically filtered
+    /// against Qualcomm `core_ctl` / kernel paused CPUs (`sched_setaffinity` probe).
+    ///
+    /// This guarantees that every returned core is genuinely un-paused and schedulable right now,
+    /// eliminating lockstep oversubscription when `core_ctl` pauses idle big cores in Doze/thermal.
+    pub fn cooperative_mask(&self, eco_perf_only: bool) -> Vec<usize> {
+        let allowed = Self::live_allowed_cpus();
+        let candidates = self.cooperative_mask_with_allowed(eco_perf_only, &allowed);
+        let unpaused = filter_schedulable_cpus(&candidates);
+        if !unpaused.is_empty() {
+            return unpaused;
+        }
+        if eco_perf_only {
+            let any_big = self.cooperative_mask_with_allowed(false, &allowed);
+            let unpaused_big = filter_schedulable_cpus(&any_big);
+            if !unpaused_big.is_empty() {
+                return unpaused_big;
+            }
+        }
+        candidates
+    }
+}
+
+/// Probe which candidate CPUs are genuinely un-paused and schedulable right now
+/// (detects Qualcomm `core_ctl` `Paused: 1` cores that still appear in `/sys/.../online`
+/// and `/dev/cpuset/.../cpus` but fail `sched_setaffinity(&[c])` with `EINVAL`).
+/// Restores the calling thread's original affinity mask before returning.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn filter_schedulable_cpus(candidates: &[usize]) -> Vec<usize> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    unsafe {
+        let mut saved: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut saved) != 0 {
+            return candidates.to_vec();
+        }
+        let mut ok = Vec::with_capacity(candidates.len());
+        for &cpu in candidates {
+            if cpu >= libc::CPU_SETSIZE as usize {
+                continue;
+            }
+            let mut single: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_ZERO(&mut single);
+            libc::CPU_SET(cpu, &mut single);
+            if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &single) == 0 {
+                ok.push(cpu);
+            }
+        }
+        let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &saved);
+        ok
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn filter_schedulable_cpus(candidates: &[usize]) -> Vec<usize> {
+    candidates.to_vec()
+}
+
+/// Returns true if an ARM64 `MIDR_EL1` identifies a known LITTLE efficiency core family
+/// (ARM implementer `0x41`: Cortex-A35 `0xd04`, A53 `0xd03`, A55 `0xd05`, A510 `0xd46`, A520 `0xd80`).
+#[inline]
+pub fn is_known_little_midr(midr_el1: u64) -> bool {
+    let implementer = ((midr_el1 >> 24) & 0xff) as u8;
+    let part = ((midr_el1 >> 4) & 0xfff) as u16;
+    implementer == 0x41 && matches!(part, 0xd03 | 0xd04 | 0xd05 | 0xd46 | 0xd80)
+}
+
+/// Classify clusters using OS EAS `cpu_capacity` (`0..1024`) and ARM64 `midr_el1` when available.
+/// Naturally handles all-big tri-cluster SoCs (e.g. Dimensity 9300/9400: 1×X4 + 3×X4 + 4×A720
+/// where A720 capacity ~650 >= 50% of 1024) AND big.LITTLE chips (e.g. SM8475 A510 cap=264 < 50%)!
+pub fn classify_clusters_with_signals(
+    mut clusters: Vec<CpuCluster>,
+    cap_by_core: &BTreeMap<usize, u32>,
+    midr_by_core: &BTreeMap<usize, u64>,
+) -> Vec<CpuCluster> {
+    if clusters.is_empty() {
+        return clusters;
+    }
+    let cluster_cap = |c: &CpuCluster| -> u32 {
+        c.core_ids
+            .iter()
+            .filter_map(|id| cap_by_core.get(id).copied())
+            .max()
+            .unwrap_or(0)
+    };
+    let max_cap = clusters.iter().map(cluster_cap).max().unwrap_or(0);
+    if max_cap == 0 && midr_by_core.is_empty() {
+        return classify_clusters(clusters);
+    }
+
+    for c in &mut clusters {
+        c.core_ids.sort_unstable();
+        c.core_ids.dedup();
+    }
+    clusters.sort_by(|a, b| {
+        cluster_cap(b)
+            .cmp(&cluster_cap(a))
+            .then_with(|| b.max_freq_khz.cmp(&a.max_freq_khz))
+    });
+
+    let mut non_little_indices = Vec::new();
+    for (idx, c) in clusters.iter_mut().enumerate() {
+        let cap = cluster_cap(c);
+        let is_little_by_midr = !c.core_ids.is_empty()
+            && c.core_ids
+                .iter()
+                .all(|id| midr_by_core.get(id).copied().is_some_and(is_known_little_midr));
+        let is_little_by_cap = max_cap > 0 && cap > 0 && (cap as u64) * 100 < (max_cap as u64) * 50;
+        if is_little_by_midr || is_little_by_cap {
+            c.kind = ClusterKind::Little;
+        } else {
+            non_little_indices.push(idx);
+        }
+    }
+
+    match non_little_indices.len() {
+        0 => {
+            // Defensive: if every core looked like Little, treat all as Uniform
+            for c in &mut clusters {
+                c.kind = ClusterKind::Uniform;
+            }
+        }
+        1 => {
+            let idx = non_little_indices[0];
+            clusters[idx].kind = if clusters.len() == 1 {
+                ClusterKind::Uniform
+            } else {
+                ClusterKind::Perf
+            };
+        }
+        _ => {
+            let prime_idx = non_little_indices[0];
+            clusters[prime_idx].kind = ClusterKind::Prime;
+            for &idx in &non_little_indices[1..] {
+                clusters[idx].kind = ClusterKind::Perf;
+            }
+        }
+    }
+    clusters
 }
 
 /// Classify sorted (descending max_freq_khz) clusters into Prime / Perf / Little / Uniform.
@@ -427,9 +670,19 @@ fn probe_linux_cpu_ids(fallback_count: usize) -> Vec<usize> {
     (0..fallback_count).collect()
 }
 
-fn probe_linux_cpu_clusters(cpu_ids: &[usize]) -> Vec<CpuCluster> {
-    let mut by_freq: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+fn parse_hex_u64(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    let hex = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    u64::from_str_radix(hex, 16).ok()
+}
+
+fn probe_linux_cpu_clusters(
+    cpu_ids: &[usize],
+) -> (Vec<CpuCluster>, BTreeMap<usize, u32>, BTreeMap<usize, u64>) {
+    let mut by_sig: BTreeMap<(u32, u64), Vec<usize>> = BTreeMap::new();
     let mut l2_by_core: BTreeMap<usize, u64> = BTreeMap::new();
+    let mut cap_by_core: BTreeMap<usize, u32> = BTreeMap::new();
+    let mut midr_by_core: BTreeMap<usize, u64> = BTreeMap::new();
 
     for &id in cpu_ids {
         let freq = std::fs::read_to_string(format!(
@@ -444,33 +697,56 @@ fn probe_linux_cpu_clusters(cpu_ids: &[usize]) -> Vec<CpuCluster> {
         .and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(0);
 
+        let cap = std::fs::read_to_string(format!(
+            "/sys/devices/system/cpu/cpu{id}/cpu_capacity"
+        ))
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+
+        let midr = std::fs::read_to_string(format!(
+            "/sys/devices/system/cpu/cpu{id}/regs/identification/midr_el1"
+        ))
+        .ok()
+        .and_then(|s| parse_hex_u64(&s));
+
         let l2_kb =
             std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{id}/cache/index2/size"))
                 .ok()
                 .map(|s| parse_sysfs_cache_kb(&s))
                 .unwrap_or(0);
 
-        if freq > 0 {
-            by_freq.entry(freq).or_default().push(id);
+        if cap > 0 {
+            cap_by_core.insert(id, cap);
+        }
+        if let Some(m) = midr {
+            midr_by_core.insert(id, m);
+        }
+        if freq > 0 || cap > 0 {
+            by_sig.entry((cap, freq)).or_default().push(id);
         }
         if l2_kb > 0 {
             l2_by_core.insert(id, l2_kb);
         }
     }
 
-    if by_freq.is_empty() {
+    if by_sig.is_empty() {
         let l2_kb = l2_by_core.values().copied().max().unwrap_or(0);
-        return vec![CpuCluster {
-            kind: ClusterKind::Uniform,
-            max_freq_khz: 0,
-            l2_cache_kb: l2_kb,
-            core_ids: cpu_ids.to_vec(),
-        }];
+        return (
+            vec![CpuCluster {
+                kind: ClusterKind::Uniform,
+                max_freq_khz: 0,
+                l2_cache_kb: l2_kb,
+                core_ids: cpu_ids.to_vec(),
+            }],
+            cap_by_core,
+            midr_by_core,
+        );
     }
 
-    by_freq
+    let clusters = by_sig
         .into_iter()
-        .map(|(max_freq_khz, core_ids)| {
+        .map(|((_cap, max_freq_khz), core_ids)| {
             let l2_cache_kb = core_ids
                 .iter()
                 .filter_map(|id| l2_by_core.get(id).copied())
@@ -483,7 +759,8 @@ fn probe_linux_cpu_clusters(cpu_ids: &[usize]) -> Vec<CpuCluster> {
                 core_ids,
             }
         })
-        .collect()
+        .collect();
+    (clusters, cap_by_core, midr_by_core)
 }
 
 /// Probe runtime CPU ISA features.
@@ -669,5 +946,52 @@ mod tests {
         let dot = IsaFeatures::from_arm64_hwcaps(1 << 20, 0);
         assert_eq!(dot.q4_tag(IsaTier::ArmDotProd), 1);
         assert_eq!(dot.q4_tag(IsaTier::ArmI8mm), 0);
+    }
+
+    #[test]
+    fn cpu_capacity_preserves_all_big_dimensity_9300_and_excludes_k60_a510() {
+        let isa = IsaFeatures::from_arm64_hwcaps((1 << 10) | (1 << 20), (1 << 1) | (1 << 13));
+
+        // 1. MediaTek Dimensity 9300/9400: 1xX4 (cap 1024) + 3xX4 (cap 900) + 4xA720 (cap 650)
+        // Old 3-cluster heuristic would wrongly discard 4xA720 as Little; cpu_capacity keeps all 8!
+        let d9300_raw = vec![
+            CpuCluster { kind: ClusterKind::Uniform, max_freq_khz: 2_000_000, l2_cache_kb: 0, core_ids: vec![0, 1, 2, 3] },
+            CpuCluster { kind: ClusterKind::Uniform, max_freq_khz: 2_850_000, l2_cache_kb: 0, core_ids: vec![4, 5, 6] },
+            CpuCluster { kind: ClusterKind::Uniform, max_freq_khz: 3_250_000, l2_cache_kb: 0, core_ids: vec![7] },
+        ];
+        let mut d9300_cap = BTreeMap::new();
+        for c in 0..4 { d9300_cap.insert(c, 650); }
+        for c in 4..7 { d9300_cap.insert(c, 900); }
+        d9300_cap.insert(7, 1024);
+        let d9300_classified = classify_clusters_with_signals(d9300_raw, &d9300_cap, &BTreeMap::new());
+        let d9300 = DeviceProfile::from_classified("aarch64", isa, 8, d9300_classified);
+        assert!(d9300.clusters.iter().all(|c| c.kind != ClusterKind::Little));
+        assert_eq!(d9300.all_non_little_cores().len(), 8);
+        assert_eq!(d9300.recommended_batch_size, 4);
+
+        // 2. Real Redmi K60 (SM8475): cap=264 / midr=0x410fd463 (A510), cap=805 (A710), cap=1024 (X2)
+        let k60_raw = vec![
+            CpuCluster { kind: ClusterKind::Uniform, max_freq_khz: 1_804_800, l2_cache_kb: 0, core_ids: vec![0, 1, 2, 3] },
+            CpuCluster { kind: ClusterKind::Uniform, max_freq_khz: 2_496_000, l2_cache_kb: 0, core_ids: vec![4, 5, 6] },
+            CpuCluster { kind: ClusterKind::Uniform, max_freq_khz: 2_995_200, l2_cache_kb: 0, core_ids: vec![7] },
+        ];
+        let mut k60_cap = BTreeMap::new();
+        let mut k60_midr = BTreeMap::new();
+        for c in 0..4 { k60_cap.insert(c, 264); k60_midr.insert(c, 0x0000_0000_410f_d463); }
+        for c in 4..7 { k60_cap.insert(c, 805); k60_midr.insert(c, 0x0000_0000_412f_d470); }
+        k60_cap.insert(7, 1024); k60_midr.insert(7, 0x0000_0000_412f_d480);
+        let k60_classified = classify_clusters_with_signals(k60_raw, &k60_cap, &k60_midr);
+        let k60 = DeviceProfile::from_classified("aarch64", isa, 8, k60_classified);
+        assert_eq!(k60.clusters[0].kind, ClusterKind::Prime);
+        assert_eq!(k60.clusters[1].kind, ClusterKind::Perf);
+        assert_eq!(k60.clusters[2].kind, ClusterKind::Little);
+        assert_eq!(k60.cooperative_mask_with_allowed(false, &[0, 1, 2, 3, 4, 5, 6, 7]), vec![7, 4, 5, 6]);
+        assert_eq!(k60.cooperative_mask_with_allowed(true, &[0, 1, 2, 3, 4, 5, 6, 7]), vec![4, 5, 6]);
+        // HyperOS core_ctl masking cpu5 & cpu7 -> seamlessly intersects to [4, 6]
+        assert_eq!(k60.cooperative_mask_with_allowed(true, &[0, 1, 2, 3, 4, 6]), vec![4, 6]);
+        // HyperOS background cpuset (0-2 only LITTLE) -> degrades cleanly without failing affinity
+        assert_eq!(k60.cooperative_mask_with_allowed(true, &[0, 1, 2]), vec![0, 1, 2]);
+        assert!(is_known_little_midr(0x410f_d463));
+        assert!(!is_known_little_midr(0x514f_0014));
     }
 }

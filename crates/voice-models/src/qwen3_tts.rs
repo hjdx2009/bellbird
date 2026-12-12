@@ -9,7 +9,7 @@
 //!   and every 5 ms while awaiting stream chunks (`< 20ms` cancellation SLA).
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -20,8 +20,10 @@ use voice_contract::{
     AUDIO_BYTES_PER_SAMPLE, AUDIO_SAMPLE_RATE,
 };
 use voice_hal::dsp::{f32_to_pcm16_le, SonicStreamScaler};
-use voice_hal::thread_pool::pin_current_thread_to_core;
-use voice_hal::{ClusterRole, ClusterThreadPool, DeviceProfile, RepackCache};
+use voice_hal::{
+    pin_current_thread_to_mask, query_thermal_headroom, AdpfHintSession, ClusterRole,
+    ClusterThreadPool, DeviceProfile, RepackCache,
+};
 
 use crate::code2wav::{Code2WavDecoder, Code2WavDims, Code2WavTapCache};
 use crate::qtts_format::QttsContainer;
@@ -44,7 +46,142 @@ pub const LEFT_CONTEXT_FRAMES: usize = 0;
 /// Natural inter-sentence silence pause inserted between sentences in an audiobook paragraph (~180 ms).
 pub const INTER_SENTENCE_PAUSE_MS: usize = 180;
 const STREAM_CHANNEL_CAPACITY: usize = 64;
-const VOCODER_JOB_QUEUE_CAPACITY: usize = 32;
+
+/// Closed-loop buffer-slack controller for unified-pool audiobook synthesis.
+///
+/// Tracks real-time EMA compute pace (`b1_ms/f`, `b4_lane_ms/f`, `c2w_ms/f`) and total
+/// unplayed audio slack `S_total(t)` (counting BOTH client-accepted PCM and Rust unread PCM,
+/// so it remains accurate under M9's `PcmBudget = 3s` unread cap!).
+///
+/// Invariant: NEVER enters `Batch >= 2` unless `S_total(t)` covers the front-lane deficit of
+/// the upcoming batch wave plus a 2.5s safety margin — eliminating premature `Batch=4`
+/// starvation under daily/screen-off clock caps (e.g., Xiaomi 15 2.65/2.74 GHz).
+#[derive(Debug, Clone)]
+struct WatermarkController {
+    ema_b1_ms_per_frame: f64,
+    ema_b4_lane_ms_per_frame: f64,
+    ema_c2w_ms_per_frame: f64,
+    observed_b1_waves: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WaveDecision {
+    batch_size: usize,
+    eco_perf_only: bool,
+}
+
+impl Default for WatermarkController {
+    fn default() -> Self {
+        Self {
+            // Conservative daily-clock defaults (e.g. SM8750 @ 2.74 GHz) before live EMA updates
+            ema_b1_ms_per_frame: 48.0,
+            ema_b4_lane_ms_per_frame: 130.0,
+            ema_c2w_ms_per_frame: 20.0,
+            observed_b1_waves: 0,
+        }
+    }
+}
+
+impl WatermarkController {
+    const EMA_ALPHA: f64 = 0.35;
+
+    #[inline]
+    fn update_ema(slot: &mut f64, observed_ms_per_frame: f64) {
+        if observed_ms_per_frame.is_finite() && observed_ms_per_frame > 0.5 {
+            *slot = Self::EMA_ALPHA * observed_ms_per_frame + (1.0 - Self::EMA_ALPHA) * (*slot);
+        }
+    }
+
+    fn observe_b1(&mut self, frames: usize, ar_ms: f64) {
+        if frames >= 4 && ar_ms > 0.0 {
+            let obs = ar_ms / frames as f64;
+            if self.observed_b1_waves == 0 {
+                self.ema_b1_ms_per_frame = obs;
+            } else {
+                Self::update_ema(&mut self.ema_b1_ms_per_frame, obs);
+            }
+            self.observed_b1_waves += 1;
+        }
+    }
+
+    fn observe_b4_lane(&mut self, front_lane_frames: usize, batch_ar_ms: f64) {
+        if front_lane_frames >= 4 && batch_ar_ms > 0.0 {
+            Self::update_ema(
+                &mut self.ema_b4_lane_ms_per_frame,
+                batch_ar_ms / front_lane_frames as f64,
+            );
+        }
+    }
+
+    fn observe_c2w(&mut self, frames: usize, c2w_ms: f64) {
+        if frames >= 4 && c2w_ms > 0.0 {
+            Self::update_ema(&mut self.ema_c2w_ms_per_frame, c2w_ms / frames as f64);
+        }
+    }
+
+    /// True if observed `B=1` AR + `Code2Wav` pace is faster than real-time playback at `rate`,
+    /// meaning staying in `B=1` can actively build unplayed slack `S_total(t)`.
+    fn b1_can_build_slack(&self, rate: f32) -> bool {
+        let frame_play_ms = 80.0 / (rate as f64).clamp(0.5, 2.5);
+        (self.ema_b1_ms_per_frame + self.ema_c2w_ms_per_frame) < frame_play_ms * 0.96
+    }
+
+    /// Required total unplayed audio slack (seconds) before starting a `Batch >= 2` wave.
+    fn batch_ready_sec(&self, next_sentence_chars: usize, rate: f32) -> f64 {
+        let rate_f = (rate as f64).clamp(0.5, 2.5);
+        let r_play = 12.5 * rate_f;
+        let step_ms = (self.ema_b4_lane_ms_per_frame + self.ema_c2w_ms_per_frame).max(1.0);
+        let r_b4_lane = 1000.0 / step_ms;
+        let deficit = (1.0 - r_b4_lane / r_play).clamp(0.20, 0.85);
+        let est_frames = (next_sentence_chars.clamp(6, 80) * 4 + 12) as f64;
+        let next_est_sec = (est_frames / 12.5) / rate_f;
+        (next_est_sec * deficit + 2.5).clamp(4.5, 10.0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decide_wave(
+        &self,
+        total_lead_sec: Option<f64>,
+        next_sentence_chars: usize,
+        rate: f32,
+        max_batch: usize,
+        remaining: usize,
+        thermal: ThermalLevel,
+        thermal_eco: bool,
+        headroom_hot: bool,
+    ) -> WaveDecision {
+        let force_eco = thermal_eco || thermal >= ThermalLevel::Moderate || headroom_hot;
+        if remaining < 2 || max_batch <= 1 || thermal >= ThermalLevel::Severe || headroom_hot {
+            return WaveDecision {
+                batch_size: 1,
+                eco_perf_only: force_eco,
+            };
+        }
+        let s_total = total_lead_sec.unwrap_or(0.0);
+        let s_ready = self.batch_ready_sec(next_sentence_chars, rate);
+        if s_total >= s_ready {
+            // CRUISE_BATCH: proven cushion covers Batch front-lane deficit -> Perf-Only Eco Batch!
+            WaveDecision {
+                batch_size: max_batch.min(remaining),
+                eco_perf_only: true,
+            }
+        } else if self.observed_b1_waves > 0 && !self.b1_can_build_slack(rate) {
+            // Throughput rescue for mid-tier SoCs where B=1 itself is slower than real-time:
+            // staying in B=1 can never build slack, so engage batched TinyGEMM on Full Big cores!
+            WaveDecision {
+                batch_size: max_batch.min(remaining),
+                eco_perf_only: force_eco,
+            }
+        } else {
+            // STARTUP / BUILD_RUNWAY: B=1 can build slack faster than real-time; stay on Full Big
+            // cores (unless thermal pressure requests Eco) so AudioTrack NEVER starves!
+            WaveDecision {
+                batch_size: 1,
+                eco_perf_only: force_eco,
+            }
+        }
+    }
+}
 
 #[inline]
 fn stream_chunk_threshold(emitted: usize, is_first_sentence: bool, is_batch_lane: bool, rate: f32) -> usize {
@@ -102,7 +239,8 @@ fn early_second_chunk(
 }
 
 /// Target estimated lead before switching from B=1 to batched AR.
-/// The number of extra B=1 sentences is bounded even without PCM feedback.
+/// Retained for legacy compatibility; production scheduling uses `WatermarkController`.
+#[allow(dead_code)]
 #[inline]
 fn target_batch_cushion_sec(rate: f32) -> f64 {
     if rate > 1.35 {
@@ -111,28 +249,6 @@ fn target_batch_cushion_sec(rate: f32) -> f64 {
         2.4
     } else {
         1.4
-    }
-}
-
-#[inline]
-fn target_lead_in_ar_frames(rate: f32) -> usize {
-    if rate > 1.35 {
-        56
-    } else if rate > 1.05 {
-        48
-    } else {
-        36
-    }
-}
-
-#[inline]
-fn max_extra_b1_lead_in(rate: f32) -> usize {
-    if rate > 1.35 {
-        1
-    } else if rate > 1.05 {
-        1
-    } else {
-        1
     }
 }
 
@@ -243,10 +359,11 @@ pub(crate) fn refresh_vocoder_pool(
     };
     if pool.role() != role || pool.num_threads() != threads {
         *pool = ClusterThreadPool::for_role(profile, role, Some(threads));
-        let _ = pin_current_thread_to_core(pool.core_ids()[0]);
+        let _ = pin_current_thread_to_mask(pool.core_ids());
     }
 }
 
+#[cfg(test)]
 fn make_ar_pool(profile: &DeviceProfile, batch_size: usize, threads: usize) -> ClusterThreadPool {
     let mut cores = profile.ar_worker_cores_for_batch(batch_size);
     cores.truncate(threads.max(1));
@@ -543,24 +660,52 @@ pub(crate) enum StreamItem {
 
 /// Bytes ready inside Rust, including the partially consumed block. Android's
 /// playback position is unknown. Permit one oversized block on an empty queue.
-#[derive(Default)]
 pub(crate) struct PcmBudget {
     bytes: std::sync::Mutex<usize>,
     changed: std::sync::Condvar,
+    limit: usize,
+}
+
+impl Default for PcmBudget {
+    fn default() -> Self {
+        Self::with_limit(Self::MAX)
+    }
 }
 
 impl PcmBudget {
     const MAX: usize = 3 * AUDIO_SAMPLE_RATE as usize * AUDIO_BYTES_PER_SAMPLE;
 
+    fn with_limit(limit: usize) -> Self {
+        Self {
+            bytes: std::sync::Mutex::new(0),
+            changed: std::sync::Condvar::new(),
+            limit: limit.max(AUDIO_SAMPLE_RATE as usize * AUDIO_BYTES_PER_SAMPLE),
+        }
+    }
+
+    /// Reads optional `VOICE_PCM_BUDGET_SECS` (3..=60s, default 3s) so deep lookahead
+    /// Burst-and-Sleep experiments can widen the Rust ring buffer without changing C-ABI.
+    fn from_env() -> Self {
+        let secs = std::env::var("VOICE_PCM_BUDGET_SECS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .map(|s| s.clamp(3, 60))
+            .unwrap_or(3);
+        Self::with_limit(secs * AUDIO_SAMPLE_RATE as usize * AUDIO_BYTES_PER_SAMPLE)
+    }
+
     fn reserve(&self, n: usize, cancel: &CancelToken) -> Result<(), TtsError> {
         let mut queued = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
-        while *queued > 0 && queued.saturating_add(n) > Self::MAX {
+        while *queued > 0 && queued.saturating_add(n) > self.limit {
             if cancel.is_cancelled() {
                 return Err(TtsError::Cancelled);
             }
             // External C cancellation is atomic and does not take this mutex.
-            queued = self.changed.wait_timeout(queued, Duration::from_millis(10))
-                .unwrap_or_else(|e| e.into_inner()).0;
+            queued = self
+                .changed
+                .wait_timeout(queued, Duration::from_millis(10))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
         if cancel.is_cancelled() {
             return Err(TtsError::Cancelled);
@@ -584,7 +729,10 @@ pub(crate) struct StreamSender {
 
 impl StreamSender {
     pub(crate) fn new(tx: SyncSender<StreamItem>) -> Self {
-        Self { tx, budget: Arc::default() }
+        Self {
+            tx,
+            budget: Arc::new(PcmBudget::from_env()),
+        }
     }
 
     pub(crate) fn budget(&self) -> Arc<PcmBudget> {
@@ -939,39 +1087,6 @@ pub fn synthesize_paragraph_f32(
     Ok((pcm_out, stats))
 }
 
-struct VocoderChunkJob {
-    frames: Vec<[u16; NUM_CODEBOOKS]>,
-    /// True on the first chunk of a new sentence -> resets stateful `Code2WavStreamState`.
-    reset_stream: bool,
-    prepend_silence_samples: usize,
-}
-
-fn send_vocoder_job_cancellable(
-    tx: &SyncSender<VocoderChunkJob>,
-    mut job: VocoderChunkJob,
-    cancel: &CancelToken,
-    abort_flag: &AtomicBool,
-) -> Result<(), TtsError> {
-    loop {
-        if cancel.is_cancelled() {
-            return Err(TtsError::Cancelled);
-        }
-        if abort_flag.load(Ordering::Acquire) {
-            return Err(TtsError::Cancelled);
-        }
-        match tx.try_send(job) {
-            Ok(()) => return Ok(()),
-            Err(TrySendError::Full(returned)) => {
-                job = returned;
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            Err(TrySendError::Disconnected(_)) => {
-                return Err(TtsError::Cancelled);
-            }
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn synthesize_streaming_inner(
     ar: &Qwen3ArEngine<'_>,
@@ -1017,18 +1132,27 @@ fn synthesize_streaming_inner(
     Ok(())
 }
 
-/// Shared dual-cluster audiobook scheduler backing both `Qwen3TtsPipeline::synthesize_stream`
+/// Unified big-core audiobook scheduler backing `Qwen3TtsPipeline::synthesize_stream`
 /// and `voice-cli synth` / `voice-cli bench-paragraph`.
 ///
-/// Stream the first sentence at B=1. Recheck live thermal limits before every subsequent
-/// batch and each vocoder chunk, preserving playback order across active lanes.
+/// Architecture (M10):
+/// - **Single Unified Cooperative Pool** (`ClusterThreadPool::with_cluster_mask`): eliminates static
+///   dual-pool core partitioning (`6+2`/`4+4`/`3+1`). All non-LITTLE cores are shared via priority
+///   time-slicing (`Code2Wav` gets all usable cores via RAII `scoped_worker_cap`, while `Batch=4`
+///   AR caps itself to 4 cores for the L2 sweet spot).
+/// - **Closed-Loop `WatermarkController`**: tracks total unplayed audio slack `S_total(t)`
+///   (counting BOTH client-accepted PCM and Rust unread PCM) + live EMA frame rates, never
+///   entering `Batch=4` prematurely when cushion cannot cover the front-lane deficit.
+/// - **Cooperative OS / ADPF + Zero-Spin Backpressure**: registers active worker TIDs with Android
+///   `APerformanceHintManager` during bursts, polls `AThermal_getThermalHeadroom`, and parks all
+///   workers at 0% CPU whenever M9 `PcmBudget` applies backpressure (Burst-and-Sleep).
 fn execute_dual_cluster_audiobook<E>(
     ar: &Qwen3ArEngine<'_>,
     c2w: &Code2WavDecoder<'_>,
     profile: &DeviceProfile,
     opts: &ParagraphSynthOptions,
     cancel: &CancelToken,
-    mut on_pcm_chunk: E,
+    on_pcm_chunk: E,
 ) -> Result<ParagraphSynthStats, TtsError>
 where
     E: FnMut(&[f32]) -> Result<(), TtsError> + Send,
@@ -1056,7 +1180,7 @@ where
             ThermalLevel::from(status.load(Ordering::Acquire))
         })
     };
-    let remaining = sentences.len().saturating_sub(1);
+    let remaining_init = sentences.len().saturating_sub(1);
     let batch_limit = |level, count| {
         let auto = select_batch_size(profile, level, count);
         let cap = if level >= ThermalLevel::Moderate {
@@ -1066,28 +1190,81 @@ where
         };
         opts.batch_size_override.unwrap_or(auto).clamp(1, cap)
     };
-    let batch_size = batch_limit(live_level(), remaining);
+    let batch_size = batch_limit(live_level(), remaining_init);
 
-    // Keep AR and concurrent vocoding on separate clusters when possible.
+    // Cooperative 2-guardrail masks intersected with live OS `Cpus_allowed`:
+    // 1. `full_mask`: all non-LITTLE big cores (for ultra-low TTFA & Code2Wav burst)
+    // 2. `eco_mask`: high-efficiency Perf cluster (for cool Cruise Batch / thermal headroom)
+    let full_mask = profile.cooperative_mask(false);
+    let eco_mask = profile.cooperative_mask(true);
+    let initial_level = live_level();
+    let thermal_max_threads = |level: ThermalLevel, hot: bool| -> usize {
+        if hot || level >= ThermalLevel::Severe {
+            2
+        } else if level == ThermalLevel::Moderate {
+            4
+        } else {
+            8
+        }
+    };
+    let physical_big_cap = profile.all_non_little_cores().len().clamp(1, 8);
+    let max_pool_threads = opts
+        .vocoder_threads_override
+        .or(opts.ar_b1_threads_override)
+        .unwrap_or(physical_big_cap)
+        .clamp(1, physical_big_cap);
+    let pool_threads = max_pool_threads.min(thermal_max_threads(initial_level, false));
+
+    let ar_b1_default = if physical_big_cap <= 4 {
+        physical_big_cap
+    } else {
+        select_ar_threads_for_batch(profile, initial_level, 1)
+    };
     let ar_b1_threads = opts
         .ar_b1_threads_override
         .unwrap_or(usize::MAX)
-        .clamp(1, select_ar_threads_for_batch(profile, live_level(), 1));
+        .clamp(1, ar_b1_default.min(pool_threads));
     let ar_batch_threads = opts.ar_batch_threads_override.unwrap_or(usize::MAX).clamp(
         1,
-        select_ar_threads_for_batch(profile, live_level(), batch_size.max(2)),
+        select_ar_threads_for_batch(profile, initial_level, batch_size.max(2)).min(pool_threads),
     );
-    let (_, default_voc_threads) = select_thermal_threads(profile, live_level());
     let voc_threads = opts
         .vocoder_threads_override
-        .unwrap_or(default_voc_threads)
-        .clamp(1, default_voc_threads);
+        .unwrap_or(pool_threads)
+        .clamp(1, pool_threads);
 
-    let mut voc_pool =
-        ClusterThreadPool::for_role(profile, ClusterRole::VocoderAsync, Some(voc_threads));
+    // Cold start S1 always runs on Full Big cores (for minimum TTFA & rapid runway building),
+    // entering Eco Perf-Only only when the device is already warm or once Cruise Batch slack is built.
+    let start_eco = initial_level >= ThermalLevel::Moderate
+        || query_thermal_headroom(10).is_some_and(|h| h.should_prefer_eco());
+    let init_mask = if start_eco { &eco_mask } else { &full_mask };
+    if let Some(&slot0) = init_mask.first() {
+        if !pin_current_thread_to_mask(&[slot0]) {
+            let _ = pin_current_thread_to_mask(init_mask);
+        }
+    }
+    let unified_pool = ClusterThreadPool::with_cluster_mask(
+        ClusterRole::AllNonLittle,
+        pool_threads,
+        init_mask.clone(),
+        12_000,
+    );
+
+    // Register active worker TIDs with Android ADPF (graceful no-op on host / API < 33).
+    // Automatically closed when dropped at the end of synthesis or cancellation.
+    let adpf_session = AdpfHintSession::try_new(
+        &unified_pool.worker_tids_with_caller(),
+        Duration::from_millis(120),
+    );
+
     let rate = opts.speech_rate.clamp(0.5, 2.5);
     let apply_sonic = (rate - 1.0).abs() >= 1e-3;
     let pause_samples = (AUDIO_SAMPLE_RATE as usize * opts.inter_sentence_pause_ms) / 1000;
+    let silence_buf = if pause_samples > 0 {
+        vec![0.0f32; pause_samples]
+    } else {
+        Vec::new()
+    };
 
     let make_ar_cfg = |s_idx: usize, sentence: &str| -> ArGenerateConfig {
         let char_count = sentence.chars().count().max(1);
@@ -1112,491 +1289,460 @@ where
         }
     };
 
-    let t_wall = Instant::now();
-    let num_sentences = sentences.len();
-    let (job_tx, job_rx) = mpsc::sync_channel::<VocoderChunkJob>(VOCODER_JOB_QUEUE_CAPACITY);
-    let abort_flag = AtomicBool::new(false);
-    let ar_done_flag = AtomicBool::new(false);
-    let emitted_samples_atomic = AtomicU64::new(0);
-    let first_pcm_ms_atomic = AtomicU64::new(0);
+    struct EmitCtx<'a, E> {
+        c2w: &'a Code2WavDecoder<'a>,
+        pool: &'a ClusterThreadPool,
+        adpf: &'a Option<AdpfHintSession>,
+        cancel: &'a CancelToken,
+        eco_mask_len: usize,
+        voc_threads: usize,
+        rate: f32,
+        apply_sonic: bool,
+        silence_buf: &'a [f32],
+        t_wall: Instant,
+        stream_scaler: SonicStreamScaler,
+        c2w_state: crate::code2wav::Code2WavStreamState,
+        controller: WatermarkController,
+        code2wav_ms: f64,
+        ttfa_ms: Option<f64>,
+        first_pcm_ms_plus_one: u64,
+        total_samples: u64,
+        on_pcm_chunk: E,
+    }
 
-    let (ar_stats, voc_stats) = std::thread::scope(|scope| -> Result<_, TtsError> {
-        // Keep the sender inside the scope so unwinding AR closes the vocoder queue.
-        let job_tx = job_tx;
-        let abort_ref = &abort_flag;
-        let ar_done_ref = &ar_done_flag;
-        let emitted_samples_ref = &emitted_samples_atomic;
-        let first_pcm_ms_ref = &first_pcm_ms_atomic;
-
-        let voc_handle = scope.spawn(move || -> Result<(f64, Option<f64>, usize), TtsError> {
-            // Pin vocoder driver thread to the first Prime/Vocoder core while AR runs on Perf cores.
-            if let Some(&core0) = voc_pool.core_ids().first() {
-                let _ = pin_current_thread_to_core(core0);
+    impl<E: FnMut(&[f32]) -> Result<(), TtsError>> EmitCtx<'_, E> {
+        fn decode_and_emit(
+            &mut self,
+            frames: &[[u16; NUM_CODEBOOKS]],
+            emitted: &mut usize,
+            prepend_silence: usize,
+            eco_mode: bool,
+            level: ThermalLevel,
+        ) -> Result<(), TtsError> {
+            let total = frames.len();
+            if total <= *emitted {
+                return Ok(());
             }
-            let mut stream_scaler = SonicStreamScaler::new(AUDIO_SAMPLE_RATE as usize);
-            let mut c2w_state = c2w.new_stream_state();
-            let silence_buf = if pause_samples > 0 {
-                vec![0.0f32; pause_samples]
-            } else {
-                Vec::new()
-            };
-            let mut code2wav_ms = 0.0f64;
-            let mut ttfa_ms: Option<f64> = None;
-            let mut total_samples = 0usize;
-            loop {
-                if cancel.is_cancelled() {
-                    abort_ref.store(true, Ordering::Release);
+            const MAX_STATEFUL_DISPATCH: usize = 24;
+            let mut first_sub = true;
+            while *emitted < total {
+                if self.cancel.is_cancelled() {
                     return Err(TtsError::Cancelled);
                 }
-                if abort_ref.load(Ordering::Acquire) {
-                    return Ok((code2wav_ms, ttfa_ms, total_samples));
+                let start = *emitted;
+                let end = (start + MAX_STATEFUL_DISPATCH).min(total);
+                let chunk_frames = &frames[start..end];
+                if start == 0 {
+                    self.c2w_state.reset();
                 }
-                let job = match job_rx.recv_timeout(Duration::from_millis(12)) {
-                    Ok(j) => j,
-                    Err(RecvTimeoutError::Timeout) => continue,
-                    Err(RecvTimeoutError::Disconnected) => break,
+
+                let headroom = query_thermal_headroom(10);
+                let hot = headroom.is_some_and(|h| h.is_hot());
+                let max_t = if hot || level >= ThermalLevel::Severe {
+                    2
+                } else if level == ThermalLevel::Moderate {
+                    4
+                } else {
+                    8
                 };
-
-                refresh_vocoder_pool(
-                    &mut voc_pool,
-                    profile,
-                    live_level(),
-                    ar_done_ref.load(Ordering::Acquire),
-                    opts.eco_cool_mode || num_sentences >= 2,
-                    opts.vocoder_threads_override,
-                );
-                let active_pool = &voc_pool;
-
-                if job.reset_stream {
-                    c2w_state.reset();
-                }
+                let c2w_cap = if eco_mode {
+                    self.eco_mask_len.clamp(1, self.voc_threads).min(max_t)
+                } else {
+                    self.voc_threads.min(max_t)
+                };
 
                 let t_c2w = Instant::now();
-                let raw_pcm = match c2w.decode_step_cancellable(
-                    &mut c2w_state,
-                    active_pool,
-                    &job.frames,
-                    Some(cancel),
-                ) {
-                    Ok(w) => w,
-                    Err(e) => {
-                        abort_ref.store(true, Ordering::Release);
-                        return Err(e);
-                    }
+                let raw_pcm = {
+                    let _c2w_guard = self.pool.scoped_worker_cap(c2w_cap);
+                    self.c2w.decode_step_cancellable(
+                        &mut self.c2w_state,
+                        self.pool,
+                        chunk_frames,
+                        Some(self.cancel),
+                    )?
                 };
-                code2wav_ms += t_c2w.elapsed().as_secs_f64() * 1000.0;
+                let elapsed_c2w = t_c2w.elapsed();
+                let elapsed_c2w_ms = elapsed_c2w.as_secs_f64() * 1000.0;
+                self.code2wav_ms += elapsed_c2w_ms;
+                self.controller.observe_c2w(chunk_frames.len(), elapsed_c2w_ms);
+                if let Some(ref hint) = self.adpf {
+                    hint.report_actual(elapsed_c2w);
+                }
 
-                if cancel.is_cancelled() {
-                    abort_ref.store(true, Ordering::Release);
+                if self.cancel.is_cancelled() {
                     return Err(TtsError::Cancelled);
                 }
 
-                // Sentence boundary: flush any buffered Sonic tail from the previous sentence
-                // BEFORE inserting inter-sentence pause so zero final syllables are ever clipped!
-                if job.prepend_silence_samples > 0 {
-                    if apply_sonic {
-                        let tail = stream_scaler.flush(rate);
-                        if !tail.is_empty() {
-                            if let Err(e) = on_pcm_chunk(&tail) {
-                                abort_ref.store(true, Ordering::Release);
-                                return Err(e);
+                // Enter 0-spin sleep mode during `on_pcm_chunk` so if M9 `PcmBudget` blocks on
+                // backpressure, all pool workers park immediately at 0% CPU (Burst-and-Sleep)!
+                self.pool.set_spin_iters(0);
+                let emit_res: Result<(), TtsError> = (|| {
+                    let prep = if first_sub { prepend_silence } else { 0 };
+                    if prep > 0 {
+                        if self.apply_sonic {
+                            let tail = self.stream_scaler.flush(self.rate);
+                            if !tail.is_empty() {
+                                (self.on_pcm_chunk)(&tail)?;
+                                self.total_samples += tail.len() as u64;
                             }
-                            total_samples += tail.len();
-                            emitted_samples_ref.store(total_samples as u64, Ordering::Release);
+                        }
+                        let s_len = prep.min(self.silence_buf.len());
+                        if s_len > 0 {
+                            (self.on_pcm_chunk)(&self.silence_buf[..s_len])?;
+                            self.total_samples += s_len as u64;
                         }
                     }
-                    let s_len = job.prepend_silence_samples.min(silence_buf.len());
-                    if s_len > 0 {
-                        if let Err(e) = on_pcm_chunk(&silence_buf[..s_len]) {
-                            abort_ref.store(true, Ordering::Release);
-                            return Err(e);
-                        }
-                        total_samples += s_len;
-                        emitted_samples_ref.store(total_samples as u64, Ordering::Release);
-                    }
-                }
 
-                let scaled_owned;
-                let final_pcm: &[f32] = if apply_sonic {
-                    scaled_owned = stream_scaler.push(&raw_pcm, rate);
-                    &scaled_owned
-                } else {
-                    &raw_pcm
-                };
-
-                if !final_pcm.is_empty() {
-                    if let Err(e) = on_pcm_chunk(final_pcm) {
-                        abort_ref.store(true, Ordering::Release);
-                        return Err(e);
-                    }
-                    total_samples += final_pcm.len();
-                    emitted_samples_ref.store(total_samples as u64, Ordering::Release);
-                    if ttfa_ms.is_none() {
-                        let ms = t_wall.elapsed().as_secs_f64() * 1000.0;
-                        ttfa_ms = Some(ms);
-                        first_pcm_ms_ref.store((ms as u64) + 1, Ordering::Release);
-                    }
-                }
-            }
-            if apply_sonic && !cancel.is_cancelled() && !abort_ref.load(Ordering::Acquire) {
-                let tail = stream_scaler.flush(rate);
-                if !tail.is_empty() {
-                    if let Err(e) = on_pcm_chunk(&tail) {
-                        abort_ref.store(true, Ordering::Release);
-                        return Err(e);
-                    }
-                    total_samples += tail.len();
-                    if ttfa_ms.is_none() {
-                        ttfa_ms = Some(t_wall.elapsed().as_secs_f64() * 1000.0);
-                    }
-                }
-            }
-            Ok((code2wav_ms, ttfa_ms, total_samples))
-        });
-
-        struct ArPhaseResult {
-            s1_ms: f64,
-            batch_ar_ms: f64,
-            s1_frames: usize,
-            batch_frames: usize,
-            per_sentence_frames: Vec<usize>,
-            per_sentence_eos: Vec<bool>,
-        }
-
-        let ar_res: Result<ArPhaseResult, TtsError> = (|| {
-            let mut per_sentence_frames = Vec::with_capacity(sentences.len());
-            let mut per_sentence_eos = Vec::with_capacity(sentences.len());
-
-            // --- Phase 1: Immediately stream S1 at B = 1 for ultra-low TTFA ---
-            let mut ar_pool = Some(make_ar_pool(profile, 1, ar_b1_threads));
-            if let Some(pool_ref) = ar_pool.as_ref() {
-                if let Some(&ar_core0) = pool_ref.core_ids().first() {
-                    let _ = pin_current_thread_to_core(ar_core0);
-                }
-            }
-
-            let t_s1 = Instant::now();
-            let s1_cfg = make_ar_cfg(0, &sentences[0]);
-            let mut s1_all_frames: Vec<[u16; NUM_CODEBOOKS]> =
-                Vec::with_capacity(s1_cfg.max_frames);
-            let mut s1_emitted = 0usize;
-
-            let dispatch_stream_chunk = |frames: &[[u16; NUM_CODEBOOKS]],
-                                         emitted: &mut usize,
-                                         prepend_silence: usize|
-             -> Result<(), TtsError> {
-                let total = frames.len();
-                if total <= *emitted {
-                    return Ok(());
-                }
-                // Zero-overlap stateful streaming: split large accumulated spans into <= 24-frame
-                // chunks so the Vocoder delivers audio continuously with 0% overlap recompute!
-                const MAX_STATEFUL_DISPATCH: usize = 24;
-                let mut first_sub = true;
-                while *emitted < total {
-                    let start = *emitted;
-                    let end = (start + MAX_STATEFUL_DISPATCH).min(total);
-                    let job = VocoderChunkJob {
-                        frames: frames[start..end].to_vec(),
-                        reset_stream: start == 0,
-                        prepend_silence_samples: if first_sub { prepend_silence } else { 0 },
+                    let scaled_owned;
+                    let final_pcm: &[f32] = if self.apply_sonic {
+                        scaled_owned = self.stream_scaler.push(&raw_pcm, self.rate);
+                        &scaled_owned
+                    } else {
+                        &raw_pcm
                     };
-                    *emitted = end;
-                    first_sub = false;
-                    send_vocoder_job_cancellable(&job_tx, job, cancel, abort_ref)?;
-                }
-                Ok(())
-            };
 
-            // Snapshot once per paragraph. Unset or any value except "1" preserves M8.1.
-            let progressive = std::env::var_os("VOICE_QWEN_PROGRESSIVE_CHUNKS")
-                .is_some_and(|value| value == "1");
-            let mut first_dispatch: Option<Instant> = None;
-            let s1_out = ar.generate_codes_cancellable(
-                ar_pool.as_ref().expect("ar_pool"),
-                &s1_cfg,
-                Some(cancel),
-                |frame| {
-                    s1_all_frames.push(frame);
-                    let pending = s1_all_frames.len() - s1_emitted;
-                    let threshold = stream_chunk_threshold(s1_emitted, true, false, rate);
-                    if pending >= threshold
-                        || first_dispatch.is_some_and(|start| {
-                            let samples = emitted_samples_ref.load(Ordering::Acquire);
-                            early_second_chunk(
-                                pending,
-                                rate,
-                                live_level(),
-                                start.elapsed(),
-                                samples,
-                            )
-                        })
-                    {
-                        first_dispatch = (progressive && s1_emitted == 0).then(Instant::now);
-                        dispatch_stream_chunk(&s1_all_frames, &mut s1_emitted, 0)?;
+                    if !final_pcm.is_empty() {
+                        (self.on_pcm_chunk)(final_pcm)?;
+                        self.total_samples += final_pcm.len() as u64;
+                        if self.ttfa_ms.is_none() {
+                            let ms = self.t_wall.elapsed().as_secs_f64() * 1000.0;
+                            self.ttfa_ms = Some(ms);
+                            self.first_pcm_ms_plus_one = (ms as u64) + 1;
+                        }
                     }
                     Ok(())
-                },
-            )?;
-            dispatch_stream_chunk(&s1_all_frames, &mut s1_emitted, 0)?;
-            let s1_ms = t_s1.elapsed().as_secs_f64() * 1000.0;
-            let s1_frames = s1_out.frames.len();
-            per_sentence_frames.push(s1_frames);
-            per_sentence_eos.push(s1_out.stopped_by_eos);
+                })();
+                self.pool.set_spin_iters(12_000);
+                emit_res?;
 
-            // --- Phase 2: Zero-Gap Adaptive Lead-In + Live-Streaming Intra-Paragraph Batch=2..4 ---
-            let mut batch_ar_ms = 0.0f64;
-            let mut batch_frames = 0usize;
+                *emitted = end;
+                first_sub = false;
+            }
+            Ok(())
+        }
+    }
 
-            // Helper: stream a single B=1 sentence chunk-by-chunk (NEVER blocks until EOS!)
-            let stream_single_b1 = |pool_ref: &ClusterThreadPool,
-                                    s_idx: usize,
-                                    sentence: &str,
-                                    per_frames: &mut Vec<usize>,
-                                    per_eos: &mut Vec<bool>|
-             -> Result<usize, TtsError> {
-                let cfg = make_ar_cfg(s_idx, sentence);
+    let t_wall = Instant::now();
+    let mut ctx = EmitCtx {
+        c2w,
+        pool: &unified_pool,
+        adpf: &adpf_session,
+        cancel,
+        eco_mask_len: eco_mask.len(),
+        voc_threads,
+        rate,
+        apply_sonic,
+        silence_buf: &silence_buf,
+        t_wall,
+        stream_scaler: SonicStreamScaler::new(AUDIO_SAMPLE_RATE as usize),
+        c2w_state: c2w.new_stream_state(),
+        controller: WatermarkController::default(),
+        code2wav_ms: 0.0,
+        ttfa_ms: None,
+        first_pcm_ms_plus_one: 0,
+        total_samples: 0,
+        on_pcm_chunk,
+    };
+    let mut active_eco_mode = start_eco;
+
+    let mut per_sentence_frames = Vec::with_capacity(sentences.len());
+    let mut per_sentence_eos = Vec::with_capacity(sentences.len());
+
+    // --- Phase 1: Stream S1 at B = 1 on unified pool for ultra-low TTFA ---
+    let progressive = std::env::var_os("VOICE_QWEN_PROGRESSIVE_CHUNKS")
+        .is_some_and(|value| value == "1");
+    let t_s1 = Instant::now();
+    let c2w_before_s1 = ctx.code2wav_ms;
+    let s1_cfg = make_ar_cfg(0, &sentences[0]);
+    let mut s1_all_frames: Vec<[u16; NUM_CODEBOOKS]> = Vec::with_capacity(s1_cfg.max_frames);
+    let mut s1_emitted = 0usize;
+    let mut first_dispatch: Option<Instant> = None;
+
+    let s1_out = {
+        let s1_ar_cap = ar_b1_threads.min(thermal_max_threads(live_level(), false));
+        let _ar_guard = unified_pool.scoped_worker_cap(s1_ar_cap);
+        ar.generate_codes_cancellable(&unified_pool, &s1_cfg, Some(cancel), |frame| {
+            s1_all_frames.push(frame);
+            let pending = s1_all_frames.len() - s1_emitted;
+            let threshold = stream_chunk_threshold(s1_emitted, true, false, rate);
+            let level = live_level();
+            if pending >= threshold
+                || first_dispatch.is_some_and(|start| {
+                    early_second_chunk(
+                        pending,
+                        rate,
+                        level,
+                        start.elapsed(),
+                        ctx.total_samples,
+                    )
+                })
+            {
+                first_dispatch = (progressive && s1_emitted == 0).then(Instant::now);
+                ctx.decode_and_emit(&s1_all_frames, &mut s1_emitted, 0, active_eco_mode, level)?;
+            }
+            Ok(())
+        })?
+    };
+    ctx.decode_and_emit(
+        &s1_all_frames,
+        &mut s1_emitted,
+        0,
+        active_eco_mode,
+        live_level(),
+    )?;
+    let s1_c2w_ms = ctx.code2wav_ms - c2w_before_s1;
+    let s1_ms = (t_s1.elapsed().as_secs_f64() * 1000.0 - s1_c2w_ms).max(0.0);
+    let s1_frames = s1_out.frames.len();
+    ctx.controller.observe_b1(s1_frames, s1_ms);
+    per_sentence_frames.push(s1_frames);
+    per_sentence_eos.push(s1_out.stopped_by_eos);
+
+    // --- Phase 2: Closed-Loop Watermark Controlled Body (B=1 Build-Runway <-> Perf-Eco Batch=4) ---
+    let mut batch_ar_ms = 0.0f64;
+    let mut batch_frames = 0usize;
+
+    if sentences.len() > 1 {
+        let t_phase2 = Instant::now();
+        let c2w_before_p2 = ctx.code2wav_ms;
+        let mut sent_offset = 1usize;
+
+        while sent_offset < sentences.len() {
+            if cancel.is_cancelled() {
+                return Err(TtsError::Cancelled);
+            }
+            let level = live_level();
+            let headroom = query_thermal_headroom(10);
+            let headroom_eco = headroom.is_some_and(|h| h.should_prefer_eco());
+            let headroom_hot = headroom.is_some_and(|h| h.is_hot());
+            let remaining = sentences.len() - sent_offset;
+            let max_b = batch_limit(level, remaining);
+
+            // Re-evaluate live OS `Cpus_allowed` before each wave so screen-off cpuset shifts
+            // (`0-7 -> 0-3`) are absorbed cleanly without fighting the kernel!
+            let total_lead = estimated_lead_sec(
+                ctx.total_samples,
+                ctx.first_pcm_ms_plus_one,
+                t_wall.elapsed().as_millis() as u64,
+            );
+            let next_chars = sentences[sent_offset].chars().count();
+            let decision = if opts.batch_size_override.is_some() {
+                WaveDecision {
+                    batch_size: max_b,
+                    eco_perf_only: opts.eco_cool_mode
+                        || headroom_eco
+                        || level >= ThermalLevel::Moderate
+                        || max_b >= 2,
+                }
+            } else {
+                ctx.controller.decide_wave(
+                    total_lead,
+                    next_chars,
+                    rate,
+                    max_b,
+                    remaining,
+                    level,
+                    headroom_eco,
+                    headroom_hot,
+                )
+            };
+
+            let desired_mask = profile.cooperative_mask(decision.eco_perf_only);
+            if decision.eco_perf_only != active_eco_mode {
+                active_eco_mode = decision.eco_perf_only;
+            }
+            unified_pool.update_affinity_mask(&desired_mask);
+
+            let eff_batch = decision.batch_size.clamp(1, remaining);
+            let chunk = &sentences[sent_offset..sent_offset + eff_batch];
+            let batch_cfgs: Vec<ArGenerateConfig> = chunk
+                .iter()
+                .enumerate()
+                .map(|(i, s)| make_ar_cfg(sent_offset + i, s))
+                .collect();
+            sent_offset += chunk.len();
+
+            if batch_cfgs.len() == 1 {
+                let t_b1 = Instant::now();
+                let c2w_b1_start = ctx.code2wav_ms;
+                let cfg = &batch_cfgs[0];
                 let mut all_f: Vec<[u16; NUM_CODEBOOKS]> = Vec::with_capacity(cfg.max_frames);
                 let mut emitted = 0usize;
                 let mut sent_pause = false;
-                let out = ar.generate_codes_cancellable(pool_ref, &cfg, Some(cancel), |frame| {
-                    all_f.push(frame);
-                    let pending = all_f.len() - emitted;
-                    let threshold = stream_chunk_threshold(emitted, false, false, rate);
-                    if pending >= threshold {
-                        let p = if !sent_pause {
-                            sent_pause = true;
-                            pause_samples
-                        } else {
-                            0
-                        };
-                        dispatch_stream_chunk(&all_f, &mut emitted, p)?;
-                    }
-                    Ok(())
-                })?;
+                let b1_cap = ar_b1_threads
+                    .min(desired_mask.len().max(1))
+                    .min(thermal_max_threads(level, headroom_hot));
+                let out = {
+                    let _ar_guard = unified_pool.scoped_worker_cap(b1_cap);
+                    ar.generate_codes_cancellable(&unified_pool, cfg, Some(cancel), |frame| {
+                        all_f.push(frame);
+                        let pending = all_f.len() - emitted;
+                        let threshold = stream_chunk_threshold(emitted, false, false, rate);
+                        if pending >= threshold {
+                            let p = if !sent_pause {
+                                sent_pause = true;
+                                pause_samples
+                            } else {
+                                0
+                            };
+                            ctx.decode_and_emit(
+                                &all_f,
+                                &mut emitted,
+                                p,
+                                active_eco_mode,
+                                live_level(),
+                            )?;
+                        }
+                        Ok(())
+                    })?
+                };
                 if emitted < all_f.len() {
                     let p = if !sent_pause { pause_samples } else { 0 };
-                    dispatch_stream_chunk(&all_f, &mut emitted, p)?;
+                    ctx.decode_and_emit(&all_f, &mut emitted, p, active_eco_mode, live_level())?;
                 }
+                let b1_ar_ms = (t_b1.elapsed().as_secs_f64() * 1000.0
+                    - (ctx.code2wav_ms - c2w_b1_start))
+                    .max(0.0);
                 let n = out.frames.len();
-                per_frames.push(n);
-                per_eos.push(out.stopped_by_eos);
-                Ok(n)
-            };
+                ctx.controller.observe_b1(n, b1_ar_ms);
+                per_sentence_frames.push(n);
+                per_sentence_eos.push(out.stopped_by_eos);
+                batch_frames += n;
+            } else {
+                let t_b4 = Instant::now();
+                let c2w_b4_start = ctx.code2wav_ms;
+                let blen = batch_cfgs.len();
+                let mut lane_bufs: Vec<Vec<[u16; NUM_CODEBOOKS]>> = (0..blen)
+                    .map(|i| Vec::with_capacity(batch_cfgs[i].max_frames))
+                    .collect();
+                let mut lane_emitted = vec![0usize; blen];
+                let mut lane_pause_sent = vec![false; blen];
+                let mut lane_done = vec![false; blen];
+                let mut next_emit = 0usize;
 
-            if sentences.len() > 1 {
-                let t_phase2 = Instant::now();
-                let mut sent_offset = 1usize;
-                let mut ar_lead_frames = s1_frames;
-                let mut extra_b1_used = 0usize;
-                let max_extra_b1 = max_extra_b1_lead_in(rate);
-                let target_frames = target_lead_in_ar_frames(rate);
-                let target_cushion = target_batch_cushion_sec(rate);
-                while sent_offset < sentences.len() {
-                    if cancel.is_cancelled() {
-                        return Err(TtsError::Cancelled);
-                    }
-                    let level = live_level();
-                    let remaining = sentences.len() - sent_offset;
-                    let mut eff_batch = batch_limit(level, remaining);
-                    // Bounded Adaptive Lead-In:
-                    // Batch=4 produces lane 0 at ~10.5 f/s (< 12.5 @ 1x, < 15.6 @ 1.25x, < 18.75 @ 1.5x).
-                    // If the AR lead is short and PCM lead is low or unknown, allow
-                    // at most one extra B=1 sentence before batching the body.
-                    if opts.batch_size_override.is_none()
-                        && eff_batch >= 2
-                        && extra_b1_used < max_extra_b1
-                        && remaining >= 2
-                        && ar_lead_frames < target_frames
-                    {
-                        let first_ms = first_pcm_ms_ref.load(Ordering::Acquire);
-                        let lead = estimated_lead_sec(
-                            emitted_samples_ref.load(Ordering::Acquire),
-                            first_ms,
-                            t_wall.elapsed().as_millis() as u64,
-                        );
-                        if lead.is_none_or(|sec| sec < target_cushion) {
-                            eff_batch = 1;
-                            extra_b1_used += 1;
-                        }
-                    }
-                    let limit = select_ar_threads_for_batch(profile, level, eff_batch);
-                    let requested = if eff_batch == 1 {
-                        opts.ar_b1_threads_override
-                    } else {
-                        opts.ar_batch_threads_override
-                    };
-                    let threads = requested.unwrap_or(limit).clamp(1, limit);
-                    let desired = profile
-                        .ar_worker_cores_for_batch(eff_batch)
-                        .into_iter()
-                        .take(threads)
-                        .collect::<Vec<_>>();
-                    if ar_pool
-                        .as_ref()
-                        .is_none_or(|pool| pool.core_ids() != desired)
-                    {
-                        drop(ar_pool.take());
-                        let pool = make_ar_pool(profile, eff_batch, threads);
-                        let _ = pin_current_thread_to_core(pool.core_ids()[0]);
-                        ar_pool = Some(pool);
-                    }
-                    let batch_pool = ar_pool.as_ref().unwrap();
-                    let chunk = &sentences[sent_offset..sent_offset + eff_batch];
-                    let batch_cfgs: Vec<ArGenerateConfig> = chunk
-                        .iter()
-                        .enumerate()
-                        .map(|(i, s)| make_ar_cfg(sent_offset + i, s))
-                        .collect();
-                    sent_offset += chunk.len();
-
-                    if batch_cfgs.len() == 1 {
-                        let n = stream_single_b1(
-                            batch_pool,
-                            sent_offset - 1,
-                            &chunk[0],
-                            &mut per_sentence_frames,
-                            &mut per_sentence_eos,
-                        )?;
-                        ar_lead_frames += n;
-                        batch_frames += n;
-                    } else {
-                        // Emit the current front lane while all active lanes advance.
-                        let blen = batch_cfgs.len();
-                        let mut lane_bufs: Vec<Vec<[u16; NUM_CODEBOOKS]>> = (0..blen)
-                            .map(|i| Vec::with_capacity(batch_cfgs[i].max_frames))
-                            .collect();
-                        let mut lane_emitted = vec![0usize; blen];
-                        let mut lane_pause_sent = vec![false; blen];
-                        let mut lane_done = vec![false; blen];
-                        let mut next_emit = 0usize;
-
-                        let outs = ar.generate_codes_batch_streaming(
-                            batch_pool,
-                            &batch_cfgs,
-                            Some(cancel),
-                            |ev| match ev {
-                                BatchStreamEvent::Frame(lane_idx, frame) => {
-                                    lane_bufs[lane_idx].push(frame);
-                                    // Always live-stream whichever lane is currently at the
-                                    // playback head (`lane_idx == next_emit`): with stateful
-                                    // `Code2WavStreamState`, chunking has 0% overlap cost!
-                                    if lane_idx == next_emit {
-                                        let emitted = lane_emitted[lane_idx];
-                                        let pending = lane_bufs[lane_idx].len() - emitted;
-                                        let threshold =
-                                            stream_chunk_threshold(emitted, false, true, rate);
-                                        if pending >= threshold {
-                                            let p = if !lane_pause_sent[lane_idx] {
-                                                lane_pause_sent[lane_idx] = true;
-                                                pause_samples
-                                            } else {
-                                                0
-                                            };
-                                            dispatch_stream_chunk(
-                                                &lane_bufs[lane_idx],
-                                                &mut lane_emitted[lane_idx],
-                                                p,
-                                            )?;
-                                        }
+                let b4_cap = ar_batch_threads
+                    .min(desired_mask.len().max(1))
+                    .min(thermal_max_threads(level, headroom_hot));
+                let outs = {
+                    let _ar_guard = unified_pool.scoped_worker_cap(b4_cap);
+                    ar.generate_codes_batch_streaming(
+                        &unified_pool,
+                        &batch_cfgs,
+                        Some(cancel),
+                        |ev| match ev {
+                            BatchStreamEvent::Frame(lane_idx, frame) => {
+                                lane_bufs[lane_idx].push(frame);
+                                if lane_idx == next_emit {
+                                    let emitted = lane_emitted[lane_idx];
+                                    let pending = lane_bufs[lane_idx].len() - emitted;
+                                    let threshold =
+                                        stream_chunk_threshold(emitted, false, true, rate);
+                                    if pending >= threshold {
+                                        let p = if !lane_pause_sent[lane_idx] {
+                                            lane_pause_sent[lane_idx] = true;
+                                            pause_samples
+                                        } else {
+                                            0
+                                        };
+                                        ctx.decode_and_emit(
+                                            &lane_bufs[lane_idx],
+                                            &mut lane_emitted[lane_idx],
+                                            p,
+                                            active_eco_mode,
+                                            live_level(),
+                                        )?;
                                     }
-                                    Ok(())
                                 }
-                                BatchStreamEvent::LaneComplete(lane_idx, _) => {
-                                    lane_done[lane_idx] = true;
-                                    while next_emit < blen && lane_done[next_emit] {
-                                        if lane_emitted[next_emit] < lane_bufs[next_emit].len() {
-                                            let p = if !lane_pause_sent[next_emit] {
-                                                lane_pause_sent[next_emit] = true;
-                                                pause_samples
-                                            } else {
-                                                0
-                                            };
-                                            dispatch_stream_chunk(
-                                                &lane_bufs[next_emit],
-                                                &mut lane_emitted[next_emit],
-                                                p,
-                                            )?;
-                                        }
-                                        next_emit += 1;
+                                Ok(())
+                            }
+                            BatchStreamEvent::LaneComplete(lane_idx, _) => {
+                                lane_done[lane_idx] = true;
+                                while next_emit < blen && lane_done[next_emit] {
+                                    if lane_emitted[next_emit] < lane_bufs[next_emit].len() {
+                                        let p = if !lane_pause_sent[next_emit] {
+                                            lane_pause_sent[next_emit] = true;
+                                            pause_samples
+                                        } else {
+                                            0
+                                        };
+                                        ctx.decode_and_emit(
+                                            &lane_bufs[next_emit],
+                                            &mut lane_emitted[next_emit],
+                                            p,
+                                            active_eco_mode,
+                                            live_level(),
+                                        )?;
                                     }
-                                    // Immediately push any frames already accumulated by the
-                                    // new frontmost lane (`S3`, `S4`, ...) so it NEVER stalls
-                                    // waiting for EOS!
-                                    if next_emit < blen {
-                                        let cur = next_emit;
-                                        let pending = lane_bufs[cur].len() - lane_emitted[cur];
-                                        let threshold = stream_chunk_threshold(
-                                            lane_emitted[cur],
-                                            false,
-                                            true,
-                                            rate,
-                                        );
-                                        if pending >= threshold {
-                                            let p = if !lane_pause_sent[cur] {
-                                                lane_pause_sent[cur] = true;
-                                                pause_samples
-                                            } else {
-                                                0
-                                            };
-                                            dispatch_stream_chunk(
-                                                &lane_bufs[cur],
-                                                &mut lane_emitted[cur],
-                                                p,
-                                            )?;
-                                        }
-                                    }
-                                    Ok(())
+                                    next_emit += 1;
                                 }
-                            },
-                        )?;
+                                if next_emit < blen {
+                                    let cur = next_emit;
+                                    let pending = lane_bufs[cur].len() - lane_emitted[cur];
+                                    let threshold = stream_chunk_threshold(
+                                        lane_emitted[cur],
+                                        false,
+                                        true,
+                                        rate,
+                                    );
+                                    if pending >= threshold {
+                                        let p = if !lane_pause_sent[cur] {
+                                            lane_pause_sent[cur] = true;
+                                            pause_samples
+                                        } else {
+                                            0
+                                        };
+                                        ctx.decode_and_emit(
+                                            &lane_bufs[cur],
+                                            &mut lane_emitted[cur],
+                                            p,
+                                            active_eco_mode,
+                                            live_level(),
+                                        )?;
+                                    }
+                                }
+                                Ok(())
+                            }
+                        },
+                    )?
+                };
+                let b4_ar_ms = (t_b4.elapsed().as_secs_f64() * 1000.0
+                    - (ctx.code2wav_ms - c2w_b4_start))
+                    .max(0.0);
+                let max_lane_frames = outs.iter().map(|o| o.frames.len()).max().unwrap_or(0);
+                ctx.controller.observe_b4_lane(max_lane_frames, b4_ar_ms);
 
-                        for out in outs {
-                            batch_frames += out.frames.len();
-
-                            per_sentence_frames.push(out.frames.len());
-                            per_sentence_eos.push(out.stopped_by_eos);
-                        }
-                    }
+                for out in outs {
+                    batch_frames += out.frames.len();
+                    per_sentence_frames.push(out.frames.len());
+                    per_sentence_eos.push(out.stopped_by_eos);
                 }
-                batch_ar_ms = t_phase2.elapsed().as_secs_f64() * 1000.0;
             }
-
-            // Drop AR thread pool FIRST so Perf cores stop spinning cleanly before
-            // signaling Vocoder to take over all non-Little cores!
-            drop(ar_pool.take());
-            ar_done_ref.store(true, Ordering::Release);
-
-            Ok(ArPhaseResult {
-                s1_ms,
-                batch_ar_ms,
-                s1_frames,
-                batch_frames,
-                per_sentence_frames,
-                per_sentence_eos,
-            })
-        })();
-
-        if ar_res.is_err() {
-            abort_flag.store(true, Ordering::Release);
         }
-        // Close job queue so the Vocoder thread drains remaining queued sentences and exits cleanly.
-        drop(job_tx);
+        batch_ar_ms = (t_phase2.elapsed().as_secs_f64() * 1000.0
+            - (ctx.code2wav_ms - c2w_before_p2))
+            .max(0.0);
+    }
 
-        let voc_res = match voc_handle.join() {
-            Ok(r) => r,
-            Err(_) => Err(TtsError::Internal("vocoder worker thread panicked".into())),
-        };
-
-        // A failed vocoder disconnects the job queue, causing a secondary AR cancellation.
-        if matches!(ar_res, Err(TtsError::Cancelled)) {
-            voc_res.as_ref().map_err(Clone::clone)?;
+    // Flush final Sonic WSOLA tail so zero final syllables are clipped
+    if apply_sonic && !cancel.is_cancelled() {
+        let tail = ctx.stream_scaler.flush(rate);
+        if !tail.is_empty() {
+            unified_pool.set_spin_iters(0);
+            (ctx.on_pcm_chunk)(&tail)?;
+            ctx.total_samples += tail.len() as u64;
+            if ctx.ttfa_ms.is_none() {
+                ctx.ttfa_ms = Some(t_wall.elapsed().as_secs_f64() * 1000.0);
+            }
         }
-        Ok((ar_res?, voc_res?))
-    })?;
+    }
+
+    let code2wav_ms = ctx.code2wav_ms;
+    let ttfa_ms = ctx.ttfa_ms;
+    let total_samples = ctx.total_samples;
+    drop(ctx);
+    drop(adpf_session);
+    drop(unified_pool);
 
     let wall_ms = t_wall.elapsed().as_secs_f64() * 1000.0;
-    let (code2wav_ms, ttfa_ms, total_samples) = voc_stats;
     let audio_sec = (total_samples as f64) / (AUDIO_SAMPLE_RATE as f64);
     let rtf = if audio_sec > 1e-6 {
         wall_ms / (audio_sec * 1000.0)
@@ -1611,14 +1757,14 @@ where
         ar_b1_threads,
         ar_batch_threads,
         vocoder_threads: voc_threads,
-        s1_frames: ar_stats.s1_frames,
-        batch_frames: ar_stats.batch_frames,
-        total_frames: ar_stats.s1_frames + ar_stats.batch_frames,
-        per_sentence_frames: ar_stats.per_sentence_frames,
-        per_sentence_eos: ar_stats.per_sentence_eos,
+        s1_frames,
+        batch_frames,
+        total_frames: s1_frames + batch_frames,
+        per_sentence_frames,
+        per_sentence_eos,
         ttfa_ms: ttfa_ms.unwrap_or(wall_ms),
-        s1_ms: ar_stats.s1_ms,
-        batch_ar_ms: ar_stats.batch_ar_ms,
+        s1_ms,
+        batch_ar_ms,
         code2wav_ms,
         wall_ms,
         audio_sec,
@@ -1694,6 +1840,44 @@ mod tests {
         assert!(!early(300, samples, ThermalLevel::Moderate));
         assert!(!early(513, samples, ThermalLevel::None));
         assert!(early(511, samples, ThermalLevel::Light));
+    }
+
+    #[test]
+    fn watermark_controller_blocks_premature_batch4_and_enables_eco_cruise_with_slack() {
+        let mut ctrl = WatermarkController::default();
+        // Simulate Xiaomi 15 daily 2.65/2.74 GHz measurements: B1 ~42ms/f, B4 lane ~140ms/f, C2W ~16ms/f
+        // Total B1 pace = 58ms/f < 64ms/f @ 1.25x -> B=1 CAN build slack!
+        ctrl.observe_b1(40, 40.0 * 42.0);
+        ctrl.observe_b4_lane(40, 40.0 * 140.0);
+        ctrl.observe_c2w(24, 24.0 * 16.0);
+
+        // With thin lead (e.g. 1.5s or 3.8s under PcmBudget=3s + AudioTrack 0.8s), MUST stay in B=1 on Full Big!
+        let low = ctrl.decide_wave(Some(1.5), 14, 1.25, 4, 5, ThermalLevel::None, false, false);
+        assert_eq!(low.batch_size, 1);
+        assert!(!low.eco_perf_only);
+        let cap3s = ctrl.decide_wave(Some(3.8), 14, 1.25, 4, 5, ThermalLevel::None, false, false);
+        assert_eq!(cap3s.batch_size, 1);
+        assert!(!cap3s.eco_perf_only);
+
+        // Once total lead (client-accepted + Rust unread) reaches safe cushion (e.g. 8.0s),
+        // enter Perf-Only Eco Batch=4!
+        let cruise = ctrl.decide_wave(Some(8.0), 14, 1.25, 4, 5, ThermalLevel::None, false, false);
+        assert_eq!(cruise.batch_size, 4);
+        assert!(cruise.eco_perf_only);
+
+        // Mid-tier SoC where B=1 is slower than real-time (e.g. 90ms + 25ms = 115ms > 80ms @ 1.0x):
+        // MUST NOT get trapped in B=1 forever; upgrades to Batch on Full Big cores for 2-3x throughput!
+        let mut mid = WatermarkController::default();
+        mid.observe_b1(40, 40.0 * 90.0);
+        mid.observe_c2w(24, 24.0 * 25.0);
+        let rescue = mid.decide_wave(Some(0.0), 14, 1.0, 2, 5, ThermalLevel::None, false, false);
+        assert_eq!(rescue.batch_size, 2);
+        assert!(!rescue.eco_perf_only);
+
+        // Severe thermal or ADPF hot headroom always forces cool B=1 + Eco
+        let hot = ctrl.decide_wave(Some(12.0), 14, 1.25, 4, 5, ThermalLevel::None, false, true);
+        assert_eq!(hot.batch_size, 1);
+        assert!(hot.eco_perf_only);
     }
 
     #[test]
