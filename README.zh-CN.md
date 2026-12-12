@@ -18,19 +18,21 @@
 
 # Bellbird · 雏凤清于老凤声
 
-> **把开源语音大模型装进手机——完全离线，装完即听。**
+> **让每一本书，都娓娓道来。**
 
-**Bellbird**（`io.bellbird.tts`）是一个仅 **`1.3 MB`** 的 Rust 端侧语音推理引擎，搭配一款极简安静的 **Android 系统级 TTS 应用**。安装后将 **Bellbird** 设为手机首选语音引擎，即可在 **Legado（开源阅读）/ 微信读书 / 静读天下** 等一切阅读 App 中畅听自然流畅的离线有声书——零云端费用、零 `INTERNET` 权限、无需折腾网盘导包。
+Bellbird 是免费开源的 Android 离线 AI 朗读引擎。它能在手机上把书里的文字读出来，适用于支持系统朗读的阅读器。应用无需申请 `INTERNET` 权限。
 
-🎧 **浏览器里直接试听手机本地合成的真实样音：** [keanji-x.github.io/bellbird](https://keanji-x.github.io/bellbird/)
+**[先听《秋风旧信》](https://keanji-x.github.io/bellbird/)** · [English samples](https://keanji-x.github.io/bellbird/en.html)
+
+网页播放的是 Bellbird 预先合成的片段。安卓应用仍在开发中，首个公开安装包待发布，息屏连续播放还在优化。
 
 ---
 
 ## 核心亮点
 
-- **一套 `1.3 MB` 极小内核，驱动两大旗舰语音大模型** — 通过冻结的 6-API C-ABI 与统一 `.qtts` 紧凑格式，同一份引擎动态驱动 **Qwen3-TTS-12Hz-1.7B**（主力多音色长篇有声书）与 **OpenBMB VoxCPM 1.5**（44.1 kHz 轻量管线）。
+- **两款模型共用一个引擎。** 1.3 MB 指 Rust 原生库大小，未计入模型和客户端。引擎支持 Qwen3-TTS 1.7B 和 VoxCPM 1.5。VoxCPM 原生生成 44.1 kHz 音频，两条管线均向 Android 输出 24 kHz PCM。
 - **后台朗读与分阶段诊断** — 原生 Kotlin 服务处理系统 TTS 请求，无需启动 Flutter。用 [七阶段回放](docs/STAGE_RUNTIME.md) 分别测量生成、解码和音频处理开销。
-- **开箱即用，彻底离线无打扰** — 权重零拷贝 `mmap` 内置、零 `INTERNET` 权限、完整兼容 Android 15+ 16KB 页对齐，配以克制安静的深色莫兰迪单页界面。
+- **内置模型。** 完整版把模型权重放在 APK 内，引擎直接映射读取，无需另行导入语音包。
 
 ---
 
@@ -89,7 +91,7 @@ PYTHONPATH=tools/qtts-packer python3 -m qtts_packer.cli pack \
 ./scripts/release.sh --version v1.0.0-beta.1 --target qwen3
 ```
 
-安装 APK 后，点击底部 **「设为手机朗读引擎」** 将 **Bellbird** 设为系统首选文字转语音引擎，即可在任意阅读 App 中离线畅听。
+安装 APK 后，点击底部 **「设为手机朗读引擎」** 将 **Bellbird** 设为系统首选文字转语音引擎，再到支持系统朗读的阅读器中启用该功能。
 
 ---
 

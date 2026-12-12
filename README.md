@@ -3,12 +3,12 @@
 </p>
 
 <p align="center">
-  <strong>English</strong> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <a href="https://keanji-x.github.io/bellbird/?lang=en"><strong>Live Listening Demo ↗</strong></a>
+  <strong>English</strong> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <a href="https://keanji-x.github.io/bellbird/en.html"><strong>Live Listening Demo ↗</strong></a>
 </p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-4F6B84.svg?style=flat-square" alt="Apache 2.0"></a>
-  <a href="https://keanji-x.github.io/bellbird/?lang=en"><img src="https://img.shields.io/badge/Audio_Demo-Listen_Online-E7C29A.svg?style=flat-square&labelColor=1E242B" alt="Live Audio Demo"></a>
+  <a href="https://keanji-x.github.io/bellbird/en.html"><img src="https://img.shields.io/badge/Audio_Demo-Listen_Online-E7C29A.svg?style=flat-square&labelColor=1E242B" alt="Live Audio Demo"></a>
   <img src="https://img.shields.io/badge/Core-Rust_%2B_KleidiAI-1E242B.svg?style=flat-square" alt="Rust + KleidiAI">
   <img src="https://img.shields.io/badge/Runtime-1.3_MB_.so-9A6357.svg?style=flat-square" alt="1.3 MB .so">
   <img src="https://img.shields.io/badge/Android_15%2B-16KB_Ready-4F6B84.svg?style=flat-square" alt="Android 15+ 16KB Ready">
@@ -18,20 +18,21 @@
 
 # Bellbird
 
-> **Open speech LLMs, right on your phone — 100% offline.**
-> *雏凤清于老凤声 — "The young phoenix sings clearer than the old."*
+> **Give every book a voice.**
 
-**Bellbird** (`io.bellbird.tts`) is a **`1.3 MB`** on-device Rust TTS engine paired with a quiet, distraction-free **Android System TTS app**. Install it once, choose **Bellbird** as your phone's preferred speech engine, and listen completely offline in **Legado**, **Moon+ Reader**, **WeRead**, or any Android reader — no cloud APIs, no `INTERNET` permission, no manual voice packs.
+Bellbird is an open-source text-to-speech engine for Android. It works offline with reading apps that support system TTS. Speech is generated on the phone. The app does not request the Android `INTERNET` permission.
 
-🎧 **Hear real on-device samples right in your browser:** [keanji-x.github.io/bellbird](https://keanji-x.github.io/bellbird/?lang=en)
+**[Listen to three English samples](https://keanji-x.github.io/bellbird/en.html)** · [中文试听](https://keanji-x.github.io/bellbird/)
+
+The web player uses prerecorded Bellbird output. The Android app is in development. The first public APK is pending, and work on uninterrupted screen-off playback is ongoing.
 
 ---
 
 ## Why Bellbird
 
-- **One Tiny Engine, Multiple Speech LLMs** — Behind a frozen 6-API C-ABI, a single `1.3 MB` Rust library runs both **Qwen3-TTS-12Hz-1.7B** (primary multi-voice audiobook flagship) and **OpenBMB VoxCPM 1.5** (lightweight 44.1 kHz pipeline) from compact, device-independent `.qtts` packages.
+- **Two models, one native runtime.** The 1.3 MB Rust library supports Qwen3-TTS 1.7B and VoxCPM 1.5. This size excludes model weights and the Android app. VoxCPM generates 44.1 kHz audio internally. Both pipelines deliver 24 kHz PCM to Android.
 - **Native background reading and stage benchmarks** — The Kotlin TTS service handles requests without starting Flutter. [Seven replay benchmarks](docs/STAGE_RUNTIME.md) isolate generation, decoding and audio processing.
-- **Private & Zero-Friction by Design** — Weights bundle directly inside the APK via zero-copy `mmap`, zero `INTERNET` permission, Android 15+ 16KB page aligned, and formally signed for seamless upgrades.
+- **Bundled models.** Full builds include the weights as uncompressed assets. The engine maps them directly from the APK.
 
 ---
 
@@ -68,7 +69,7 @@ libvoice_engine.so  (1.3 MB arm64-v8a · Android 15+ 16KB Aligned)
 | `tools/qtts-packer/` | Packs official HuggingFace checkpoints into compact, device-independent `.qtts` files |
 | `tools/eval-bench/` | Five-layer blind SenseVoice deletion & live Android playback benchmark |
 | `app/` | Single-page Flutter UI, native Android `BellbirdTtsService` (`io.bellbird.tts`), and C-JNI bridge |
-| `site/` | Live bilingual listening demo published at [keanji-x.github.io/bellbird](https://keanji-x.github.io/bellbird/?lang=en) |
+| `site/` | Live bilingual listening demo published at [keanji-x.github.io/bellbird](https://keanji-x.github.io/bellbird/en.html) |
 | [`docs/`](docs/README.md) | Developer guide, [stage interfaces](docs/STAGE_RUNTIME.md), [model format](docs/QTTS_FORMAT.md), and [measurements](docs/M10_EVALUATION.md) |
 
 ---
@@ -90,7 +91,7 @@ PYTHONPATH=tools/qtts-packer python3 -m qtts_packer.cli pack \
 ./scripts/release.sh --version v1.0.0-beta.1 --target qwen3
 ```
 
-Install the APK, tap **Set as phone speech engine** to select **Bellbird** in Android's TTS settings, and listen offline in any reading app.
+Install the APK, tap **Set as phone speech engine** to select **Bellbird** in Android's TTS settings, and listen offline in a reader that supports Android system TTS.
 
 ---
 
