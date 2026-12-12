@@ -210,9 +210,9 @@ const fmt = (n) => "00:" + String(Math.floor(n)).padStart(2, "0");
 const duration = () => tracks[index].times.at(-1);
 function sync() {
   const t = audio.currentTime;
-  const line = tracks[index].times
-    .slice(0, -1)
-    .findLastIndex((start) => t >= start);
+  const { times, lines } = tracks[index];
+  let line = 0;
+  while (line + 1 < lines.length && times[line + 1] <= t) line++;
   [...$("#lines").children].forEach((el, i) => {
     el.classList.toggle("active", i === line);
     el.classList.toggle("near", Math.abs(i - line) === 1);
@@ -375,21 +375,10 @@ function home() {
   transition(true);
 }
 function transition(isHome) {
-  function swap() {
-    screenEl.classList.toggle("gallery", isHome);
-
-    window.scrollTo(0, 0);
-    $(isHome ? "#listen" : ".toggle").focus({ preventScroll: true });
-  }
-  if (
-    document.startViewTransition &&
-    !matchMedia("(prefers-reduced-motion: reduce)").matches
-  ) {
-    // A quick back gesture can supersede a transition before its first frame.
-    document.startViewTransition(swap).ready.catch((err) => {
-      if (err.name !== "AbortError") throw err;
-    });
-  } else swap();
+  // Keep the background painted while switching content within the same frame.
+  screenEl.classList.toggle("gallery", isHome);
+  window.scrollTo(0, 0);
+  $(isHome ? "#listen" : ".toggle").focus({ preventScroll: true });
 }
 $("#back").onclick = () => history.back();
 window.addEventListener("popstate", () => {
