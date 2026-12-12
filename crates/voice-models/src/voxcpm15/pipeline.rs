@@ -204,6 +204,8 @@ impl VoicePipeline for VoxCpm15Pipeline {
                 if cancel_worker.is_cancelled() {
                     return;
                 }
+                let bind_start = Instant::now();
+                let mut reused = true;
                 let resident = {
                     let current = Arc::clone(&prepared.read().unwrap_or_else(|e| e.into_inner()));
                     if htp_health.is_poisoned()
@@ -229,7 +231,10 @@ impl VoicePipeline for VoxCpm15Pipeline {
                                     )
                                 },
                             ) {
-                                Ok(cpu_resident) => *slot = Arc::new(cpu_resident),
+                                Ok(cpu_resident) => {
+                                    *slot = Arc::new(cpu_resident);
+                                    reused = false;
+                                }
                                 Err(e) => {
                                     let _ = send_item_cancellable(
                                         &tx,
@@ -245,6 +250,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
                         current
                     }
                 };
+                let bind_us = bind_start.elapsed().as_micros();
                 let eng = resident.borrow_dependent();
                 let level = || ThermalLevel::from(status.load(Ordering::Acquire));
                 let (ar_threads, voc_threads) =
@@ -264,7 +270,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
                     StageTimer::new(Stage::Frontend, "cpu").measure(|| split_sentences(&text));
                 crate::diagnostics::log(|| {
                     format!(
-                        "stage=vox sentences={} reused=true bind_us=0",
+                        "stage=vox sentences={} reused={reused} bind_us={bind_us}",
                         sentences.len()
                     )
                 });

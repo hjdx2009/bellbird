@@ -314,8 +314,8 @@ impl<'a> EmbeddingTable<'a> {
 
     #[inline]
     pub(crate) fn lookup(&self, idx: usize, dst: &mut [f32]) {
-        debug_assert!(idx < self.rows());
-        debug_assert_eq!(dst.len(), self.dim());
+        assert!(idx < self.rows(), "embedding row index out of bounds");
+        assert_eq!(dst.len(), self.dim(), "embedding destination length mismatch");
         match *self {
             Self::F16 { dim, bytes, .. } => {
                 let start = idx * dim * 2;
@@ -330,8 +330,8 @@ impl<'a> EmbeddingTable<'a> {
 
     #[inline]
     pub(crate) fn add_lookup(&self, idx: usize, dst: &mut [f32]) {
-        debug_assert!(idx < self.rows());
-        debug_assert_eq!(dst.len(), self.dim());
+        assert!(idx < self.rows(), "embedding row index out of bounds");
+        assert_eq!(dst.len(), self.dim(), "embedding destination length mismatch");
         match *self {
             Self::F16 { dim, bytes, .. } => {
                 let start = idx * dim * 2;
@@ -347,7 +347,7 @@ impl<'a> EmbeddingTable<'a> {
     #[inline]
     pub(crate) fn lookup_scaled(&self, idx: usize, scale: f32, dst: &mut [f32]) {
         let id = idx.min(self.rows().saturating_sub(1));
-        debug_assert_eq!(dst.len(), self.dim());
+        assert_eq!(dst.len(), self.dim(), "embedding destination length mismatch");
         match *self {
             Self::F16 { dim, bytes, .. } => {
                 let start = id * dim * 2;

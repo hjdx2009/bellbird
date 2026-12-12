@@ -303,12 +303,116 @@ def _load_voxcpm15_vocab(model_dir: Path, vocab_size: int) -> PrunedVocab:
     )
 
 
+def _parse_voxcpm_tag(field_name: str, raw: str, sample_rate: object) -> str | None:
+    if not raw:
+        return None
+    if raw in ("voxcpm15", "voxcpm1.5"):
+        return "voxcpm15"
+    if raw == "voxcpm2":
+        return "voxcpm2"
+    if raw == "voxcpm":
+        if sample_rate == 48000:
+            return "voxcpm2"
+        if sample_rate in (None, 44100):
+            return "voxcpm15"
+        raise ValueError(
+            f"Unsupported VoxCPM config ({field_name}='voxcpm', sample_rate={sample_rate}); "
+            "only VoxCPM 1.5 at 44100 Hz and VoxCPM2 at 48000 Hz are supported."
+        )
+    if raw.startswith("voxcpm"):
+        raise ValueError(
+            f"Unsupported VoxCPM {field_name} '{raw}'; "
+            "only VoxCPM 1.5 ('voxcpm', 'voxcpm1.5', 'voxcpm15') and VoxCPM2 ('voxcpm2') are supported."
+        )
+    raise ValueError(f"Unsupported non-VoxCPM {field_name} '{raw}' for VoxCPM packer.")
+
+
+def resolve_voxcpm_arch(
+    hf_config: dict[str, object],
+    *,
+    has_fusion_proj: bool | None = None,
+    requested_arch: str | None = None,
+) -> str:
+    """Single source of truth for VoxCPM 1.5 vs VoxCPM2 architecture validation.
+
+    Returns ``"voxcpm15"`` or ``"voxcpm2"`` and raises ``ValueError`` on unsupported
+    VoxCPM versions, invalid sample rates, missing required VoxCPM2 weights, or
+    contradictions between ``config.json``, weights, and an explicit ``requested_arch``.
+    """
+    vae_cfg = hf_config.get("audio_vae_config")
+    vae_dict = vae_cfg if isinstance(vae_cfg, dict) else {}
+    sample_rate = vae_dict.get("out_sample_rate", vae_dict.get("sample_rate"))
+
+    arch_tag = str(hf_config.get("architecture") or "").strip().lower()
+    type_tag = str(hf_config.get("model_type") or "").strip().lower()
+    arch_parsed = _parse_voxcpm_tag("architecture", arch_tag, sample_rate)
+    type_parsed = _parse_voxcpm_tag("model_type", type_tag, sample_rate)
+    if arch_parsed is not None and type_parsed is not None and arch_parsed != type_parsed:
+        raise ValueError(
+            f"Conflicting VoxCPM config: architecture='{arch_tag}' ({arch_parsed}) "
+            f"contradicts model_type='{type_tag}' ({type_parsed})."
+        )
+    detected = arch_parsed or type_parsed
+
+    if detected is None:
+        if sample_rate == 48000:
+            detected = "voxcpm2"
+        elif sample_rate not in (None, 44100):
+            raise ValueError(
+                f"Unsupported VoxCPM config: sample_rate={sample_rate} "
+                "(only VoxCPM 1.5 at 44100 Hz and VoxCPM2 at 48000 Hz are supported)."
+            )
+
+    if has_fusion_proj is True:
+        if detected == "voxcpm15":
+            raise ValueError(
+                "Conflicting VoxCPM checkpoint: config declares VoxCPM 1.5, "
+                "but weights contain VoxCPM2 'fusion_concat_proj.weight'."
+            )
+        detected = "voxcpm2"
+
+    resolved = detected or "voxcpm15"
+    if requested_arch is not None:
+        req = requested_arch.strip().lower()
+        if req not in ("voxcpm15", "voxcpm2"):
+            raise ValueError(f"Unsupported requested VoxCPM architecture '{requested_arch}'.")
+        if detected is not None and detected != req:
+            raise ValueError(
+                f"Conflicting VoxCPM architecture: --arch={req} does not match checkpoint ({detected})."
+            )
+        resolved = req
+
+    # Final post-resolution consistency invariants (must hold regardless of how `resolved` was derived).
+    if resolved == "voxcpm15":
+        if sample_rate not in (None, 44100):
+            raise ValueError(
+                f"Unsupported VoxCPM 1.5 sample_rate={sample_rate} (expected 44100 Hz)."
+            )
+        if has_fusion_proj is True:
+            raise ValueError(
+                "Conflicting VoxCPM 1.5 checkpoint: weights contain VoxCPM2 'fusion_concat_proj.weight'."
+            )
+    else:
+        if sample_rate not in (None, 48000):
+            raise ValueError(
+                f"Unsupported VoxCPM2 sample_rate={sample_rate} (expected 48000 Hz)."
+            )
+        if has_fusion_proj is False:
+            raise ValueError(
+                "Incomplete VoxCPM2 checkpoint: missing required 'fusion_concat_proj.weight'."
+            )
+
+    return resolved
+
+
 def pack_voxcpm15(
     model_dir: Path,
     output_path: Path,
     cfg: VoxCpm15PackConfig | None = None,
+    *,
+    requested_arch: str | None = None,
 ) -> PackReport:
-    """Convert a local OpenBMB `VoxCPM 1.5` directory into canonical `.qtts`."""
+    """Convert a local OpenBMB `VoxCPM 1.5` or `VoxCPM2` directory into canonical `.qtts`."""
     cfg = cfg or VoxCpm15PackConfig()
 
     cfg_path = model_dir / "config.json"
@@ -382,10 +486,14 @@ def pack_voxcpm15(
     enc_cfg = hf_config.get("encoder_config", {})
     dit_cfg = hf_config.get("dit_config", {})
 
-    is_v2 = str(hf_config.get("architecture", "")).lower() == "voxcpm2" or any(
-        t.name == "fusion_concat_proj.weight" for t in packed_tensors
+    resolved_arch = resolve_voxcpm_arch(
+        hf_config,
+        has_fusion_proj=any(t.name == "fusion_concat_proj.weight" for t in packed_tensors),
+        requested_arch=requested_arch,
     )
-    sample_rate = int(vae_cfg.get("out_sample_rate", vae_cfg.get("sample_rate", 44100)))
+    is_v2 = resolved_arch == "voxcpm2"
+    default_sr = 48000 if is_v2 else 44100
+    sample_rate = int(vae_cfg.get("out_sample_rate", vae_cfg.get("sample_rate", default_sr)))
     decoder_rates = list(
         vae_cfg.get("decoder_rates", [8, 6, 5, 2, 2, 2] if is_v2 else [7, 7, 6, 3, 2])
     )

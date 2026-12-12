@@ -438,31 +438,105 @@ def test_g32_group_size_and_float_exemptions() -> None:
 def test_detect_arch_supports_voxcpm15_and_voxcpm2_and_rejects_unknown(tmp_path: Path) -> None:
     import json
 
-    for idx, ok_cfg in enumerate((
-        {"architecture": "voxcpm", "audio_vae_config": {"sample_rate": 44100}},
-        {"architecture": "voxcpm1.5", "audio_vae_config": {"sample_rate": 44100}},
-        {"architecture": "voxcpm15", "audio_vae_config": {"sample_rate": 44100}},
-        {"architecture": "voxcpm2", "audio_vae_config": {"out_sample_rate": 48000}},
-        {"model_type": "voxcpm2"},
-        {"architecture": "voxcpm", "audio_vae_config": {"out_sample_rate": 48000}},
+    for idx, (ok_cfg, expected) in enumerate((
+        ({"architecture": "voxcpm", "audio_vae_config": {"sample_rate": 44100}}, "voxcpm15"),
+        ({"architecture": "voxcpm1.5", "audio_vae_config": {"sample_rate": 44100}}, "voxcpm15"),
+        ({"architecture": "voxcpm15", "audio_vae_config": {"sample_rate": 44100}}, "voxcpm15"),
+        ({"architecture": "voxcpm2", "audio_vae_config": {"out_sample_rate": 48000}}, "voxcpm2"),
+        ({"model_type": "voxcpm2"}, "voxcpm2"),
+        ({"architecture": "voxcpm", "audio_vae_config": {"out_sample_rate": 48000}}, "voxcpm2"),
     )):
         d = tmp_path / f"ok_{idx}"
         d.mkdir()
         (d / "config.json").write_text(json.dumps(ok_cfg), encoding="utf-8")
-        assert _detect_arch(d) == "voxcpm15"
+        assert _detect_arch(d) == expected
+        assert _detect_arch(d, requested_arch=expected) == expected
 
-    for idx, bad_cfg in enumerate((
-        {"architecture": "voxcpm3"},
-        {"model_type": "voxcpm3"},
-        {"architecture": "voxcpm", "audio_vae_config": {"sample_rate": 16000}},
+    # Explicit --arch must never bypass unsupported versions or contradictory configs.
+    for idx, (bad_cfg, req) in enumerate((
+        ({"architecture": "voxcpm3"}, "auto"),
+        ({"architecture": "voxcpm3"}, "voxcpm2"),
+        ({"model_type": "voxcpm3"}, "voxcpm15"),
+        ({"architecture": "voxcpm", "audio_vae_config": {"sample_rate": 16000}}, "auto"),
+        ({"architecture": "voxcpm", "audio_vae_config": {"sample_rate": 16000}}, "voxcpm15"),
+        ({"architecture": "voxcpm2", "audio_vae_config": {"out_sample_rate": 48000}}, "voxcpm15"),
+        ({"architecture": "voxcpm15", "audio_vae_config": {"sample_rate": 44100}}, "voxcpm2"),
+        ({"audio_vae_config": {"sample_rate": 44100}}, "voxcpm2"),
+        ({"architecture": "voxcpm15", "model_type": "voxcpm3"}, "auto"),
+        ({"architecture": "voxcpm15", "model_type": "voxcpm2"}, "auto"),
+        ({"architecture": "voxcpm2"}, "qwen3_tts"),
     )):
         d = tmp_path / f"bad_{idx}"
         d.mkdir()
         (d / "config.json").write_text(json.dumps(bad_cfg), encoding="utf-8")
         # Even if audiovae.pth is present, unsupported config must fail instead of falling back.
         (d / "audiovae.pth").write_bytes(b"")
-        with pytest.raises(ValueError, match="Unsupported VoxCPM"):
-            _detect_arch(d)
+        with pytest.raises(ValueError, match="Unsupported|Conflicting"):
+            _detect_arch(d, requested_arch=req)
+
+    # End-to-end VoxCPM2 pack with model_type=voxcpm2 must record model_arch="voxcpm2" & 48000 Hz.
+    from qtts_packer.cli import main as cli_main
+    from qtts_packer.safetensors_io import save_safetensors
+
+    v2_dir = tmp_path / "voxcpm2_ckpt"
+    v2_dir.mkdir()
+    rng = np.random.default_rng(7)
+    (v2_dir / "config.json").write_text(
+        json.dumps({
+            "model_type": "voxcpm2",
+            "patch_size": 4,
+            "feat_dim": 64,
+            "lm_config": {"num_hidden_layers": 1, "hidden_size": 64, "intermediate_size": 128, "num_attention_heads": 4, "num_key_value_heads": 2},
+            "audio_vae_config": {"out_sample_rate": 48000, "decoder_rates": [8, 6, 5, 2, 2, 2]},
+        }),
+        encoding="utf-8",
+    )
+    (v2_dir / "tokenizer.json").write_text(
+        json.dumps({"version": "1.0", "model": {"type": "BPE", "vocab": {f"t{i}": i for i in range(64)}}}),
+        encoding="utf-8",
+    )
+    save_safetensors(
+        v2_dir / "model.safetensors",
+        {
+            "base_lm.embed_tokens.weight": rng.normal(0, 0.1, (64, 64)).astype(np.float32),
+            "base_lm.layers.0.self_attn.q_proj.weight": rng.normal(0, 0.1, (64, 64)).astype(np.float32),
+            "fusion_concat_proj.weight": rng.normal(0, 0.1, (64, 128)).astype(np.float32),
+        },
+    )
+    save_safetensors(
+        v2_dir / "audiovae.safetensors",
+        {
+            "decoder.0.weight": rng.normal(0, 0.1, (32, 64, 7)).astype(np.float32),
+        },
+    )
+    v2_out = tmp_path / "voxcpm2.qtts"
+    assert cli_main(["pack", "--input", str(v2_dir), "--output", str(v2_out)]) == 0
+    rb = inspect_qtts_container(v2_out)
+    assert rb.metadata["model_arch"] == "voxcpm2"
+    assert rb.metadata["sample_rate"] == 48000
+
+    # Contradictory explicit --arch voxcpm15 against voxcpm2 checkpoint must fail.
+    with pytest.raises(ValueError, match="Conflicting"):
+        cli_main(["pack", "--arch", "voxcpm15", "--input", str(v2_dir), "--output", str(tmp_path / "fail.qtts")])
+
+    # VoxCPM2 checkpoint missing required fusion_concat_proj.weight must be rejected.
+    v2_missing = tmp_path / "voxcpm2_missing_fusion"
+    v2_missing.mkdir()
+    (v2_missing / "config.json").write_text((v2_dir / "config.json").read_text(encoding="utf-8"), encoding="utf-8")
+    (v2_missing / "tokenizer.json").write_text((v2_dir / "tokenizer.json").read_text(encoding="utf-8"), encoding="utf-8")
+    save_safetensors(
+        v2_missing / "model.safetensors",
+        {
+            "base_lm.embed_tokens.weight": rng.normal(0, 0.1, (64, 64)).astype(np.float32),
+            "base_lm.layers.0.self_attn.q_proj.weight": rng.normal(0, 0.1, (64, 64)).astype(np.float32),
+        },
+    )
+    save_safetensors(
+        v2_missing / "audiovae.safetensors",
+        {"decoder.0.weight": rng.normal(0, 0.1, (32, 64, 7)).astype(np.float32)},
+    )
+    with pytest.raises(ValueError, match="fusion_concat_proj"):
+        cli_main(["pack", "--input", str(v2_missing), "--output", str(tmp_path / "fail2.qtts")])
 
     qwen_dir = tmp_path / "qwen3"
     qwen_dir.mkdir()

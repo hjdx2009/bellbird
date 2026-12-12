@@ -241,11 +241,13 @@ fn validate_patch_solve_io(
 
 /// Shared runtime health latch for an accelerator backend.
 ///
-/// If a running HTP subgraph fails, the latch is poisoned so subsequent synthesis requests
-/// automatically stay on CPU rather than retrying a failing NPU backend.
+/// Serializes device execution with health/cancellation checks and poisoning so concurrent
+/// streams sharing a resident handle never touch a failing device after another stream poisons it,
+/// and subsequent synthesis requests transparently recover onto CPU.
 #[derive(Debug, Default)]
 pub struct AccelBackendHealth {
     poisoned: AtomicBool,
+    exec_lock: std::sync::Mutex<()>,
 }
 
 impl AccelBackendHealth {
@@ -259,6 +261,50 @@ impl AccelBackendHealth {
 
     pub fn poison(&self) {
         self.poisoned.store(true, Ordering::Release);
+    }
+
+    /// Execute a single accelerator call inside the shared serialization boundary so health check,
+    /// cancellation check, device invocation, finite-output verification, and failure poisoning
+    /// cannot race across concurrent streams.
+    pub fn execute_guarded<F>(
+        &self,
+        stage: &str,
+        backend_name: &str,
+        cancel: &CancelToken,
+        run_and_validate: F,
+    ) -> Result<(), TtsError>
+    where
+        F: FnOnce() -> Result<bool, String>,
+    {
+        let _guard = self.exec_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_poisoned() {
+            return Err(TtsError::Internal(format!(
+                "{stage} plugin `{backend_name}` disabled after prior backend failure"
+            )));
+        }
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        match run_and_validate() {
+            Ok(true) => {
+                if cancel.is_cancelled() {
+                    return Err(TtsError::Cancelled);
+                }
+                Ok(())
+            }
+            Ok(false) => {
+                self.poison();
+                Err(TtsError::Internal(format!(
+                    "{stage} plugin `{backend_name}` produced non-finite output"
+                )))
+            }
+            Err(e) => {
+                self.poison();
+                Err(TtsError::Internal(format!(
+                    "{stage} plugin `{backend_name}` error: {e}"
+                )))
+            }
+        }
     }
 }
 
@@ -401,13 +447,6 @@ impl PatchDiffusionSolver for PluginLocDiTSolver {
             input.perf_hint.to_abi(),
         );
 
-        if self.health.is_poisoned() {
-            return Err(TtsError::Internal(format!(
-                "LocDiT plugin `{}` disabled after prior backend failure",
-                self.info.backend_name
-            )));
-        }
-
         let name_mu = CStr::from_bytes_with_nul(b"mu\0").expect("static NUL");
         let name_cond = CStr::from_bytes_with_nul(b"prefix_cond\0").expect("static NUL");
         let name_noise = CStr::from_bytes_with_nul(b"init_noise\0").expect("static NUL");
@@ -418,32 +457,21 @@ impl PatchDiffusionSolver for PluginLocDiTSolver {
             TensorIn::new(name_cond, input.prefix_cond, 3, [b_u32, p_u32, d_u32, 0]),
             TensorIn::new(name_noise, input.init_noise, 3, [b_u32, p_u32, d_u32, 0]),
         ];
-        let mut outputs = [TensorOut::new(
-            name_out,
-            out_patches,
-            3,
-            [b_u32, p_u32, d_u32, 0],
-        )];
-
-        if let Err(e) = self.handle.run(&params, &inputs, &mut outputs) {
-            self.health.poison();
-            return Err(TtsError::Internal(format!(
-                "LocDiT plugin `{}` error: {e}",
-                self.info.backend_name
-            )));
-        }
-
-        if cancel.is_cancelled() {
-            return Err(TtsError::Cancelled);
-        }
-        if !out_patches.iter().all(|v| v.is_finite()) {
-            self.health.poison();
-            return Err(TtsError::Internal(format!(
-                "LocDiT plugin `{}` produced non-finite output",
-                self.info.backend_name
-            )));
-        }
-        Ok(())
+        self.health
+            .execute_guarded("LocDiT", &self.info.backend_name, cancel, || {
+                {
+                    let mut outputs = [TensorOut::new(
+                        name_out,
+                        out_patches,
+                        3,
+                        [b_u32, p_u32, d_u32, 0],
+                    )];
+                    self.handle
+                        .run(&params, &inputs, &mut outputs)
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(out_patches.iter().all(|v| v.is_finite()))
+            })
     }
 }
 
@@ -684,13 +712,6 @@ impl PatchEncoder for PluginPatchEncoder {
         let h_u32 = u32::try_from(h_lm)
             .map_err(|_| TtsError::InvalidArgument("h_lm exceeds u32".into()))?;
 
-        if self.health.is_poisoned() {
-            return Err(TtsError::Internal(format!(
-                "LocEnc plugin `{}` disabled after prior backend failure",
-                self.info.backend_name
-            )));
-        }
-
         let name_in = CStr::from_bytes_with_nul(b"patch_feat\0").expect("static NUL");
         let name_out = CStr::from_bytes_with_nul(b"lm_embed\0").expect("static NUL");
 
@@ -701,32 +722,21 @@ impl PatchEncoder for PluginPatchEncoder {
             3,
             [b_u32, p_u32, d_u32, 0],
         )];
-        let mut outputs = [TensorOut::new(
-            name_out,
-            out_lm_embed,
-            2,
-            [b_u32, h_u32, 0, 0],
-        )];
-
-        if let Err(e) = self.handle.run(&params, &inputs, &mut outputs) {
-            self.health.poison();
-            return Err(TtsError::Internal(format!(
-                "LocEnc plugin `{}` error: {e}",
-                self.info.backend_name
-            )));
-        }
-
-        if cancel.is_cancelled() {
-            return Err(TtsError::Cancelled);
-        }
-        if !out_lm_embed.iter().all(|v| v.is_finite()) {
-            self.health.poison();
-            return Err(TtsError::Internal(format!(
-                "LocEnc plugin `{}` produced non-finite output",
-                self.info.backend_name
-            )));
-        }
-        Ok(())
+        self.health
+            .execute_guarded("LocEnc", &self.info.backend_name, cancel, || {
+                {
+                    let mut outputs = [TensorOut::new(
+                        name_out,
+                        out_lm_embed,
+                        2,
+                        [b_u32, h_u32, 0, 0],
+                    )];
+                    self.handle
+                        .run(&params, &inputs, &mut outputs)
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(out_lm_embed.iter().all(|v| v.is_finite()))
+            })
     }
 }
 
@@ -1214,5 +1224,95 @@ mod tests {
         let (ep, reason) = select_execution_profile(hal_v69, Ok(69), true, health.is_poisoned());
         assert_eq!(ep, ExecutionProfile::CpuOnly);
         assert_eq!(reason, "backend_poisoned");
+    }
+
+    #[test]
+    fn guarded_execution_serializes_poison_and_cancellation_for_queued_streams() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Barrier;
+
+        let health = Arc::new(AccelBackendHealth::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+
+        let h1 = Arc::clone(&health);
+        let c1 = Arc::clone(&calls);
+        let e1 = Arc::clone(&entered);
+        let r1 = Arc::clone(&release);
+        let tok1 = CancelToken::new();
+        let t1 = std::thread::spawn(move || {
+            h1.execute_guarded("LocDiT", "mock-htp", &tok1, || {
+                c1.fetch_add(1, Ordering::SeqCst);
+                e1.wait();
+                r1.wait();
+                Err("simulated device fault".into())
+            })
+        });
+
+        // Wait until stream A holds exec_lock inside the failing device call.
+        entered.wait();
+
+        // Stream B queues behind exec_lock while health still looks healthy, then must see
+        // poisoned immediately upon acquiring exec_lock without invoking the failing backend.
+        let h2 = Arc::clone(&health);
+        let c2 = Arc::clone(&calls);
+        let tok2 = CancelToken::new();
+        let t2 = std::thread::spawn(move || {
+            h2.execute_guarded("LocDiT", "mock-htp", &tok2, || {
+                c2.fetch_add(1, Ordering::SeqCst);
+                Ok(true)
+            })
+        });
+
+        // Give stream B a moment to block on exec_lock before releasing stream A.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        release.wait();
+
+        let res1 = t1.join().unwrap();
+        let res2 = t2.join().unwrap();
+        assert!(matches!(res1, Err(TtsError::Internal(ref m)) if m.contains("simulated device fault")));
+        assert!(matches!(res2, Err(TtsError::Internal(ref m)) if m.contains("disabled after prior backend failure")));
+        assert!(health.is_poisoned());
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "queued stream B must never re-enter failing handle");
+
+        // Also verify a cancelled caller waiting on a healthy backend does not invoke the device.
+        let healthy = Arc::new(AccelBackendHealth::new());
+        let calls2 = Arc::new(AtomicUsize::new(0));
+        let entered2 = Arc::new(Barrier::new(2));
+        let release2 = Arc::new(Barrier::new(2));
+        let ha = Arc::clone(&healthy);
+        let ca = Arc::clone(&calls2);
+        let ea = Arc::clone(&entered2);
+        let ra = Arc::clone(&release2);
+        let toka = CancelToken::new();
+        let ta = std::thread::spawn(move || {
+            ha.execute_guarded("LocEnc", "mock-htp", &toka, || {
+                ca.fetch_add(1, Ordering::SeqCst);
+                ea.wait();
+                ra.wait();
+                Ok(true)
+            })
+        });
+        entered2.wait();
+
+        let hb = Arc::clone(&healthy);
+        let cb = Arc::clone(&calls2);
+        let tokb = CancelToken::new();
+        let tokb_cancel = tokb.clone();
+        let tb = std::thread::spawn(move || {
+            hb.execute_guarded("LocEnc", "mock-htp", &tokb, || {
+                cb.fetch_add(1, Ordering::SeqCst);
+                Ok(true)
+            })
+        });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        tokb_cancel.cancel();
+        release2.wait();
+
+        assert!(ta.join().unwrap().is_ok());
+        assert_eq!(tb.join().unwrap(), Err(TtsError::Cancelled));
+        assert!(!healthy.is_poisoned());
+        assert_eq!(calls2.load(Ordering::SeqCst), 1);
     }
 }

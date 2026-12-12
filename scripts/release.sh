@@ -103,14 +103,86 @@ BUILT_APK="$REPO_ROOT/app/build/app/outputs/flutter-apk/app-release.apk"
 BUILD_NAME="${VERSION#v}"
 
 STAGED_ASSET=""
+STAGED_ASSET_ID=""
+STAGED_TMP_DIR=""
+STAGE_DIR=""
+
+file_identity() {
+    local path="$1"
+    stat -c '%d:%i' "$path" 2>/dev/null || stat -f '%d:%i' "$path" 2>/dev/null
+}
 
 cleanup_assets() {
+    if [[ -n "$STAGED_TMP_DIR" && -d "$STAGED_TMP_DIR" ]]; then
+        rm -rf "$STAGED_TMP_DIR"
+        STAGED_TMP_DIR=""
+    fi
     if [[ -n "$STAGED_ASSET" ]]; then
-        rm -f "$STAGED_ASSET"
+        if [[ -n "$STAGED_ASSET_ID" && ( -e "$STAGED_ASSET" || -L "$STAGED_ASSET" ) ]]; then
+            local current_id=""
+            current_id="$(file_identity "$STAGED_ASSET" || true)"
+            if [[ "$current_id" == "$STAGED_ASSET_ID" ]]; then
+                rm -f "$STAGED_ASSET"
+            else
+                echo "WARN: Skipping cleanup of $STAGED_ASSET (file identity changed)." >&2
+            fi
+        fi
         STAGED_ASSET=""
+        STAGED_ASSET_ID=""
     fi
 }
-trap cleanup_assets EXIT
+
+cleanup_all() {
+    cleanup_assets
+    if [[ -n "$STAGE_DIR" && -d "$STAGE_DIR" ]]; then
+        rm -rf "$STAGE_DIR"
+        STAGE_DIR=""
+    fi
+}
+trap cleanup_all EXIT
+
+stage_model_exclusively() {
+    local src_model="$1"
+    local target_asset="$2"
+    local target_dir
+    target_dir="$(dirname "$target_asset")"
+
+    # Hard-link first: record source identity before publishing so we never claim ownership
+    # from the public target path; POSIX link(2) fails atomically with EEXIST if target exists.
+    local src_id=""
+    src_id="$(file_identity "$src_model")"
+    if ln "$src_model" "$target_asset" 2>/dev/null; then
+        STAGED_ASSET="$target_asset"
+        STAGED_ASSET_ID="$src_id"
+        return 0
+    fi
+
+    # Never overwrite or claim ownership of a pre-existing file or symlink.
+    if [[ -e "$target_asset" || -L "$target_asset" ]]; then
+        echo "ERROR: Refusing to overwrite existing asset: $target_asset" >&2
+        return 1
+    fi
+
+    # Cross-filesystem fallback: copy into a private 0700 temp dir on the target filesystem,
+    # then publish via atomic exclusive link(2) so target_asset is never opened with O_TRUNC.
+    local tmp_dir=""
+    tmp_dir="$(mktemp -d "$target_dir/.release-stage.XXXXXX")"
+    STAGED_TMP_DIR="$tmp_dir"
+    local tmp_copy="$tmp_dir/model.tmp"
+    cp "$src_model" "$tmp_copy"
+    local tmp_id=""
+    tmp_id="$(file_identity "$tmp_copy")"
+    if ! ln "$tmp_copy" "$target_asset" 2>/dev/null; then
+        rm -rf "$tmp_dir"
+        STAGED_TMP_DIR=""
+        echo "ERROR: Refusing to overwrite concurrently created asset: $target_asset" >&2
+        return 1
+    fi
+    STAGED_ASSET="$target_asset"
+    STAGED_ASSET_ID="$tmp_id"
+    rm -rf "$tmp_dir"
+    STAGED_TMP_DIR=""
+}
 
 mkdir -p "$ASSETS_DIR" "$OUT_DIR"
 
@@ -153,14 +225,9 @@ build_apk_variant() {
             exit 1
         fi
         local target_asset="$ASSETS_DIR/$asset_name"
-        if [[ -e "$target_asset" ]]; then
-            echo "ERROR: Refusing to overwrite existing asset: $target_asset" >&2
-            exit 1
-        fi
         echo ""
         echo "==> Staging model for [$variant_label]: $(basename "$src_model") -> assets/$asset_name"
-        STAGED_ASSET="$target_asset"
-        ln "$src_model" "$target_asset" 2>/dev/null || cp "$src_model" "$target_asset"
+        stage_model_exclusively "$src_model" "$target_asset"
     else
         echo ""
         echo "==> Building empty-shell APK [$variant_label] (no bundled .qtts)..."
@@ -227,6 +294,7 @@ cp -f "$ENGINE_SO" "$STAGE_DIR/bellbird-engine-${VERSION}-arm64/lib/arm64-v8a/li
 cp -f "$ENGINE_H" "$STAGE_DIR/bellbird-engine-${VERSION}-arm64/include/voice_engine.h"
 tar -czf "$ENGINE_TAR" -C "$STAGE_DIR" "bellbird-engine-${VERSION}-arm64"
 rm -rf "$STAGE_DIR"
+STAGE_DIR=""
 echo "==> Packaged: $ENGINE_TAR ($(du -h "$ENGINE_TAR" | awk '{print $1}'))"
 
 echo ""

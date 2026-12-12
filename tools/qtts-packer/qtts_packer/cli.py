@@ -11,7 +11,7 @@ import numpy as np
 from .format import inspect_qtts_container
 from .packer import PackConfig, pack_qwen3_tts
 from .safetensors_io import save_safetensors
-from .voxcpm15 import VoxCpm15PackConfig, pack_voxcpm15
+from .voxcpm15 import VoxCpm15PackConfig, pack_voxcpm15, resolve_voxcpm_arch
 
 
 def build_synthetic_qwen3_checkpoint(out_dir: Path, vocab_size: int = 1024, hidden: int = 128) -> None:
@@ -68,30 +68,38 @@ def build_synthetic_qwen3_checkpoint(out_dir: Path, vocab_size: int = 1024, hidd
     )
 
 
-def _detect_arch(model_dir: Path) -> str:
+def _detect_arch(model_dir: Path, requested_arch: str = "auto") -> str:
     cfg_path = model_dir / "config.json"
+    cfg: dict[str, object] | None = None
+    is_vox_tag = False
     if cfg_path.exists():
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-        arch = str(cfg.get("architecture") or cfg.get("model_type") or "").strip().lower()
-        if arch in ("voxcpm15", "voxcpm1.5", "voxcpm2"):
-            return "voxcpm15"
-        if arch == "voxcpm":
-            vae_cfg = cfg.get("audio_vae_config") or {}
-            sample_rate = vae_cfg.get("out_sample_rate", vae_cfg.get("sample_rate"))
-            if sample_rate not in (None, 44100, 48000):
-                raise ValueError(
-                    f"Unsupported VoxCPM config in {cfg_path}: sample_rate={sample_rate} "
-                    "(only VoxCPM 1.5 at 44100 Hz and VoxCPM2 at 48000 Hz are supported)."
-                )
-            return "voxcpm15"
-        if arch.startswith("voxcpm"):
+        tags = [
+            str(cfg.get("architecture") or "").strip().lower(),
+            str(cfg.get("model_type") or "").strip().lower(),
+        ]
+        is_vox_tag = any(t.startswith("voxcpm") for t in tags)
+
+    if requested_arch == "auto":
+        if cfg is not None and is_vox_tag:
+            return resolve_voxcpm_arch(cfg)
+        if (model_dir / "audiovae.pth").exists() or (model_dir / "audiovae.safetensors").exists():
+            return resolve_voxcpm_arch(cfg) if cfg is not None else "voxcpm15"
+        return "qwen3_tts"
+
+    if requested_arch in ("voxcpm15", "voxcpm2"):
+        if cfg is not None:
+            return resolve_voxcpm_arch(cfg, requested_arch=requested_arch)
+        return requested_arch
+
+    if requested_arch == "qwen3_tts":
+        if cfg is not None and is_vox_tag:
             raise ValueError(
-                f"Unsupported VoxCPM architecture '{arch}' in {cfg_path}; "
-                "only VoxCPM 1.5 ('voxcpm', 'voxcpm1.5', 'voxcpm15') and VoxCPM2 ('voxcpm2') are supported."
+                f"Conflicting architecture in {cfg_path}: --arch=qwen3_tts cannot pack VoxCPM checkpoint."
             )
-    if (model_dir / "audiovae.pth").exists() or (model_dir / "audiovae.safetensors").exists():
-        return "voxcpm15"
-    return "qwen3_tts"
+        return "qwen3_tts"
+
+    raise ValueError(f"Unsupported architecture '{requested_arch}'.")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -125,10 +133,15 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.cmd == "pack":
-        arch = _detect_arch(args.input) if args.arch == "auto" else args.arch
+        arch = _detect_arch(args.input, requested_arch=args.arch)
         if arch in ("voxcpm15", "voxcpm2"):
             vcfg = VoxCpm15PackConfig(strip_vae_encoder=not args.keep_encoder)
-            rep = pack_voxcpm15(args.input, args.output, vcfg)
+            rep = pack_voxcpm15(
+                args.input,
+                args.output,
+                vcfg,
+                requested_arch=None if args.arch == "auto" else args.arch,
+            )
         else:
             cfg = PackConfig(
                 target_vocab_size=args.vocab_size,
