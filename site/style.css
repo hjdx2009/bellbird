@@ -11,6 +11,9 @@
   inherits: true;
   initial-value: #112a40;
 }
+html {
+  background: #162c40;
+}
 body {
   margin: 0;
   color: #fffaf6;
@@ -656,20 +659,16 @@ body:not(.gallery) #locale {
     transform: translateY(5px);
   }
 }
-::view-transition-old(root) {
-  animation: leave 0.22s ease-in both;
-}
-::view-transition-new(root) {
-  animation: arrive 0.32s ease-out 0.08s both;
-}
-@keyframes leave {
-  to {
-    opacity: 0;
+@media (prefers-reduced-motion: no-preference) {
+  #home,
+  #lines {
+    animation: settle 280ms ease-out;
   }
 }
-@keyframes arrive {
+@keyframes settle {
   from {
-    opacity: 0;
+    opacity: 0.78;
+    transform: translateY(4px);
   }
 }
 :lang(en) #slogan {
@@ -712,9 +711,7 @@ html[lang="en"] #home p {
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  #after,
-  ::view-transition-old(root),
-  ::view-transition-new(root) {
+  #after {
     animation: none;
   }
 }
@@ -765,44 +762,22 @@ html[lang="en"] #home p {
 }
 @media (prefers-reduced-motion: no-preference) {
   .flock svg {
-    animation: drift 13s ease-in-out var(--offset) infinite alternate;
-  }
-  .flock path {
-    transform-origin: 50% 60%;
-    animation: wing 7.8s ease-in-out var(--offset) infinite;
-    --down: -26deg;
-    --up: 9deg;
-  }
-  .flock path + path {
-    --down: 26deg;
-    --up: -9deg;
+    animation: glide 26s ease-in-out var(--offset) infinite;
   }
 }
-@keyframes drift {
-  from {
-    transform: translate(-1.3vw, 4px);
-  }
-  55% {
-    transform: translate(0.6vw, -8px);
-  }
-  to {
-    transform: translate(1.8vw, 1px);
-  }
-}
-@keyframes wing {
+@keyframes glide {
   0%,
-  10%,
-  29%,
   100% {
-    transform: skewY(0deg);
+    transform: translate(-1.2vw, 2px) rotate(-2deg);
   }
-  13%,
-  21% {
-    transform: skewY(var(--down));
+  32% {
+    transform: translate(0, -7px) rotate(2deg);
   }
-  17%,
-  25% {
-    transform: skewY(var(--up));
+  57% {
+    transform: translate(1.3vw, -1px) rotate(4deg);
+  }
+  80% {
+    transform: translate(0.4vw, 5px) rotate(0deg);
   }
 }
 html[lang="en"] #lines button {
