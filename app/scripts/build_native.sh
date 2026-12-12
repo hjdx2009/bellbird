@@ -42,5 +42,5 @@ echo "==> [2/2] Building C JNI bridge libvoice_jni.so (aarch64-linux-android, 16
 
 echo "==> Verifying 16KB alignment and symbols..."
 "$READELF" -lW "$JNILIBS_DIR/libvoice_jni.so" | grep -E "LOAD|Align"
-"$READELF" --dyn-syms -W "$JNILIBS_DIR/libvoice_jni.so" | grep "Java_com_qwen_voice_EngineBridge_" | awk '{print $NF}' | sort
+"$READELF" --dyn-syms -W "$JNILIBS_DIR/libvoice_jni.so" | grep "Java_io_bellbird_tts_EngineBridge_" | awk '{print $NF}' | sort
 ls -lh "$JNILIBS_DIR"

@@ -260,3 +260,23 @@ class PreviewPlaybackEvent {
     );
   }
 }
+
+class EngineStatus {
+  const EngineStatus({
+    required this.ready,
+    this.modelName = '',
+    this.error,
+  });
+
+  final bool ready;
+  final String modelName;
+  final String? error;
+
+  factory EngineStatus.fromMap(Map<dynamic, dynamic> map) {
+    return EngineStatus(
+      ready: map['ready'] == true,
+      modelName: (map['modelName'] as String?) ?? '',
+      error: map['error'] as String?,
+    );
+  }
+}

@@ -91,6 +91,9 @@ class MorandiPalette {
   ];
 
   static MorandiPalette forVoiceId(String voiceId) {
+    if (voiceId == 'voxcpm_default' || voiceId.startsWith('voxcpm')) {
+      return slateMist;
+    }
     switch (voiceId) {
       case 'zh_story_warm':
         return dustyRose;

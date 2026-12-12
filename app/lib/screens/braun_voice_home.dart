@@ -33,6 +33,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   String _defaultVoiceId = 'zh_story_warm';
   bool _isSystemDefaultTts = false;
   double _speechRate = 1.25;
+  EngineStatus _engineStatus = const EngineStatus(ready: true);
 
   late SamplePassage _passage;
   bool _hasCustomPassage = false;
@@ -104,6 +105,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
 
   Future<void> _hydrateFromNative() async {
     final results = await Future.wait([
+      _bridge.getEngineStatus(),
       _bridge.listVoices(),
       _bridge.isDefaultTtsEngine(),
       _bridge.getDefaultVoiceId(),
@@ -111,10 +113,11 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     ]);
 
     if (!mounted) return;
-    final loadedVoices = results[0] as List<VoiceItem>;
-    final isDefaultEngine = results[1] as bool;
-    final savedDefaultVoiceId = results[2] as String;
-    final savedRate = results[3] as double;
+    final engineStatus = results[0] as EngineStatus;
+    final loadedVoices = results[1] as List<VoiceItem>;
+    final isDefaultEngine = results[2] as bool;
+    final savedDefaultVoiceId = results[3] as String;
+    final savedRate = results[4] as double;
 
     final voices = loadedVoices.isNotEmpty
         ? loadedVoices
@@ -126,6 +129,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     final activeVoice = voices[initialIdx];
 
     setState(() {
+      _engineStatus = engineStatus;
       _voices = voices;
       _voiceIndex = initialIdx;
       _defaultVoiceId = matchedIdx >= 0
@@ -142,9 +146,24 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   }
 
   Future<void> _refreshSystemTtsStatus() async {
-    final enabled = await _bridge.isDefaultTtsEngine();
-    if (mounted && enabled != _isSystemDefaultTts) {
-      setState(() => _isSystemDefaultTts = enabled);
+    final results = await Future.wait([
+      _bridge.isDefaultTtsEngine(),
+      _bridge.getEngineStatus(),
+    ]);
+    if (!mounted) return;
+    final enabled = results[0] as bool;
+    final status = results[1] as EngineStatus;
+    final becameReady = !_engineStatus.ready && status.ready;
+    if (enabled != _isSystemDefaultTts ||
+        status.ready != _engineStatus.ready ||
+        status.error != _engineStatus.error) {
+      setState(() {
+        _isSystemDefaultTts = enabled;
+        _engineStatus = status;
+      });
+    }
+    if (becameReady) {
+      await _hydrateFromNative();
     }
   }
 
@@ -250,6 +269,10 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   }
 
   Future<void> _startPreview({required double startProgress}) async {
+    if (!_engineStatus.ready) {
+      HapticFeedback.lightImpact();
+      return;
+    }
     final p = startProgress.clamp(0.0, 0.92);
     setState(() {
       _isPlaying = true;
@@ -433,13 +456,15 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
                       ),
                     ),
 
-                    // 3. Unenabled System TTS Prompt Bar (clean, zero clutter once enabled)
+                    // 3. Empty-Shell Model Notice or Unenabled System TTS Prompt Bar
                     AnimatedSize(
                       duration: const Duration(milliseconds: 280),
                       curve: Curves.easeOutCubic,
-                      child: _isSystemDefaultTts
-                          ? const SizedBox.shrink()
-                          : _buildEnableTtsPromptBar(pal),
+                      child: !_engineStatus.ready
+                          ? _buildMissingModelNoticeBar(pal)
+                          : (_isSystemDefaultTts
+                              ? const SizedBox.shrink()
+                              : _buildEnableTtsPromptBar(pal)),
                     ),
 
                     // 4. Bottom 5-Control Tactile Deck (separated by serene whitespace, no harsh seam)
@@ -717,6 +742,47 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         const SizedBox(height: 8),
         excerptTag(),
       ],
+    );
+  }
+
+  Widget _buildMissingModelNoticeBar(MorandiPalette pal) {
+    final message =
+        (_engineStatus.error != null && _engineStatus.error!.trim().isNotEmpty)
+            ? _engineStatus.error!.trim()
+            : '未找到内置模型文件（.qtts）';
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(26, 0, 26, 14),
+      child: Container(
+        key: const Key('missing_model_notice_bar'),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
+        decoration: BoxDecoration(
+          color: pal.ink.withValues(alpha: 0.88),
+          borderRadius: BorderRadius.circular(15),
+        ),
+        child: Row(
+          children: [
+            Icon(
+              Icons.info_outline_rounded,
+              size: 16,
+              color: const Color(0xFFF3ECE6).withValues(alpha: 0.88),
+            ),
+            const SizedBox(width: 9),
+            Expanded(
+              child: Text(
+                '$message · 请安装含模型版本或放入 models/ 目录',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  color: Color(0xFFF3ECE6),
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w500,
+                  height: 1.35,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 

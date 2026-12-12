@@ -1,4 +1,4 @@
-package com.qwen.voice
+package io.bellbird.tts
 
 import android.content.Context
 import android.media.AudioFormat
@@ -13,15 +13,15 @@ import java.nio.ByteBuffer
 import java.util.Locale
 
 /**
- * Pure-native Android System TTS Service (~160 lines).
+ * Pure-native Android System TTS Service (~180 lines).
  *
  * IRON RULE: Never starts FlutterEngine during background audiobook playback.
  * Streams 24kHz PCM16 Mono directly from Rust `libvoice_engine.so` via a reusable
  * 9.6KB DirectByteBuffer (200ms/chunk) with <20ms atomic `onStop()` cancellation.
  */
-class QwenTtsService : TextToSpeechService() {
+class BellbirdTtsService : TextToSpeechService() {
     companion object {
-        private const val TAG = "QwenTtsService"
+        private const val TAG = "BellbirdTtsService"
         private const val WAKE_LOCK_TIMEOUT_MS = 10 * 60 * 1000L // 10 min safety cap per utterance
     }
 

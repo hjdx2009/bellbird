@@ -27,7 +27,7 @@
 
         <!-- Pure-native Android System TTS Service (zero FlutterEngine overhead in background) -->
         <service
-            android:name=".QwenTtsService"
+            android:name=".BellbirdTtsService"
             android:label="Bellbird"
             android:exported="true">
             <intent-filter>

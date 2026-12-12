@@ -1,4 +1,4 @@
-package com.qwen.voice
+package io.bellbird.tts
 
 import android.app.Activity
 import android.content.Intent
@@ -7,7 +7,7 @@ import android.speech.tts.TextToSpeech
 
 /**
  * Responds to Android's CHECK_TTS_DATA query so System TTS Settings & reading apps
- * (Legado / WeRead) immediately recognize Qwen Voice's built-in offline languages.
+ * (Legado / WeRead) immediately recognize Bellbird's built-in offline languages.
  */
 class CheckVoiceDataActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {

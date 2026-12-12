@@ -1,0 +1,60 @@
+name: Bug Report
+description: Report a playback, TTS service, or device compatibility issue on Bellbird
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: input
+    id: device_soc
+    attributes:
+      label: Device / SoC
+      description: Phone model and chipset (e.g., Xiaomi 15 / Snapdragon 8 Elite)
+      placeholder: "Xiaomi 15 / Snapdragon 8 Elite (12GB RAM)"
+    validations:
+      required: true
+
+  - type: input
+    id: android_rom
+    attributes:
+      label: Android / ROM Version
+      description: Android version and OEM ROM build (e.g., Android 15 / HyperOS 2.0)
+      placeholder: "Android 15 / HyperOS 2.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: apk_edition
+    attributes:
+      label: Bellbird APK Edition
+      description: Which Bellbird release package are you using?
+      options:
+        - qwen3-1.7b
+        - voxcpm15
+        - shell
+    validations:
+      required: true
+
+  - type: dropdown
+    id: reader_app
+    attributes:
+      label: Reader App
+      description: Which reading app or TTS client triggered the issue?
+      options:
+        - Legado
+        - WeRead
+        - Moon+
+        - Bellbird In-App Preview
+        - System TTS Settings / Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Issue Description & Reproduction Steps
+      description: Describe what happened, what you expected, and any relevant details (e.g., screen-off playback, speech rate, sample text).
+      placeholder: |
+        1. Set Bellbird as default system TTS engine
+        2. Start reading in Legado at 1.5x speed
+        3. Observed behavior...
+    validations:
+      required: true

@@ -10,3 +10,7 @@ __pycache__/
 .venv/
 app/build/
 app/.dart_tool/
+dist/
+*.jks
+*.keystore
+key.properties

@@ -1,10 +1,21 @@
+import java.io.File
+import java.io.FileInputStream
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("dev.flutter.flutter-gradle-plugin")
 }
 
+val keystorePropertiesFile = rootProject.file("key.properties")
+val keystoreProperties = Properties()
+val hasReleaseKeystore = keystorePropertiesFile.exists()
+if (hasReleaseKeystore) {
+    FileInputStream(keystorePropertiesFile).use { keystoreProperties.load(it) }
+}
+
 android {
-    namespace = "com.qwen.voice"
+    namespace = "io.bellbird.tts"
     compileSdk = 35
 
     compileOptions {
@@ -13,7 +24,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.qwen.voice"
+        applicationId = "io.bellbird.tts"
         minSdk = 28
         targetSdk = 35
         versionCode = flutter.versionCode
@@ -25,7 +36,7 @@ android {
     }
 
     androidResources {
-        // Store built-in Qwen3-TTS .qtts weights uncompressed for zero-copy mmap via AssetFileDescriptor.
+        // Store built-in .qtts weights uncompressed for zero-copy mmap via AssetFileDescriptor.
         noCompress += "qtts"
     }
 
@@ -36,9 +47,31 @@ android {
         }
     }
 
+    signingConfigs {
+        if (hasReleaseKeystore) {
+            create("release") {
+                val storeFilePath = keystoreProperties.getProperty("storeFile")
+                    ?: error("storeFile missing in key.properties")
+                storeFile = File(storeFilePath).let { candidate ->
+                    if (candidate.isAbsolute) candidate else rootProject.file(storeFilePath)
+                }
+                storePassword = keystoreProperties.getProperty("storePassword")
+                    ?: error("storePassword missing in key.properties")
+                keyAlias = keystoreProperties.getProperty("keyAlias")
+                    ?: error("keyAlias missing in key.properties")
+                keyPassword = keystoreProperties.getProperty("keyPassword")
+                    ?: error("keyPassword missing in key.properties")
+            }
+        }
+    }
+
     buildTypes {
         release {
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (hasReleaseKeystore) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 }

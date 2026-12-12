@@ -7,6 +7,7 @@ import '../models/voice_models.dart';
 /// Platform bridge contract between single-page Flutter UI and Kotlin Android shell.
 /// Injectable for clean widget tests.
 abstract class VoicePlatformBridge {
+  Future<EngineStatus> getEngineStatus();
   Future<List<VoiceItem>> listVoices();
   Future<bool> isDefaultTtsEngine();
   Future<String> getDefaultVoiceId();
@@ -29,11 +30,26 @@ abstract class VoicePlatformBridge {
 class AndroidVoicePlatformBridge implements VoicePlatformBridge {
   AndroidVoicePlatformBridge();
 
-  static const MethodChannel _channel = MethodChannel('com.qwen.voice/tts');
+  static const MethodChannel _channel = MethodChannel('io.bellbird.tts/tts');
   static const EventChannel _eventChannel =
-      EventChannel('com.qwen.voice/preview_events');
+      EventChannel('io.bellbird.tts/preview_events');
 
   Stream<PreviewPlaybackEvent>? _cachedStream;
+
+  @override
+  Future<EngineStatus> getEngineStatus() async {
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>('getEngineStatus');
+      if (raw == null) {
+        return const EngineStatus(ready: true);
+      }
+      return EngineStatus.fromMap(raw);
+    } on MissingPluginException {
+      return const EngineStatus(ready: true);
+    } catch (e) {
+      return EngineStatus(ready: false, error: '引擎状态检查失败：$e');
+    }
+  }
 
   @override
   Future<List<VoiceItem>> listVoices() async {

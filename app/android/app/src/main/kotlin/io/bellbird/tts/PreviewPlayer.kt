@@ -1,4 +1,4 @@
-package com.qwen.voice
+package io.bellbird.tts
 
 import android.content.Context
 import android.media.AudioAttributes
@@ -49,7 +49,7 @@ class PreviewPlayer(
         val startIndex = ((cleanText.length * clampedStart).toInt()).coerceIn(0, (cleanText.length - 1).coerceAtLeast(0))
         val sliceText = cleanText.substring(startIndex).ifBlank { cleanText }
 
-        // Estimate full duration matching mock & Qwen speech cadence (~180ms/char / rate)
+        // Estimate full duration matching Bellbird speech cadence (~180ms/char / rate)
         val nonWsFull = cleanText.count { !it.isWhitespace() }.coerceAtLeast(1)
         val rate = speechRate.coerceIn(0.5f, 2.5f)
         val estimatedTotalMs = ((nonWsFull * 180.0 / rate).toLong()).coerceIn(1_500L, 120_000L)
@@ -121,7 +121,7 @@ class PreviewPlayer(
                             .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                             .build()
                     )
-                    .setBufferSizeInBytes(minBufSize * 2)
+                    .setBufferSizeInBytes(maxOf(minBufSize * 4, EngineBridge.CHUNK_BYTES * 4))
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .build()
 
@@ -133,7 +133,6 @@ class PreviewPlayer(
                     activeTrack = track
                 }
 
-                track.play()
                 emitState(
                     playing = true,
                     progress = clampedStart,
@@ -142,6 +141,8 @@ class PreviewPlayer(
                     completed = false,
                 )
 
+                var started = false
+                val prefillBytes = EngineBridge.CHUNK_BYTES * 2L // 400ms prefill before AudioTrack.play()
                 var totalWrittenBytes = 0L
                 val remainingSpan = (1.0 - clampedStart).coerceAtLeast(0.05)
 
@@ -164,6 +165,11 @@ class PreviewPlayer(
                         if (written < 0) break
                         totalWrittenBytes += written
 
+                        if (!started && (totalWrittenBytes >= prefillBytes || isFinal)) {
+                            track.play()
+                            started = true
+                        }
+
                         val playedMs = (totalWrittenBytes * 1000L) / BYTES_PER_SECOND
                         val curElapsed = (baseElapsedMs + playedMs).coerceAtMost(estimatedTotalMs)
                         val progress = (clampedStart + (playedMs.toDouble() / (estimatedTotalMs * remainingSpan).coerceAtLeast(1.0)) * remainingSpan)
@@ -183,6 +189,10 @@ class PreviewPlayer(
                     }
 
                     if (isFinal) {
+                        if (!started && totalWrittenBytes > 0L) {
+                            track.play()
+                            started = true
+                        }
                         completed = (generation.get() == myGen)
                         break
                     }
@@ -195,8 +205,13 @@ class PreviewPlayer(
                     if (activeTrack === track) activeTrack = null
                 }
                 try {
-                    track?.pause()
-                    track?.flush()
+                    if (completed && track != null && track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                        // Graceful drain on natural EOF so the final ~200-400ms tail is never truncated.
+                        track.stop()
+                    } else {
+                        track?.pause()
+                        track?.flush()
+                    }
                     track?.release()
                 } catch (_: Exception) {}
                 if (streamHandle != 0L) EngineBridge.nativeStreamFree(streamHandle)
@@ -215,7 +230,7 @@ class PreviewPlayer(
                     )
                 }
             }
-        }, "qwen-preview-$myGen")
+        }, "bellbird-preview-$myGen")
         thread.isDaemon = true
         thread.start()
     }

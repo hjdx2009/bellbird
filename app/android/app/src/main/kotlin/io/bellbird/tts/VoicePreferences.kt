@@ -1,13 +1,13 @@
-package com.qwen.voice
+package io.bellbird.tts
 
 import android.content.Context
 import android.provider.Settings
 
 /**
- * Lightweight SharedPreferences shared between foreground Flutter UI and background QwenTtsService.
+ * Lightweight SharedPreferences shared between foreground Flutter UI and background BellbirdTtsService.
  */
 object VoicePreferences {
-    private const val PREF_NAME = "qwen_voice_prefs"
+    private const val PREF_NAME = "bellbird_voice_prefs"
     private const val KEY_DEFAULT_VOICE_ID = "default_voice_id"
     private const val KEY_SPEECH_RATE = "speech_rate"
     private const val FALLBACK_VOICE_ID = "zh_story_warm"

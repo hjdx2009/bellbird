@@ -1,0 +1,229 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+VERSION="v1.0.0-beta.1"
+TARGET="all"
+
+usage() {
+    cat <<'EOF'
+Usage: scripts/release.sh [--version <ver>] [--target <qwen3|voxcpm15|shell|all>]
+
+Options:
+  --version <ver>     Release version tag (default: v1.0.0-beta.1)
+  --target <target>   Artifact target: qwen3 | voxcpm15 | shell | all (default: all)
+  -h, --help          Show this help message
+
+Environment overrides:
+  FLUTTER_BIN         Flutter bin dir or flutter binary path
+  ANDROID_HOME        Android SDK root directory
+  CARGO_TARGET_DIR    Rust cross-compile target dir (default: /tmp/bellbird-android-target)
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --version)
+            VERSION="${2:-}"
+            shift 2
+            ;;
+        --target)
+            TARGET="${2:-}"
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "ERROR: Unknown argument: $1" >&2
+            usage >&2
+            exit 1
+            ;;
+    esac
+done
+
+if [[ -z "$VERSION" ]]; then
+    echo "ERROR: --version must not be empty." >&2
+    exit 1
+fi
+
+case "$TARGET" in
+    qwen3|voxcpm15|shell|all) ;;
+    *)
+        echo "ERROR: Invalid --target '$TARGET' (expected qwen3|voxcpm15|shell|all)." >&2
+        exit 1
+        ;;
+esac
+
+# Resolve toolchains (respecting FLUTTER_BIN / ANDROID_HOME env overrides)
+DEFAULT_FLUTTER_DIR="/mnt/data2/kenji/qwen-tts-toolchains/flutter/bin"
+DEFAULT_ANDROID_SDK="/mnt/data2/kenji/qwen-tts-toolchains/android-sdk"
+
+ANDROID_HOME="${ANDROID_HOME:-$DEFAULT_ANDROID_SDK}"
+ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+export ANDROID_HOME ANDROID_SDK_ROOT
+
+if [[ -n "${FLUTTER_BIN:-}" ]]; then
+    if [[ -d "$FLUTTER_BIN" ]]; then
+        FLUTTER_CMD="$FLUTTER_BIN/flutter"
+        export PATH="$FLUTTER_BIN:$PATH"
+    else
+        FLUTTER_CMD="$FLUTTER_BIN"
+        export PATH="$(dirname "$FLUTTER_BIN"):$PATH"
+    fi
+else
+    FLUTTER_CMD="$DEFAULT_FLUTTER_DIR/flutter"
+    export PATH="$DEFAULT_FLUTTER_DIR:$PATH"
+fi
+
+if [[ ! -x "$FLUTTER_CMD" ]]; then
+    echo "ERROR: Flutter executable not found at $FLUTTER_CMD" >&2
+    exit 1
+fi
+
+BUILD_TOOLS_DIR="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)"
+if [[ -z "$BUILD_TOOLS_DIR" ]]; then
+    echo "ERROR: No Android SDK build-tools found under $ANDROID_HOME/build-tools" >&2
+    exit 1
+fi
+
+ZIPALIGN="$BUILD_TOOLS_DIR/zipalign"
+APKSIGNER="$BUILD_TOOLS_DIR/apksigner"
+if [[ ! -x "$ZIPALIGN" || ! -x "$APKSIGNER" ]]; then
+    echo "ERROR: zipalign or apksigner missing in $BUILD_TOOLS_DIR" >&2
+    exit 1
+fi
+
+ASSETS_DIR="$REPO_ROOT/app/android/app/src/main/assets"
+JNILIBS_DIR="$REPO_ROOT/app/android/app/src/main/jniLibs/arm64-v8a"
+MODELS_DIR="$REPO_ROOT/target/models"
+OUT_DIR="$REPO_ROOT/dist/release/$VERSION"
+BUILT_APK="$REPO_ROOT/app/build/app/outputs/flutter-apk/app-release.apk"
+BUILD_NAME="${VERSION#v}"
+
+cleanup_assets() {
+    rm -f "$ASSETS_DIR"/*.qtts
+}
+trap cleanup_assets EXIT
+
+mkdir -p "$ASSETS_DIR" "$OUT_DIR"
+
+echo "==> Bellbird Release Pipeline"
+echo "    Version     : $VERSION (build-name=$BUILD_NAME)"
+echo "    Target      : $TARGET"
+echo "    Flutter     : $FLUTTER_CMD"
+echo "    Android SDK : $ANDROID_HOME (build-tools: $(basename "$BUILD_TOOLS_DIR"))"
+echo "    Output Dir  : $OUT_DIR"
+
+echo ""
+echo "==> [1/4] Building M7.1 kleidiai-backend libvoice_engine.so + libvoice_jni.so..."
+RUSTC_WRAPPER="" \
+CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/bellbird-android-target}" \
+CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" \
+RAYON_NUM_THREADS="${RAYON_NUM_THREADS:-2}" \
+VOICE_BACKEND="kleidiai-backend" \
+"$REPO_ROOT/app/scripts/build_native.sh"
+
+build_apk_variant() {
+    local variant_label="$1"
+    local out_apk_name="$2"
+    local src_model="${3:-}"
+    local asset_name="${4:-}"
+
+    cleanup_assets
+
+    if [[ -n "$src_model" ]]; then
+        if [[ ! -f "$src_model" ]]; then
+            echo "ERROR: Required model file not found for '$variant_label': $src_model" >&2
+            exit 1
+        fi
+        echo ""
+        echo "==> Staging model for [$variant_label]: $(basename "$src_model") -> assets/$asset_name"
+        ln "$src_model" "$ASSETS_DIR/$asset_name" 2>/dev/null || cp -f "$src_model" "$ASSETS_DIR/$asset_name"
+    else
+        echo ""
+        echo "==> Building empty-shell APK [$variant_label] (no bundled .qtts)..."
+    fi
+
+    (
+        cd "$REPO_ROOT/app"
+        "$FLUTTER_CMD" build apk --release --target-platform android-arm64 --build-name="$BUILD_NAME"
+    )
+
+    if [[ ! -f "$BUILT_APK" ]]; then
+        echo "ERROR: Expected APK not found at $BUILT_APK" >&2
+        exit 1
+    fi
+
+    echo "==> Verifying 16KB page alignment (zipalign -c -P 16 4) for $out_apk_name..."
+    "$ZIPALIGN" -c -P 16 4 "$BUILT_APK"
+
+    echo "==> Verifying APK signature (apksigner verify) for $out_apk_name..."
+    "$APKSIGNER" verify --print-certs "$BUILT_APK"
+
+    cp -f "$BUILT_APK" "$OUT_DIR/$out_apk_name"
+    cleanup_assets
+    echo "==> Packaged: $OUT_DIR/$out_apk_name ($(du -h "$OUT_DIR/$out_apk_name" | awk '{print $1}'))"
+}
+
+echo ""
+echo "==> [2/4] Building Release APK artifact(s)..."
+if [[ "$TARGET" == "qwen3" || "$TARGET" == "all" ]]; then
+    build_apk_variant \
+        "qwen3-1.7b" \
+        "Bellbird-${VERSION}-qwen3-1.7b-arm64.apk" \
+        "$MODELS_DIR/qwen3_tts_1.7b_customvoice.qtts" \
+        "qwen3_1.7b_customvoice.qtts"
+fi
+
+if [[ "$TARGET" == "voxcpm15" || "$TARGET" == "all" ]]; then
+    build_apk_variant \
+        "voxcpm15" \
+        "Bellbird-${VERSION}-voxcpm15-arm64.apk" \
+        "$MODELS_DIR/voxcpm_1.5.qtts" \
+        "voxcpm_1.5.qtts"
+fi
+
+if [[ "$TARGET" == "shell" || "$TARGET" == "all" ]]; then
+    build_apk_variant \
+        "shell" \
+        "Bellbird-${VERSION}-shell-arm64.apk"
+fi
+
+echo ""
+echo "==> [3/4] Bundling C-ABI native engine SDK tarball..."
+ENGINE_SO="$JNILIBS_DIR/libvoice_engine.so"
+ENGINE_H="$REPO_ROOT/crates/voice-contract/include/voice_engine.h"
+ENGINE_TAR="$OUT_DIR/bellbird-engine-${VERSION}-arm64.tar.gz"
+if [[ ! -f "$ENGINE_SO" || ! -f "$ENGINE_H" ]]; then
+    echo "ERROR: Missing engine binary ($ENGINE_SO) or header ($ENGINE_H)" >&2
+    exit 1
+fi
+
+STAGE_DIR="$(mktemp -d)"
+mkdir -p "$STAGE_DIR/bellbird-engine-${VERSION}-arm64/lib/arm64-v8a" "$STAGE_DIR/bellbird-engine-${VERSION}-arm64/include"
+cp -f "$ENGINE_SO" "$STAGE_DIR/bellbird-engine-${VERSION}-arm64/lib/arm64-v8a/libvoice_engine.so"
+cp -f "$ENGINE_H" "$STAGE_DIR/bellbird-engine-${VERSION}-arm64/include/voice_engine.h"
+tar -czf "$ENGINE_TAR" -C "$STAGE_DIR" "bellbird-engine-${VERSION}-arm64"
+rm -rf "$STAGE_DIR"
+echo "==> Packaged: $ENGINE_TAR ($(du -h "$ENGINE_TAR" | awk '{print $1}'))"
+
+echo ""
+echo "==> [4/4] Generating SHA256SUMS.txt..."
+(
+    cd "$OUT_DIR"
+    rm -f SHA256SUMS.txt
+    shopt -s nullglob
+    FILES=(Bellbird-*.apk bellbird-engine-*.tar.gz)
+    if [[ ${#FILES[@]} -eq 0 ]]; then
+        echo "ERROR: No release artifacts found in $OUT_DIR" >&2
+        exit 1
+    fi
+    sha256sum "${FILES[@]}" > SHA256SUMS.txt
+    cat SHA256SUMS.txt
+)
+
+echo ""
+echo "==> Bellbird $VERSION release artifacts ready in $OUT_DIR"
+ls -lh "$OUT_DIR"

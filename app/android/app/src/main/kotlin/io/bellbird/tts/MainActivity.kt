@@ -1,4 +1,4 @@
-package com.qwen.voice
+package io.bellbird.tts
 
 import android.content.ComponentName
 import android.content.Intent
@@ -11,8 +11,8 @@ import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
     companion object {
-        private const val METHOD_CHANNEL = "com.qwen.voice/tts"
-        private const val EVENT_CHANNEL = "com.qwen.voice/preview_events"
+        private const val METHOD_CHANNEL = "io.bellbird.tts/tts"
+        private const val EVENT_CHANNEL = "io.bellbird.tts/preview_events"
     }
 
     private var eventSink: EventChannel.EventSink? = null
@@ -41,6 +41,12 @@ class MainActivity : FlutterActivity() {
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, METHOD_CHANNEL)
             .setMethodCallHandler { call, result ->
                 when (call.method) {
+                    "getEngineStatus" -> {
+                        Thread({
+                            val status = EngineBridge.getEngineStatus(applicationContext)
+                            runOnUiThread { result.success(status) }
+                        }, "BellbirdEngineStatus").start()
+                    }
                     "listVoicesJson" -> {
                         Thread({
                             val json = EngineBridge.listVoicesJson(applicationContext)

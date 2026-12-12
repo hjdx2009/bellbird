@@ -4,7 +4,7 @@
 #include "voice_engine.h"
 
 JNIEXPORT jint JNICALL
-Java_com_qwen_voice_EngineBridge_nativeInitFromPath(
+Java_io_bellbird_tts_EngineBridge_nativeInitFromPath(
     JNIEnv* env,
     jclass clazz,
     jstring j_model_path,
@@ -30,7 +30,7 @@ Java_com_qwen_voice_EngineBridge_nativeInitFromPath(
 }
 
 JNIEXPORT jint JNICALL
-Java_com_qwen_voice_EngineBridge_nativeInitFromFd(
+Java_io_bellbird_tts_EngineBridge_nativeInitFromFd(
     JNIEnv* env,
     jclass clazz,
     jint fd,
@@ -52,7 +52,7 @@ Java_com_qwen_voice_EngineBridge_nativeInitFromFd(
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_qwen_voice_EngineBridge_nativeListVoicesJson(
+Java_io_bellbird_tts_EngineBridge_nativeListVoicesJson(
     JNIEnv* env,
     jclass clazz
 ) {
@@ -67,7 +67,7 @@ Java_com_qwen_voice_EngineBridge_nativeListVoicesJson(
 }
 
 JNIEXPORT jlong JNICALL
-Java_com_qwen_voice_EngineBridge_nativeCancelTokenNew(
+Java_io_bellbird_tts_EngineBridge_nativeCancelTokenNew(
     JNIEnv* env,
     jclass clazz
 ) {
@@ -77,7 +77,7 @@ Java_com_qwen_voice_EngineBridge_nativeCancelTokenNew(
 }
 
 JNIEXPORT void JNICALL
-Java_com_qwen_voice_EngineBridge_nativeCancel(
+Java_io_bellbird_tts_EngineBridge_nativeCancel(
     JNIEnv* env,
     jclass clazz,
     jlong token_ptr
@@ -90,7 +90,7 @@ Java_com_qwen_voice_EngineBridge_nativeCancel(
 }
 
 JNIEXPORT void JNICALL
-Java_com_qwen_voice_EngineBridge_nativeCancelTokenFree(
+Java_io_bellbird_tts_EngineBridge_nativeCancelTokenFree(
     JNIEnv* env,
     jclass clazz,
     jlong token_ptr
@@ -103,7 +103,7 @@ Java_com_qwen_voice_EngineBridge_nativeCancelTokenFree(
 }
 
 JNIEXPORT jlong JNICALL
-Java_com_qwen_voice_EngineBridge_nativeSynthesizeStream(
+Java_io_bellbird_tts_EngineBridge_nativeSynthesizeStream(
     JNIEnv* env,
     jclass clazz,
     jstring j_text,
@@ -151,7 +151,7 @@ Java_com_qwen_voice_EngineBridge_nativeSynthesizeStream(
 }
 
 JNIEXPORT jint JNICALL
-Java_com_qwen_voice_EngineBridge_nativeReadPcmInto(
+Java_io_bellbird_tts_EngineBridge_nativeReadPcmInto(
     JNIEnv* env,
     jclass clazz,
     jlong stream_ptr,
@@ -186,7 +186,7 @@ Java_com_qwen_voice_EngineBridge_nativeReadPcmInto(
 }
 
 JNIEXPORT void JNICALL
-Java_com_qwen_voice_EngineBridge_nativeStreamFree(
+Java_io_bellbird_tts_EngineBridge_nativeStreamFree(
     JNIEnv* env,
     jclass clazz,
     jlong stream_ptr
@@ -199,7 +199,7 @@ Java_com_qwen_voice_EngineBridge_nativeStreamFree(
 }
 
 JNIEXPORT void JNICALL
-Java_com_qwen_voice_EngineBridge_nativeNotifyThermalStatus(
+Java_io_bellbird_tts_EngineBridge_nativeNotifyThermalStatus(
     JNIEnv* env,
     jclass clazz,
     jint level

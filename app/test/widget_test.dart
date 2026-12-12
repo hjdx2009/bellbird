@@ -5,17 +5,22 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:qwen_voice/models/voice_models.dart';
 import 'package:qwen_voice/screens/braun_voice_home.dart';
 import 'package:qwen_voice/services/tts_platform_channel.dart';
+import 'package:qwen_voice/theme/morandi_palettes.dart';
 
 class FakeVoicePlatformBridge implements VoicePlatformBridge {
   FakeVoicePlatformBridge({
     this.systemDefaultTts = false,
     this.defaultVoiceId = 'zh_story_warm',
     this.speechRate = 1.25,
+    this.voices,
+    this.engineStatus = const EngineStatus(ready: true, modelName: 'qwen3_1.7b_customvoice.qtts'),
   });
 
   bool systemDefaultTts;
   String defaultVoiceId;
   double speechRate;
+  List<VoiceItem>? voices;
+  EngineStatus engineStatus;
 
   bool openedTtsSettings = false;
   bool openedBatterySettings = false;
@@ -31,7 +36,11 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
       StreamController<PreviewPlaybackEvent>.broadcast();
 
   @override
-  Future<List<VoiceItem>> listVoices() async => VoiceItem.fallbackDefaults();
+  Future<EngineStatus> getEngineStatus() async => engineStatus;
+
+  @override
+  Future<List<VoiceItem>> listVoices() async =>
+      voices ?? VoiceItem.fallbackDefaults();
 
   @override
   Future<bool> isDefaultTtsEngine() async => systemDefaultTts;
@@ -274,6 +283,66 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('1.25×'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('VoxCPM 1.5 single voice maps to Slate Mist and prev/next no-op safely',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1200, 2670);
+    tester.view.devicePixelRatio = 3.0;
+    addTearDown(tester.view.reset);
+
+    final voxVoice = VoiceItem.fromJson(const {
+      'voice_id': 'voxcpm_default',
+      'display_name': 'VoxCPM 1.5 默认音色 (44.1kHz)',
+      'language_tag': 'zh-CN',
+      'preview_text': '夜色如墨，风穿过青石长街，远处的灯笼在雨雾里轻轻摇晃。',
+    });
+    expect(voxVoice.palette, MorandiPalette.slateMist);
+
+    final fake = FakeVoicePlatformBridge(
+      systemDefaultTts: true,
+      defaultVoiceId: 'voxcpm_default',
+      voices: [voxVoice],
+      engineStatus: const EngineStatus(ready: true, modelName: 'voxcpm_1.5.qtts'),
+    );
+
+    await tester.pumpWidget(MaterialApp(home: BraunVoiceHome(bridge: fake)));
+    await tester.pumpAndSettle();
+
+    expect(find.text('VoxCPM 1.5 默认音色'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('prev_voice_btn')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('next_voice_btn')));
+    await tester.pumpAndSettle();
+    expect(find.text('VoxCPM 1.5 默认音色'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Empty shell APK shows subtle missing-model notice and guards play button',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1200, 2670);
+    tester.view.devicePixelRatio = 3.0;
+    addTearDown(tester.view.reset);
+
+    final fake = FakeVoicePlatformBridge(
+      systemDefaultTts: false,
+      voices: const [],
+      engineStatus: const EngineStatus(
+        ready: false,
+        error: '未找到内置模型文件（.qtts）',
+      ),
+    );
+
+    await tester.pumpWidget(MaterialApp(home: BraunVoiceHome(bridge: fake)));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('missing_model_notice_bar')), findsOneWidget);
+    expect(find.textContaining('未找到内置模型文件（.qtts）'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('play_pause_btn')));
+    await tester.pumpAndSettle();
+    expect(fake.lastPreviewText, isNull);
     expect(tester.takeException(), isNull);
   });
 }
