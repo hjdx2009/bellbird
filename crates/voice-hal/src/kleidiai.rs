@@ -255,8 +255,8 @@ pub fn query_q4_layout(
     if n == 0
         || k == 0
         || bl == 0
-        || bl % 32 != 0
-        || k % bl != 0
+        || !bl.is_multiple_of(32)
+        || !k.is_multiple_of(bl)
         || n.checked_add(256)
             .and_then(|rows| rows.checked_mul(k.checked_add(256)?))
             .is_none_or(|size| size > isize::MAX as usize)
@@ -277,7 +277,9 @@ pub(crate) fn validate_q4_data(
     view: RepackedQ4View<'_>,
     expected_bias: Option<bool>,
 ) -> Result<(), String> {
-    if view.data.len() != view.layout.packed_bytes || (view.data.as_ptr() as usize) % 8 != 0 {
+    if view.data.len() != view.layout.packed_bytes
+        || !(view.data.as_ptr() as usize).is_multiple_of(8)
+    {
         return Err("invalid Q4 data capacity or alignment".into());
     }
     if runtime_features().q4_tag(view.isa) == 0 {
@@ -299,6 +301,7 @@ pub(crate) fn validate_q4_data(
 }
 
 /// Repack canonical `Q4_0_G32` (`qsu4c32s1s0` nibbles + `bf16` scales) into `dst_buf`.
+#[allow(clippy::too_many_arguments)]
 pub fn repack_q4_g32_into(
     isa: IsaTier,
     n: usize,
@@ -316,7 +319,7 @@ pub fn repack_q4_g32_into(
     if scales_bf16.len() < n * (k / bl) {
         return Err("scales_bf16 buffer too small".into());
     }
-    if dst_buf.as_ptr() as usize % 8 != 0 {
+    if !(dst_buf.as_ptr() as usize).is_multiple_of(8) {
         return Err("misaligned Q4 output".into());
     }
     if dst_buf.len() < info.packed_bytes {

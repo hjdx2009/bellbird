@@ -8,7 +8,6 @@
 //! - Zero-overhead fallback to `CpuOnly` whenever NPU hardware, plugin `.so`, or cached context
 //!   is unavailable.
 
-use std::ffi::CStr;
 use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -220,7 +219,7 @@ fn validate_patch_solve_io(
             out_patches.len()
         )));
     }
-    if input.mu.is_empty() || input.mu.len() % input.batch_size != 0 {
+    if input.mu.is_empty() || !input.mu.len().is_multiple_of(input.batch_size) {
         return Err(TtsError::InvalidArgument(format!(
             "LocDiT mu len {} is not a positive multiple of batch_size {}",
             input.mu.len(),
@@ -437,10 +436,10 @@ impl PatchDiffusionSolver for PluginLocDiTSolver {
             input.perf_hint.to_abi(),
         );
 
-        let name_mu = CStr::from_bytes_with_nul(b"mu\0").expect("static NUL");
-        let name_cond = CStr::from_bytes_with_nul(b"prefix_cond\0").expect("static NUL");
-        let name_noise = CStr::from_bytes_with_nul(b"init_noise\0").expect("static NUL");
-        let name_out = CStr::from_bytes_with_nul(b"out_patch\0").expect("static NUL");
+        let name_mu = c"mu";
+        let name_cond = c"prefix_cond";
+        let name_noise = c"init_noise";
+        let name_out = c"out_patch";
 
         let inputs = [
             TensorIn::new(name_mu, input.mu, 2, [b_u32, mu_dim_u32, 0, 0]),
@@ -541,7 +540,7 @@ fn validate_patch_encode_io(
             input.patch_feat.len()
         )));
     }
-    if out_lm_embed.is_empty() || out_lm_embed.len() % input.batch_size != 0 {
+    if out_lm_embed.is_empty() || !out_lm_embed.len().is_multiple_of(input.batch_size) {
         return Err(TtsError::InvalidArgument(format!(
             "LocEnc out_lm_embed len {} is not a positive multiple of batch_size {}",
             out_lm_embed.len(),
@@ -640,8 +639,8 @@ impl PatchEncoder for PluginPatchEncoder {
         let h_u32 = u32::try_from(h_lm)
             .map_err(|_| TtsError::InvalidArgument("h_lm exceeds u32".into()))?;
 
-        let name_in = CStr::from_bytes_with_nul(b"patch_feat\0").expect("static NUL");
-        let name_out = CStr::from_bytes_with_nul(b"lm_embed\0").expect("static NUL");
+        let name_in = c"patch_feat";
+        let name_out = c"lm_embed";
 
         let params = AccelRunParams::new(b_u32, 1, 1.0, false, input.perf_hint.to_abi());
         let inputs = [TensorIn::new(
@@ -676,6 +675,7 @@ pub trait LmBackboneAccel: Send + Sync {
     fn backend_name(&self) -> &str;
     fn max_seq(&self) -> usize;
 
+    #[allow(clippy::too_many_arguments)]
     fn step_base(
         &self,
         x_in: &[f32],
@@ -768,11 +768,6 @@ impl LmBackboneAccel for PluginLmBackbone {
             ));
         }
 
-        let name_x_in = CStr::from_bytes_with_nul(b"x_in\0").expect("static NUL");
-        let name_cos = CStr::from_bytes_with_nul(b"cos_t\0").expect("static NUL");
-        let name_sin = CStr::from_bytes_with_nul(b"sin_t\0").expect("static NUL");
-        let name_x_out = CStr::from_bytes_with_nul(b"x_out\0").expect("static NUL");
-
         let params = AccelRunParams::new(1, pos as u32, 1.0, false, perf_hint.to_abi());
         let h_dim = Self::HIDDEN_DIM as u32;
         let hd = Self::HEAD_DIM as u32;
@@ -782,22 +777,22 @@ impl LmBackboneAccel for PluginLmBackbone {
                 let mut h_mid = [0.0f32; Self::HIDDEN_DIM];
                 {
                     let in0 = [
-                        TensorIn::new(name_x_in, x_in, 3, [1, 1, h_dim, 0]),
-                        TensorIn::new(name_cos, cos_t, 4, [1, 1, 1, hd]),
-                        TensorIn::new(name_sin, sin_t, 4, [1, 1, 1, hd]),
+                        TensorIn::new(c"x_in", x_in, 3, [1, 1, h_dim, 0]),
+                        TensorIn::new(c"cos_t", cos_t, 4, [1, 1, 1, hd]),
+                        TensorIn::new(c"sin_t", sin_t, 4, [1, 1, 1, hd]),
                     ];
-                    let mut out0 = [TensorOut::new(name_x_out, &mut h_mid, 3, [1, 1, h_dim, 0])];
+                    let mut out0 = [TensorOut::new(c"x_out", &mut h_mid, 3, [1, 1, h_dim, 0])];
                     self.base_p0
                         .run(&params, &in0, &mut out0)
                         .map_err(|e| e.to_string())?;
                 }
                 {
                     let in1 = [
-                        TensorIn::new(name_x_in, &h_mid, 3, [1, 1, h_dim, 0]),
-                        TensorIn::new(name_cos, cos_t, 4, [1, 1, 1, hd]),
-                        TensorIn::new(name_sin, sin_t, 4, [1, 1, 1, hd]),
+                        TensorIn::new(c"x_in", &h_mid, 3, [1, 1, h_dim, 0]),
+                        TensorIn::new(c"cos_t", cos_t, 4, [1, 1, 1, hd]),
+                        TensorIn::new(c"sin_t", sin_t, 4, [1, 1, 1, hd]),
                     ];
-                    let mut out1 = [TensorOut::new(name_x_out, x_out, 3, [1, 1, h_dim, 0])];
+                    let mut out1 = [TensorOut::new(c"x_out", x_out, 3, [1, 1, h_dim, 0])];
                     self.base_p1
                         .run(&params, &in1, &mut out1)
                         .map_err(|e| e.to_string())?;
@@ -829,17 +824,14 @@ impl LmBackboneAccel for PluginLmBackbone {
             ));
         }
 
-        let name_x_in = CStr::from_bytes_with_nul(b"x_in\0").expect("static NUL");
-        let name_x_out = CStr::from_bytes_with_nul(b"x_out\0").expect("static NUL");
-
         let params = AccelRunParams::new(1, pos as u32, 1.0, false, perf_hint.to_abi());
         let h_dim = Self::HIDDEN_DIM as u32;
 
         self.health
             .execute_guarded("ResLM", &self.info.backend_name, cancel, || {
                 {
-                    let ins = [TensorIn::new(name_x_in, x_in, 3, [1, 1, h_dim, 0])];
-                    let mut outs = [TensorOut::new(name_x_out, x_out, 3, [1, 1, h_dim, 0])];
+                    let ins = [TensorIn::new(c"x_in", x_in, 3, [1, 1, h_dim, 0])];
+                    let mut outs = [TensorOut::new(c"x_out", x_out, 3, [1, 1, h_dim, 0])];
                     self.res_lm
                         .run(&params, &ins, &mut outs)
                         .map_err(|e| e.to_string())?;

@@ -297,7 +297,7 @@ impl NpuCapability {
             return None;
         }
         let arch = digits.parse::<u16>().ok()?;
-        (arch >= 68 && arch <= 99).then_some(arch)
+        (68..=99).contains(&arch).then_some(arch)
     }
 }
 
@@ -745,7 +745,7 @@ pub fn classify_clusters(mut clusters: Vec<CpuCluster>) -> Vec<CpuCluster> {
     if clusters.is_empty() {
         return clusters;
     }
-    clusters.sort_by(|a, b| b.max_freq_khz.cmp(&a.max_freq_khz));
+    clusters.sort_by_key(|c| std::cmp::Reverse(c.max_freq_khz));
     for c in &mut clusters {
         c.core_ids.sort_unstable();
         c.core_ids.dedup();
@@ -986,7 +986,7 @@ pub fn probe_isa_features() -> IsaFeatures {
         // Safety: `getauxval` is async-signal-safe and standard on Linux glibc & Android Bionic.
         let hwcap = unsafe { libc::getauxval(libc::AT_HWCAP) as u64 };
         let hwcap2 = unsafe { libc::getauxval(libc::AT_HWCAP2) as u64 };
-        return IsaFeatures::from_arm64_hwcaps(hwcap, hwcap2);
+        IsaFeatures::from_arm64_hwcaps(hwcap, hwcap2)
     }
 
     #[cfg(all(
@@ -994,21 +994,21 @@ pub fn probe_isa_features() -> IsaFeatures {
         not(any(target_os = "linux", target_os = "android"))
     ))]
     {
-        return IsaFeatures {
+        IsaFeatures {
             arm_fp16: cfg!(target_feature = "fp16"),
             arm_dotprod: cfg!(target_feature = "dotprod"),
             arm_i8mm: cfg!(target_feature = "i8mm"),
             ..Default::default()
-        };
+        }
     }
 
     #[cfg(target_arch = "x86_64")]
     {
-        return IsaFeatures {
+        IsaFeatures {
             x86_avx2: std::is_x86_feature_detected!("avx2"),
             x86_avx512f: std::is_x86_feature_detected!("avx512f"),
             ..Default::default()
-        };
+        }
     }
 
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]

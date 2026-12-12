@@ -90,7 +90,7 @@ impl AccelPerfHint {
 }
 
 /// Raw C-ABI struct matching `VoiceAccelInfo` in `voice_accel_plugin.h`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 #[repr(C)]
 pub struct RawVoiceAccelInfo {
     pub abi_version: u32,
@@ -99,19 +99,6 @@ pub struct RawVoiceAccelInfo {
     pub hexagon_arch: u16,
     pub reserved: u16,
     pub backend_name: [c_char; 32],
-}
-
-impl Default for RawVoiceAccelInfo {
-    fn default() -> Self {
-        Self {
-            abi_version: 0,
-            max_batch: 0,
-            flags: 0,
-            hexagon_arch: 0,
-            reserved: 0,
-            backend_name: [0; 32],
-        }
-    }
 }
 
 /// Safe validated accelerator capability metadata returned by `voice_accel_probe`.
@@ -354,103 +341,41 @@ impl AccelPluginLibrary {
             let c_so = path_to_cstring(&so_path)?;
             let c_runtime_dir = path_to_cstring(plugin_dir)?;
             // Safety: `c_so` is a NUL-terminated path to an existing shared object.
-            let dl_handle = unsafe { libc::dlopen(c_so.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-            if dl_handle.is_null() {
+            let raw_dl = unsafe { libc::dlopen(c_so.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+            if raw_dl.is_null() {
                 return Err(format!(
                     "dlopen({}) failed: {}",
                     so_path.display(),
                     dlerror_string()
                 ));
             }
+            let mut dl_guard = DlGuard(raw_dl);
 
-            let resolve_req = |sym: &str| -> Result<*mut c_void, String> {
-                let c_sym = CString::new(sym)
-                    .map_err(|_| format!("invalid symbol name {sym}"))?;
-                let ptr = unsafe { libc::dlsym(dl_handle, c_sym.as_ptr()) };
-                if ptr.is_null() {
-                    Err(format!(
-                        "missing required symbol `{sym}` in {}: {}",
-                        so_path.display(),
-                        dlerror_string()
-                    ))
-                } else {
-                    Ok(ptr)
-                }
-            };
-
-            let load_syms = || -> Result<
+            // Safety: `dl_guard.0` is a valid `dlopen` handle and every `Fn*` type matches the
+            // frozen C-ABI signature in `voice_accel_plugin.h`.
+            let (fn_probe, fn_open, fn_run, fn_close, fn_last_error, fn_prepare_cache) = unsafe {
                 (
-                    FnProbe,
-                    FnOpen,
-                    FnRun,
-                    FnClose,
-                    FnLastError,
-                    Option<FnPrepareCache>,
-                ),
-                String,
-            > {
-                let p_probe = resolve_req("voice_accel_probe")?;
-                let p_open = resolve_req("voice_accel_open")?;
-                let p_run = resolve_req("voice_accel_run")?;
-                let p_close = resolve_req("voice_accel_close")?;
-                let p_last_err = resolve_req("voice_accel_last_error")?;
-                let p_prepare = {
-                    let c_sym = CString::new("voice_accel_prepare_cache").unwrap();
-                    let ptr = unsafe { libc::dlsym(dl_handle, c_sym.as_ptr()) };
-                    if ptr.is_null() {
-                        None
-                    } else {
-                        Some(unsafe { std::mem::transmute::<*mut c_void, FnPrepareCache>(ptr) })
-                    }
-                };
-                unsafe {
-                    Ok((
-                        std::mem::transmute::<*mut c_void, FnProbe>(p_probe),
-                        std::mem::transmute::<*mut c_void, FnOpen>(p_open),
-                        std::mem::transmute::<*mut c_void, FnRun>(p_run),
-                        std::mem::transmute::<*mut c_void, FnClose>(p_close),
-                        std::mem::transmute::<*mut c_void, FnLastError>(p_last_err),
-                        p_prepare,
-                    ))
-                }
+                    resolve_symbol::<FnProbe>(dl_guard.0, &so_path, "voice_accel_probe")?,
+                    resolve_symbol::<FnOpen>(dl_guard.0, &so_path, "voice_accel_open")?,
+                    resolve_symbol::<FnRun>(dl_guard.0, &so_path, "voice_accel_run")?,
+                    resolve_symbol::<FnClose>(dl_guard.0, &so_path, "voice_accel_close")?,
+                    resolve_symbol::<FnLastError>(dl_guard.0, &so_path, "voice_accel_last_error")?,
+                    resolve_optional_symbol::<FnPrepareCache>(
+                        dl_guard.0,
+                        "voice_accel_prepare_cache",
+                    )?,
+                )
             };
-
-            let (fn_probe, fn_open, fn_run, fn_close, fn_last_error, fn_prepare_cache) =
-                match load_syms() {
-                    Ok(syms) => syms,
-                    Err(err) => {
-                        unsafe {
-                            libc::dlclose(dl_handle);
-                        }
-                        return Err(err);
-                    }
-                };
 
             let mut raw_info = RawVoiceAccelInfo::default();
             let rc = unsafe { fn_probe(c_runtime_dir.as_ptr(), &mut raw_info) };
             if rc != VOICE_ACCEL_OK {
                 let detail = read_last_error(fn_last_error, std::ptr::null_mut());
-                unsafe {
-                    libc::dlclose(dl_handle);
-                }
-                return Err(format!(
-                    "voice_accel_probe failed (rc={rc}): {detail}"
-                ));
+                return Err(format!("voice_accel_probe failed (rc={rc}): {detail}"));
             }
-            let info = match AccelInfo::validate_raw(&raw_info) {
-                Ok(info) => info,
-                Err(err) => {
-                    unsafe {
-                        libc::dlclose(dl_handle);
-                    }
-                    return Err(err);
-                }
-            };
+            let info = AccelInfo::validate_raw(&raw_info)?;
             if let Some(req_arch) = expected_arch {
                 if info.hexagon_arch != req_arch {
-                    unsafe {
-                        libc::dlclose(dl_handle);
-                    }
                     return Err(format!(
                         "plugin `{}` reported hexagon_arch=v{} which conflicts with HAL device arch v{req_arch}",
                         info.backend_name, info.hexagon_arch
@@ -459,7 +384,7 @@ impl AccelPluginLibrary {
             }
 
             Ok(Self {
-                dl_handle,
+                dl_handle: dl_guard.take(),
                 plugin_dir: plugin_dir.to_path_buf(),
                 info,
                 fn_open,
@@ -781,6 +706,70 @@ fn read_last_error(fn_last_error: FnLastError, handle: *mut c_void) -> String {
         .to_string_lossy()
         .trim()
         .to_string()
+}
+
+#[cfg(unix)]
+struct DlGuard(*mut c_void);
+
+#[cfg(unix)]
+impl DlGuard {
+    fn take(&mut self) -> *mut c_void {
+        std::mem::replace(&mut self.0, std::ptr::null_mut())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for DlGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // Safety: `self.0` is an un-transferred handle returned by `libc::dlopen`.
+            unsafe {
+                libc::dlclose(self.0);
+            }
+        }
+    }
+}
+
+/// Resolve a required symbol from `dl_handle` and reinterpret it as function pointer `T`.
+///
+/// # Safety
+/// - `dl_handle` must be a valid non-null handle returned by `libc::dlopen`.
+/// - `T` must be a `Copy` function pointer type of size `size_of::<*mut c_void>()` matching
+///   the exact C-ABI signature exported by `name`.
+#[cfg(unix)]
+unsafe fn resolve_symbol<T: Copy>(
+    dl_handle: *mut c_void,
+    so_path: &Path,
+    name: &str,
+) -> Result<T, String> {
+    resolve_optional_symbol(dl_handle, name)?.ok_or_else(|| {
+        format!(
+            "missing required symbol `{name}` in {}: {}",
+            so_path.display(),
+            dlerror_string()
+        )
+    })
+}
+
+/// Resolve an optional symbol from `dl_handle`, returning `Ok(None)` when absent.
+///
+/// # Safety
+/// Same requirements as [`resolve_symbol`].
+#[cfg(unix)]
+unsafe fn resolve_optional_symbol<T: Copy>(
+    dl_handle: *mut c_void,
+    name: &str,
+) -> Result<Option<T>, String> {
+    const {
+        assert!(std::mem::size_of::<T>() == std::mem::size_of::<*mut c_void>());
+    }
+    let c_sym = CString::new(name).map_err(|_| format!("invalid symbol name {name}"))?;
+    let ptr = libc::dlsym(dl_handle, c_sym.as_ptr());
+    if ptr.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some(std::mem::transmute_copy(&ptr)))
+    }
 }
 
 #[cfg(unix)]

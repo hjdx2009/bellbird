@@ -157,8 +157,8 @@ impl TapSpec<'_> {
             Format::Int8 => {
                 !matches!(self.kind, Kind::Final)
                     && self.cout >= 32
-                    && self.cout % 8 == 0
-                    && self.cin % 16 == 0
+                    && self.cout.is_multiple_of(8)
+                    && self.cin.is_multiple_of(16)
                     && self.cin <= i32::MAX as usize / (128 * 128)
             }
         }
@@ -477,6 +477,37 @@ impl PackScratch {
     }
 }
 
+// Exercise both policies in the same process without changing process-wide environment.
+#[cfg(test)]
+pub(super) fn check_policies(c: &QttsContainer, base: &Path) -> [Code2WavTapCache; 2] {
+    let dir = base.join("explicit");
+    let load = |policy, available| Code2WavTapCache::open(c, &dir, policy, available).unwrap();
+    let fp = load(Code2WavPrecision::Fp16, true);
+    assert!(!fp.was_cache_hit() && !fp.fp16.index.is_empty());
+    let auto = load(Code2WavPrecision::Auto, false);
+    assert!(auto.was_cache_hit() && auto.int8.is_none());
+    let i8_path = fp.path().with_file_name(
+        fp.path()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .replace("_taps_", "_i8p_"),
+    );
+    let lock = i8_path.with_extension("lock");
+    assert!(!i8_path.exists() && !lock.exists());
+    fs::create_dir(&lock).unwrap();
+    let fallback = load(Code2WavPrecision::Auto, true);
+    assert!(fallback.int8.is_none() && fallback.was_cache_hit());
+    fs::remove_dir(&lock).unwrap();
+    let fast = load(Code2WavPrecision::Auto, true);
+    assert!(fast.int8_tensor_count() > 0 && i8_path.is_file());
+    assert_eq!(load(Code2WavPrecision::Fp16, true).int8_tensor_count(), 0);
+    assert!(load(Code2WavPrecision::Auto, true).int8.unwrap().hit);
+    assert_eq!(fp.int8_tensor_count(), 0);
+    [fp, fast]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -509,35 +540,4 @@ mod tests {
         drop(m);
         fs::remove_dir_all(dir).unwrap();
     }
-}
-
-// Exercise both policies in the same process without changing process-wide environment.
-#[cfg(test)]
-pub(super) fn check_policies(c: &QttsContainer, base: &Path) -> [Code2WavTapCache; 2] {
-    let dir = base.join("explicit");
-    let load = |policy, available| Code2WavTapCache::open(c, &dir, policy, available).unwrap();
-    let fp = load(Code2WavPrecision::Fp16, true);
-    assert!(!fp.was_cache_hit() && !fp.fp16.index.is_empty());
-    let auto = load(Code2WavPrecision::Auto, false);
-    assert!(auto.was_cache_hit() && auto.int8.is_none());
-    let i8_path = fp.path().with_file_name(
-        fp.path()
-            .file_name()
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .replace("_taps_", "_i8p_"),
-    );
-    let lock = i8_path.with_extension("lock");
-    assert!(!i8_path.exists() && !lock.exists());
-    fs::create_dir(&lock).unwrap();
-    let fallback = load(Code2WavPrecision::Auto, true);
-    assert!(fallback.int8.is_none() && fallback.was_cache_hit());
-    fs::remove_dir(&lock).unwrap();
-    let fast = load(Code2WavPrecision::Auto, true);
-    assert!(fast.int8_tensor_count() > 0 && i8_path.is_file());
-    assert_eq!(load(Code2WavPrecision::Fp16, true).int8_tensor_count(), 0);
-    assert!(load(Code2WavPrecision::Auto, true).int8.unwrap().hit);
-    assert_eq!(fp.int8_tensor_count(), 0);
-    [fp, fast]
 }

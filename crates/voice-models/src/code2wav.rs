@@ -147,8 +147,8 @@ impl<'a> RvqCodebook<'a> {
         let idx = code.min(self.codebook_size - 1);
         let inv_u = self.inv_cluster_usage[idx];
         let base = idx * self.codebook_dim;
-        for d in 0..self.codebook_dim {
-            dst[d] += self.embedding_sum.get_f32(base + d) * inv_u;
+        for (d, slot) in dst.iter_mut().take(self.codebook_dim).enumerate() {
+            *slot += self.embedding_sum.get_f32(base + d) * inv_u;
         }
     }
 }
@@ -1524,11 +1524,7 @@ struct CausalTransConvState {
 
 impl CausalTransConvState {
     fn new(kernel: usize, stride: usize, c_in: usize) -> Self {
-        let hist_len = if stride > 0 {
-            kernel.saturating_sub(1) / stride
-        } else {
-            0
-        };
+        let hist_len = kernel.saturating_sub(1).checked_div(stride).unwrap_or(0);
         Self {
             hist_len,
             c_in,
@@ -1892,8 +1888,8 @@ fn causal_conv1d_tm(
         for oc in 0..c_out {
             let w_base = oc * c_in * k_size;
             let dst_row = &mut w_scratch.f32_buf[oc * c_in..(oc + 1) * c_in];
-            for ic in 0..c_in {
-                dst_row[ic] = conv.weight.get_f32(w_base + ic * k_size + k);
+            for (ic, slot) in dst_row.iter_mut().enumerate() {
+                *slot = conv.weight.get_f32(w_base + ic * k_size + k);
             }
         }
         let m = t_len - tap;
@@ -1982,8 +1978,8 @@ fn causal_conv1d_tm_stateful(
         for oc in 0..c_out {
             let w_base = oc * c_in * k_size;
             let dst_row = &mut w_scratch.f32_buf[oc * c_in..(oc + 1) * c_in];
-            for ic in 0..c_in {
-                dst_row[ic] = conv.weight.get_f32(w_base + ic * k_size + k);
+            for (ic, slot) in dst_row.iter_mut().enumerate() {
+                *slot = conv.weight.get_f32(w_base + ic * k_size + k);
             }
         }
         let in_start = (hist_len - tap) * c_in;
@@ -2103,8 +2099,8 @@ fn causal_trans_conv1d_tm(
     for phase in 0..stride {
         for oc in 0..c_out {
             let dst_row = &mut w_scratch.f32_buf[oc * c_in..(oc + 1) * c_in];
-            for ic in 0..c_in {
-                dst_row[ic] = tc.weight.get_f32((ic * c_out + oc) * k_size + phase);
+            for (ic, slot) in dst_row.iter_mut().enumerate() {
+                *slot = tc.weight.get_f32((ic * c_out + oc) * k_size + phase);
             }
         }
         sgemm_nt_f32_f32(
@@ -2128,8 +2124,8 @@ fn causal_trans_conv1d_tm(
                 let k = lag * stride + phase;
                 for oc in 0..c_out {
                     let dst_row = &mut w_scratch.f32_buf[oc * c_in..(oc + 1) * c_in];
-                    for ic in 0..c_in {
-                        dst_row[ic] = tc.weight.get_f32((ic * c_out + oc) * k_size + k);
+                    for (ic, slot) in dst_row.iter_mut().enumerate() {
+                        *slot = tc.weight.get_f32((ic * c_out + oc) * k_size + k);
                     }
                 }
                 let m = t_in - lag;
@@ -2251,8 +2247,8 @@ fn causal_trans_conv1d_tm_stateful(
     for phase in 0..stride {
         for oc in 0..c_out {
             let dst_row = &mut w_scratch.f32_buf[oc * c_in..(oc + 1) * c_in];
-            for ic in 0..c_in {
-                dst_row[ic] = tc.weight.get_f32((ic * c_out + oc) * k_size + phase);
+            for (ic, slot) in dst_row.iter_mut().enumerate() {
+                *slot = tc.weight.get_f32((ic * c_out + oc) * k_size + phase);
             }
         }
         sgemm_nt_f32_f32(
@@ -2275,8 +2271,8 @@ fn causal_trans_conv1d_tm_stateful(
             let k = lag * stride + phase;
             for oc in 0..c_out {
                 let dst_row = &mut w_scratch.f32_buf[oc * c_in..(oc + 1) * c_in];
-                for ic in 0..c_in {
-                    dst_row[ic] = tc.weight.get_f32((ic * c_out + oc) * k_size + k);
+                for (ic, slot) in dst_row.iter_mut().enumerate() {
+                    *slot = tc.weight.get_f32((ic * c_out + oc) * k_size + k);
                 }
             }
             let in_start = (hist_len - lag) * c_in;
@@ -2886,8 +2882,8 @@ mod tests {
             }
         }
         // decoder.3 (SnakeBeta 8) + decoder.4 (Conv1d 8 -> 1, k=7)
-        push_f32(&mut blobs, format!("{r}.decoder.3.alpha"), vec![8], &vec![-0.2; 8]);
-        push_f32(&mut blobs, format!("{r}.decoder.3.beta"), vec![8], &vec![0.2; 8]);
+        push_f32(&mut blobs, format!("{r}.decoder.3.alpha"), vec![8], &[-0.2; 8]);
+        push_f32(&mut blobs, format!("{r}.decoder.3.beta"), vec![8], &[0.2; 8]);
         let df: Vec<f32> = (0..8 * 7).map(|_| next_f() * 0.1).collect();
         push_f16(&mut blobs, format!("{r}.decoder.4.conv.weight"), vec![1, 8, 7], &df);
         push_f32(&mut blobs, format!("{r}.decoder.4.conv.bias"), vec![1], &[0.0]);

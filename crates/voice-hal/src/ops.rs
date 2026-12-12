@@ -75,7 +75,7 @@ pub fn rmsnorm_inplace(x: &mut [f32], weight: &[f32], eps: f32) {
 
 /// Batched RMSNorm over `batch` contiguous rows of length `hidden`.
 pub fn rmsnorm_batch(x: &[f32], weight: &[f32], hidden: usize, eps: f32, out: &mut [f32]) {
-    assert!(hidden > 0 && x.len() % hidden == 0);
+    assert!(hidden > 0 && x.len().is_multiple_of(hidden));
     assert_eq!(x.len(), out.len());
     assert_eq!(weight.len(), hidden);
     let batch = x.len() / hidden;
@@ -113,7 +113,7 @@ pub struct RopeTable {
 
 impl RopeTable {
     pub fn new(head_dim: usize, max_seq: usize, theta: f32) -> Self {
-        assert!(head_dim > 0 && head_dim % 2 == 0);
+        assert!(head_dim > 0 && head_dim.is_multiple_of(2));
         let half = head_dim / 2;
         let mut cos = vec![0.0f32; elements(max_seq, half)];
         let mut sin = vec![0.0f32; elements(max_seq, half)];
@@ -137,7 +137,7 @@ impl RopeTable {
     #[inline]
     pub fn apply_inplace(&self, vec: &mut [f32], num_heads: usize, pos: usize) {
         let half = self.head_dim / 2;
-        assert!(pos < self.max_seq && self.head_dim > 0 && self.head_dim % 2 == 0);
+        assert!(pos < self.max_seq && self.head_dim > 0 && self.head_dim.is_multiple_of(2));
         assert_eq!(self.cos.len(), elements(self.max_seq, half));
         assert_eq!(self.sin.len(), self.cos.len());
         assert_eq!(vec.len(), elements(num_heads, self.head_dim));
@@ -167,6 +167,7 @@ impl RopeTable {
 /// - `k_cache`: `[max_seq, num_kv_heads, head_dim]`
 /// - `v_cache`: `[max_seq, num_kv_heads, head_dim]`
 /// - `out`: `[num_heads, head_dim]`
+#[allow(clippy::too_many_arguments)]
 #[inline]
 pub fn gqa_short_seq_attn(
     q: &[f32],
@@ -178,7 +179,7 @@ pub fn gqa_short_seq_attn(
     head_dim: usize,
     out: &mut [f32],
 ) {
-    assert!(seq_len >= 1 && seq_len <= 16);
+    assert!((1..=16).contains(&seq_len));
     assert!(num_heads > 0 && num_kv_heads > 0 && head_dim > 0);
     assert_eq!(num_heads % num_kv_heads, 0);
     assert_eq!(q.len(), elements(num_heads, head_dim));
@@ -213,14 +214,14 @@ pub fn gqa_short_seq_attn(
 
         // 2. Numerically stable inline Softmax over `seq_len <= 16`
         let mut sum_exp = 0.0f32;
-        for t in 0..seq_len {
-            let e = (scores[t] - max_score).exp();
-            scores[t] = e;
+        for sc in &mut scores[..seq_len] {
+            let e = (*sc - max_score).exp();
+            *sc = e;
             sum_exp += e;
         }
         let inv_sum = 1.0f32 / sum_exp;
-        for t in 0..seq_len {
-            scores[t] *= inv_sum;
+        for sc in &mut scores[..seq_len] {
+            *sc *= inv_sum;
         }
 
         // 3. Weighted sum over V[t]
@@ -263,7 +264,11 @@ pub fn matmul_q8_g32_view(
     let k = weight.k;
     let bl = weight.group_size;
     assert!(
-        k > 0 && bl > 0 && bl % 32 == 0 && k % bl == 0 && bl <= i32::MAX as usize / (128 * 128)
+        k > 0
+            && bl > 0
+            && bl.is_multiple_of(32)
+            && k.is_multiple_of(bl)
+            && bl <= i32::MAX as usize / (128 * 128)
     );
     let blocks_per_row = k / bl;
     assert!(weight.quants_i8.len() >= elements(n, k));
@@ -361,6 +366,7 @@ pub fn snake_activation_inplace(data: &mut [f32], channels: usize, frames: usize
 
 /// Streaming Causal 1D Convolution (`[C_in, T] -> [C_out, T]`) with left-only causal padding.
 /// `weight`: `[C_out, C_in, kernel_size]`, `bias`: optional `[C_out]`.
+#[allow(clippy::too_many_arguments)]
 pub fn causal_conv1d(
     input: &[f32],
     c_in: usize,
@@ -388,10 +394,10 @@ pub fn causal_conv1d(
             for ic in 0..c_in {
                 let in_row = &input[ic * frames..(ic + 1) * frames];
                 let w_row = &weight[(oc * c_in + ic) * kernel_size..][..kernel_size];
-                for k in 0..kernel_size {
+                for (k, &w) in w_row.iter().enumerate() {
                     let tap = (kernel_size - 1 - k) * dilation;
                     if t >= tap {
-                        acc += in_row[t - tap] * w_row[k];
+                        acc += in_row[t - tap] * w;
                     }
                 }
             }
@@ -623,7 +629,7 @@ pub fn quantize_rows_i8(
     a_q8_out: &mut [i8],
     a_scales_out: &mut [f32],
 ) {
-    assert!(k > 0 && k % 16 == 0);
+    assert!(k > 0 && k.is_multiple_of(16));
     assert_eq!(a_f32.len(), elements(m, k));
     assert_eq!(a_q8_out.len(), elements(m, k));
     assert_eq!(a_scales_out.len(), m);
@@ -665,7 +671,7 @@ pub fn quantize_rows_i8(
 /// Pack row-major per-channel INT8 weights `[n, k]` (`n % 8 == 0`, `k % 16 == 0`) into the
 /// sequential cache-line `[n/8][k/8][64B]` layout expected by `sgemm_nt_w8a8`.
 pub fn pack_b_w8_smmla(n: usize, k: usize, b_nxk: &[i8], b_packed_out: &mut [i8]) {
-    assert!(n > 0 && n % 8 == 0 && k > 0 && k % 16 == 0);
+    assert!(n > 0 && n.is_multiple_of(8) && k > 0 && k.is_multiple_of(16));
     assert_eq!(b_nxk.len(), elements(n, k));
     assert_eq!(b_packed_out.len(), elements(n, k));
     let rc = unsafe { voice_kai_pack_b_w8_smmla(n, k, b_nxk.as_ptr(), b_packed_out.as_mut_ptr()) };
@@ -691,7 +697,7 @@ pub fn sgemm_nt_w8a8(
     c_stride: usize,
     beta: f32,
 ) {
-    assert!(n > 0 && n % 8 == 0 && k > 0 && k % 16 == 0);
+    assert!(n > 0 && n.is_multiple_of(8) && k > 0 && k.is_multiple_of(16));
     // Even a public caller using -128 for both operands must fit an int32 dot product.
     assert!(k <= i32::MAX as usize / (128 * 128), "W8A8 accumulation overflow");
     assert_eq!(a_q8.len(), elements(m, k));
@@ -1320,7 +1326,7 @@ mod tests {
         b[9] = f16_from_f32(f32::NAN);
         sgemm_nt_f32_f16(&pool, 4, 16, 9, &a, 9, &b, 9, None, &mut c, 16, 0.);
         assert!(c[..16].iter().all(|v| v.is_nan()));
-        for row in c[16..].chunks_exact(16) {
+        for row in c[16..].as_chunks::<16>().0 {
             assert_eq!(row[0], f32::INFINITY);
             assert!(row[1].is_nan());
             assert_eq!(&row[2..], &[9.; 14]);

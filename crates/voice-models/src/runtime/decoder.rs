@@ -88,7 +88,7 @@ impl StreamingDecoder<[f32]> for AudioVaeStage<'_> {
         cancel: &CancelToken,
     ) -> Result<Vec<f32>, TtsError> {
         let width = self.model.latent_dim;
-        if width == 0 || input.len() % width != 0 {
+        if width == 0 || !input.len().is_multiple_of(width) {
             return Err(TtsError::InvalidArgument(
                 "incomplete AudioVAE latent frame".into(),
             ));

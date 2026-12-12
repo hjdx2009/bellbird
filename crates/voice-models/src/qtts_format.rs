@@ -195,7 +195,7 @@ impl QttsTensorEntry {
                 elements.checked_mul(width).ok_or_else(size_error)?
             }
             QuantDType::Q4_0G32 | QuantDType::Q8_0G32 => {
-                if self.ndim != 2 || self.group_size != 32 || self.shape[1] % 32 != 0 {
+                if self.ndim != 2 || self.group_size != 32 || !self.shape[1].is_multiple_of(32) {
                     return Err(invalid());
                 }
                 // BF16 scales, zero padding to 64 bytes, then packed quants.
@@ -524,8 +524,8 @@ impl QttsContainer {
             .mmap
             .get(v.remap_offset..v.remap_offset.checked_add(count.checked_mul(4)?)?)?;
         let mut out = Vec::with_capacity(count);
-        for chunk in bytes.chunks_exact(4) {
-            out.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        for &chunk in bytes.as_chunks::<4>().0 {
+            out.push(u32::from_le_bytes(chunk));
         }
         Some(out)
     }

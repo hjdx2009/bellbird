@@ -271,11 +271,13 @@ pub struct PrefixKvSnapshot {
     v_layers: Vec<Vec<f32>>, // [layer][kv_head * prefix_tokens * head_dim]
 }
 
+type PrefixKvMap = Arc<Mutex<HashMap<(Option<u32>, Option<u32>), Arc<PrefixKvSnapshot>>>>;
+
 /// Persistent process-wide AR state shared across `Qwen3TtsPipeline::synthesize_stream` calls
 /// so 45K BPE tokenizer parsing and speaker/language Prefix KV caches survive every utterance.
 pub struct Qwen3ArSharedCache {
     pub tokenizer: Arc<Qwen3Tokenizer>,
-    prefix_kv_cache: Arc<Mutex<HashMap<(Option<u32>, Option<u32>), Arc<PrefixKvSnapshot>>>>,
+    prefix_kv_cache: PrefixKvMap,
 }
 
 impl Qwen3ArSharedCache {
@@ -331,7 +333,7 @@ pub struct Qwen3ArEngine<'a> {
     cp: CodePredictorWeights<'a>,
     speaker_ids: HashMap<String, u32>,
     language_ids: HashMap<String, u32>,
-    prefix_kv_cache: Arc<Mutex<HashMap<(Option<u32>, Option<u32>), Arc<PrefixKvSnapshot>>>>,
+    prefix_kv_cache: PrefixKvMap,
 }
 
 impl<'a> Qwen3ArEngine<'a> {
@@ -754,14 +756,14 @@ impl<'a> Qwen3ArEngine<'a> {
 
         // 2. Dual-stream header: `(tts_pad * (len-2) + tts_bos) + codec_emb(codec_prefill_ids[0..len-1])`
         let header_len = codec_prefill_ids.len() - 1;
-        for i in 0..header_len {
+        for (i, &cid_u32) in codec_prefill_ids[..header_len].iter().enumerate() {
             let text_side = if i + 1 < header_len {
                 tts_pad_embed
             } else {
                 tts_bos_embed
             };
             row_buf.copy_from_slice(text_side);
-            let cid = codec_prefill_ids[i] as usize;
+            let cid = cid_u32 as usize;
             if cid < self.talker_codec_embedding.rows() {
                 self.talker_codec_embedding.add_lookup(cid, &mut row_buf);
             }
@@ -1234,8 +1236,8 @@ impl<'a> Qwen3ArEngine<'a> {
             }
             active_cp.clear();
             let pool = crate::runtime::thermal::frame_pool(pool, &mut limited, thermal_status);
-            for b in 0..batch {
-                if !finished[b] {
+            for (b, &is_done) in finished.iter().enumerate() {
+                if !is_done {
                     active_cp.push(b);
                 }
             }
@@ -1469,7 +1471,7 @@ impl<'a> Qwen3ArEngine<'a> {
         let TalkerWorkspace { keys: talker_k_cache, values: talker_v_cache } = &mut workspace;
 
         // Talker scratch buffers (reused across prefill chunks and all decode steps)
-        let max_m = prefill_tokens.min(PREFILL_CHUNK).max(1);
+        let max_m = prefill_tokens.clamp(1, PREFILL_CHUNK);
         let mut talker_scratch = TalkerScratch::new(&self.dims, max_m);
         let mut past_hidden = vec![0.0f32; h];
         let mut talker_logits = vec![0.0f32; codec_vocab];
@@ -2338,9 +2340,9 @@ fn gqa_causal_attn_head_major(
             }
 
             let mut sum_exp = 0.0f32;
-            for tk in 0..seq_len {
-                let e = (scores[tk] - max_score).exp();
-                scores[tk] = e;
+            for sc in &mut scores[..seq_len] {
+                let e = (*sc - max_score).exp();
+                *sc = e;
                 sum_exp += e;
             }
             let inv_sum = 1.0f32 / sum_exp;
@@ -2763,7 +2765,7 @@ mod tests {
         let mut vocab_map = serde_json::Map::new();
         let mut remap: Vec<u32> = Vec::new();
         let mut next_orig = 0u32;
-        for b in 0..256usize {
+        for (b, &ch) in b2c.iter().enumerate() {
             let oid = if b == 0x0A {
                 ORIG_NEWLINE_ID
             } else {
@@ -2776,7 +2778,7 @@ mod tests {
             };
             let pid = remap.len() as u32;
             remap.push(oid);
-            vocab_map.insert(b2c[b].to_string(), serde_json::Value::from(pid));
+            vocab_map.insert(ch.to_string(), serde_json::Value::from(pid));
         }
         for &(lbl, oid) in &[
             ("<assistant_token_id>", ORIG_ASSISTANT_ID),
@@ -3199,8 +3201,8 @@ mod tests {
             let identical_outs = engine
                 .generate_codes_batch(&pool, &identical_cfgs, &cancel)
                 .expect("B=4 identical ok");
-            for i in 0..4 {
-                assert_eq!(identical_outs[i].frames, refs[0].frames);
+            for out in identical_outs.iter().take(4) {
+                assert_eq!(out.frames, refs[0].frames);
             }
         }
 

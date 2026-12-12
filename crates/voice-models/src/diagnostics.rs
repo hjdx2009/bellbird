@@ -36,11 +36,11 @@ pub(crate) fn enabled() -> bool {
 pub(crate) fn log(make: impl FnOnce() -> String) {
     if std::env::var_os("VOICE_PROFILE").as_deref() == Some(std::ffi::OsStr::new("1")) {
         eprintln!("{}", make());
-        return;
-    }
-    #[cfg(target_os = "android")]
-    if android::enabled() {
-        android::write(make());
+    } else {
+        #[cfg(target_os = "android")]
+        if android::enabled() {
+            android::write(make());
+        }
     }
 }
 

@@ -132,7 +132,7 @@ fn qwen3_pipeline_streams_pcm_with_sonic_and_fast_cancel() {
     let mut vocab_map = serde_json::Map::new();
     let mut remap: Vec<u32> = Vec::new();
     let mut next_orig = 0u32;
-    for b in 0..256usize {
+    for (b, &ch) in b2c.iter().enumerate() {
         let oid = if b == 0x0A {
             ORIG_NEWLINE_ID
         } else {
@@ -145,7 +145,7 @@ fn qwen3_pipeline_streams_pcm_with_sonic_and_fast_cancel() {
         };
         let pid = remap.len() as u32;
         remap.push(oid);
-        vocab_map.insert(b2c[b].to_string(), serde_json::Value::from(pid));
+        vocab_map.insert(ch.to_string(), serde_json::Value::from(pid));
     }
     for &(lbl, oid) in &[
         ("<assistant_token_id>", ORIG_ASSISTANT_ID),
@@ -330,20 +330,20 @@ fn qwen3_pipeline_streams_pcm_with_sonic_and_fast_cancel() {
     push_f32(&mut blobs, format!("{bp}.0.alpha"), 3, vec![lat as u64], &vec![-0.2; lat]);
     push_f32(&mut blobs, format!("{bp}.0.beta"), 3, vec![lat as u64], &vec![0.2; lat]);
     push_f16(&mut blobs, format!("{bp}.1.conv.weight"), 3, vec![lat as u64, 8, 8], &rand_vec(lat * 8 * 8, 0.08));
-    push_f32(&mut blobs, format!("{bp}.1.conv.bias"), 3, vec![8], &vec![0.0; 8]);
+    push_f32(&mut blobs, format!("{bp}.1.conv.bias"), 3, vec![8], &[0.0; 8]);
     for ru in 0..3 {
         let rp = format!("{bp}.{}", 2 + ru);
-        push_f32(&mut blobs, format!("{rp}.act1.alpha"), 3, vec![8], &vec![-0.1; 8]);
-        push_f32(&mut blobs, format!("{rp}.act1.beta"), 3, vec![8], &vec![0.1; 8]);
+        push_f32(&mut blobs, format!("{rp}.act1.alpha"), 3, vec![8], &[-0.1; 8]);
+        push_f32(&mut blobs, format!("{rp}.act1.beta"), 3, vec![8], &[0.1; 8]);
         push_f16(&mut blobs, format!("{rp}.conv1.conv.weight"), 3, vec![8, 8, 7], &rand_vec(8 * 8 * 7, 0.05));
-        push_f32(&mut blobs, format!("{rp}.conv1.conv.bias"), 3, vec![8], &vec![0.0; 8]);
-        push_f32(&mut blobs, format!("{rp}.act2.alpha"), 3, vec![8], &vec![-0.1; 8]);
-        push_f32(&mut blobs, format!("{rp}.act2.beta"), 3, vec![8], &vec![0.1; 8]);
+        push_f32(&mut blobs, format!("{rp}.conv1.conv.bias"), 3, vec![8], &[0.0; 8]);
+        push_f32(&mut blobs, format!("{rp}.act2.alpha"), 3, vec![8], &[-0.1; 8]);
+        push_f32(&mut blobs, format!("{rp}.act2.beta"), 3, vec![8], &[0.1; 8]);
         push_f16(&mut blobs, format!("{rp}.conv2.conv.weight"), 3, vec![8, 8, 1], &rand_vec(8 * 8, 0.05));
-        push_f32(&mut blobs, format!("{rp}.conv2.conv.bias"), 3, vec![8], &vec![0.0; 8]);
+        push_f32(&mut blobs, format!("{rp}.conv2.conv.bias"), 3, vec![8], &[0.0; 8]);
     }
-    push_f32(&mut blobs, format!("{r}.decoder.2.alpha"), 3, vec![8], &vec![-0.2; 8]);
-    push_f32(&mut blobs, format!("{r}.decoder.2.beta"), 3, vec![8], &vec![0.2; 8]);
+    push_f32(&mut blobs, format!("{r}.decoder.2.alpha"), 3, vec![8], &[-0.2; 8]);
+    push_f32(&mut blobs, format!("{r}.decoder.2.beta"), 3, vec![8], &[0.2; 8]);
     push_f16(&mut blobs, format!("{r}.decoder.3.conv.weight"), 3, vec![1, 8, 7], &rand_vec(8 * 7, 0.1));
     push_f32(&mut blobs, format!("{r}.decoder.3.conv.bias"), 3, vec![1], &[0.0]);
 
@@ -526,8 +526,8 @@ fn qwen3_pipeline_streams_pcm_with_sonic_and_fast_cancel() {
         let mut local = vec![0u8; 4096];
         let mut out = Vec::new();
         while let Some(meta) = s.read_pcm_into(&mut local).expect("concurrent read ok") {
-            for pair in local[..meta.bytes_written as usize].chunks_exact(2) {
-                out.push(i16::from_le_bytes([pair[0], pair[1]]));
+            for &pair in local[..meta.bytes_written as usize].as_chunks::<2>().0 {
+                out.push(i16::from_le_bytes(pair));
             }
             if meta.is_final {
                 break;

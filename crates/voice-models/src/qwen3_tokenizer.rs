@@ -468,14 +468,14 @@ mod tests {
         // and explicitly ensure orig_id 198 maps to 'Ċ'!)
         let mut byte_orig = [0u32; 256];
         let mut next_id = 0u32;
-        for b in 0..256usize {
+        for (b, slot) in byte_orig.iter_mut().enumerate() {
             if b == 0x0A {
-                byte_orig[b] = ORIG_NEWLINE_ID;
+                *slot = ORIG_NEWLINE_ID;
             } else {
                 if next_id == ORIG_NEWLINE_ID {
                     next_id += 1;
                 }
-                byte_orig[b] = next_id;
+                *slot = next_id;
                 next_id += 1;
             }
         }

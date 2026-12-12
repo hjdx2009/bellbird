@@ -228,7 +228,7 @@ where
 
     // Register active worker TIDs with Android ADPF (graceful no-op on host / API < 33).
     // Automatically closed when dropped at the end of synthesis or cancellation.
-    let adpf_session = AdpfHintSession::try_new(
+    let mut adpf_session = AdpfHintSession::try_new(
         &unified_pool.worker_tids_with_caller(),
         Duration::from_millis(120),
     );
@@ -584,7 +584,7 @@ where
     let ttfa_ms = ctx.ttfa_ms;
     let total_samples = ctx.total_samples;
     drop(ctx);
-    drop(adpf_session);
+    let _ = adpf_session.take();
     drop(unified_pool);
 
     let wall_ms = t_wall.elapsed().as_secs_f64() * 1000.0;

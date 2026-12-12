@@ -915,8 +915,8 @@ mod tests {
         pool.parallel_for(n, grain, |start, end| {
             assert_eq!(start % grain, 0);
             assert!(end <= n);
-            for i in start..end {
-                hits[i].fetch_add(1, Ordering::Relaxed);
+            for hit in &hits[start..end] {
+                hit.fetch_add(1, Ordering::Relaxed);
             }
         });
 

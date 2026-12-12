@@ -560,8 +560,8 @@ fn mini_cpm_decode_step_batch_matches_single_lane() {
             let mut single_outs = vec![0.0f32; m * h];
             for (a, &lane) in active.iter().enumerate() {
                 let row = &mut batch_in[a * h..(a + 1) * h];
-                for j in 0..h {
-                    row[j] = (((step * 19 + lane * 37 + j * 7) as f32) * 0.11).cos() * 0.8;
+                for (j, slot) in row.iter_mut().enumerate() {
+                    *slot = (((step * 19 + lane * 37 + j * 7) as f32) * 0.11).cos() * 0.8;
                 }
                 let pos = single_kvs[lane].len;
                 backbone

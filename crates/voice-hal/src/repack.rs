@@ -376,8 +376,8 @@ impl RepackCache {
                         let num_scales = sc_bytes.len() / 2;
                         scales_tmp.clear();
                         scales_tmp.reserve(num_scales);
-                        for chunk in sc_bytes.chunks_exact(2) {
-                            scales_tmp.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+                        for &chunk in sc_bytes.as_chunks::<2>().0 {
+                            scales_tmp.push(u16::from_le_bytes(chunk));
                         }
 
                         if scratch.len() < data_len {

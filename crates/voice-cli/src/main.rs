@@ -1512,8 +1512,8 @@ fn run_stream_sim(args: &[String]) {
                 chunk_idx += 1;
 
                 if out_wav.is_some() {
-                    for pair in buf[..n].chunks_exact(2) {
-                        let s = i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32768.0;
+                    for &pair in buf[..n].as_chunks::<2>().0 {
+                        let s = i16::from_le_bytes(pair) as f32 / 32768.0;
                         all_pcm_f32.push(s);
                     }
                 }

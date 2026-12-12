@@ -52,6 +52,11 @@ unsafe fn cstr_to_string(ptr: *const c_char) -> Result<String, VoiceStatus> {
         .map_err(|_| VoiceStatus::ErrInvalidArg)
 }
 
+/// Initialize the global TTS engine from a `.qtts` model file path and cache directory.
+///
+/// # Safety
+/// `model_path` and `cache_dir` must be valid, non-null, NUL-terminated UTF-8 C strings
+/// readable for the duration of this call.
 #[no_mangle]
 pub unsafe extern "C" fn voice_init_from_path(
     model_path: *const c_char,
@@ -71,6 +76,11 @@ pub unsafe extern "C" fn voice_init_from_path(
     }
 }
 
+/// Initialize the global TTS engine from an open file descriptor, byte slice, and cache directory.
+///
+/// # Safety
+/// `fd` must be a valid open file descriptor with at least `offset + len` readable bytes,
+/// and `cache_dir` must be a valid, non-null, NUL-terminated UTF-8 C string.
 #[no_mangle]
 pub unsafe extern "C" fn voice_init_from_fd(
     fd: i32,
@@ -126,6 +136,11 @@ pub extern "C" fn voice_list_voices_json() -> *mut c_char {
     }
 }
 
+/// Free a C string previously returned by [`voice_list_voices_json`].
+///
+/// # Safety
+/// `ptr` must be either null or a pointer previously returned by `voice_list_voices_json`
+/// that has not yet been freed.
 #[no_mangle]
 pub unsafe extern "C" fn voice_free_string(ptr: *mut c_char) {
     if !ptr.is_null() {
@@ -138,6 +153,11 @@ pub extern "C" fn voice_cancel_token_new() -> *mut CancelToken {
     Box::into_raw(Box::new(CancelToken::new()))
 }
 
+/// Signal cancellation on a live [`CancelToken`].
+///
+/// # Safety
+/// `token` must be either null or a valid pointer returned by [`voice_cancel_token_new`]
+/// that has not yet been freed via [`voice_cancel_token_free`].
 #[no_mangle]
 pub unsafe extern "C" fn voice_cancel(token: *const CancelToken) {
     if let Some(tok) = token.as_ref() {
@@ -145,6 +165,11 @@ pub unsafe extern "C" fn voice_cancel(token: *const CancelToken) {
     }
 }
 
+/// Free a [`CancelToken`] previously returned by [`voice_cancel_token_new`].
+///
+/// # Safety
+/// `token` must be either null or a live pointer returned by `voice_cancel_token_new`
+/// that is no longer accessed concurrently and has not yet been freed.
 #[no_mangle]
 pub unsafe extern "C" fn voice_cancel_token_free(token: *mut CancelToken) {
     if !token.is_null() {
@@ -152,6 +177,12 @@ pub unsafe extern "C" fn voice_cancel_token_free(token: *mut CancelToken) {
     }
 }
 
+/// Start a pull-based PCM16 synthesis stream for `text` using `voice_id` and `speech_rate`.
+///
+/// # Safety
+/// - `text` and `voice_id` must be valid, non-null, NUL-terminated UTF-8 C strings.
+/// - `cancel_token` must be either null or a live pointer from [`voice_cancel_token_new`].
+/// - `out_handle` must be a valid, writable, non-null pointer to `*mut StreamHandle`.
 #[no_mangle]
 pub unsafe extern "C" fn voice_synthesize_stream(
     text: *const c_char,
@@ -210,6 +241,12 @@ pub unsafe extern "C" fn bellbird_stream_enable_audiobook(
     }
 }
 
+/// Pull the next PCM16 chunk from `handle` into caller-owned `out_buf`.
+///
+/// # Safety
+/// - `handle` must be a live, exclusively accessed pointer returned by [`voice_synthesize_stream`].
+/// - `out_buf` must be writable for at least `out_buf_len` bytes.
+/// - `out_meta` must be a valid, writable, non-null pointer to [`VoiceChunkMeta`].
 #[no_mangle]
 pub unsafe extern "C" fn voice_read_pcm_into(
     handle: *mut StreamHandle,
@@ -254,6 +291,11 @@ pub unsafe extern "C" fn voice_read_pcm_into(
     }
 }
 
+/// Close and free a [`StreamHandle`] previously returned by [`voice_synthesize_stream`].
+///
+/// # Safety
+/// `handle` must be either null or a live pointer returned by `voice_synthesize_stream`
+/// that is no longer accessed concurrently and has not yet been freed.
 #[no_mangle]
 pub unsafe extern "C" fn voice_stream_free(handle: *mut StreamHandle) {
     if !handle.is_null() {

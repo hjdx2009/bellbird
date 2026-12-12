@@ -18,7 +18,7 @@ fn payload_offsets(
     group: usize,
     divisor: usize,
 ) -> Option<(usize, usize, usize)> {
-    if n == 0 || k == 0 || group == 0 || group % 32 != 0 || k % group != 0 {
+    if n == 0 || k == 0 || group == 0 || !group.is_multiple_of(32) || !k.is_multiple_of(group) {
         return None;
     }
     let elements = n.checked_mul(k)?;
@@ -168,7 +168,7 @@ impl CanonicalQ4G32 {
     pub fn quantize_from_f32(data: &[f32], n: usize, k: usize, group_size: usize) -> Self {
         let (scale_bytes, offset, total) = Self::serialized_offsets(n, k, group_size);
         assert_eq!(Some(data.len()), n.checked_mul(k));
-        assert!(group_size >= 32 && group_size % 32 == 0);
+        assert!(group_size >= 32 && group_size.is_multiple_of(32));
         assert_eq!(k % group_size, 0);
 
         let blocks_per_row = k / group_size;
@@ -288,7 +288,7 @@ impl<'a> CanonicalQ8G32View<'a> {
     /// Zero-copy borrow from a 64-byte aligned `.qtts` `Q8_0_G32` payload slice
     /// (`[scales_bf16 | pad64 | quants_i8]`).
     pub fn from_payload(payload: &'a [u8], n: usize, k: usize, group_size: usize) -> Option<Self> {
-        if group_size == 0 || k % group_size != 0 {
+        if group_size == 0 || !k.is_multiple_of(group_size) {
             return None;
         }
         let (scales_bytes, quants_offset, total) = payload_offsets(n, k, group_size, 1)?;
@@ -296,7 +296,7 @@ impl<'a> CanonicalQ8G32View<'a> {
             return None;
         }
         // `.qtts` tensor payloads are 64-byte aligned; verify u16 alignment on little-endian hosts.
-        if (payload.as_ptr() as usize) % std::mem::align_of::<u16>() != 0 {
+        if !(payload.as_ptr() as usize).is_multiple_of(std::mem::align_of::<u16>()) {
             return None;
         }
         #[cfg(target_endian = "little")]
@@ -332,8 +332,8 @@ impl<'a> CanonicalQ8G32View<'a> {
         let blocks_per_row = self.k / self.group_size;
         let sc_row = &self.scales_bf16[row * blocks_per_row..(row + 1) * blocks_per_row];
         let q_row = &self.quants_i8[row * self.k..(row + 1) * self.k];
-        for b in 0..blocks_per_row {
-            let scale = bf16_to_f32(sc_row[b]);
+        for (b, &sc) in sc_row.iter().enumerate() {
+            let scale = bf16_to_f32(sc);
             let base = b * self.group_size;
             for i in 0..self.group_size {
                 dst[base + i] = q_row[base + i] as f32 * scale;
@@ -352,8 +352,8 @@ impl<'a> CanonicalQ8G32View<'a> {
         let blocks_per_row = self.k / self.group_size;
         let sc_row = &self.scales_bf16[row * blocks_per_row..(row + 1) * blocks_per_row];
         let q_row = &self.quants_i8[row * self.k..(row + 1) * self.k];
-        for b in 0..blocks_per_row {
-            let scale = bf16_to_f32(sc_row[b]);
+        for (b, &sc) in sc_row.iter().enumerate() {
+            let scale = bf16_to_f32(sc);
             let base = b * self.group_size;
             for i in 0..self.group_size {
                 dst[base + i] += q_row[base + i] as f32 * scale;
@@ -380,7 +380,7 @@ impl CanonicalQ8G32 {
     pub fn quantize_from_f32(data: &[f32], n: usize, k: usize, group_size: usize) -> Self {
         let (scale_bytes, offset, total) = Self::serialized_offsets(n, k, group_size);
         assert_eq!(Some(data.len()), n.checked_mul(k));
-        assert!(group_size >= 32 && group_size % 32 == 0);
+        assert!(group_size >= 32 && group_size.is_multiple_of(32));
         assert_eq!(k % group_size, 0);
 
         let blocks_per_row = k / group_size;
