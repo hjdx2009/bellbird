@@ -8,28 +8,29 @@ import 'package:material_ui/material_ui.dart';
 
 import 'package:qwen_voice/screens/braun_voice_home.dart';
 
-import 'widget_test.dart';
+import 'fake_voice_platform_bridge.dart';
 
 Future<void> _loadRealFonts() async {
-  final regularFile = File('/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc');
+  final regularFile = File(
+    '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc',
+  );
   final boldFile = File('/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc');
   if (regularFile.existsSync()) {
     final loader = FontLoader('NotoSansCJK');
-    loader.addFont(Future.value(ByteData.sublistView(regularFile.readAsBytesSync())));
+    loader.addFont(
+      Future.value(ByteData.sublistView(regularFile.readAsBytesSync())),
+    );
     if (boldFile.existsSync()) {
-      loader.addFont(Future.value(ByteData.sublistView(boldFile.readAsBytesSync())));
+      loader.addFont(
+        Future.value(ByteData.sublistView(boldFile.readAsBytesSync())),
+      );
     }
     await loader.load();
   }
 
-  final iconFile = File(
-    '/mnt/data2/kenji/qwen-tts-toolchains/flutter/bin/cache/artifacts/material_fonts/MaterialIcons-Regular.otf',
-  );
-  if (iconFile.existsSync()) {
-    final iconLoader = FontLoader('MaterialIcons');
-    iconLoader.addFont(Future.value(ByteData.sublistView(iconFile.readAsBytesSync())));
-    await iconLoader.load();
-  }
+  final iconLoader = FontLoader('MaterialIcons');
+  iconLoader.addFont(rootBundle.load('fonts/MaterialIcons-Regular.otf'));
+  await iconLoader.load();
 }
 
 Future<void> _saveRepaintBoundary(
@@ -43,14 +44,100 @@ Future<void> _saveRepaintBoundary(
   final byteData = await tester.runAsync(
     () => image!.toByteData(format: ui.ImageByteFormat.png),
   );
-  final file = File(outPath);
+  // Keep test output separate from the reviewed images in design/.
+  final file = File('build/review/$outPath');
   file.parent.createSync(recursive: true);
   file.writeAsBytesSync(byteData!.buffer.asUint8List());
   image?.dispose();
 }
 
+// Simulated phone insets and system chrome are only used in review images.
+Widget _phone(BuildContext context, Widget? child) {
+  const insets = EdgeInsets.only(top: 46, bottom: 24);
+  return MediaQuery(
+    data: MediaQuery.of(context).copyWith(
+      padding: insets,
+      viewPadding: insets,
+      textScaler: const TextScaler.linear(1.16),
+    ),
+    child: Stack(
+      fit: StackFit.expand,
+      children: [
+        child!,
+        IgnorePointer(
+          child: SafeArea(
+            top: false,
+            bottom: false,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 24),
+              child: Column(
+                children: [
+                  SizedBox(
+                    height: 46,
+                    child: Row(
+                      children: [
+                        const Text(
+                          '2:11',
+                          style: TextStyle(
+                            fontFamily: 'NotoSansCJK',
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                            color: Colors.white,
+                            decoration: TextDecoration.none,
+                          ),
+                        ),
+                        const Spacer(),
+                        Container(
+                          width: 86,
+                          height: 29,
+                          decoration: BoxDecoration(
+                            color: Colors.black,
+                            borderRadius: BorderRadius.circular(18),
+                          ),
+                        ),
+                        const Spacer(),
+                        const Icon(
+                          Icons.signal_cellular_alt_rounded,
+                          color: Colors.white,
+                          size: 15,
+                        ),
+                        const Icon(
+                          Icons.wifi_rounded,
+                          color: Colors.white,
+                          size: 15,
+                        ),
+                        const Icon(
+                          Icons.battery_6_bar_rounded,
+                          color: Colors.white,
+                          size: 15,
+                        ),
+                      ],
+                    ),
+                  ),
+                  const Spacer(),
+                  Container(
+                    width: 124,
+                    height: 4.5,
+                    decoration: BoxDecoration(
+                      color: Colors.white60,
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ],
+    ),
+  );
+}
+
 void main() {
-  testWidgets('Render real Flutter UI snapshots for visual audit', (tester) async {
+  testWidgets('Render real Flutter UI snapshots for visual audit', (
+    tester,
+  ) async {
     await _loadRealFonts();
 
     tester.view.physicalSize = const Size(784, 1744); // 392x872 dp @ 2.0x
@@ -60,6 +147,7 @@ void main() {
     final boundaryKey = GlobalKey();
     final theme = ThemeData(
       useMaterial3: true,
+      brightness: Brightness.dark,
       fontFamily: 'NotoSansCJK',
     );
 
@@ -71,25 +159,52 @@ void main() {
         child: MaterialApp(
           debugShowCheckedModeBanner: false,
           theme: theme,
+          builder: _phone,
           home: BraunVoiceHome(bridge: fakeReady),
         ),
       ),
     );
     await tester.pumpAndSettle();
-    await _saveRepaintBoundary(
-      tester,
-      boundaryKey,
-      '../design/flutter_renders/01_dusty_rose_ready.png',
-    );
+    await _saveRepaintBoundary(tester, boundaryKey, '01_dusty_rose_ready.png');
 
     // 2. Switch to Slate Mist (沉稳男旁白 · 莫兰迪切色态)
     await tester.tap(find.byKey(const Key('next_voice_btn')));
     await tester.pumpAndSettle();
-    await _saveRepaintBoundary(
-      tester,
-      boundaryKey,
-      '../design/flutter_renders/02_slate_mist_calm.png',
+    await _saveRepaintBoundary(tester, boundaryKey, '02_slate_mist_calm.png');
+
+    final focus = find.text('像一封迟迟没有寄出的旧信');
+    final position = tester.getCenter(focus).dy;
+    expect(position / 872, inInclusiveRange(0.38, 0.42));
+    await tester.tap(focus);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    await _saveRepaintBoundary(tester, boundaryKey, 'playing.png');
+    await tester.tap(find.byKey(const Key('voice_list_btn')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(find.text('默认音色'), findsOneWidget);
+    await _saveRepaintBoundary(tester, boundaryKey, 'playing_picker.png');
+    await tester.tapAt(const Offset(20, 60));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.tap(find.text('纸页边角早已微微泛黄'));
+    await tester
+        .pump(); // Schedule the scroll after laying out the new active line.
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(tester.getCenter(find.text('纸页边角早已微微泛黄')).dy, closeTo(position, 1));
+    await tester.tap(find.byKey(const Key('play_pause_btn')));
+    await tester.pumpAndSettle();
+
+    final scale = find.byKey(const Key('vertical_glass_vernier'));
+    final drag = await tester.startGesture(
+      tester.getCenter(scale) - const Offset(0, 34),
     );
+    await drag.moveBy(const Offset(0, 34));
+    await tester.pumpAndSettle();
+    await _saveRepaintBoundary(tester, boundaryKey, 'scrubbing.png');
+    await drag.cancel();
+    await tester.pumpAndSettle();
 
     // 3. Unenabled System TTS Prompt Bar state (温润女播音 · 未启用引导态)
     final fakeUnenabled = FakeVoicePlatformBridge(systemDefaultTts: false);
@@ -99,6 +214,7 @@ void main() {
         child: MaterialApp(
           debugShowCheckedModeBanner: false,
           theme: theme,
+          builder: _phone,
           home: BraunVoiceHome(
             key: const ValueKey('unenabled_home'),
             bridge: fakeUnenabled,
@@ -110,16 +226,16 @@ void main() {
     await _saveRepaintBoundary(
       tester,
       boundaryKey,
-      '../design/flutter_renders/03_unenabled_tts_prompt.png',
+      '03_unenabled_tts_prompt.png',
     );
 
-    // 4. Voice Selector Sheet (opened by tapping Voice Title directly — zero AI annotations!)
+    // Open the voice selector from the title.
     await tester.tap(find.byKey(const Key('voice_title_picker_trigger')));
     await tester.pumpAndSettle();
     await _saveRepaintBoundary(
       tester,
       boundaryKey,
-      '../design/flutter_renders/04_voice_picker_sheet.png',
+      '04_voice_picker_sheet.png',
     );
     await tester.tapAt(const Offset(20, 40));
     await tester.pumpAndSettle();
@@ -130,7 +246,7 @@ void main() {
     await _saveRepaintBoundary(
       tester,
       boundaryKey,
-      '../design/flutter_renders/04_excerpt_editor_sheet.png',
+      '04_excerpt_editor_sheet.png',
     );
   });
 }

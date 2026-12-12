@@ -1,0 +1,107 @@
+import 'dart:math' as math;
+
+import 'package:material_ui/material_ui.dart';
+
+enum PlayerSymbol { edit, settings, list, waveform }
+
+/// Secondary controls use a shared 24-unit grid and round stroke ends.
+class PlayerIcon extends StatelessWidget {
+  const PlayerIcon(
+    this.symbol, {
+    super.key,
+    required this.color,
+    this.size = 24,
+  });
+  final PlayerSymbol symbol;
+  final Color color;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) => CustomPaint(
+    size: Size.square(size),
+    painter: _SymbolPainter(symbol, color),
+  );
+}
+
+class _SymbolPainter extends CustomPainter {
+  const _SymbolPainter(this.symbol, this.color);
+  final PlayerSymbol symbol;
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    canvas.save();
+    canvas.scale(size.width / 24);
+    final stroke = Paint()
+      ..color = color
+      ..strokeWidth = symbol == PlayerSymbol.list ? 1.65 : 1.4
+      ..style = PaintingStyle.stroke
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+    void line(double x1, double y1, double x2, double y2) =>
+        canvas.drawLine(Offset(x1, y1), Offset(x2, y2), stroke);
+    switch (symbol) {
+      case PlayerSymbol.edit:
+        canvas.drawPath(
+          Path()
+            ..moveTo(12.5, 4.2)
+            ..lineTo(7, 4.2)
+            ..quadraticBezierTo(3.5, 4.2, 3.5, 7.7)
+            ..lineTo(3.5, 17)
+            ..quadraticBezierTo(3.5, 20.5, 7, 20.5)
+            ..lineTo(16.3, 20.5)
+            ..quadraticBezierTo(19.8, 20.5, 19.8, 17)
+            ..lineTo(19.8, 11.5),
+          stroke,
+        );
+        canvas.drawPath(
+          Path()
+            ..moveTo(9, 15)
+            ..lineTo(9.6, 11.9)
+            ..lineTo(18.1, 3.4)
+            ..quadraticBezierTo(19.4, 2.1, 20.6, 3.4)
+            ..quadraticBezierTo(21.9, 4.6, 20.6, 5.9)
+            ..lineTo(12.1, 14.4)
+            ..close(),
+          stroke,
+        );
+      case PlayerSymbol.settings:
+        canvas.translate(12, 12);
+        canvas.drawCircle(Offset.zero, 3.1, stroke);
+        // Six rounded teeth joined by shallow arcs.
+        for (int i = 0; i < 6; i++) {
+          canvas.drawPath(
+            Path()
+              ..moveTo(-4, -6.93)
+              ..quadraticBezierTo(-2.5, -7.4, -2.2, -8.6)
+              ..quadraticBezierTo(-2, -10, -0.9, -10)
+              ..lineTo(0.9, -10)
+              ..quadraticBezierTo(2, -10, 2.2, -8.6)
+              ..quadraticBezierTo(2.5, -7.4, 4, -6.93),
+            stroke,
+          );
+          canvas.rotate(math.pi / 3);
+        }
+      case PlayerSymbol.list:
+        for (final y in [6.0, 12.0, 18.0]) {
+          line(3, y, 21, y);
+        }
+      case PlayerSymbol.waveform:
+        stroke.strokeWidth = 2.4;
+        for (final (x, h) in [
+          (4.0, 2.0),
+          (8.0, 6.0),
+          (12.0, 9.0),
+          (16.0, 4.0),
+          (20.0, 6.5),
+        ]) {
+          line(x, 12 - h, x, 12 + h);
+        }
+    }
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(_SymbolPainter oldDelegate) =>
+      oldDelegate.symbol != symbol || oldDelegate.color != color;
+}

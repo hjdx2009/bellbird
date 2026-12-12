@@ -1,17 +1,10 @@
 import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 
 import '../theme/morandi_palettes.dart';
 
-/// Full-Width Pure Braun Acoustic-Wave Perforated Top Speaker Grille.
-///
-/// Architectural craft:
-/// - Spans the entire upper faceplate edge-to-edge as one uninterrupted CNC-milled
-///   micro-perforation mesh (zero awkward text cutouts or L-shaped seams)
-/// - Bottom negative space (clean matte Morandi surface) carves an expansive,
-///   full-width 7-peak acoustic waveform directly out of the lower edge of the mesh
-/// - Driven at 120fps by live 24kHz PCM RMS amplitude from `PreviewPlayer.kt`
-/// - Zero LED glow, zero fake black screen
+/// The left side fades behind the voice name. The exposed edge reacts to audio.
 class BraunTopSpeakerGrille extends StatefulWidget {
   const BraunTopSpeakerGrille({
     super.key,
@@ -125,12 +118,18 @@ class _FullWidthWaveGrillePainter extends CustomPainter {
     // Live audio-reactive 7-peak negative-space soundwave driven by real PCM RMS amplitude
     final double energy = 0.44 + amplitude * 0.56;
     final double p1 = (0.14 + 0.16 * (0.5 + 0.5 * math.sin(t + 0.0))) * energy;
-    final double p2 = (0.24 + 0.28 * (0.5 + 0.5 * math.sin(t * 1.2 + 0.9))) * energy;
-    final double p3 = (0.20 + 0.24 * (0.5 + 0.5 * math.sin(t * 1.4 + 1.8))) * energy;
-    final double p4 = (0.34 + 0.36 * (0.5 + 0.5 * math.sin(t * 1.1 + 2.7))) * energy;
-    final double p5 = (0.22 + 0.24 * (0.5 + 0.5 * math.sin(t * 1.3 + 3.6))) * energy;
-    final double p6 = (0.26 + 0.28 * (0.5 + 0.5 * math.sin(t * 1.2 + 4.5))) * energy;
-    final double p7 = (0.14 + 0.16 * (0.5 + 0.5 * math.sin(t * 1.5 + 5.4))) * energy;
+    final double p2 =
+        (0.24 + 0.28 * (0.5 + 0.5 * math.sin(t * 1.2 + 0.9))) * energy;
+    final double p3 =
+        (0.20 + 0.24 * (0.5 + 0.5 * math.sin(t * 1.4 + 1.8))) * energy;
+    final double p4 =
+        (0.34 + 0.36 * (0.5 + 0.5 * math.sin(t * 1.1 + 2.7))) * energy;
+    final double p5 =
+        (0.22 + 0.24 * (0.5 + 0.5 * math.sin(t * 1.3 + 3.6))) * energy;
+    final double p6 =
+        (0.26 + 0.28 * (0.5 + 0.5 * math.sin(t * 1.2 + 4.5))) * energy;
+    final double p7 =
+        (0.14 + 0.16 * (0.5 + 0.5 * math.sin(t * 1.5 + 5.4))) * energy;
     return (0.04 +
             peak(0.10, 0.044, p1) +
             peak(0.23, 0.048, p2) +
@@ -147,13 +146,15 @@ class _FullWidthWaveGrillePainter extends CustomPainter {
     const double marginH = 26.0;
     const double marginTop = 10.0;
     const double marginBottom = 4.0;
-    const double pitch = 5.4;
+    const double pitch = 5.6;
 
     final double fieldLeft = marginH;
     final double fieldRight = size.width - marginH;
     final double fieldTop = marginTop;
-    final double fieldBottom =
-        (size.height - marginBottom).clamp(fieldTop + 20, size.height);
+    final double fieldBottom = (size.height - marginBottom).clamp(
+      fieldTop + 20,
+      size.height,
+    );
     final double fieldW = (fieldRight - fieldLeft).clamp(1.0, double.infinity);
     final double fieldH = (fieldBottom - fieldTop).clamp(1.0, double.infinity);
 
@@ -170,7 +171,7 @@ class _FullWidthWaveGrillePainter extends CustomPainter {
     for (int c = 0; c < cols; c++) {
       final double nx = c / (cols - 1);
       final double x = fieldLeft + c * stepX;
-      final double ceiling = 1.0 - _waveHeight(nx);
+      final double ceiling = 1.0 - _waveHeight((nx * 1.45) % 1) * 0.76;
 
       for (int r = 0; r < rows; r++) {
         final double ny = r / (rows - 1);
@@ -181,14 +182,14 @@ class _FullWidthWaveGrillePainter extends CustomPainter {
             1.0 - _smoothstep(ceiling - 0.07, ceiling + 0.02, ny);
         if (edgeFactor <= 0.14) continue;
 
-        final bool nearLip = (ceiling - ny) < 0.12 && ceiling < 0.90;
-        final Color baseColor = nearLip
-            ? Color.lerp(palette.ink, palette.accent, 0.55)!
-            : palette.ink;
-        final double alpha =
-            (nearLip ? 0.46 : 0.31) * (0.65 + 0.35 * edgeFactor);
-
-        dotPaint.color = baseColor.withValues(alpha: alpha);
+        final reveal =
+            _smoothstep(0.40, 0.82, nx) +
+            (1 - _smoothstep(0.02, 0.28, ny)) * 0.68;
+        final opacity = reveal.clamp(0.0, 1.0) * edgeFactor;
+        if (opacity < 0.015) continue;
+        dotPaint.color = palette.surfaceBottom.withValues(
+          alpha: opacity * 0.51,
+        );
         canvas.drawCircle(
           Offset(x, y),
           dotRadius * (0.84 + 0.16 * edgeFactor),

@@ -11,8 +11,6 @@ class MorandiPalette {
     required this.accent,
     required this.ink,
     required this.inkSecondary,
-    required this.buttonCap,
-    required this.glassTint,
   });
 
   final String name;
@@ -21,65 +19,52 @@ class MorandiPalette {
   final Color accent;
   final Color ink;
   final Color inkSecondary;
-  final Color buttonCap;
-  final Color glassTint;
 
-  /// Pure uniform unglazed stoneware/clay body color (zero digital gradient).
   Color get surfaceFlat => Color.lerp(surfaceTop, surfaceBottom, 0.36)!;
 
   static const MorandiPalette dustyRose = MorandiPalette(
-    name: '烟粉陶灰',
-    surfaceTop: Color(0xFFE4D6CE),
-    surfaceBottom: Color(0xFFCDB9AE),
-    accent: Color(0xFF9C695A),
-    ink: Color(0xFF28201C),
-    inkSecondary: Color(0xFF6B5D56),
-    buttonCap: Color(0xFFE9DFD9),
-    glassTint: Color(0xFFF6EFEA),
+    name: '暮玫瑰',
+    surfaceTop: Color(0xFF895F67),
+    surfaceBottom: Color(0xFF30212B),
+    accent: Color(0xFFF3B6A5),
+    ink: Color(0xFFFFF3EF),
+    inkSecondary: Color(0xFFE4C9C6),
   );
 
   static const MorandiPalette slateMist = MorandiPalette(
-    name: '雾霾黛蓝灰',
-    surfaceTop: Color(0xFFCCD6DB),
-    surfaceBottom: Color(0xFFB3C0C8),
-    accent: Color(0xFF4B6270),
-    ink: Color(0xFF1E262B),
-    inkSecondary: Color(0xFF56646D),
-    buttonCap: Color(0xFFDCE3E7),
-    glassTint: Color(0xFFEDF2F5),
+    name: '雾海蓝',
+    surfaceTop: Color(0xFF426E89),
+    surfaceBottom: Color(0xFF112A40),
+    accent: Color(0xFFA2D8F3),
+    ink: Color(0xFFEDF8FF),
+    inkSecondary: Color(0xFFC3DCEB),
   );
 
   static const MorandiPalette sageAsh = MorandiPalette(
-    name: '鼠尾草灰绿',
-    surfaceTop: Color(0xFFD1D9CF),
-    surfaceBottom: Color(0xFFB8C4B5),
-    accent: Color(0xFF4D6450),
-    ink: Color(0xFF1F2720),
-    inkSecondary: Color(0xFF566357),
-    buttonCap: Color(0xFFDFE5DD),
-    glassTint: Color(0xFFEEF3ED),
+    name: '松石绿',
+    surfaceTop: Color(0xFF50786E),
+    surfaceBottom: Color(0xFF162F2D),
+    accent: Color(0xFFB4E4C9),
+    ink: Color(0xFFF2FFF7),
+    inkSecondary: Color(0xFFC2DBCE),
   );
 
   static const MorandiPalette oatKhaki = MorandiPalette(
-    name: '燕麦卡其灰',
-    surfaceTop: Color(0xFFE0D9CD),
-    surfaceBottom: Color(0xFFCAC0B0),
-    accent: Color(0xFF74614E),
-    ink: Color(0xFF28221D),
-    inkSecondary: Color(0xFF665D53),
-    buttonCap: Color(0xFFEAE5DC),
-    glassTint: Color(0xFFF5F1EA),
+    name: '暖檀褐',
+    surfaceTop: Color(0xFF846E5A),
+    surfaceBottom: Color(0xFF302623),
+    accent: Color(0xFFF0D1A0),
+    ink: Color(0xFFFFF7EA),
+    inkSecondary: Color(0xFFE4D2BB),
   );
 
   static const MorandiPalette lilacSmoke = MorandiPalette(
-    name: '丁香烟紫灰',
-    surfaceTop: Color(0xFFD5CFD8),
-    surfaceBottom: Color(0xFFC0B8C7),
-    accent: Color(0xFF5E536B),
-    ink: Color(0xFF242029),
-    inkSecondary: Color(0xFF5E5766),
-    buttonCap: Color(0xFFE2DDE5),
-    glassTint: Color(0xFFF2EFF4),
+    name: '暮烟紫',
+    surfaceTop: Color(0xFF71668B),
+    surfaceBottom: Color(0xFF2C243E),
+    accent: Color(0xFFD1BAEF),
+    ink: Color(0xFFF9F4FF),
+    inkSecondary: Color(0xFFDCD2EC),
   );
 
   static const List<MorandiPalette> orderedFallbacks = [
@@ -91,7 +76,7 @@ class MorandiPalette {
   ];
 
   static MorandiPalette forVoiceId(String voiceId) {
-    if (voiceId == 'voxcpm_default' || voiceId.startsWith('voxcpm')) {
+    if (voiceId.startsWith('voxcpm')) {
       return slateMist;
     }
     switch (voiceId) {
@@ -102,9 +87,9 @@ class MorandiPalette {
       case 'zh_youth_clear':
         return sageAsh;
       case 'zh_night_soft':
-        return oatKhaki;
-      case 'en_narrator_studio':
         return lilacSmoke;
+      case 'en_narrator_studio':
+        return oatKhaki;
       default:
         final hash = voiceId.codeUnits.fold<int>(0, (acc, c) => acc * 31 + c);
         return orderedFallbacks[hash.abs() % orderedFallbacks.length];
@@ -119,8 +104,6 @@ class MorandiPalette {
       accent: Color.lerp(a.accent, b.accent, t)!,
       ink: Color.lerp(a.ink, b.ink, t)!,
       inkSecondary: Color.lerp(a.inkSecondary, b.inkSecondary, t)!,
-      buttonCap: Color.lerp(a.buttonCap, b.buttonCap, t)!,
-      glassTint: Color.lerp(a.glassTint, b.glassTint, t)!,
     );
   }
 }

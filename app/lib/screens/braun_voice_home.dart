@@ -3,13 +3,15 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../models/passage_timeline.dart';
 import '../models/voice_models.dart';
 import '../services/tts_platform_channel.dart';
 import '../theme/morandi_palettes.dart';
 import '../widgets/bottom_sheets.dart';
-import '../widgets/braun_play_button.dart';
-import '../widgets/braun_speaker_grille.dart';
+import '../widgets/player_controls.dart';
+import '../widgets/voice_header.dart';
 import '../widgets/vertical_glass_vernier.dart';
+import '../widgets/reading_window.dart';
 
 /// Single-page voice selection and audition controls.
 class BraunVoiceHome extends StatefulWidget {
@@ -35,12 +37,11 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   double _speechRate = 1.25;
   EngineStatus _engineStatus = const EngineStatus(ready: true);
 
-  late SamplePassage _passage;
-  bool _hasCustomPassage = false;
+  late PassageTimeline _timeline;
+  SamplePassage get _passage => _timeline.passage;
 
   bool _isPlaying = false;
   double? _scrubProgress;
-  bool get _isScrubbing => _scrubProgress != null;
   double _progress = 0.0;
   double _amplitude = 0.0;
   int _totalSeconds = 12;
@@ -55,7 +56,9 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _bridge = widget.bridge ?? AndroidVoicePlatformBridge();
-    _passage = SamplePassage.defaultForVoice(_voices.first.voiceId);
+    _timeline = PassageTimeline(
+      SamplePassage.defaultForVoice(_voices.first.voiceId),
+    );
     _recomputeEstimatedSeconds();
     _subscribePlayback();
     _hydrateFromNative();
@@ -104,20 +107,20 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   }
 
   Future<void> _hydrateFromNative() async {
-    final results = await Future.wait([
+    final (
+      engineStatus,
+      loadedVoices,
+      isDefaultEngine,
+      savedDefaultVoiceId,
+      savedRate,
+    ) = await (
       _bridge.getEngineStatus(),
       _bridge.listVoices(),
       _bridge.isDefaultTtsEngine(),
       _bridge.getDefaultVoiceId(),
       _bridge.getSpeechRate(),
-    ]);
-
+    ).wait;
     if (!mounted) return;
-    final engineStatus = results[0] as EngineStatus;
-    final loadedVoices = results[1] as List<VoiceItem>;
-    final isDefaultEngine = results[2] as bool;
-    final savedDefaultVoiceId = results[3] as String;
-    final savedRate = results[4] as double;
 
     final voices = loadedVoices.isNotEmpty
         ? loadedVoices
@@ -138,21 +141,21 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       _isSystemDefaultTts = isDefaultEngine;
       _speechRate = _snapSpeed(savedRate);
       _fromPalette = activeVoice.palette;
-      if (!_hasCustomPassage) {
-        _passage = SamplePassage.defaultForVoice(activeVoice.voiceId);
+      if (!_passage.isCustom) {
+        _timeline = PassageTimeline(
+          SamplePassage.defaultForVoice(activeVoice.voiceId),
+        );
       }
       _recomputeEstimatedSeconds();
     });
   }
 
   Future<void> _refreshSystemTtsStatus() async {
-    final results = await Future.wait([
+    final (enabled, status) = await (
       _bridge.isDefaultTtsEngine(),
       _bridge.getEngineStatus(),
-    ]);
+    ).wait;
     if (!mounted) return;
-    final enabled = results[0] as bool;
-    final status = results[1] as EngineStatus;
     final becameReady = !_engineStatus.ready && status.ready;
     if (enabled != _isSystemDefaultTts ||
         status.ready != _engineStatus.ready ||
@@ -181,7 +184,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   }
 
   void _recomputeEstimatedSeconds() {
-    final chars = _passage.fullText.replaceAll(RegExp(r'\s+'), '').length;
+    final chars = _timeline.text.replaceAll(RegExp(r'\s+'), '').length;
     final secs = ((chars.clamp(1, 5000) * 0.18) / _speechRate).round();
     _totalSeconds = secs.clamp(2, 120);
   }
@@ -205,9 +208,9 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     final wasPlaying = _isPlaying;
     final nextVoice = _voices[newIndex];
     final keepPassage =
-        _hasCustomPassage || nextVoice.languageTag == _currentVoice.languageTag;
+        _passage.isCustom || nextVoice.languageTag == _currentVoice.languageTag;
     final resumeFrom = wasPlaying && keepPassage
-        ? _lineStartProgress(_activeLineIndex())
+        ? _timeline.startOf(_activeLineIndex())
         : 0.0;
     final prevPalette = _currentVoice.palette;
 
@@ -224,7 +227,9 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       _isPlaying = false;
       _progress = 0.0;
       if (!keepPassage) {
-        _passage = SamplePassage.defaultForVoice(nextVoice.voiceId);
+        _timeline = PassageTimeline(
+          SamplePassage.defaultForVoice(nextVoice.voiceId),
+        );
       }
       _recomputeEstimatedSeconds();
     });
@@ -238,6 +243,16 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     HapticFeedback.mediumImpact();
     setState(() => _defaultVoiceId = voice.voiceId);
     await _bridge.setDefaultVoiceId(voice.voiceId);
+    if (!mounted || _defaultVoiceId != voice.voiceId) return;
+    ScaffoldMessenger.of(context)
+      ..removeCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          duration: const Duration(milliseconds: 1500),
+          behavior: SnackBarBehavior.floating,
+          content: Text('已将${voice.title}设为默认音色'),
+        ),
+      );
   }
 
   Future<void> _cycleSpeed() async {
@@ -254,7 +269,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     });
     await _bridge.setSpeechRate(nextRate);
 
-    if (wasPlaying) {
+    if (mounted && wasPlaying && _isPlaying && _speechRate == nextRate) {
       await _startPreview(startProgress: resumeFrom);
     }
   }
@@ -280,7 +295,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     });
     await _bridge.startPreview(
       voiceId: _currentVoice.voiceId,
-      text: _passage.fullText,
+      text: _timeline.text,
       speechRate: _speechRate,
       startProgress: p,
     );
@@ -291,19 +306,9 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     await _bridge.stopPreview();
   }
 
-  // PreviewPlayer truncates progress * UTF-16 length to a substring offset.
-  // Aim inside the first code unit so floating-point rounding cannot skip back.
-  double _lineStartProgress(int index) {
-    if (index == 0) return 0;
-    final offset = _passage.lines
-        .take(index)
-        .fold<int>(0, (sum, line) => sum + line.length + 1);
-    return (offset + 0.5) / _passage.fullText.length;
-  }
-
   Future<void> _jumpToLine(int lineIndex) async {
     HapticFeedback.selectionClick();
-    await _startPreview(startProgress: _lineStartProgress(lineIndex));
+    await _startPreview(startProgress: _timeline.startOf(lineIndex));
   }
 
   void _openVoiceSheet() {
@@ -312,7 +317,6 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       voices: _voices,
       currentVoice: _currentVoice,
       defaultVoiceId: _defaultVoiceId,
-      isSystemDefaultTts: _isSystemDefaultTts,
       onSelectVoice: (voice) {
         final idx = _voices.indexWhere((v) => v.voiceId == voice.voiceId);
         if (idx >= 0) {
@@ -326,7 +330,6 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         }
         _setAsDefaultVoice(voice);
       },
-      onOpenHyperOsGuide: _openHyperOsSheet,
     );
   }
 
@@ -337,8 +340,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       currentPassage: _passage,
       onSelectPassage: (passage) {
         setState(() {
-          _passage = passage;
-          _hasCustomPassage = passage.isCustom;
+          _timeline = PassageTimeline(passage);
           _progress = 0.0;
           _recomputeEstimatedSeconds();
         });
@@ -359,30 +361,22 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   }
 
   int _activeLineIndex() {
-    final len = _passage.lines.length;
-    if (len <= 1) return 0;
-    if (!_isPlaying && !_isScrubbing && _progress == 0.0) {
-      return _isSystemDefaultTts ? (len > 2 ? 2 : 0) : 0;
+    if (_scrubProgress case final position?) {
+      return _timeline.lineAtSlider(position);
     }
-    if (_isScrubbing) return (_scrubProgress! * (len - 1)).round();
-    final offset = (_progress * _passage.fullText.length).floor();
-    var end = 0;
-    for (var i = 0; i < len; i++) {
-      end += _passage.lines[i].length + 1;
-      if (offset < end) return i;
-    }
-    return len - 1;
+    // Show context above the focus line before the first playback.
+    if (!_isPlaying && _progress == 0 && _timeline.lastLine >= 2) return 2;
+    return _timeline.lineAt(_progress);
+  }
+
+  void _finishScrub(double position) {
+    setState(() => _scrubProgress = null);
+    _startPreview(startProgress: _timeline.seekAtSlider(position));
   }
 
   @override
   Widget build(BuildContext context) {
     final targetPalette = _currentVoice.palette;
-    final isCurrentDefault = _currentVoice.voiceId == _defaultVoiceId;
-    final activeLine = _activeLineIndex();
-    final lastLine = _passage.lines.length - 1;
-    final visualProgress =
-        _scrubProgress ?? (lastLine == 0 ? _progress : activeLine / lastLine);
-
     return TweenAnimationBuilder<MorandiPalette>(
       tween: MorandiPaletteTween(begin: _fromPalette, end: targetPalette),
       duration: const Duration(milliseconds: 450),
@@ -391,85 +385,60 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         return AnnotatedRegion<SystemUiOverlayStyle>(
           value: const SystemUiOverlayStyle(
             statusBarColor: Colors.transparent,
-            statusBarIconBrightness: Brightness.dark,
+            statusBarIconBrightness: Brightness.light,
             systemNavigationBarColor: Colors.transparent,
-            systemNavigationBarIconBrightness: Brightness.dark,
+            systemNavigationBarIconBrightness: Brightness.light,
           ),
           child: Scaffold(
-            backgroundColor: pal.surfaceFlat,
-            body: ColoredBox(
-              color: pal.surfaceFlat,
+            resizeToAvoidBottomInset: false,
+            backgroundColor: pal.surfaceBottom,
+            body: DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: const Alignment(-0.4, -1),
+                  end: const Alignment(0.1, 1),
+                  colors: [pal.surfaceTop, pal.surfaceBottom],
+                ),
+              ),
               child: SafeArea(
-                bottom: false,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    // 1. Compact Full-Width Braun Acoustic-Wave Perforated Speaker Grille
-                    BraunTopSpeakerGrille(
-                      palette: pal,
-                      isPlaying: _isPlaying,
-                      amplitude: _amplitude,
-                      height: 92,
-                    ),
-
-                    // 2. Cohesive Main Stage: Voice Title + Lyrics tightly anchored right below
-                    //    the speaker grille on left; Vertical Glass Vernier co-axially locked 1:1 to lyrics on right
-                    Expanded(
-                      child: GestureDetector(
-                        behavior: HitTestBehavior.translucent,
-                        onHorizontalDragEnd: (details) {
-                          final v = details.primaryVelocity ?? 0;
-                          if (v < -260) {
-                            _switchVoiceByDelta(1);
-                          } else if (v > 260) {
-                            _switchVoiceByDelta(-1);
-                          }
-                        },
-                        child: Padding(
-                          padding: const EdgeInsets.fromLTRB(26, 16, 20, 12),
-                          child: _buildLyricsColumn(
-                            pal,
-                            activeLine,
-                            isCurrentDefault,
-                            VerticalGlassVernier(
-                              key: const Key('vertical_glass_vernier'),
-                              palette: pal,
-                              progress: visualProgress,
-                              totalSeconds: _totalSeconds,
-                              lineCount: _passage.lines.length,
-                              onScrubUpdate: (p) =>
-                                  setState(() => _scrubProgress = p),
-                              onScrubCancel: () =>
-                                  setState(() => _scrubProgress = null),
-                              onScrubEnd: (p) {
-                                _scrubProgress = null;
-                                final line = (p * lastLine).round();
-                                _startPreview(
-                                  startProgress: lastLine == 0
-                                      ? p
-                                      : _lineStartProgress(line),
-                                );
-                              },
-                            ),
-                          ),
+                child: LayoutBuilder(
+                  builder: (context, bounds) {
+                    final compact = bounds.maxHeight < 640;
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        VoiceHeader(
+                          palette: pal,
+                          voice: _currentVoice,
+                          isDefault: _currentVoice.voiceId == _defaultVoiceId,
+                          compact: compact,
+                          playing: _isPlaying,
+                          amplitude: _amplitude,
+                          onSelect: _openVoiceSheet,
+                          onSetDefault: () => _setAsDefaultVoice(_currentVoice),
                         ),
-                      ),
-                    ),
-
-                    // 3. Empty-Shell Model Notice or Unenabled System TTS Prompt Bar
-                    AnimatedSize(
-                      duration: const Duration(milliseconds: 280),
-                      curve: Curves.easeOutCubic,
-                      child: !_engineStatus.ready
-                          ? _buildMissingModelNoticeBar(pal)
-                          : (_isSystemDefaultTts
-                              ? const SizedBox.shrink()
-                              : _buildEnableTtsPromptBar(pal)),
-                    ),
-
-                    // 4. Bottom 5-Control Tactile Deck (separated by serene whitespace, no harsh seam)
-                    _buildBottomControlDeck(pal),
-                  ],
+                        Expanded(child: _buildReader(pal)),
+                        PlayerControls(
+                          palette: pal,
+                          compact: compact,
+                          playing: _isPlaying,
+                          speed: _formatSpeed(_speechRate),
+                          engineStatus: _engineStatus,
+                          isSystemDefault: _isSystemDefaultTts,
+                          onEdit: _openExcerptSheet,
+                          onSettings: _openHyperOsSheet,
+                          onEnable: _bridge.openTtsSettings,
+                          onSpeed: _cycleSpeed,
+                          onSkip: _switchVoiceByDelta,
+                          onPlay: _togglePlayPause,
+                          onVoices: _openVoiceSheet,
+                        ),
+                        SizedBox(
+                          height: compact ? 12 : bounds.maxHeight * 0.076,
+                        ),
+                      ],
+                    );
+                  },
                 ),
               ),
             ),
@@ -479,520 +448,46 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     );
   }
 
-  Widget _buildVoiceHeaderInline(MorandiPalette pal, bool isCurrentDefault) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        GestureDetector(
-          key: const Key('voice_title_picker_trigger'),
-          behavior: HitTestBehavior.opaque,
-          onTap: () {
-            HapticFeedback.selectionClick();
-            _openVoiceSheet();
-          },
-          child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 2),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.center,
-              children: [
-                Flexible(
-                  child: AnimatedSwitcher(
-                    duration: const Duration(milliseconds: 240),
-                    transitionBuilder: (child, anim) =>
-                        FadeTransition(opacity: anim, child: child),
-                    layoutBuilder: (current, previous) => Stack(
-                      alignment: Alignment.centerLeft,
-                      children: [...previous, ?current],
-                    ),
-                    child: Text(
-                      _currentVoice.title,
-                      key: ValueKey('voice_title_${_currentVoice.voiceId}'),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: pal.ink,
-                        fontSize: 27,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: -0.5,
-                        height: 1.15,
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 4),
-                Icon(
-                  Icons.keyboard_arrow_down_rounded,
-                  size: 22,
-                  color: pal.ink.withValues(alpha: 0.36),
-                ),
-              ],
-            ),
-          ),
-        ),
-        const SizedBox(height: 8),
-        _buildDefaultVoicePill(pal, isCurrentDefault),
-      ],
-    );
-  }
-
-  Widget _buildDefaultVoicePill(MorandiPalette pal, bool isCurrentDefault) {
+  Widget _buildReader(MorandiPalette pal) {
+    final activeLine = _activeLineIndex();
+    final visualProgress =
+        _scrubProgress ?? _timeline.sliderAt(activeLine, _progress);
     return GestureDetector(
-      key: const Key('default_voice_pill'),
-      onTap: isCurrentDefault ? null : () => _setAsDefaultVoice(_currentVoice),
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 240),
-        curve: Curves.easeOutCubic,
-        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3.5),
-        decoration: BoxDecoration(
-          color: isCurrentDefault
-              ? pal.accent
-              : pal.ink.withValues(alpha: 0.05),
-          borderRadius: BorderRadius.circular(11),
-          border: isCurrentDefault
-              ? null
-              : Border.all(color: pal.ink.withValues(alpha: 0.18), width: 0.8),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Container(
-              width: 5.5,
-              height: 5.5,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: isCurrentDefault
-                    ? const Color(0xFFFDFBF8)
-                    : Colors.transparent,
-                border: isCurrentDefault
-                    ? null
-                    : Border.all(
-                        color: pal.ink.withValues(alpha: 0.55),
-                        width: 1.0,
-                      ),
-              ),
-            ),
-            const SizedBox(width: 5),
-            Text(
-              isCurrentDefault ? '已默认' : '设为默认',
-              style: TextStyle(
-                color: isCurrentDefault
-                    ? const Color(0xFFFDFBF8)
-                    : pal.ink.withValues(alpha: 0.72),
-                fontSize: 11.2,
-                fontWeight: FontWeight.w500,
-                height: 1.1,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildLyricsColumn(
-    MorandiPalette pal,
-    int activeLine,
-    bool isCurrentDefault,
-    Widget vernier,
-  ) {
-    const fontSize = 19.0;
-    const lineHeight = 1.36;
-    const verticalPadding = 9.0;
-    final lines = _passage.lines;
-    final baseFontFamily = Theme.of(context).textTheme.bodyMedium?.fontFamily;
-
-    Widget buildLineItem(int idx) {
-      final hasHighlight = _isPlaying || _isScrubbing || _isSystemDefaultTts;
-      final isActive = hasHighlight && idx == activeLine;
-      final dist = (idx - activeLine).abs();
-      final double opacity = !hasHighlight
-          ? (idx == 0 ? 0.80 : 0.56)
-          : (isActive ? 0.96 : (dist == 1 ? 0.66 : 0.52));
-
-      return GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: () => _jumpToLine(idx),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: verticalPadding),
-          child: AnimatedDefaultTextStyle(
-            duration: const Duration(milliseconds: 220),
-            curve: Curves.easeOutCubic,
-            style: TextStyle(
-              fontFamily: baseFontFamily,
-              color: pal.ink.withValues(alpha: opacity),
-              fontSize: fontSize,
-              fontWeight: isActive ? FontWeight.w600 : FontWeight.w400,
-              height: lineHeight,
-              letterSpacing: 0.1,
-            ),
-            child: Text(
-              lines[idx],
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-            ),
-          ),
-        ),
-      );
-    }
-
-    Widget excerptTag() => GestureDetector(
-      key: const Key('excerpt_editor_trigger'),
-      behavior: HitTestBehavior.opaque,
-      onTap: () {
-        HapticFeedback.selectionClick();
-        _openExcerptSheet();
+      behavior: HitTestBehavior.translucent,
+      onHorizontalDragEnd: (details) {
+        final v = details.primaryVelocity ?? 0;
+        if (v.abs() > 260) {
+          _switchVoiceByDelta(v < 0 ? 1 : -1);
+        }
       },
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-        decoration: BoxDecoration(
-          color: pal.ink.withValues(alpha: 0.055),
-          borderRadius: BorderRadius.circular(10),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text(
-              _passage.title,
-              style: TextStyle(
-                color: pal.inkSecondary.withValues(alpha: 0.90),
-                fontSize: 12.8,
-                fontWeight: FontWeight.w500,
-              ),
-            ),
-            const SizedBox(width: 5),
-            Icon(
-              Icons.edit_outlined,
-              size: 13,
-              color: pal.inkSecondary.withValues(alpha: 0.82),
-            ),
-          ],
-        ),
-      ),
-    );
-
-    if (lines.length <= 7) {
-      // The scale spans the centres of the first and last single-line rows.
-      final rowHeight =
-          MediaQuery.textScalerOf(context).scale(fontSize) * lineHeight +
-          2 * verticalPadding;
-      const trackInset = VerticalGlassVernier.trackInset;
-      final inset = (trackInset - rowHeight / 2).clamp(0.0, trackInset);
-      return SingleChildScrollView(
-        physics: const ClampingScrollPhysics(),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const SizedBox(height: 50),
-            _buildVoiceHeaderInline(pal, isCurrentDefault),
-            const SizedBox(height: 33),
-            ConstrainedBox(
-              constraints: const BoxConstraints(
-                minWidth: double.infinity,
-                minHeight: VerticalGlassVernier.minHeight,
-              ),
-              child: Stack(
-                children: [
-                  Padding(
-                    padding: EdgeInsets.fromLTRB(0, inset, 56, inset),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        for (int i = 0; i < lines.length; i++) buildLineItem(i),
-                      ],
-                    ),
-                  ),
-                  Positioned(
-                    right: 0,
-                    top: 0,
-                    bottom: 0,
-                    width: 48,
-                    child: vernier,
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 8),
-            excerptTag(),
-          ],
-        ),
-      );
-    }
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        _buildVoiceHeaderInline(pal, isCurrentDefault),
-        const SizedBox(height: 16),
-        Expanded(
-          child: Row(
-            children: [
-              Expanded(
-                child: ListView.builder(
-                  padding: const EdgeInsets.symmetric(vertical: 6),
-                  itemCount: lines.length,
-                  itemBuilder: (_, i) => buildLineItem(i),
-                ),
-              ),
-              const SizedBox(width: 8),
-              vernier,
-            ],
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          ReadingWindow(
+            key: ObjectKey(_passage),
+            lines: _passage.lines,
+            activeLine: activeLine,
+            ink: pal.ink,
+            onSelect: _jumpToLine,
           ),
-        ),
-        const SizedBox(height: 8),
-        excerptTag(),
-      ],
-    );
-  }
-
-  Widget _buildMissingModelNoticeBar(MorandiPalette pal) {
-    final message =
-        (_engineStatus.error != null && _engineStatus.error!.trim().isNotEmpty)
-            ? _engineStatus.error!.trim()
-            : '未找到内置模型文件（.qtts）';
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(26, 0, 26, 14),
-      child: Container(
-        key: const Key('missing_model_notice_bar'),
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
-        decoration: BoxDecoration(
-          color: pal.ink.withValues(alpha: 0.88),
-          borderRadius: BorderRadius.circular(15),
-        ),
-        child: Row(
-          children: [
-            Icon(
-              Icons.info_outline_rounded,
-              size: 16,
-              color: const Color(0xFFF3ECE6).withValues(alpha: 0.88),
-            ),
-            const SizedBox(width: 9),
-            Expanded(
-              child: Text(
-                '$message · 请安装含模型版本或放入 models/ 目录',
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  color: Color(0xFFF3ECE6),
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w500,
-                  height: 1.35,
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildEnableTtsPromptBar(MorandiPalette pal) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(26, 0, 26, 14),
-      child: Container(
-        key: const Key('enable_system_tts_bar'),
-        padding: const EdgeInsets.fromLTRB(16, 9, 9, 9),
-        decoration: BoxDecoration(
-          color: const Color(0xFF2D2824),
-          borderRadius: BorderRadius.circular(15),
-        ),
-        child: Row(
-          children: [
-            const Expanded(
-              child: Text(
-                '尚未设为系统默认语音',
-                style: TextStyle(
-                  color: Color(0xFFF3ECE6),
-                  fontSize: 13.5,
-                  fontWeight: FontWeight.w500,
-                ),
-              ),
-            ),
-            const SizedBox(width: 10),
-            Material(
-              color: const Color(0xFFF5EFE9),
-              borderRadius: BorderRadius.circular(17),
-              child: InkWell(
-                key: const Key('open_tts_settings_btn'),
-                borderRadius: BorderRadius.circular(17),
-                onTap: () {
-                  HapticFeedback.mediumImpact();
-                  _bridge.openTtsSettings();
-                },
-                child: const Padding(
-                  padding: EdgeInsets.symmetric(horizontal: 13, vertical: 7),
-                  child: Text(
-                    '一键开启 →',
-                    style: TextStyle(
-                      color: Color(0xFF28221E),
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildBottomControlDeck(MorandiPalette pal) {
-    final bottomSafe = MediaQuery.of(context).padding.bottom;
-    return Padding(
-      padding: EdgeInsets.fromLTRB(20, 8, 20, bottomSafe + 42),
-      child: SizedBox(
-        height: 46,
-        child: Stack(
-          alignment: Alignment.center,
-          children: [
-            // Left utility: Speed control aligned flush with 26dp left text margin
-            Align(
-              alignment: Alignment.centerLeft,
-              child: _DeckTextButton(
-                key: const Key('speed_cycle_btn'),
-                label: _formatSpeed(_speechRate),
-                color: pal.ink.withValues(alpha: 0.62),
-                onTap: _cycleSpeed,
-              ),
-            ),
-            // Dead-center focal anchor: Braun horizontal monochrome matte clay 3-key capsule
-            BraunTransportPill(
+          Positioned(
+            top: 46,
+            bottom: 28,
+            right: 2,
+            width: 48,
+            child: VerticalGlassVernier(
+              key: const Key('vertical_glass_vernier'),
               palette: pal,
-              isPlaying: _isPlaying,
-              prevKey: const Key('prev_voice_btn'),
-              playKey: const Key('play_pause_btn'),
-              nextKey: const Key('next_voice_btn'),
-              onPrev: () => _switchVoiceByDelta(-1),
-              onTogglePlay: _togglePlayPause,
-              onNext: () => _switchVoiceByDelta(1),
-            ),
-            // Right utility: Solid 3-bar voice channel list aligned straight under the right vernier axis
-            Align(
-              alignment: Alignment.centerRight,
-              child: _VoiceListDeckButton(
-                key: const Key('voice_list_btn'),
-                color: pal.ink.withValues(alpha: 0.62),
-                onTap: () {
-                  HapticFeedback.selectionClick();
-                  _openVoiceSheet();
-                },
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _DeckTextButton extends StatelessWidget {
-  const _DeckTextButton({
-    super.key,
-    required this.label,
-    required this.color,
-    required this.onTap,
-  });
-
-  final String label;
-  final Color color;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return Semantics(
-      button: true,
-      label: '切换语速 $label',
-      child: InkWell(
-        borderRadius: BorderRadius.circular(14),
-        onTap: onTap,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(minWidth: 58, minHeight: 44),
-          child: Padding(
-            padding: const EdgeInsets.only(left: 6, right: 4),
-            child: Align(
-              alignment: Alignment.centerLeft,
-              widthFactor: 1.0,
-              child: FittedBox(
-                fit: BoxFit.scaleDown,
-                child: Text(
-                  label,
-                  maxLines: 1,
-                  softWrap: false,
-                  style: TextStyle(
-                    color: color,
-                    fontSize: 15.0,
-                    fontWeight: FontWeight.w600,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                  ),
-                ),
-              ),
+              progress: visualProgress,
+              totalSeconds: _totalSeconds,
+              lineCount: _passage.lines.length,
+              onScrubUpdate: (p) => setState(() => _scrubProgress = p),
+              onScrubCancel: () => setState(() => _scrubProgress = null),
+              onScrubEnd: _finishScrub,
             ),
           ),
-        ),
+        ],
       ),
     );
   }
-}
-
-/// Custom solid-bar 3-tier voice channel selector icon aligned underneath the right vernier.
-class _VoiceListDeckButton extends StatelessWidget {
-  const _VoiceListDeckButton({
-    super.key,
-    required this.color,
-    required this.onTap,
-  });
-
-  final Color color;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return Semantics(
-      button: true,
-      label: '音色列表与系统设置',
-      child: InkWell(
-        borderRadius: BorderRadius.circular(22),
-        onTap: onTap,
-        child: SizedBox(
-          width: 48,
-          height: 44,
-          child: Center(
-            child: CustomPaint(
-              size: const Size(18, 15),
-              painter: _SolidListBarsPainter(color: color),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _SolidListBarsPainter extends CustomPainter {
-  const _SolidListBarsPainter({required this.color});
-
-  final Color color;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final paint = Paint()
-      ..color = color
-      ..style = PaintingStyle.fill;
-    const double barH = 2.5;
-    const Radius r = Radius.circular(1.25);
-    final widths = [size.width, size.width * 0.78, size.width * 0.54];
-    final ys = [2.5, size.height / 2 - barH / 2, size.height - 2.5 - barH];
-    for (int i = 0; i < 3; i++) {
-      canvas.drawRRect(
-        RRect.fromRectAndRadius(Rect.fromLTWH(0, ys[i], widths[i], barH), r),
-        paint,
-      );
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant _SolidListBarsPainter oldDelegate) =>
-      oldDelegate.color != color;
 }

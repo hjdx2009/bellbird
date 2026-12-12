@@ -3,14 +3,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../theme/morandi_palettes.dart';
 
-/// Right-edge Vertical Matte Clay Vernier Timeline Scale (v1.4).
-///
-/// Honest unglazed stoneware craft (zero fake glass gradients, zero outlines):
-/// - 36dp recessed same-tone matte clay slot carved directly into the chassis
-/// - 24 crisp horizontal ruler ticks + tabular timestamps (00:00 .. total)
-/// - Tactile solid Morandi accent clay slider thumb with a crisp warm-white index dash
-///   echoing the active default pill & bottom 3-key transport capsule
-/// - Co-axially synchronized 1:1 with vertical lyrics; supports thumb scrubbing & tapping
+/// Scrub through the passage independently of the scrolling text.
 class VerticalGlassVernier extends StatefulWidget {
   const VerticalGlassVernier({
     super.key,
@@ -51,12 +44,15 @@ class _VerticalGlassVernierState extends State<VerticalGlassVernier> {
     return ((dy - _inset) / trackHeight).clamp(0.0, 1.0);
   }
 
+  void _cancelDrag() {
+    if (!_dragging) return;
+    widget.onScrubCancel();
+    setState(() => _dragging = false);
+  }
+
   void _emitScrub(double dy, double height) {
     final p = _offsetToProgress(dy, height);
-    final lineIdx = ((p * (widget.lineCount - 1)).round()).clamp(
-      0,
-      (widget.lineCount - 1).clamp(0, 999),
-    );
+    final lineIdx = (p * (widget.lineCount - 1)).round();
     if (lineIdx != _lastHapticLine) {
       _lastHapticLine = lineIdx;
       HapticFeedback.selectionClick();
@@ -80,43 +76,47 @@ class _VerticalGlassVernierState extends State<VerticalGlassVernier> {
         if (h < VerticalGlassVernier.minHeight) {
           return const SizedBox(width: 48);
         }
-        return GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTapUp: (details) {
-            final p = _offsetToProgress(details.localPosition.dy, h);
-            HapticFeedback.selectionClick();
-            widget.onScrubEnd(p);
-          },
-          onVerticalDragStart: (details) {
-            _lastHapticLine = -1;
-            setState(() => _dragging = true);
-            _emitScrub(details.localPosition.dy, h);
-          },
-          onVerticalDragUpdate: (details) {
-            _emitScrub(details.localPosition.dy, h);
-          },
-          onVerticalDragEnd: (_) {
-            setState(() => _dragging = false);
-            widget.onScrubEnd(_lastProgress);
-          },
-          onVerticalDragCancel: () {
-            if (!_dragging) return;
-            widget.onScrubCancel();
-            setState(() => _dragging = false);
-          },
-          child: SizedBox(
-            width: 48,
-            height: h,
-            child: CustomPaint(
-              painter: _MatteClayVernierPainter(
-                palette: widget.palette,
-                progress: widget.progress.clamp(0.0, 1.0),
-                dragging: _dragging,
-                topLabel: '00:00',
-                bottomLabel: _formatDuration(widget.totalSeconds),
-                topInset: _inset,
-                bottomInset: _inset,
-                fontFamily: Theme.of(context).textTheme.bodyMedium?.fontFamily,
+        // An accepted drag can end on pointer cancellation. Don't restart audio.
+        return Listener(
+          onPointerCancel: (_) => _cancelDrag(),
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTapUp: (details) {
+              final p = _offsetToProgress(details.localPosition.dy, h);
+              HapticFeedback.selectionClick();
+              widget.onScrubEnd(p);
+            },
+            onVerticalDragStart: (details) {
+              _lastHapticLine = -1;
+              setState(() => _dragging = true);
+              _emitScrub(details.localPosition.dy, h);
+            },
+            onVerticalDragUpdate: (details) {
+              _emitScrub(details.localPosition.dy, h);
+            },
+            onVerticalDragEnd: (_) {
+              if (!_dragging) return;
+              setState(() => _dragging = false);
+              widget.onScrubEnd(_lastProgress);
+            },
+            onVerticalDragCancel: _cancelDrag,
+            child: SizedBox(
+              width: 48,
+              height: h,
+              child: CustomPaint(
+                painter: _ScalePainter(
+                  palette: widget.palette,
+                  progress: widget.progress.clamp(0.0, 1.0),
+                  dragging: _dragging,
+                  topLabel: '00:00',
+                  bottomLabel: _formatDuration(widget.totalSeconds),
+                  topInset: _inset,
+                  bottomInset: _inset,
+                  fontFamily: Theme.of(context)
+                      .textTheme
+                      .bodyMedium
+                      ?.fontFamily,
+                ),
               ),
             ),
           ),
@@ -126,8 +126,8 @@ class _VerticalGlassVernierState extends State<VerticalGlassVernier> {
   }
 }
 
-class _MatteClayVernierPainter extends CustomPainter {
-  _MatteClayVernierPainter({
+class _ScalePainter extends CustomPainter {
+  _ScalePainter({
     required this.palette,
     required this.progress,
     required this.dragging,
@@ -158,18 +158,18 @@ class _MatteClayVernierPainter extends CustomPainter {
 
     const int tickCount = 24;
     final majorTickPaint = Paint()
-      ..color = palette.ink.withValues(alpha: 0.28)
+      ..color = palette.ink.withValues(alpha: dragging ? 0.6 : 0.23)
       ..strokeWidth = 1.05
       ..strokeCap = StrokeCap.round;
     final minorTickPaint = Paint()
-      ..color = palette.ink.withValues(alpha: 0.14)
+      ..color = palette.ink.withValues(alpha: dragging ? 0.35 : 0.11)
       ..strokeWidth = 0.8
       ..strokeCap = StrokeCap.round;
 
     for (int i = 0; i <= tickCount; i++) {
       final y = trackTop + (trackHeight * i / tickCount);
       final isMajor = i % 4 == 0;
-      final halfLen = isMajor ? 8.0 : 3.0;
+      final halfLen = isMajor ? 5.5 : 2.0;
       canvas.drawLine(
         Offset(centerX - halfLen, y),
         Offset(centerX + halfLen, y),
@@ -177,56 +177,29 @@ class _MatteClayVernierPainter extends CustomPainter {
       );
     }
 
-    // 2. Clean tabular timestamps
-    _drawCenteredText(
-      canvas,
-      topLabel,
-      Offset(centerX, 16.0),
-      palette.ink.withValues(alpha: 0.48),
-    );
-    _drawCenteredText(
-      canvas,
-      bottomLabel,
-      Offset(centerX, size.height - 16.0),
-      palette.ink.withValues(alpha: 0.48),
-    );
-
-    // 3. Tactile solid matte clay slider thumb gliding cleanly along the bare ticks
-    final double needleY = trackTop + trackHeight * progress;
-    final double thumbWidth = dragging ? 38.0 : 32.0;
-    final double thumbHeight = dragging ? 13 : 10;
-    final Rect thumbRect = Rect.fromCenter(
-      center: Offset(centerX, needleY),
-      width: thumbWidth,
-      height: thumbHeight,
-    );
-    final RRect thumbRRect = RRect.fromRectAndRadius(
-      thumbRect,
-      const Radius.circular(6.75),
-    );
-
-    // Subtle grounded contact shadow (zero muddy bloom)
-    canvas.drawRRect(
-      thumbRRect.shift(const Offset(0, 2.0)),
-      Paint()
-        ..color = palette.ink.withValues(alpha: 0.14)
-        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 2.5),
-    );
-
-    final Color thumbColor = dragging
-        ? Color.lerp(palette.accent, palette.ink, 0.10)!
-        : palette.accent;
-    canvas.drawRRect(thumbRRect, Paint()..color = thumbColor);
-
-    // Crisp warm-white index dash stamped cleanly in the center of the clay thumb
-    final Rect dashRect = Rect.fromCenter(
-      center: Offset(centerX, needleY),
-      width: 12.0,
-      height: 1.5,
+    if (dragging) {
+      _drawCenteredText(
+        canvas,
+        topLabel,
+        Offset(centerX, 16.0),
+        palette.ink.withValues(alpha: 0.78),
+      );
+      _drawCenteredText(
+        canvas,
+        bottomLabel,
+        Offset(centerX, size.height - 16.0),
+        palette.ink.withValues(alpha: 0.78),
+      );
+    }
+    final y = trackTop + trackHeight * progress;
+    final mark = Rect.fromCenter(
+      center: Offset(centerX, y),
+      width: dragging ? 24 : 16,
+      height: dragging ? 4 : 2.5,
     );
     canvas.drawRRect(
-      RRect.fromRectAndRadius(dashRect, const Radius.circular(1.0)),
-      Paint()..color = const Color(0xFFFBF7F2),
+      RRect.fromRectAndRadius(mark, const Radius.circular(2)),
+      Paint()..color = dragging ? palette.ink : palette.accent,
     );
   }
 
@@ -257,7 +230,7 @@ class _MatteClayVernierPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant _MatteClayVernierPainter oldDelegate) {
+  bool shouldRepaint(covariant _ScalePainter oldDelegate) {
     return oldDelegate.palette != palette ||
         oldDelegate.progress != progress ||
         oldDelegate.dragging != dragging ||

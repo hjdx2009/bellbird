@@ -20,10 +20,10 @@ class QwenVoiceApp extends StatelessWidget {
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         useMaterial3: true,
-        brightness: Brightness.light,
+        brightness: Brightness.dark,
         colorScheme: ColorScheme.fromSeed(
-          seedColor: const Color(0xFF9C695A),
-          brightness: Brightness.light,
+          seedColor: const Color(0xFFF3B6A5),
+          brightness: Brightness.dark,
         ),
         fontFamilyFallback: const [
           'MiSans',

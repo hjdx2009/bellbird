@@ -3,101 +3,50 @@ import 'package:flutter/services.dart';
 
 import '../models/voice_models.dart';
 import '../theme/morandi_palettes.dart';
+import 'player_symbol.dart';
 
-const Color _sheetBg = Color(0xFFF6F2EC);
-const Color _sheetCardBg = Color(0xFFFFFFFF);
-const Color _sheetInk = Color(0xFF26211D);
-const Color _sheetMuted = Color(0xFF766E67);
+const Color _sheetBg = Color(0xFF16171F);
+const Color _sheetCardBg = Color(0x16FFFFFF);
+const Color _sheetInk = Color(0xFFF8F2F0);
+const Color _sheetMuted = Color(0xFFCCBEBC);
 
-/// Sheet 1 (`≡`): Voice Channel Selector + Integrated System/HyperOS Access Footer.
+/// The home screen has a dedicated settings button, so this sheet only handles voices.
 Future<void> showVoiceListSheet({
   required BuildContext context,
   required List<VoiceItem> voices,
   required VoiceItem currentVoice,
   required String defaultVoiceId,
-  required bool isSystemDefaultTts,
   required ValueChanged<VoiceItem> onSelectVoice,
   required ValueChanged<VoiceItem> onSetDefaultVoice,
-  required VoidCallback onOpenHyperOsGuide,
 }) {
   return showModalBottomSheet<void>(
     context: context,
     backgroundColor: Colors.transparent,
     isScrollControlled: true,
     builder: (ctx) {
+      final palette = currentVoice.palette;
       return _SheetContainer(
-        tint: currentVoice.palette.surfaceFlat,
+        tint: palette.surfaceFlat,
         title: '选择朗读音色',
-        trailingText: '${voices.length} 款离线音色',
+        trailingText: '轻点试听',
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            for (final voice in voices) ...[
+            for (final voice in voices)
               _VoiceSheetRow(
                 voice: voice,
                 isCurrent: voice.voiceId == currentVoice.voiceId,
                 isDefault: voice.voiceId == defaultVoiceId,
                 onTap: () {
-                  HapticFeedback.selectionClick();
                   onSelectVoice(voice);
                   Navigator.of(ctx).pop();
                 },
                 onSetDefault: () {
-                  HapticFeedback.selectionClick();
                   onSetDefaultVoice(voice);
                   Navigator.of(ctx).pop();
                 },
               ),
-              Divider(height: 1, color: _sheetInk.withValues(alpha: 0.10)),
-            ],
-            const SizedBox(height: 10),
-            Material(
-              color: Colors.transparent,
-              borderRadius: BorderRadius.circular(12),
-              child: InkWell(
-                key: const Key('sheet_hyperos_entry_btn'),
-                borderRadius: BorderRadius.circular(12),
-                onTap: () {
-                  HapticFeedback.selectionClick();
-                  Navigator.of(ctx).pop();
-                  onOpenHyperOsGuide();
-                },
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 6,
-                    vertical: 10,
-                  ),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          isSystemDefaultTts ? '息屏防杀与系统语音设置' : '启用系统语音与息屏防杀',
-                          style: const TextStyle(
-                            color: _sheetMuted,
-                            fontSize: 13.5,
-                            fontWeight: FontWeight.w500,
-                          ),
-                        ),
-                      ),
-                      const Text(
-                        'Bellbird v1.0',
-                        style: TextStyle(
-                          color: Color(0xFF9D958E),
-                          fontSize: 12,
-                        ),
-                      ),
-                      const SizedBox(width: 4),
-                      Icon(
-                        Icons.chevron_right_rounded,
-                        size: 18,
-                        color: _sheetMuted.withValues(alpha: 0.72),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
           ],
         ),
       );
@@ -122,81 +71,100 @@ class _VoiceSheetRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final pal = voice.palette;
+    final accent = voice.palette.accent;
+    final text = isCurrent ? accent : _sheetInk;
     return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 9),
-          child: Row(
-            children: [
-              Container(
-                width: 24,
-                height: 24,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  border: isCurrent ? Border.all(color: pal.accent) : null,
-                ),
-                alignment: Alignment.center,
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: pal.accent,
-                  ),
-                  child: const SizedBox.square(dimension: 16),
-                ),
-              ),
-              const SizedBox(width: 14),
-              Expanded(
-                child: Text(
-                  voice.title,
-                  style: TextStyle(
-                    color: _sheetInk,
-                    fontSize: 16,
-                    fontWeight: isCurrent ? FontWeight.w700 : FontWeight.w500,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              SizedBox(
-                height: 48,
-                child: isDefault
-                    ? Row(
-                        children: [
-                          Icon(
-                            Icons.check_rounded,
-                            size: 18,
-                            color: pal.accent,
+      color: isCurrent ? accent.withValues(alpha: 0.09) : Colors.transparent,
+      borderRadius: BorderRadius.circular(18),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        child: Row(
+          children: [
+            Expanded(
+              child: Semantics(
+                selected: isCurrent,
+                button: true,
+                child: InkWell(
+                  onTap: onTap,
+                  borderRadius: BorderRadius.circular(16),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 16),
+                    child: Row(
+                      children: [
+                        Container(
+                          width: 36,
+                          height: 36,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: accent.withValues(
+                              alpha: isCurrent ? 0.95 : 0.12,
+                            ),
                           ),
-                          const SizedBox(width: 4),
-                          const Text(
-                            '已默认',
-                            style: TextStyle(fontSize: 13, color: _sheetInk),
+                          alignment: Alignment.center,
+                          child: isCurrent
+                              ? PlayerIcon(
+                                  PlayerSymbol.waveform,
+                                  color: voice.palette.surfaceBottom,
+                                  size: 21,
+                                )
+                              : Icon(
+                                  Icons.play_arrow_rounded,
+                                  color: accent,
+                                  size: 22,
+                                ),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Text(
+                            voice.title,
+                            style: TextStyle(
+                              color: text,
+                              fontSize: 15.5,
+                              fontWeight: isCurrent
+                                  ? FontWeight.w600
+                                  : FontWeight.w400,
+                            ),
                           ),
-                        ],
-                      )
-                    : TextButton(
-                        onPressed: onSetDefault,
-                        style: TextButton.styleFrom(
-                          foregroundColor: _sheetMuted,
-                          padding: EdgeInsets.zero,
                         ),
-                        child: const Text(
-                          '设为默认',
-                          style: TextStyle(fontSize: 13),
-                        ),
-                      ),
+                      ],
+                    ),
+                  ),
+                ),
               ),
-            ],
-          ),
+            ),
+            const SizedBox(width: 8),
+            if (isDefault)
+              Row(
+                children: [
+                  Icon(Icons.check_rounded, size: 16, color: accent),
+                  const SizedBox(width: 3),
+                  Text('默认音色', style: TextStyle(color: accent, fontSize: 12)),
+                ],
+              )
+            else
+              TextButton(
+                key: ValueKey('set_default_${voice.voiceId}'),
+                onPressed: onSetDefault,
+                style: TextButton.styleFrom(
+                  foregroundColor: isCurrent
+                      ? accent
+                      : _sheetInk.withValues(alpha: 0.64),
+                  padding: EdgeInsets.zero,
+                  alignment: Alignment.centerRight,
+                ),
+                child: const Text(
+                  '设为默认',
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w400),
+                ),
+              ),
+          ],
         ),
       ),
     );
   }
 }
 
-/// Sheet 2 (`✎` / Lyrics footer): Custom Audition Text Editor + Preset Passages.
+/// Edit a passage or select a preset for audition.
 Future<void> showExcerptEditorSheet({
   required BuildContext context,
   required MorandiPalette palette,
@@ -315,7 +283,7 @@ class _ExcerptEditorSheetContentState
                         onPressed: _submitCustom,
                         style: FilledButton.styleFrom(
                           backgroundColor: widget.palette.accent,
-                          foregroundColor: const Color(0xFFFDFBF8),
+                          foregroundColor: const Color(0xFF282127),
                           padding: const EdgeInsets.symmetric(
                             horizontal: 16,
                             vertical: 9,
@@ -445,8 +413,7 @@ class _PassageRow extends StatelessWidget {
   }
 }
 
-/// Sheet 3 (`···`): Xiaomi HyperOS Anti-Kill 2-Step Guide + System TTS Shortcut + Version Footer.
-/// Strictly off the main home screen to keep the hardware faceplate pristine.
+/// System TTS settings and HyperOS background playback guidance.
 Future<void> showHyperOsInfoSheet({
   required BuildContext context,
   required MorandiPalette palette,
@@ -521,7 +488,7 @@ Future<void> showHyperOsInfoSheet({
               child: Text(
                 'Bellbird · 本地离线语音引擎 · v1.0',
                 style: TextStyle(
-                  color: Color(0xFF9A928B),
+                  color: Color(0xFFBAAEB2),
                   fontSize: 11.5,
                   letterSpacing: 0.3,
                 ),
