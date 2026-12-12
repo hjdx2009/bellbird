@@ -1,5 +1,26 @@
-//! Shared audiobook segmentation. Boundaries are measured before spoken-form expansion.
+//! Shared audiobook text preprocessing and segmentation.
+//!
+//! Pipeline:
+//! 1. Pre-cleaning (`normalize::preclean`): strips invisible/control characters, UTS #51 emoji
+//!    clusters, decorative rules/symbols, Markdown chrome/links, and web URLs while normalizing
+//!    fullwidth ASCII and whitespace — preserving an exact UTF-8 byte map back to the original text.
+//! 2. Segmentation & conservative spoken-form expansion (`split_with_ranges`): splits on blank
+//!    lines, dialogue line endings, and sentence punctuation while expanding high-confidence
+//!    audiobook forms (chapters, dates, clocks, temperatures, percentages) and protecting decimals
+//!    and version numbers.
+//! 3. Sentence finalization (`normalize::finalize_spoken`): unwraps inline Markdown, cleans CJK
+//!    spaces and single newlines, folds repeated punctuation, removes empty shells, and drops
+//!    pure-symbol/unpronounceable chunks to prevent TTS hallucinations.
+
+mod emoji;
+mod normalize;
+
+#[cfg(test)]
+mod tests;
+
 use std::ops::Range;
+
+use normalize::{finalize_spoken, is_cjk, preclean};
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct Sentence {
@@ -13,36 +34,6 @@ pub(crate) fn split_sentences(text: &str) -> Vec<String> {
         .into_iter()
         .map(|s| s.spoken)
         .collect()
-}
-
-fn cjk(c: char) -> bool {
-    ('一'..='鿿').contains(&c)
-}
-
-fn clean(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() + 3);
-    let mut newline = false;
-    for c in raw.trim().chars() {
-        if matches!(c, '\r' | '\n') {
-            newline = true;
-            continue;
-        }
-        if newline {
-            newline = false;
-            if cjk(c) || out.ends_with(cjk) {
-                if !out.ends_with(['，', '。', '！', '？', '；', '：', ',', '.', '!', '?']) {
-                    out.push('，');
-                }
-            } else if !out.ends_with(' ') {
-                out.push(' ');
-            }
-        }
-        out.push(c);
-    }
-    if out.ends_with(cjk) {
-        out.push('。');
-    }
-    out
 }
 
 const DIGITS: [char; 10] = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
@@ -175,11 +166,37 @@ fn temperature(s: &str) -> Option<(usize, String)> {
     Some((s.len() - tail.len(), format!("{sign}{value}摄氏度")))
 }
 
+fn percentage(s: &str) -> Option<(usize, String)> {
+    let unsigned = s.strip_prefix(['-', '−']).unwrap_or(s);
+    let whole = digits(unsigned);
+    if whole.is_empty() || whole.len() > 4 {
+        return None;
+    }
+    let mut tail = &unsigned[whole.len()..];
+    let mut value = number(whole.parse().ok()?);
+    if let Some(after) = tail.strip_prefix('.') {
+        let fraction = digits(after);
+        if fraction.is_empty() || fraction.len() > 2 {
+            return None;
+        }
+        value.push('点');
+        value.push_str(&spelled(fraction));
+        tail = &after[fraction.len()..];
+    }
+    let tail = tail.strip_prefix('%')?;
+    let sign = if unsigned.len() == s.len() {
+        ""
+    } else {
+        "负"
+    };
+    Some((s.len() - tail.len(), format!("{sign}百分之{value}")))
+}
+
 fn chapter(s: &str) -> Option<(usize, String)> {
     let tail = s.strip_prefix('第')?;
     let n = digits(tail);
     let unit = tail[n.len()..].chars().next()?;
-    if n.len() > 4 || !matches!(unit, '章' | '节' | '回' | '卷') {
+    if n.is_empty() || n.len() > 4 || !matches!(unit, '章' | '节' | '回' | '卷') {
         return None;
     }
     Some((
@@ -188,76 +205,146 @@ fn chapter(s: &str) -> Option<(usize, String)> {
     ))
 }
 
-/// Recognize ASCII web links, dotted versions and decimals at token starts.
-/// Leave sentence-final punctuation outside the protected span.
+/// Protect dotted versions (`v1.2.3`), decimals (`3.1415`), and dotted identifiers (`Node.js`,
+/// `Mr.Smith`) from being cut across `.` during sentence splitting.
 fn protected(s: &str) -> usize {
-    // Bound speculative host lookahead, even on long hyphenated input.
-    let host_len = s
-        .bytes()
-        .take(254)
-        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
-        .count();
-    let host = s[..host_len].trim_end_matches('.');
-    let domain = host.rsplit_once('.').is_some_and(|(left, tld)| {
-        !left.is_empty()
-            && left
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
-            && tld.len() >= 2
-            && tld.bytes().all(|b| b.is_ascii_alphabetic())
-    });
-    if domain
-        || s.get(..7)
-            .is_some_and(|x| x.eq_ignore_ascii_case("http://"))
-        || s.get(..8)
-            .is_some_and(|x| x.eq_ignore_ascii_case("https://"))
-    {
-        let token = s
-            .split(|c: char| {
-                !c.is_ascii_graphic() || matches!(c, '"' | '<' | '>' | '(' | ')' | '[' | ']' | ',')
-            })
-            .next()
-            .unwrap_or("");
-        let token = token.trim_end_matches(['.', '!', '?', ';', '\'']);
-        return token.len();
-    }
+    // Version numbers and decimals: `v1.2.3`, `3.1415`.
     let version = s.strip_prefix(['v', 'V']).unwrap_or(s);
     let first = digits(version);
-    if first.is_empty() {
-        return 0;
+    if !first.is_empty() {
+        let mut tail = &version[first.len()..];
+        let mut dotted = false;
+        while let Some(after) = tail.strip_prefix('.') {
+            let part = digits(after);
+            if part.is_empty() {
+                break;
+            }
+            dotted = true;
+            tail = &after[part.len()..];
+        }
+        if dotted {
+            return s.len() - tail.len();
+        }
     }
-    let mut tail = &version[first.len()..];
-    let mut dotted = false;
-    while let Some(after) = tail.strip_prefix('.') {
-        let part = digits(after);
-        if part.is_empty() {
+
+    // Dotted ASCII identifiers (`Node.js`, `Mr.Smith`, `main.rs`).
+    let first_word = s.bytes().take_while(u8::is_ascii_alphanumeric).count();
+    if first_word > 0 {
+        let mut tail = &s[first_word..];
+        let mut dotted = false;
+        while let Some(after) = tail.strip_prefix('.') {
+            let seg = after.bytes().take_while(u8::is_ascii_alphanumeric).count();
+            if seg == 0 {
+                break;
+            }
+            dotted = true;
+            tail = &after[seg..];
+        }
+        if dotted {
+            return s.len() - tail.len();
+        }
+    }
+
+    0
+}
+
+fn is_closing_punct(c: char) -> bool {
+    matches!(
+        c,
+        '。' | '；' | '”' | '’' | '」' | '』' | '》' | '）' | '"' | '\'' | '！' | '？' | '!' | '?'
+    )
+}
+
+/// Checks if the current buffer ended with sentence-terminal punctuation (optionally followed
+/// by closing quotes/brackets), e.g. `“嗯。”` or `真的吗？`.
+fn ends_with_terminal_punct(buf: &str) -> bool {
+    let trimmed = buf.trim_end_matches(' ');
+    let inner = trimmed.trim_end_matches(['”', '’', '」', '』', '》', '）', '】', '"', '\'', ')']);
+    inner.ends_with(['。', '！', '？', '；', '.', '!', '?'])
+}
+
+/// If `s` (starting at `'\n'`) contains a blank line (`\n[spaces]*\n+`), returns the byte length
+/// of the entire blank-line run.
+fn match_blank_line_run(s: &str) -> Option<usize> {
+    if !s.starts_with('\n') {
+        return None;
+    }
+    let mut pos = 1usize;
+    let mut newlines = 1usize;
+    while pos < s.len() {
+        let b = s.as_bytes()[pos];
+        if b == b'\n' {
+            newlines += 1;
+            pos += 1;
+        } else if b == b' ' {
+            pos += 1;
+        } else {
             break;
         }
-        dotted = true;
-        tail = &after[part.len()..];
     }
-    if dotted {
-        s.len() - tail.len()
+    if newlines >= 2 {
+        // Leave trailing spaces that belong to the indentation of the next non-blank line
+        // unless they precede a newline.
+        while pos > 0 && s.as_bytes()[pos - 1] == b' ' {
+            pos -= 1;
+        }
+        Some(pos)
     } else {
-        0
+        None
     }
 }
 
-pub(crate) fn split_with_ranges(text: &str) -> Vec<Sentence> {
+pub(crate) fn split_with_ranges(raw_text: &str) -> Vec<Sentence> {
+    let mapped = preclean(raw_text);
+    let text = mapped.text.as_str();
     let mut out = Vec::new();
     let mut buf = String::new();
-    let (mut start, mut pos, mut count) = (0, 0, 0);
-    let chinese = text.contains(cjk);
-    let emit = |out: &mut Vec<Sentence>, buf: &mut String, source| {
-        let spoken = clean(buf);
+    let (mut start, mut pos, mut count) = (0usize, 0usize, 0usize);
+    let chinese = text.chars().any(is_cjk);
+
+    let emit = |out: &mut Vec<Sentence>, buf: &mut String, mapped_start: usize, mapped_end: usize| {
+        let spoken = finalize_spoken(buf);
         if !spoken.is_empty() {
-            out.push(Sentence { source, spoken });
+            let raw_start = if mapped_start == 0 {
+                0
+            } else {
+                mapped.raw_offset(mapped_start)
+            };
+            let raw_end = mapped.raw_offset(mapped_end);
+            out.push(Sentence {
+                source: raw_start..raw_end,
+                spoken,
+            });
         }
         buf.clear();
     };
+
     while pos < text.len() {
         let s = &text[pos..];
+
+        // Explicit blank-line paragraph break: always emit current chunk regardless of length.
+        if let Some(blank_len) = match_blank_line_run(s) {
+            pos += blank_len;
+            if !buf.is_empty() {
+                emit(&mut out, &mut buf, start, pos);
+                count = 0;
+            }
+            start = pos;
+            continue;
+        }
+
         let c = s.chars().next().unwrap();
+
+        // Single newline right after terminal punctuation (e.g. short dialogue turn `"“嗯。”\n"`):
+        // split cleanly so consecutive dialogue lines get natural inter-sentence pauses.
+        if c == '\n' && ends_with_terminal_punct(&buf) {
+            pos += 1;
+            emit(&mut out, &mut buf, start, pos);
+            start = pos;
+            count = 0;
+            continue;
+        }
+
         let prev = text[..pos].chars().next_back();
         let boundary = !prev.is_some_and(|p| {
             p.is_ascii_alphanumeric()
@@ -276,8 +363,10 @@ pub(crate) fn split_with_ranges(text: &str) -> Vec<Sentence> {
             '第' => chapter(s),
             '0'..='9' if boundary => date(s)
                 .or_else(|| temperature(s))
+                .or_else(|| chinese.then(|| percentage(s)).flatten())
                 .or_else(|| (chinese && !ratio).then(|| clock(s)).flatten()),
-            '-' | '−' if boundary => temperature(s),
+            '-' | '−' if boundary => temperature(s)
+                .or_else(|| chinese.then(|| percentage(s)).flatten()),
             _ => None,
         };
         let len = match &reading {
@@ -292,7 +381,7 @@ pub(crate) fn split_with_ranges(text: &str) -> Vec<Sentence> {
         let width = s[..len].chars().count();
         // A protected token can exceed the normal limit. Never cut through its middle.
         if count > 0 && count + width > 64 {
-            emit(&mut out, &mut buf, start..pos);
+            emit(&mut out, &mut buf, start, pos);
             start = pos;
             count = 0;
         }
@@ -307,117 +396,15 @@ pub(crate) fn split_with_ranges(text: &str) -> Vec<Sentence> {
             || (count >= 10 && matches!(c, '。' | '！' | '？' | '；' | '.' | '!' | '?' | '\n'))
             || (count >= 42 && matches!(c, '，' | ',' | '：' | ':'))
         {
-            while let Some(
-                close @ ('。' | '；' | '”' | '’' | '」' | '』' | '》' | '）' | '"' | '\'' | '！'
-                | '？' | '!' | '?'),
-            ) = text[pos..].chars().next()
-            {
+            while let Some(close) = text[pos..].chars().next().filter(|&ch| is_closing_punct(ch)) {
                 buf.push(close);
                 pos += close.len_utf8();
             }
-            emit(&mut out, &mut buf, start..pos);
+            emit(&mut out, &mut buf, start, pos);
             start = pos;
             count = 0;
         }
     }
-    emit(&mut out, &mut buf, start..pos);
+    emit(&mut out, &mut buf, start, pos);
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn preserves_prose_and_lyrics() {
-        assert!(split_sentences(" \r\n ").is_empty());
-        assert_eq!(split_sentences("山风\r\n明月"), ["山风，明月。"]);
-        assert_eq!(split_sentences("abc\ndef"), ["abc def"]);
-        assert_eq!(
-            split_sentences("夜色如墨，风穿过青石长街。远处的灯笼在雨雾里轻轻摇晃！"),
-            ["夜色如墨，风穿过青石长街。", "远处的灯笼在雨雾里轻轻摇晃！"]
-        );
-        assert_eq!(
-            split_sentences(&"山".repeat(65)),
-            [format!("{}。", "山".repeat(64)), "山。".into()]
-        );
-    }
-
-    #[test]
-    fn keeps_closing_quotes() {
-        assert_eq!(
-            split_sentences("“老板，最后一班车几点开？！”少年问。"),
-            ["“老板，最后一班车几点开？！”", "少年问。"]
-        );
-    }
-
-    #[test]
-    fn protects_dots_and_links() {
-        let exact = format!("{}3.14。", "甲".repeat(60));
-        assert_eq!(split_sentences(&exact), [exact]);
-        for token in [
-            "3.1415",
-            "v1.2.3",
-            "https://example.org/v2.3?q=1.2&k=4",
-            "www.example.com/path",
-            "a.example.net",
-        ] {
-            let text = format!("{}{}，再见。", "甲".repeat(62), token);
-            let parts = split_sentences(&text);
-            assert!(parts.iter().any(|s| s.contains(token)), "{parts:?}");
-        }
-        assert_eq!(
-            split_sentences("请访问https://example.org/a?x=1.2.下一句。"),
-            ["请访问https://example.org/a?x=1.2.", "下一句。"]
-        );
-    }
-
-    #[test]
-    fn spoken_forms() {
-        assert_eq!(
-            split_sentences("今天是2026年12月12日，上午8点05分。"),
-            ["今天是二零二六年十二月十二日，上午八点零五分。"]
-        );
-        assert_eq!(
-            split_sentences("第1010章，08:00气温：-3.05℃。"),
-            ["第一千零一十章，八点整气温：零下三点零五摄氏度。"]
-        );
-        assert_eq!(
-            split_sentences("时间：23:59，气温36.5°C。"),
-            ["时间：二十三点五十九分，气温三十六点五摄氏度。"]
-        );
-        assert_eq!(
-            split_sentences("切到1.5倍速，再听第12章的第3段。"),
-            ["切到1.5倍速，再听第十二章的第3段。"]
-        );
-    }
-
-    #[test]
-    fn ambiguous_and_invalid_numbers() {
-        for text in [
-            "2023年2月29日。",
-            "1900年2月29日。",
-            "时间25:99。",
-            "比分12:15。",
-            "时间12:30:45。",
-            "B2层A区007。",
-            "At 08:05.",
-            "第12345章。",
-        ] {
-            assert_eq!(split_sentences(text), [text]);
-        }
-    }
-
-    #[test]
-    fn original_byte_ranges_survive_expansion() {
-        let first = " 🏔“日期是2000年02月29日。”";
-        let second = "第12节";
-        let input = format!("{first}{second}");
-        let parts = split_with_ranges(&input);
-        assert_eq!(parts.len(), 2);
-        assert_eq!(&input[parts[0].source.clone()], first);
-        assert_eq!(&input[parts[1].source.clone()], second);
-        assert_eq!(parts[0].spoken, "🏔“日期是二零零零年二月二十九日。”");
-        assert_eq!(parts[1].spoken, "第十二节。");
-    }
 }

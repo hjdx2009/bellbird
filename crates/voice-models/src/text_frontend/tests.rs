@@ -1,0 +1,247 @@
+use super::*;
+
+#[test]
+fn preserves_prose_and_lyrics() {
+    assert!(split_sentences(" \r\n ").is_empty());
+    assert_eq!(split_sentences("山风\r\n明月"), ["山风，明月。"]);
+    assert_eq!(split_sentences("abc\ndef"), ["abc def"]);
+    assert_eq!(
+        split_sentences("夜色如墨，风穿过青石长街。远处的灯笼在雨雾里轻轻摇晃！"),
+        ["夜色如墨，风穿过青石长街。", "远处的灯笼在雨雾里轻轻摇晃！"]
+    );
+    assert_eq!(
+        split_sentences(&"山".repeat(65)),
+        [format!("{}。", "山".repeat(64)), "山。".into()]
+    );
+}
+
+#[test]
+fn keeps_closing_quotes() {
+    assert_eq!(
+        split_sentences("“老板，最后一班车几点开？！”少年问。"),
+        ["“老板，最后一班车几点开？！”", "少年问。"]
+    );
+}
+
+#[test]
+fn protects_decimals_versions_and_identifiers() {
+    let exact = format!("{}3.14。", "甲".repeat(60));
+    assert_eq!(split_sentences(&exact), [exact]);
+    for token in ["3.1415", "v1.2.3", "Node.js", "main.rs"] {
+        let text = format!("{}{}，再见。", "甲".repeat(62), token);
+        let parts = split_sentences(&text);
+        assert!(parts.iter().any(|s| s.contains(token)), "{parts:?}");
+    }
+}
+
+#[test]
+fn strips_web_urls_for_audiobooks() {
+    assert_eq!(
+        split_sentences("请记住本书首发域名：https://www.biquge.com/book/123.html，感谢支持。"),
+        ["请记住本书首发域名，感谢支持。"]
+    );
+    assert_eq!(
+        split_sentences("详情见 www.example.com/path。下一句。"),
+        ["详情见。下一句。"]
+    );
+    assert_eq!(
+        split_sentences("这是一段足够长的正文，详情见 www.example.com/path。下一句。"),
+        ["这是一段足够长的正文，详情见。", "下一句。"]
+    );
+    assert_eq!(
+        split_sentences("请访问a.example.net继续阅读。"),
+        ["请访问继续阅读。"]
+    );
+    assert_eq!(
+        split_sentences("Read more at https://example.org/v2.3?q=1.2&k=4 now."),
+        ["Read more at now."]
+    );
+    // Pure URL input yields nothing to speak.
+    assert!(split_sentences("https://example.org/book/999").is_empty());
+}
+
+#[test]
+fn spoken_forms_and_fullwidth_digits() {
+    assert_eq!(
+        split_sentences("今天是2026年12月12日，上午8点05分。"),
+        ["今天是二零二六年十二月十二日，上午八点零五分。"]
+    );
+    assert_eq!(
+        split_sentences("第1010章，08:00气温：-3.05℃。"),
+        ["第一千零一十章，八点整气温：零下三点零五摄氏度。"]
+    );
+    assert_eq!(
+        split_sentences("时间：23:59，气温36.5°C。"),
+        ["时间：二十三点五十九分，气温三十六点五摄氏度。"]
+    );
+    assert_eq!(
+        split_sentences("切到1.5倍速，再听第12章的第3段。"),
+        ["切到1.5倍速，再听第十二章的第3段。"]
+    );
+    assert_eq!(
+        split_sentences("成功率达到98.5%，同比下降-5.2％，误差0%。"),
+        ["成功率达到百分之九十八点五，同比下降负百分之五点二，误差百分之零。"]
+    );
+    // Fullwidth digits/letters normalized before TN.
+    assert_eq!(
+        split_sentences("第１２章：２０２６年１２月１２日，温度－３．５℃，成功率１００％。"),
+        ["第十二章：二零二六年十二月十二日，温度零下三点五摄氏度，成功率百分之一百。"]
+    );
+    assert_eq!(split_sentences("ＡＢＣ１２３"), ["ABC123"]);
+}
+
+#[test]
+fn ambiguous_and_invalid_numbers() {
+    for text in [
+        "2023年2月29日。",
+        "1900年2月29日。",
+        "时间25:99。",
+        "比分12:15。",
+        "时间12:30:45。",
+        "B2层A区007。",
+        "At 08:05.",
+        "50% off today.",
+        "第12345章。",
+    ] {
+        assert_eq!(split_sentences(text), [text]);
+    }
+}
+
+#[test]
+fn strips_emoji_clusters_and_preserves_ideographs_and_ascii() {
+    assert_eq!(split_sentences("甲🌙乙"), ["甲乙。"]);
+    assert_eq!(split_sentences("甲𠮷乙"), ["甲𠮷乙。"]);
+    assert_eq!(split_sentences("12🌙34"), ["12 34"]);
+    assert_eq!(split_sentences("one🙂two"), ["one two"]);
+    assert_eq!(
+        split_sentences("👨‍👩‍👧‍👦一家人👍🏽太棒了🇨🇳❤️‍🔥！"),
+        ["一家人太棒了！"]
+    );
+    // Keycap emoji stripped, plain digits/#/* preserved.
+    assert_eq!(split_sentences("1️⃣第一条，#1和2*3保留。"), ["第一条，#1和2*3保留。"]);
+    // Explicit text presentation preserved.
+    assert_eq!(split_sentences("版权©2026保留。"), ["版权©2026保留。"]);
+    // Emoji-only input produces no sentences.
+    assert!(split_sentences("😀🎉🔥👨‍👩‍👧‍👦🇨🇳1️⃣").is_empty());
+}
+
+#[test]
+fn strips_invisible_control_and_decorative_symbols() {
+    let dirty = "\u{FEFF}你\u{200B}好\u{00AD}世\u{200C}界\u{2060}！\u{0007}";
+    assert_eq!(split_sentences(dirty), ["你好世界！"]);
+
+    // Translated foreign names with middle dot must stay intact.
+    assert_eq!(
+        split_sentences("哈利·波特和阿加莎·克里斯蒂。"),
+        ["哈利·波特和阿加莎·克里斯蒂。"]
+    );
+
+    // Decorative separator lines and ornamental shapes dropped without fusing paragraphs.
+    let novel = "第一章 初遇\n\n========\n\n✦✧夜色如墨✦✧\n\n┌────┐\n雨下了一整夜。";
+    assert_eq!(
+        split_sentences(novel),
+        ["第一章初遇。", "夜色如墨。", "雨下了一整夜。"]
+    );
+
+    // Inline repeated decorative runs stripped.
+    assert_eq!(split_sentences("前方高能~~~~注意。"), ["前方高能注意。"]);
+    assert_eq!(split_sentences("重点提示====看这里。"), ["重点提示看这里。"]);
+}
+
+#[test]
+fn normalizes_spaces_and_newlines_for_audiobooks() {
+    // Fullwidth paragraph indent & OCR CJK inter-character spaces removed; English spaces kept.
+    assert_eq!(
+        split_sentences("　　夜 色 如 墨 ， 风 穿 过 青 石 长 街 。"),
+        ["夜色如墨，风穿过青石长街。"]
+    );
+    assert_eq!(
+        split_sentences("使用  Rust  和  Python   开发。"),
+        ["使用 Rust 和 Python 开发。"]
+    );
+    assert_eq!(split_sentences("hello   \t  world"), ["hello world"]);
+
+    // Blank line splits short titles/paragraphs even below 10 chars.
+    assert_eq!(
+        split_sentences("序幕\n\n雨下了一整夜。"),
+        ["序幕。", "雨下了一整夜。"]
+    );
+    // Whitespace-only blank line also splits paragraphs.
+    assert_eq!(
+        split_sentences("序幕\n   \u{3000} \n雨下了一整夜。"),
+        ["序幕。", "雨下了一整夜。"]
+    );
+    // Short dialogue lines ending with terminal punctuation split cleanly on newline.
+    assert_eq!(
+        split_sentences("“你去吗？”\n“去。”\n他转身离去。"),
+        ["“你去吗？”", "“去。”", "他转身离去。"]
+    );
+    // Em-dash before newline does not gain a redundant comma.
+    assert_eq!(split_sentences("他说——\n你先走。"), ["他说——你先走。"]);
+}
+
+#[test]
+fn folds_repeated_punctuation_and_drops_unpronounceable_chunks() {
+    assert_eq!(split_sentences("太厉害了！！！！！"), ["太厉害了！"]);
+    assert_eq!(split_sentences("真的吗？？？？？"), ["真的吗？"]);
+    assert_eq!(split_sentences("你疯了？！？！"), ["你疯了？！"]);
+    assert_eq!(split_sentences("怎么可能！？！？"), ["怎么可能！？"]);
+    assert_eq!(split_sentences("这……怎么可能。。。。"), ["这……怎么可能……"]);
+    assert_eq!(split_sentences("等一下......马上来。"), ["等一下……马上来。"]);
+    assert_eq!(split_sentences("————————他走了。"), ["——他走了。"]);
+    assert_eq!(split_sentences("Wait... really???"), ["Wait... really?"]);
+
+    // Empty paired shells stripped, real content inside brackets kept.
+    assert_eq!(split_sentences("他笑了（）转身离去。"), ["他笑了转身离去。"]);
+    assert_eq!(split_sentences("他笑了（轻笑）转身离去。"), ["他笑了（轻笑）转身离去。"]);
+    assert_eq!(split_sentences("“”【】（）正文开始。"), ["正文开始。"]);
+
+    // Pure punctuation / symbols never reach TTS.
+    for noise in ["……", "——", "！！！", "【】", "***", "====", "，。！？", "（）"] {
+        assert!(split_sentences(noise).is_empty(), "expected empty for {noise:?}");
+    }
+}
+
+#[test]
+fn unwraps_markdown_conservatively() {
+    let md = "# 第12章 归途\n\n> 他轻声说：“**一定要回来**，看看[这封旧信](https://example.com/letter)。”\n- 记住 `Rust` 和 ~~旧梦~~\n![插图](https://example.com/pic.png)\n算式2 * 3 * 4与变量foo__bar保持原样。";
+    assert_eq!(
+        split_sentences(md),
+        [
+            "第十二章归途。",
+            "他轻声说：“一定要回来，看看这封旧信。”",
+            "记住 Rust 和旧梦。",
+            "算式2 * 3 * 4与变量foo__bar保持原样。",
+        ]
+    );
+}
+
+#[test]
+fn original_byte_ranges_survive_expansion_and_cleaning() {
+    let first = " 🏔“日期是2000年02月29日。”";
+    let second = "第12节";
+    let input = format!("{first}{second}");
+    let parts = split_with_ranges(&input);
+    assert_eq!(parts.len(), 2);
+    assert_eq!(&input[parts[0].source.clone()], first);
+    assert_eq!(&input[parts[1].source.clone()], second);
+    assert_eq!(parts[0].spoken, "“日期是二零零零年二月二十九日。”");
+    assert_eq!(parts[1].spoken, "第十二节。");
+
+    // Verify invariants across messy audiobook input with dropped sections.
+    let messy = "====\n\n　　第一章 初遇😀\n\n😀😀\n\n“你来了？”\n“嗯。”\nhttps://example.com";
+    let parts = split_with_ranges(messy);
+    assert_eq!(
+        parts.iter().map(|s| s.spoken.as_str()).collect::<Vec<_>>(),
+        ["第一章初遇。", "“你来了？”", "“嗯。”"]
+    );
+    let mut prev_end = 0usize;
+    for s in &parts {
+        assert!(messy.is_char_boundary(s.source.start));
+        assert!(messy.is_char_boundary(s.source.end));
+        assert!(s.source.start >= prev_end);
+        assert!(s.source.start <= s.source.end);
+        assert!(s.source.end <= messy.len());
+        prev_end = s.source.end;
+    }
+}
