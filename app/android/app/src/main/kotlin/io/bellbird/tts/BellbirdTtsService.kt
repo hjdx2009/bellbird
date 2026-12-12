@@ -100,6 +100,8 @@ class BellbirdTtsService : TextToSpeechService() {
 
     override fun onSynthesizeText(request: SynthesisRequest?, callback: SynthesisCallback?) {
         if (request == null || callback == null) return
+        val profile = Log.isLoggable("BellbirdPerf", Log.DEBUG)
+        val started = if (profile) System.nanoTime() else 0L
         if (!EngineBridge.ensureInitialized(applicationContext)) {
             callback.error()
             return
@@ -121,6 +123,13 @@ class BellbirdTtsService : TextToSpeechService() {
         }
 
         var streamHandle = 0L
+        var openedUs = -1L
+        var firstReadUs = -1L
+        var firstAcceptedUs = -1L
+        var callbackNs = 0L
+        var maxCallbackNs = 0L
+        var acceptedBytes = 0L
+        var outcome = "incomplete"
         val wakeLock = acquireSynthesisWakeLock()
         try {
             streamHandle = EngineBridge.nativeSynthesizeStream(
@@ -130,6 +139,7 @@ class BellbirdTtsService : TextToSpeechService() {
                 cancelToken,
                 statusBuf,
             )
+            if (profile) openedUs = (System.nanoTime() - started) / 1000
             if (streamHandle == 0L || statusBuf[0] != EngineBridge.STATUS_OK) {
                 Log.w(TAG, "synthesize_stream failed: status=${statusBuf[0]} voice=$voiceId")
                 callback.error()
@@ -149,6 +159,7 @@ class BellbirdTtsService : TextToSpeechService() {
             while (true) {
                 val readStatus = EngineBridge.nativeReadPcmInto(streamHandle, directPcmBuffer, metaBuf)
                 if (readStatus == EngineBridge.STATUS_ERR_CANCELLED) {
+                    outcome = "cancel"
                     callback.done()
                     return
                 }
@@ -161,13 +172,26 @@ class BellbirdTtsService : TextToSpeechService() {
                 val isFinal = metaBuf[1] != 0
 
                 if (bytesWritten > 0) {
+                    if (profile && firstReadUs < 0) firstReadUs = (System.nanoTime() - started) / 1000
                     directPcmBuffer.position(0)
                     directPcmBuffer.get(transferBytes, 0, bytesWritten)
 
                     var offset = 0
                     while (offset < bytesWritten) {
                         val step = minOf(maxChunk, bytesWritten - offset)
-                        if (callback.audioAvailable(transferBytes, offset, step) != TextToSpeech.SUCCESS) {
+                        val before = if (profile) System.nanoTime() else 0L
+                        val result = callback.audioAvailable(transferBytes, offset, step)
+                        if (profile) {
+                            val now = System.nanoTime()
+                            callbackNs += now - before
+                            maxCallbackNs = maxOf(maxCallbackNs, now - before)
+                            if (result == TextToSpeech.SUCCESS) {
+                                if (firstAcceptedUs < 0) firstAcceptedUs = (now - started) / 1000
+                                acceptedBytes += step
+                            }
+                        }
+                        if (result != TextToSpeech.SUCCESS) {
+                            outcome = "rejected"
                             return
                         }
                         offset += step
@@ -175,7 +199,7 @@ class BellbirdTtsService : TextToSpeechService() {
                 }
 
                 if (isFinal) {
-                    callback.done()
+                    outcome = if (callback.done() == TextToSpeech.SUCCESS) "done" else "rejected"
                     return
                 }
             }
@@ -195,6 +219,13 @@ class BellbirdTtsService : TextToSpeechService() {
                 EngineBridge.nativeCancelTokenFree(cancelToken)
             }
             releaseWakeLock(wakeLock)
+            if (profile) {
+                val elapsedUs = (System.nanoTime() - started) / 1000
+                Log.d("BellbirdPerf", "chars=${text.codePointCount(0, text.length)} rate=$speechRate " +
+                    "open_us=$openedUs read1_us=$firstReadUs accepted1_us=$firstAcceptedUs " +
+                    "callback_us=${callbackNs / 1000} max_callback_us=${maxCallbackNs / 1000} " +
+                    "bytes=$acceptedBytes total_us=$elapsedUs outcome=$outcome")
+            }
         }
     }
 
