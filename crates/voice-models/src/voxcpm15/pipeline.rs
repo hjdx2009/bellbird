@@ -252,19 +252,47 @@ impl VoicePipeline for VoxCpm15Pipeline {
                 };
                 let bind_us = bind_start.elapsed().as_micros();
                 let eng = resident.borrow_dependent();
+                let htp_offloaded = eng.execution_profile().offloads_loc_dit();
                 let level = || ThermalLevel::from(status.load(Ordering::Acquire));
-                let (ar_threads, voc_threads) =
-                    crate::runtime::thermal::select_thermal_threads(&profile, level());
+                let select_ar = |lvl: ThermalLevel| {
+                    if htp_offloaded {
+                        // With LocDiT/LocEnc offloaded to HTP NPU, CPU only runs memory-bound LM
+                        // layers; cap to the HAL bandwidth sweet spot (<=4 Perf cores) for cool
+                        // sustained audiobook playback.
+                        crate::runtime::thermal::select_ar_threads_for_batch(&profile, lvl, 2)
+                    } else {
+                        crate::runtime::thermal::select_thermal_threads(&profile, lvl).0
+                    }
+                };
+                let ar_threads = select_ar(level());
                 let mut ar_pool = ClusterThreadPool::for_role(
                     &profile,
                     ClusterRole::PerfSteady,
                     Some(ar_threads),
                 );
-                let mut voc_pool = ClusterThreadPool::for_role(
-                    &profile,
-                    ClusterRole::VocoderAsync,
-                    Some(voc_threads),
-                );
+                // Keep caller thread (worker 0) on the same sustained Perf cluster mask so the OS
+                // does not schedule AR worker 0 onto high-watt Prime cores.
+                let _ = voice_hal::pin_current_thread_to_mask(ar_pool.core_ids());
+
+                let mut voc_pool = if htp_offloaded {
+                    // Keep AudioVAE on the sustained Perf cluster as well (single dedicated Perf
+                    // core when available -> 0 worker threads, 0 spin barriers, 0 Prime core heat).
+                    let perf_mask = profile.cooperative_mask(true);
+                    let voc_cores = if perf_mask.len() > ar_pool.core_ids().len() {
+                        vec![perf_mask[ar_pool.core_ids().len()]]
+                    } else {
+                        perf_mask.into_iter().take(1).collect()
+                    };
+                    ClusterThreadPool::with_cores(ClusterRole::PerfSteady, voc_cores)
+                } else {
+                    let (_, voc_threads) =
+                        crate::runtime::thermal::select_thermal_threads(&profile, level());
+                    ClusterThreadPool::for_role(
+                        &profile,
+                        ClusterRole::VocoderAsync,
+                        Some(voc_threads),
+                    )
+                };
 
                 let sentences =
                     StageTimer::new(Stage::Frontend, "cpu").measure(|| split_sentences(&text));
@@ -301,6 +329,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
                     let profile_ref = &profile;
                     let ar_done_ref = &ar_done_flag;
                     let voc_handle = s.spawn(move || -> Result<(), TtsError> {
+                        let _ = voice_hal::pin_current_thread_to_mask(voc_pool.core_ids());
                         let mut decoder = DecoderSession::new(
                             factory,
                             || Box::new(AudioVaeStage::new(audio_vae)),
@@ -380,14 +409,16 @@ impl VoicePipeline for VoxCpm15Pipeline {
                                         }
                                     }
                                 }
-                                crate::runtime::thermal::refresh_vocoder_pool(
-                                    &mut voc_pool,
-                                    profile_ref,
-                                    level(),
-                                    ar_done_ref.load(Ordering::Acquire),
-                                    true,
-                                    None,
-                                );
+                                if !htp_offloaded {
+                                    crate::runtime::thermal::refresh_vocoder_pool(
+                                        &mut voc_pool,
+                                        profile_ref,
+                                        level(),
+                                        ar_done_ref.load(Ordering::Acquire),
+                                        true,
+                                        None,
+                                    );
+                                }
                                 let pcm_44k = decoder.decode(
                                     &batch_buf,
                                     batched_patches * p_frames,
@@ -449,14 +480,14 @@ impl VoicePipeline for VoxCpm15Pipeline {
                             ar_res = Err(TtsError::Cancelled);
                             break;
                         }
-                        let (threads, _) =
-                            crate::runtime::thermal::select_thermal_threads(&profile, level());
+                        let threads = select_ar(level());
                         if ar_pool.num_threads() != threads {
                             ar_pool = ClusterThreadPool::for_role(
                                 &profile,
                                 ClusterRole::PerfSteady,
                                 Some(threads),
                             );
+                            let _ = voice_hal::pin_current_thread_to_mask(ar_pool.core_ids());
                         }
                         if active_prompt.is_none() {
                             active_prompt = shared
@@ -466,12 +497,19 @@ impl VoicePipeline for VoxCpm15Pipeline {
                                 .get(&voice_id)
                                 .cloned();
                         }
+                        let perf_hint = if htp_offloaded && level() < ThermalLevel::Moderate {
+                            // Sustained audiobook playback prefers cool balanced NPU voltage rail;
+                            // still respects explicit VOICE_QNN_PERF overrides in the plugin.
+                            PerfHint::Balanced
+                        } else {
+                            PerfHint::from_thermal(level())
+                        };
                         let cfg = VoxCpmGenerateConfig {
                             text: sentence.clone(),
                             retry_badcase: false, // Streaming mode yields immediately
                             seed: 42u64.wrapping_add(s_idx as u64),
                             prompt: active_prompt.clone(),
-                            perf_hint: PerfHint::from_thermal(level()),
+                            perf_hint,
                             ..Default::default()
                         };
                         let mut captured_patches: Vec<Vec<f32>> = Vec::new();

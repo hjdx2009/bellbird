@@ -40,7 +40,9 @@ class BellbirdTtsService : TextToSpeechService() {
 
     override fun onCreate() {
         super.onCreate()
-        EngineBridge.ensureInitialized(applicationContext)
+        // Warm up native engine off the Android main thread so binding the TTS service
+        // (e.g. from Legado or system settings) never freezes the foreground UI.
+        Thread({ EngineBridge.ensureInitialized(applicationContext) }, "BellbirdTtsInit").start()
     }
 
     override fun onIsLanguageAvailable(lang: String?, country: String?, variant: String?): Int {

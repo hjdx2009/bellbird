@@ -33,9 +33,21 @@ fn in_callback(pool: &SharedPool, f: impl FnOnce()) {
 }
 
 /// Default active spin iterations (~12k pause cycles ≈ 25–50 µs on mobile ARM64 CPUs)
-/// keeping intra-layer matmul barriers lock-free (preventing Android `schedutil` frequency drops)
-/// while still parking rapidly when idle. Set to `0` via `set_spin_iters(0)` during backpressure sleep.
+/// keeping intra-layer matmul barriers lock-free while still parking rapidly when idle.
+/// Can be overridden for controlled benchmarking via `VOICE_POOL_SPIN_ITERS`, or set per-pool
+/// via `set_spin_iters(0)`.
 const DEFAULT_SPIN_ITERS: usize = 12_000;
+
+#[inline]
+fn default_spin_iters() -> usize {
+    static CONFIGURED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CONFIGURED.get_or_init(|| {
+        std::env::var("VOICE_POOL_SPIN_ITERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_SPIN_ITERS)
+    })
+}
 
 #[inline]
 fn pack_dispatch_state(epoch: u64, active_workers: usize) -> u64 {
@@ -353,7 +365,7 @@ impl ClusterThreadPool {
 
     /// Build a pool whose workers share the cluster bitmask of `core_ids`.
     pub fn with_cores(role: ClusterRole, core_ids: Vec<usize>) -> Self {
-        Self::with_cores_and_spin(role, core_ids, DEFAULT_SPIN_ITERS)
+        Self::with_cores_and_spin(role, core_ids, default_spin_iters())
     }
 
     fn with_cores_and_spin(role: ClusterRole, core_ids: Vec<usize>, spin_iters: usize) -> Self {
