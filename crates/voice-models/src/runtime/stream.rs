@@ -1,13 +1,12 @@
 //! Admission, producer backpressure and pull-stream terminal state shared by both models.
+use super::buffering::{duration, BufferState, Buffering};
 use crate::PcmStream;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
-use voice_contract::{
-    CancelToken, ChunkMeta, ThermalLevel, TtsError, AUDIO_BYTES_PER_SAMPLE, AUDIO_SAMPLE_RATE,
-};
+use voice_contract::{CancelToken, ChunkMeta, ThermalLevel, TtsError, AUDIO_BYTES_PER_SAMPLE};
 
 pub(crate) const STREAM_CHANNEL_CAPACITY: usize = 64;
 /// Bound real inference workers across both pipelines before allocating their queues and pools.
@@ -52,63 +51,93 @@ pub(crate) enum StreamItem {
 /// Bytes ready inside Rust, including the partially consumed block. Android's
 /// playback position is unknown. Permit one oversized block on an empty queue.
 pub(crate) struct PcmBudget {
-    bytes: std::sync::Mutex<usize>,
+    state: std::sync::Mutex<BudgetState>,
     changed: std::sync::Condvar,
-    limit: usize,
+}
+
+struct BudgetState {
+    bytes: usize,
+    paused: bool,
+    // Terminal event or full channel before the byte target was reached.
+    release_start: bool,
+    config: Buffering,
 }
 
 impl Default for PcmBudget {
     fn default() -> Self {
-        Self::with_limit(Self::MAX)
+        Self {
+            state: std::sync::Mutex::new(BudgetState {
+                bytes: 0,
+                paused: false,
+                release_start: false,
+                config: Buffering::immediate(),
+            }),
+            changed: std::sync::Condvar::new(),
+        }
     }
 }
 
 impl PcmBudget {
-    const MAX: usize = 3 * AUDIO_SAMPLE_RATE as usize * AUDIO_BYTES_PER_SAMPLE;
-
-    fn with_limit(limit: usize) -> Self {
-        Self {
-            bytes: std::sync::Mutex::new(0),
-            changed: std::sync::Condvar::new(),
-            limit: limit.max(AUDIO_SAMPLE_RATE as usize * AUDIO_BYTES_PER_SAMPLE),
-        }
-    }
-
-    /// Reads optional `VOICE_PCM_BUDGET_SECS` (3..=60s, default 3s) so deep lookahead
-    /// Burst-and-Sleep experiments can widen the Rust ring buffer without changing C-ABI.
-    fn from_env() -> Self {
-        let secs = std::env::var("VOICE_PCM_BUDGET_SECS")
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .map(|s| s.clamp(3, 60))
-            .unwrap_or(3);
-        Self::with_limit(secs * AUDIO_SAMPLE_RATE as usize * AUDIO_BYTES_PER_SAMPLE)
-    }
-
     fn reserve(&self, n: usize, cancel: &CancelToken) -> Result<(), TtsError> {
-        let mut queued = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
-        while *queued > 0 && queued.saturating_add(n) > self.limit {
+        let mut q = self.state.lock().unwrap();
+        loop {
             if cancel.is_cancelled() {
                 return Err(TtsError::Cancelled);
             }
+            let state = BufferState {
+                queued: duration(q.bytes),
+                incoming: duration(n),
+                paused: q.paused,
+            };
+            if q.bytes == 0
+                || (duration(q.bytes.saturating_add(n)) <= q.config.capacity
+                    && !q.config.policy.should_wait(state))
+            {
+                q.bytes += n;
+                q.paused = false;
+                self.changed.notify_all();
+                return Ok(());
+            }
+            if !q.paused {
+                q.paused = true;
+                self.changed.notify_all();
+            }
             // External C cancellation is atomic and does not take this mutex.
-            queued = self
+            q = self
                 .changed
-                .wait_timeout(queued, Duration::from_millis(10))
-                .unwrap_or_else(|e| e.into_inner())
+                .wait_timeout(q, Duration::from_millis(10))
+                .unwrap()
                 .0;
         }
-        if cancel.is_cancelled() {
-            return Err(TtsError::Cancelled);
-        }
-        *queued += n;
-        Ok(())
     }
 
     fn release(&self, n: usize) {
-        let mut queued = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
-        *queued = queued.saturating_sub(n);
-        self.changed.notify_one();
+        let mut q = self.state.lock().unwrap();
+        q.bytes = q.bytes.saturating_sub(n);
+        self.changed.notify_all();
+    }
+
+    fn release_start(&self) {
+        self.state.lock().unwrap().release_start = true;
+        self.changed.notify_all();
+    }
+
+    fn wait_for_start(&self, cancel: &CancelToken, worker: &JoinHandle<()>) {
+        let mut q = self.state.lock().unwrap();
+        // A producer blocked on either limit needs the reader to make progress.
+        // A finished worker may have queued a short utterance, error or no Done.
+        while duration(q.bytes) < q.config.startup
+            && !q.paused
+            && !q.release_start
+            && !cancel.is_cancelled()
+            && !worker.is_finished()
+        {
+            q = self
+                .changed
+                .wait_timeout(q, Duration::from_millis(10))
+                .unwrap()
+                .0;
+        }
     }
 }
 
@@ -122,7 +151,7 @@ impl StreamSender {
     pub(crate) fn new(tx: SyncSender<StreamItem>) -> Self {
         Self {
             tx,
-            budget: Arc::new(PcmBudget::from_env()),
+            budget: Arc::default(),
         }
     }
 
@@ -133,10 +162,13 @@ impl StreamSender {
     pub(crate) fn send(&self, item: StreamItem, cancel: &CancelToken) -> Result<(), TtsError> {
         let n = match &item {
             StreamItem::PcmBytes(bytes) => bytes.len(),
-            _ => return send_stream_item_cancellable(&self.tx, item, cancel),
+            _ => {
+                self.budget.release_start();
+                return send_stream_item_cancellable(&self.tx, item, cancel, &self.budget);
+            }
         };
         self.budget.reserve(n, cancel)?;
-        let result = send_stream_item_cancellable(&self.tx, item, cancel);
+        let result = send_stream_item_cancellable(&self.tx, item, cancel, &self.budget);
         if result.is_err() {
             self.budget.release(n);
         }
@@ -158,6 +190,7 @@ pub(crate) struct WorkerPcmStream {
     cancel: CancelToken,
     pending: Vec<u8>,
     pending_pos: usize,
+    started: bool,
     state: ReadState,
     worker: Option<JoinHandle<()>>,
 }
@@ -187,6 +220,7 @@ impl WorkerPcmStream {
             cancel,
             pending: Vec::new(),
             pending_pos: 0,
+            started: false,
             state: ReadState::Data,
             worker: Some(worker),
         }
@@ -222,6 +256,17 @@ impl WorkerPcmStream {
 }
 
 impl PcmStream for WorkerPcmStream {
+    fn configure_buffering(&mut self, config: Buffering) -> Result<(), TtsError> {
+        if self.started {
+            return Err(TtsError::InvalidArgument("stream already started".into()));
+        }
+        let mut q = self.budget.state.lock().unwrap();
+        q.config = config;
+        q.paused = false;
+        self.budget.changed.notify_all();
+        Ok(())
+    }
+
     fn read_pcm_into(&mut self, out_buf: &mut [u8]) -> Result<Option<ChunkMeta>, TtsError> {
         let max_bytes =
             out_buf.len().min(u32::MAX as usize) / AUDIO_BYTES_PER_SAMPLE * AUDIO_BYTES_PER_SAMPLE;
@@ -240,6 +285,12 @@ impl PcmStream for WorkerPcmStream {
                 return Err(TtsError::InvalidArgument(
                     "buffer must fit one PCM16 sample".into(),
                 ));
+            }
+            if !self.started {
+                self.started = true;
+                self.budget
+                    .wait_for_start(&self.cancel, self.worker.as_ref().unwrap());
+                continue;
             }
             if self.pending_pos < self.pending.len() {
                 break;
@@ -266,6 +317,7 @@ pub(crate) fn send_stream_item_cancellable(
     tx: &SyncSender<StreamItem>,
     mut item: StreamItem,
     cancel: &CancelToken,
+    budget: &PcmBudget,
 ) -> Result<(), TtsError> {
     loop {
         if cancel.is_cancelled() {
@@ -274,6 +326,7 @@ pub(crate) fn send_stream_item_cancellable(
         match tx.try_send(item) {
             Ok(()) => return Ok(()),
             Err(TrySendError::Full(returned)) => {
+                budget.release_start();
                 item = returned;
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -292,16 +345,18 @@ mod tests {
     fn byte_budget_allows_large_first_chunk_and_unblocks_on_cancel() {
         let budget = Arc::new(PcmBudget::default());
         let token = CancelToken::new();
-        budget.reserve(PcmBudget::MAX + 1, &token).unwrap();
+        let max = 3 * 48_000;
+        budget.state.lock().unwrap().config.capacity = Duration::from_secs(3);
+        budget.reserve(max + 2, &token).unwrap();
         let other = budget.clone();
         let stop = token.clone();
         let waiter = std::thread::spawn(move || other.reserve(2, &stop));
-        budget.release(1);
+        budget.release(2);
         token.cancel();
         assert_eq!(waiter.join().unwrap(), Err(TtsError::Cancelled));
         budget.release(2);
         budget.reserve(2, &CancelToken::new()).unwrap();
-        assert_eq!(*budget.bytes.lock().unwrap(), PcmBudget::MAX);
+        assert_eq!(budget.state.lock().unwrap().bytes, max);
     }
 
     #[test]
@@ -334,7 +389,7 @@ mod tests {
                 };
                 ready_tx.send(()).unwrap();
                 assert_eq!(
-                    send_stream_item_cancellable(&tx, item, &worker_token),
+                    send_stream_item_cancellable(&tx, item, &worker_token, &PcmBudget::default()),
                     Err(TtsError::Cancelled)
                 );
             });
@@ -393,5 +448,164 @@ mod tests {
                 assert!(matches!(result, Err(TtsError::Internal(_))));
             }
         }
+    }
+
+    fn queued_stream(
+        slots: usize,
+        config: Buffering,
+        run: impl FnOnce(StreamSender, CancelToken) + Send + 'static,
+    ) -> WorkerPcmStream {
+        let (tx, rx) = mpsc::sync_channel(slots);
+        let tx = StreamSender::new(tx);
+        let budget = tx.budget();
+        let cancel = CancelToken::new();
+        let token = cancel.clone();
+        let worker = std::thread::spawn(move || run(tx, token));
+        let mut stream = WorkerPcmStream::new(rx, cancel, worker).with_budget(budget);
+        stream.configure_buffering(config).unwrap();
+        stream
+    }
+
+    #[test]
+    fn initial_gate_only_blocks_until_target_and_only_once() {
+        let (go, wait) = mpsc::channel();
+        let (sent, ready) = mpsc::channel();
+        let mut stream = queued_stream(4, Buffering::audiobook(), move |tx, token| {
+            tx.send(StreamItem::PcmBytes(vec![1; 4 * 48_000]), &token)
+                .unwrap();
+            sent.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(2)).unwrap();
+            tx.send(StreamItem::PcmBytes(vec![2; 48_000]), &token)
+                .unwrap();
+            wait.recv_timeout(Duration::from_secs(2)).unwrap();
+            tx.send(StreamItem::Done, &token).unwrap();
+        });
+        ready.recv().unwrap();
+        let (send, recv) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut out = vec![0; 4 * 48_000];
+            for _ in 0..2 {
+                let n = stream
+                    .read_pcm_into(&mut out)
+                    .unwrap()
+                    .unwrap()
+                    .bytes_written;
+                send.send((out[0], n)).unwrap();
+            }
+            assert!(stream.configure_buffering(Buffering::audiobook()).is_err());
+            assert_eq!(stream.read_pcm_into(&mut out), Ok(None));
+        });
+        assert_eq!(
+            recv.recv_timeout(Duration::from_millis(30)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        go.send(()).unwrap();
+        assert_eq!(
+            recv.recv_timeout(Duration::from_secs(1)).unwrap(),
+            (1, 192_000)
+        );
+        assert_eq!(
+            recv.recv_timeout(Duration::from_secs(1)).unwrap(),
+            (2, 48_000)
+        );
+        go.send(()).unwrap();
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn short_eof_full_channel_and_oversized_next_block_release_gate() {
+        for (slots, sizes) in [(4, vec![4]), (1, vec![2, 4, 6]), (4, vec![2, 15 * 48_000])] {
+            let expected: usize = sizes.iter().sum();
+            let mut stream = queued_stream(slots, Buffering::audiobook(), move |tx, token| {
+                for size in sizes {
+                    tx.send(StreamItem::PcmBytes(vec![42; size]), &token)
+                        .unwrap();
+                }
+                tx.send(StreamItem::Done, &token).unwrap();
+            });
+            let (send, recv) = mpsc::channel();
+            let reader = std::thread::spawn(move || {
+                let mut out = [0; 9600];
+                let mut total = 0;
+                while let Some(meta) = stream.read_pcm_into(&mut out).unwrap() {
+                    let n = meta.bytes_written as usize;
+                    assert!(out[..n].iter().all(|&x| x == 42));
+                    total += n;
+                }
+                send.send(total).unwrap();
+            });
+            assert_eq!(recv.recv_timeout(Duration::from_secs(2)).unwrap(), expected);
+            reader.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn cancellation_and_failure_wake_initial_read() {
+        let mut stream = queued_stream(2, Buffering::audiobook(), |tx, token| {
+            tx.send(
+                StreamItem::Error(TtsError::Internal("decoder".into())),
+                &token,
+            )
+            .unwrap();
+        });
+        assert_eq!(
+            stream.read_pcm_into(&mut [0; 2]),
+            Err(TtsError::Internal("decoder".into()))
+        );
+        let mut stream = queued_stream(2, Buffering::audiobook(), |_tx, token| {
+            while !token.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let token = stream.cancel.clone();
+        let (send, recv) = mpsc::channel();
+        let reader =
+            std::thread::spawn(move || send.send(stream.read_pcm_into(&mut [0; 2])).unwrap());
+        std::thread::sleep(Duration::from_millis(20));
+        token.cancel();
+        assert_eq!(
+            recv.recv_timeout(Duration::from_secs(1)).unwrap(),
+            Err(TtsError::Cancelled)
+        );
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn watermark_waits_for_low_while_fixed_resumes_as_soon_as_it_fits() {
+        use crate::runtime::buffering::FixedBudget;
+        for hysteresis in [true, false] {
+            let b = Arc::new(PcmBudget::default());
+            b.state.lock().unwrap().config = if hysteresis {
+                Buffering::audiobook()
+            } else {
+                Buffering::new(Duration::ZERO, Duration::from_secs(15), FixedBudget).unwrap()
+            };
+            let cancel = CancelToken::new();
+            b.reserve(15 * 48_000, &cancel).unwrap();
+            let worker = b.clone();
+            let (send, recv) = mpsc::channel();
+            let join =
+                std::thread::spawn(move || send.send(worker.reserve(48_000, &cancel)).unwrap());
+            let q = b.state.lock().unwrap();
+            let (q, _) = b
+                .changed
+                .wait_timeout_while(q, Duration::from_secs(1), |q| !q.paused)
+                .unwrap();
+            assert!(q.paused);
+            drop(q);
+            b.release(48_000);
+            if hysteresis {
+                assert_eq!(
+                    recv.recv_timeout(Duration::from_millis(30)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                );
+                b.release(9 * 48_000);
+            }
+            assert_eq!(recv.recv_timeout(Duration::from_secs(1)).unwrap(), Ok(()));
+            join.join().unwrap();
+        }
+        assert!(
+            Buffering::new(Duration::from_secs(5), Duration::from_secs(3), FixedBudget).is_err()
+        );
     }
 }

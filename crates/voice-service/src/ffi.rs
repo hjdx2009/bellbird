@@ -192,6 +192,27 @@ pub unsafe extern "C" fn voice_synthesize_stream(
     }
 }
 
+/// Android-only preview opt-in. No change to the portable voice_* ABI.
+///
+/// # Safety
+/// The caller exclusively owns a live StreamHandle from voice_synthesize_stream
+/// and must not read from or free it concurrently with this call.
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub unsafe extern "system" fn Java_io_bellbird_tts_EngineBridge_nativeEnableAudiobookBuffer(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    handle: i64,
+) -> i32 {
+    let Some(stream) = (handle as *mut StreamHandle).as_mut() else {
+        return VoiceStatus::ErrInvalidArg as i32;
+    };
+    match stream.inner.configure_buffering(voice_models::runtime::buffering::Buffering::audiobook()) {
+        Ok(()) => VoiceStatus::Ok as i32,
+        Err(e) => map_err(e) as i32,
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn voice_read_pcm_into(
     handle: *mut StreamHandle,

@@ -82,6 +82,10 @@ object EngineBridge {
         outStatus: IntArray,
     ): Long
 
+    /** Opt in on a newly opened preview handle only, before the first pull. */
+    @JvmStatic
+    external fun nativeEnableAudiobookBuffer(streamPtr: Long): Int
+
     @JvmStatic
     external fun nativeReadPcmInto(
         streamPtr: Long,

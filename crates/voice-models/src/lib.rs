@@ -19,6 +19,11 @@ use voice_contract::{CancelToken, ChunkMeta, SynthesisRequest, ThermalLevel, Tts
 
 /// Pull-mode PCM stream returned by any Voice pipeline.
 pub trait PcmStream: Send {
+    /// Configure a queued stream before its first read. On-demand sources have no queue.
+    fn configure_buffering(&mut self, _: runtime::buffering::Buffering) -> Result<(), TtsError> {
+        Ok(())
+    }
+
     fn read_pcm_into(&mut self, out_buf: &mut [u8]) -> Result<Option<ChunkMeta>, TtsError>;
 }
 

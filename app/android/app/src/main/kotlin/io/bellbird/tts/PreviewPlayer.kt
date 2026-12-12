@@ -121,6 +121,10 @@ class PreviewPlayer(
                     return@Thread
                 }
 
+                check(EngineBridge.nativeEnableAudiobookBuffer(streamHandle) == EngineBridge.STATUS_OK) {
+                    "Cannot configure preview buffering"
+                }
+
                 val minBufSize = AudioTrack.getMinBufferSize(
                     EngineBridge.SAMPLE_RATE,
                     AudioFormat.CHANNEL_OUT_MONO,
@@ -153,7 +157,8 @@ class PreviewPlayer(
                 }
 
                 var started = false
-                val prefillBytes = EngineBridge.CHUNK_BYTES * 2L // 400ms prefill before AudioTrack.play()
+                // Rust gates the first pull. Only prime the small hardware buffer here.
+                val prefillBytes = EngineBridge.CHUNK_BYTES * 2L
                 var totalWrittenBytes = 0L
 
                 while (generation.get() == myGen) {
@@ -172,9 +177,13 @@ class PreviewPlayer(
                     if (bytesWritten > 0) {
                         directBuf.position(0)
                         directBuf.get(pcmBytes, 0, bytesWritten)
-                        val written = track.write(pcmBytes, 0, bytesWritten, AudioTrack.WRITE_BLOCKING)
-                        if (written <= 0) break
-                        totalWrittenBytes += written
+                        var offset = 0
+                        while (offset < bytesWritten && generation.get() == myGen) {
+                            val written = track.write(pcmBytes, offset, bytesWritten - offset, AudioTrack.WRITE_BLOCKING)
+                            check(written > 0) { "AudioTrack write failed: $written" }
+                            offset += written
+                            totalWrittenBytes += written
+                        }
                     }
 
                     // Prebuffering is not playback. Also start short utterances whose

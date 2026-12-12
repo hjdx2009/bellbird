@@ -4,9 +4,31 @@
 
 - Qwen 和 Vox 在加载期绑定权重，借助 self_cell 把视图和 mmap 的生命周期绑定在一起。每条流水线常驻一个已校验实例。第二条被准入的流在常驻实例忙时独立绑定，避免慢消费者阻塞另一条流。跨请求只复用模型、原有音色缓存和有限工作空间。每次重新设置温控引用。
 - Qwen 首句 B1 最多保留一组 32 MiB 的空闲 KV 容量，复用时清零，超限即释放。采样先部分选择再排序，保留区或边界并列时恢复原输入并全排序，以保持相同种子的结果。
-- 两模型按 24 kHz 单声道 PCM16 计算未读字节。内部还有 3 秒待读时限制下一块入队，空队列允许单个超大块。该预算包含已取出但尚未读完的部分，不含 Android 已接受的字节和上游声码器任务。取消时可退出等待。
+- 两模型按 24 kHz 单声道 PCM16 计算未读字节。默认在下一块将超过 3 秒预算时等待，空队列允许单个超大块。该预算包含已取出但尚未读完的部分，不含 Android 已接受的字节和上游声码器任务。取消时可退出等待。
 - 两模型采用相同的分句、日期、章节、时间、温度和小数保护规则。句级位置是原始文本的 UTF-8 字节区间。现有 ABI 未返回高亮数据。
 - 默认保持原有首块策略。仅在 CLI 设置 `VOICE_QWEN_PROGRESSIVE_CHUNKS=1` 才实验性提前首句第二块，温控升高、余量不足或没有首块反馈时保持原策略。
+
+## 按流选择预存和背压
+
+Qwen 与 Vox 共用 [Rust 流](../crates/voice-models/src/runtime/stream.rs)。默认首块可读即返回，未读 PCM 预算为 3 秒（可通过 VOICE_PCM_BUDGET_SECS 在 3 到 60 秒内调整）。系统 TTS 和离线调用继续使用这个模式。Android 应用内预览在开流后、首读前通过 nativeEnableAudiobookBuffer 选择听书模式。需配套重建 libvoice_engine.so，公共 voice_* 接口不变。
+
+- 听书模式以变速后 PCM 的采样数计算，目标预存 5 秒，最多排队约 15 秒（720,000 字节）。当下个块放不下时，等队列降至 5 秒且放得下再恢复。空队列允许单个超大块。64 条消息的上限仍然有效。
+- 首读只等一次。短句结束、错误、队列先满或生产者已在等待时提前放行，取消可打断等待。首读之后播放器只需填充自身的小音轨。内部队列不含客户端已取走的音频，无法表示扬声器剩余时长。
+- [BackpressurePolicy](../crates/voice-models/src/runtime/buffering.rs) 在构造时注入。FixedBudget 在有空间时立即恢复，Watermark 增加高低水位之间的滞回。新增策略只需实现 should_wait，不能阻塞、重入流或操作播放器。流负责硬性预算、等待、唤醒和终态。首读时长单独配置，模型批量调度保持独立。
+
+```rust
+use std::time::Duration;
+use voice_models::runtime::buffering::{Buffering, Watermark};
+
+// stream 是新建的模型输出流。首读后不可重配。
+stream.configure_buffering(Buffering::new(
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Watermark { resume_at: Duration::from_secs(5) },
+)?)?;
+```
+
+运行 `cargo test -p voice-models runtime::stream` 验证两种策略、短句和阻塞边界。验证连续播放还需要实际 AudioTrack 欠载日志。首读延迟包含预存等待，不能直接与引擎生成首块的时间比较。
 
 ## 复核与测量
 

@@ -1,4 +1,5 @@
 //! Model-independent execution resources and typed stage boundaries.
+pub mod buffering;
 pub mod decoder;
 pub(crate) mod stream;
 pub(crate) mod thermal;
