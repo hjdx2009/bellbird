@@ -241,8 +241,14 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
 
   Future<void> _setAsDefaultVoice(VoiceItem voice) async {
     HapticFeedback.mediumImpact();
-    setState(() => _defaultVoiceId = voice.voiceId);
-    await _bridge.setDefaultVoiceId(voice.voiceId);
+    try {
+      await _bridge.setDefaultVoiceId(voice.voiceId);
+      if (mounted) setState(() => _defaultVoiceId = voice.voiceId);
+    } on PlatformException {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('默认音色保存失败，请重试')));
+    }
   }
 
   Future<void> _cycleSpeed() async {

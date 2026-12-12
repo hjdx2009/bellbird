@@ -26,4 +26,4 @@ flutter build apk --debug --target-platform android-arm64
 - [PassageTimeline](lib/models/passage_timeline.dart) 在选段变化时缓存每行的 UTF-16 起点。游标按行等分，Android 试听按全文字符比例定位。变更分行方式时，需同时检查 [进度换算测试](test/passage_timeline_test.dart) 和 [PreviewPlayer](android/app/src/main/kotlin/io/bellbird/tts/PreviewPlayer.kt) 的截取逻辑。
 - [ReadingWindow](lib/widgets/reading_window.dart) 负责高亮、滚动和渐隐。界面使用引擎返回的估算进度，实际朗读节奏可能与高亮略有偏差。
 
-在 `app/` 下执行 `flutter test test/render_snapshots_test.dart` 可将 9 个状态渲染到 `build/review/`。测试模拟 392 × 872 dp、1.16 倍字号和系统栏。在 Linux 上复核定稿时使用 `/usr/share/fonts/opentype/noto/` 下的 Noto Sans CJK 常规体和粗体。不同字体或 Flutter 版本可能影响像素对比。
+在 `app/` 下执行 `flutter test test/render_snapshots_test.dart` 可将 11 个状态渲染到 `build/review/`。测试模拟 392 × 872 dp、1.16 倍字号和系统栏。在 Linux 上复核定稿时使用 `/usr/share/fonts/opentype/noto/` 下的 Noto Sans CJK 常规体和粗体。不同字体或 Flutter 版本可能影响像素对比。

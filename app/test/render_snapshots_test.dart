@@ -209,6 +209,13 @@ void main() {
     await drag.cancel();
     await tester.pumpAndSettle();
 
+    // Capture both default states without changing the line, voice or palette.
+    await _saveRepaintBoundary(tester, boundaryKey, 'default_unselected.png');
+    await tester.tap(find.byKey(const Key('default_voice_pill')));
+    await tester.pumpAndSettle();
+    expect(find.text('默认音色'), findsOneWidget);
+    await _saveRepaintBoundary(tester, boundaryKey, 'default_selected.png');
+
     // 3. Unenabled System TTS Prompt Bar state (温润女播音 · 未启用引导态)
     final fakeUnenabled = FakeVoicePlatformBridge(systemDefaultTts: false);
     await tester.pumpWidget(

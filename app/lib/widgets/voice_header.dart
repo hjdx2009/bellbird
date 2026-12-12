@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import '../models/voice_models.dart';
 import '../theme/morandi_palettes.dart';
 import 'braun_speaker_grille.dart';
+import 'default_voice_action.dart';
 
 class VoiceHeader extends StatelessWidget {
   const VoiceHeader({
@@ -94,54 +95,23 @@ class VoiceHeader extends StatelessWidget {
                     ),
                   ),
                   const SizedBox(width: 5),
-                  if (isDefault)
-                    Icon(
-                      Icons.check_rounded,
-                      size: 20,
-                      color: palette.accent,
-                      semanticLabel: '默认音色',
-                    )
-                  else
-                    Icon(
-                      Icons.keyboard_arrow_down_rounded,
-                      size: 20,
-                      color: palette.ink.withValues(alpha: 0.70),
-                    ),
+                  Icon(
+                    Icons.keyboard_arrow_down_rounded,
+                    size: 20,
+                    color: palette.ink.withValues(alpha: 0.70),
+                  ),
                 ],
               ),
             ),
           ),
         ),
-        SizedBox(
-          height: 48,
-          child: isDefault
-              ? null
-              : TextButton(
-                  key: const Key('default_voice_pill'),
-                  onPressed: onSetDefault,
-                  style: TextButton.styleFrom(
-                    foregroundColor: palette.ink,
-                    padding: EdgeInsets.zero,
-                    alignment: Alignment.topLeft,
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Text(
-                        '设为默认',
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w400,
-                        ),
-                      ),
-                      Icon(
-                        Icons.chevron_right_rounded,
-                        size: 16,
-                        color: palette.accent,
-                      ),
-                    ],
-                  ),
-                ),
+        DefaultVoiceAction(
+          key: const Key('default_voice_pill'),
+          isDefault: isDefault,
+          color: palette.ink.withValues(alpha: isDefault ? 0.82 : 0.9),
+          accent: palette.accent,
+          alignment: Alignment.topLeft,
+          onSetDefault: onSetDefault,
         ),
       ],
     );

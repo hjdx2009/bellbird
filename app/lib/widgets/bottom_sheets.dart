@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 
 import '../models/voice_models.dart';
 import '../theme/morandi_palettes.dart';
+import 'default_voice_action.dart';
 import 'player_symbol.dart';
 
 const Color _sheetBg = Color(0xFF16171F);
@@ -133,30 +134,19 @@ class _VoiceSheetRow extends StatelessWidget {
               ),
             ),
             const SizedBox(width: 8),
-            if (isDefault)
-              Icon(
-                Icons.check_rounded,
-                size: 21,
-                color: accent,
-                key: ValueKey('default_mark_${voice.voiceId}'),
-                semanticLabel: '默认音色',
-              )
-            else
-              TextButton(
-                key: ValueKey('set_default_${voice.voiceId}'),
-                onPressed: onSetDefault,
-                style: TextButton.styleFrom(
-                  foregroundColor: isCurrent
-                      ? accent
-                      : _sheetInk.withValues(alpha: 0.64),
-                  padding: EdgeInsets.zero,
-                  alignment: Alignment.centerRight,
-                ),
-                child: const Text(
-                  '设为默认',
-                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w400),
-                ),
+            DefaultVoiceAction(
+              key: ValueKey(
+                isDefault
+                    ? 'default_mark_${voice.voiceId}'
+                    : 'set_default_${voice.voiceId}',
               ),
+              isDefault: isDefault,
+              color: isDefault || isCurrent
+                  ? accent
+                  : _sheetInk.withValues(alpha: 0.64),
+              accent: accent,
+              onSetDefault: onSetDefault,
+            ),
           ],
         ),
       ),

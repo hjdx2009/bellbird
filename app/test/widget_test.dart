@@ -46,7 +46,9 @@ void main() {
       expect(find.text('温润女播音'), findsOneWidget);
       expect(find.text('文学 · 都市'), findsNothing);
       expect(find.byIcon(Icons.check_rounded), findsOneWidget);
-      expect(find.text('已设为默认音色'), findsNothing);
+      expect(find.text('默认音色'), findsOneWidget);
+      expect(find.text('设为默认'), findsNothing);
+      expect(find.byIcon(Icons.keyboard_arrow_down_rounded), findsOneWidget);
       expect(find.text('设为系统默认语音'), findsOneWidget);
       expect(find.byKey(const Key('open_tts_settings_btn')), findsOneWidget);
       // Verify zero 24kHz jargon on home screen
@@ -87,11 +89,16 @@ void main() {
         tester.getTopLeft(find.text('设为默认')).dy,
         greaterThan(tester.getBottomLeft(find.text('沉稳男旁白')).dy),
       );
-      // Set the auditioned voice as the default.
+      expect(find.byIcon(Icons.radio_button_unchecked), findsOneWidget);
+      final actionPosition = tester.getTopLeft(find.text('设为默认'));
       await tester.tap(find.byKey(const Key('default_voice_pill')));
       await tester.pumpAndSettle();
       expect(fake.defaultVoiceId, 'zh_narrator_calm');
       expect(find.byIcon(Icons.check_rounded), findsOneWidget);
+
+      expect(tester.getTopLeft(find.text('默认音色')), actionPosition);
+      expect(find.byIcon(Icons.radio_button_unchecked), findsNothing);
+      expect(find.text('设为默认'), findsNothing);
 
       // 5. Cycle speed 1.25× -> 1.5×
       expect(find.text('1.25×'), findsOneWidget);
