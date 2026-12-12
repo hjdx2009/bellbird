@@ -637,6 +637,41 @@ def quantize_weight_per_channel(w_nk: np.ndarray) -> Tuple[np.ndarray, np.ndarra
     return w_q, scales, w_zp
 
 
+def pack_int4_bytes(arr_i8: np.ndarray) -> bytes:
+    """Pack signed INT4 values [-8, 7] into ONNX opset-21 little-endian nibble pairs."""
+    flat = (arr_i8.astype(np.int8).ravel() & 0x0F).astype(np.uint8)
+    if flat.size % 2 == 1:
+        flat = np.concatenate([flat, np.zeros(1, dtype=np.uint8)])
+    return (flat[0::2] | (flat[1::2] << 4)).tobytes()
+
+
+def make_int4_initializer(name: str, arr_i8: np.ndarray) -> onnx.TensorProto:
+    t = onnx.TensorProto()
+    t.name = name
+    t.data_type = TensorProto.INT4
+    t.dims.extend(int(d) for d in arr_i8.shape)
+    t.raw_data = pack_int4_bytes(arr_i8)
+    return t
+
+
+def quantize_weight_int4_block32(w_nk: np.ndarray, block_size: int = 32) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Symmetric blockwise INT4 (group=32 along K, axis=0) for Hexagon v73+/v79 native W4A16.
+
+    w_nk: PyTorch Linear weight [N, K] -> transposed to [K, N].
+    Returns (w_q_i8 [K, N], scales [K // block_size, N], zp_i8 [K // block_size, N]).
+    """
+    w_kn = w_nk.T.astype(np.float32, copy=True)  # [K, N]
+    K, N = w_kn.shape
+    assert K % block_size == 0, f"K={K} must be divisible by block_size={block_size}"
+    nb = K // block_size
+    blocks = w_kn.reshape(nb, block_size, N)
+    max_abs = np.max(np.abs(blocks), axis=1)  # [nb, N]
+    scales = np.maximum(max_abs / 7.0, 1e-7).astype(np.float32)
+    w_q = np.clip(np.rint(blocks / scales[:, None, :]), -7, 7).astype(np.int8).reshape(K, N)
+    w_zp = np.zeros((nb, N), dtype=np.int8)
+    return w_q, scales, w_zp
+
+
 def save_calib_cache(path: str, samples: List[Dict[str, np.ndarray]]) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
     solved_patches = [s["solved_patch"] for s in samples if "solved_patch" in s]
@@ -687,6 +722,7 @@ def export_calibrated_qdq_onnx(
     layer_act_dtypes: List[str] | None = None,
     io_act_dtype: str | None = None,
     precision_tag: str | None = None,
+    weight_bits: int = 8,
 ) -> None:
     """Export HTP-v69-compatible opset-17 IR-9 QDQ ONNX graph for VoxCPM2 LocDiT V2.
 
@@ -791,12 +827,33 @@ def export_calibrated_qdq_onnx(
         nonlocal idx
         idx += 1
         w_np = dit_ref.w[f"feat_decoder.estimator.{w_key}"].numpy()
-        w_q, w_s, w_z = quantize_weight_per_channel(w_np)
-        wn = add_const(f"{tag}_w_{idx}", w_q)
-        ws = add_const(f"{tag}_ws_{idx}", w_s)
-        wz = add_const(f"{tag}_wz_{idx}", w_z)
+        # Use native group-32 INT4 for large backbone projections on v73+/v79; keep sensitive
+        # v_proj / down_proj and tiny I/O MLPs in INT8 (matching our validated CPU Q4/Q8 recipe).
+        is_sensitive = ("v_proj" in w_key) or ("down_proj" in w_key)
+        use_w4 = (
+            (weight_bits == 4)
+            and (not is_sensitive)
+            and (w_np.shape[1] % 32 == 0)
+            and (w_np.size >= 262_144)
+        )
         wdq = f"{tag}_wdq_{idx}"
-        nodes.append(helper.make_node("DequantizeLinear", [wn, ws, wz], [wdq], axis=1))
+        if use_w4:
+            w_q, w_s, w_z = quantize_weight_int4_block32(w_np, block_size=32)
+            wn = f"{tag}_w_{idx}"
+            wz = f"{tag}_wz_{idx}"
+            assert wn not in used_names and wz not in used_names
+            used_names.add(wn)
+            used_names.add(wz)
+            inits.append(make_int4_initializer(wn, w_q))
+            ws = add_const(f"{tag}_ws_{idx}", w_s)
+            inits.append(make_int4_initializer(wz, w_z))
+            nodes.append(helper.make_node("DequantizeLinear", [wn, ws, wz], [wdq], axis=0, block_size=32))
+        else:
+            w_q, w_s, w_z = quantize_weight_per_channel(w_np)
+            wn = add_const(f"{tag}_w_{idx}", w_q)
+            ws = add_const(f"{tag}_ws_{idx}", w_s)
+            wz = add_const(f"{tag}_wz_{idx}", w_z)
+            nodes.append(helper.make_node("DequantizeLinear", [wn, ws, wz], [wdq], axis=1))
         mm = f"{tag}_mm_{idx}"
         nodes.append(helper.make_node("MatMul", [x_dq, wdq], [mm]))
         cur_out = mm
@@ -812,6 +869,7 @@ def export_calibrated_qdq_onnx(
         return cur_out
 
     eps_c = add_const("rms_eps", np.array(dit_ref.EPS, dtype=np.float32))
+    axes_neg1 = add_const("axes_neg1", np.array([-1], dtype=np.int64)) if weight_bits == 4 else None
     inv_sqrt_hd = add_const("inv_sqrt_hd", np.array(1.0 / math.sqrt(float(HD)), dtype=np.float32))
     neg_one = add_const("neg_one", np.array(-1.0, dtype=np.float32))
 
@@ -878,7 +936,10 @@ def export_calibrated_qdq_onnx(
         norm = f"{tag}_norm_{idx}"
         out = f"{tag}_rn_{idx}"
         nodes.append(helper.make_node("Mul", [xs, xs], [sq]))
-        nodes.append(helper.make_node("ReduceMean", [sq], [mean], axes=[-1], keepdims=1))
+        if axes_neg1 is not None:
+            nodes.append(helper.make_node("ReduceMean", [sq, axes_neg1], [mean], keepdims=1))
+        else:
+            nodes.append(helper.make_node("ReduceMean", [sq], [mean], axes=[-1], keepdims=1))
         nodes.append(helper.make_node("Add", [mean, ep_c], [add]))
         nodes.append(helper.make_node("Sqrt", [add], [rs]))
         nodes.append(helper.make_node("Div", [xs, rs], [norm]))
@@ -1075,11 +1136,11 @@ def export_calibrated_qdq_onnx(
         [out],
         inits,
     )
-    opset_imports = [helper.make_opsetid("", 17)]
+    opset_imports = [helper.make_opsetid("", 21 if weight_bits == 4 else 17)]
     if uses_uint16:
         opset_imports.append(helper.make_opsetid("com.microsoft", 1))
     model = helper.make_model(graph, opset_imports=opset_imports)
-    model.ir_version = 9
+    model.ir_version = 10 if weight_bits == 4 else 9
 
     onnx.checker.check_model(model)
     allowed_ops = {
@@ -1441,8 +1502,8 @@ def main():
     batch_sizes = [int(x.strip()) for x in args.batch_sizes.split(",") if x.strip()]
     precisions = [x.strip().lower() for x in args.precision.split(",") if x.strip()]
     for p in precisions:
-        if p not in ("w8a16", "mixed", "w8a8"):
-            raise ValueError(f"Unsupported --precision '{p}' (expected w8a16|mixed|w8a8)")
+        if p not in ("w4a16", "w8a16", "mixed", "w8a8"):
+            raise ValueError(f"Unsupported --precision '{p}' (expected w4a16|w8a16|mixed|w8a8)")
 
     safetensors_path = os.path.join(args.hf_dir, "model.safetensors")
     config_path = os.path.join(args.hf_dir, "config.json")
@@ -1498,6 +1559,21 @@ def main():
     print(f"[trace] Recorded {len(trace)} distinct activation tensors.")
 
     b1_verify_paths: Dict[str, str] = {}
+
+    if "w4a16" in precisions:
+        for bs in batch_sizes:
+            p_out = os.path.join(args.out_dir, f"locdit_v2_real_b{bs}_w4a16.onnx")
+            export_calibrated_qdq_onnx(
+                dit_ref,
+                trace,
+                p_out,
+                dtype_act="uint16",
+                batch_size=bs,
+                precision_tag="w4a16",
+                weight_bits=4,
+            )
+            if bs == 1:
+                b1_verify_paths["W4A16"] = p_out
 
     if "w8a16" in precisions:
         for bs in batch_sizes:
@@ -1558,6 +1634,13 @@ def main():
 
     # Verify B=4 lane independence against B=1 for every exported precision that has both B=1 and B=4
     if 1 in batch_sizes and 4 in batch_sizes:
+        if "w4a16" in precisions:
+            verify_b4_lane_independence(
+                os.path.join(args.out_dir, "locdit_v2_real_b1_w4a16.onnx"),
+                os.path.join(args.out_dir, "locdit_v2_real_b4_w4a16.onnx"),
+                all_samples,
+                label="W4A16",
+            )
         if "w8a16" in precisions:
             verify_b4_lane_independence(
                 os.path.join(args.out_dir, "locdit_v2_real_b1_w8a16.onnx"),

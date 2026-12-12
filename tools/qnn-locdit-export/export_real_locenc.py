@@ -42,6 +42,8 @@ from export_real_locdit import (
     calc_metrics,
     collect_real_calibration_trajectories,
     compute_act_qparams,
+    make_int4_initializer,
+    quantize_weight_int4_block32,
     quantize_weight_per_channel,
     rms_norm_pt,
     save_calib_cache,
@@ -219,6 +221,7 @@ def export_locenc_qdq_onnx(
     batch_size: int = 1,
     dtype_act: str = "uint16",
     fp16_down_layers: Set[int] | None = None,
+    weight_bits: int = 8,
 ) -> None:
     """Export HTP-v69-compatible opset-17 IR-9 QDQ ONNX graph for VoxCPM2 LocEnc + enc_to_lm_proj."""
     assert batch_size >= 1
@@ -307,12 +310,25 @@ def export_locenc_qdq_onnx(
         nonlocal idx
         idx += 1
         w_np = enc_ref.w[w_key].numpy()
-        w_q, w_s, w_z = quantize_weight_per_channel(w_np)
-        wn = add_const(f"{tag}_w_{idx}", w_q)
-        ws = add_const(f"{tag}_ws_{idx}", w_s)
-        wz = add_const(f"{tag}_wz_{idx}", w_z)
+        use_w4 = (weight_bits == 4) and (w_np.shape[1] % 32 == 0) and (w_np.size >= 262_144)
         wdq = f"{tag}_wdq_{idx}"
-        nodes.append(helper.make_node("DequantizeLinear", [wn, ws, wz], [wdq], axis=1))
+        if use_w4:
+            w_q, w_s, w_z = quantize_weight_int4_block32(w_np, block_size=32)
+            wn = f"{tag}_w_{idx}"
+            wz = f"{tag}_wz_{idx}"
+            assert wn not in used_names and wz not in used_names
+            used_names.add(wn)
+            used_names.add(wz)
+            inits.append(make_int4_initializer(wn, w_q))
+            ws = add_const(f"{tag}_ws_{idx}", w_s)
+            inits.append(make_int4_initializer(wz, w_z))
+            nodes.append(helper.make_node("DequantizeLinear", [wn, ws, wz], [wdq], axis=0, block_size=32))
+        else:
+            w_q, w_s, w_z = quantize_weight_per_channel(w_np)
+            wn = add_const(f"{tag}_w_{idx}", w_q)
+            ws = add_const(f"{tag}_ws_{idx}", w_s)
+            wz = add_const(f"{tag}_wz_{idx}", w_z)
+            nodes.append(helper.make_node("DequantizeLinear", [wn, ws, wz], [wdq], axis=1))
         mm = f"{tag}_mm_{idx}"
         nodes.append(helper.make_node("MatMul", [x_dq, wdq], [mm]))
         cur_out = mm
@@ -328,6 +344,7 @@ def export_locenc_qdq_onnx(
         return cur_out
 
     eps_c = add_const("rms_eps", np.array(enc_ref.EPS, dtype=np.float32))
+    axes_neg1 = add_const("axes_neg1", np.array([-1], dtype=np.int64)) if weight_bits == 4 else None
     inv_sqrt_hd = add_const("inv_sqrt_hd", np.array(1.0 / math.sqrt(float(HD)), dtype=np.float32))
     neg_one = add_const("neg_one", np.array(-1.0, dtype=np.float32))
 
@@ -387,7 +404,10 @@ def export_locenc_qdq_onnx(
         norm = f"{tag}_norm_{idx}"
         out = f"{tag}_rn_{idx}"
         nodes.append(helper.make_node("Mul", [xs, xs], [sq]))
-        nodes.append(helper.make_node("ReduceMean", [sq], [mean], axes=[-1], keepdims=1))
+        if axes_neg1 is not None:
+            nodes.append(helper.make_node("ReduceMean", [sq, axes_neg1], [mean], keepdims=1))
+        else:
+            nodes.append(helper.make_node("ReduceMean", [sq], [mean], axes=[-1], keepdims=1))
         nodes.append(helper.make_node("Add", [mean, ep_c], [add]))
         nodes.append(helper.make_node("Sqrt", [add], [rs]))
         nodes.append(helper.make_node("Div", [xs, rs], [norm]))
@@ -514,11 +534,11 @@ def export_locenc_qdq_onnx(
         [out],
         inits,
     )
-    opset_imports = [helper.make_opsetid("", 17)]
+    opset_imports = [helper.make_opsetid("", 21 if weight_bits == 4 else 17)]
     if act_qdq_domain:
         opset_imports.append(helper.make_opsetid(act_qdq_domain, 1))
     model = helper.make_model(graph, opset_imports=opset_imports)
-    model.ir_version = 9
+    model.ir_version = 10 if weight_bits == 4 else 9
 
     onnx.checker.check_model(model)
     allowed_ops = {
@@ -544,6 +564,7 @@ def verify_locenc_models(
     eval_patches: np.ndarray,
     b1_path: str,
     b4_path: str,
+    weight_bits: int = 8,
 ) -> dict:
     so = ort.SessionOptions()
     so.intra_op_num_threads = 8
@@ -587,8 +608,10 @@ def verify_locenc_models(
     print(f"[LocEnc B=4 zero-pad B=2]   active-lane max_abs vs B=1 = {[round(d, 7) for d in pad_diffs]} (max={max_pad_diff:.2e})")
     print("=========================================================================\n")
 
-    assert cos1 > 0.999 and snr1 > 28.0, f"LocEnc B=1 gate FAILED: cos={cos1}, snr={snr1}"
-    assert cos4 > 0.999 and snr4 > 28.0, f"LocEnc B=4 gate FAILED: cos={cos4}, snr={snr4}"
+    min_cos = 0.995 if weight_bits == 4 else 0.999
+    min_snr = 18.0 if weight_bits == 4 else 28.0
+    assert cos1 > min_cos and snr1 > min_snr, f"LocEnc B=1 gate FAILED: cos={cos1}, snr={snr1}"
+    assert cos4 > min_cos and snr4 > min_snr, f"LocEnc B=4 gate FAILED: cos={cos4}, snr={snr4}"
     assert max_lane_diff < 1e-4, f"LocEnc B=4 lane leakage! max_lane_diff={max_lane_diff}"
     assert max_pad_diff < 1e-4, f"LocEnc B=4 zero-pad lane leakage! max_pad_diff={max_pad_diff}"
     print("[PASS] LocEnc B=1 & B=4 host gates and lane-isolation PASSED!")
@@ -609,6 +632,13 @@ def main():
     parser.add_argument(
         "--calib-cache",
         default="/tmp/bellbird-hetero/tools/qnn-locdit-export/_calib_v2_cache.npz",
+    )
+    parser.add_argument(
+        "--weight-bits",
+        type=int,
+        choices=[4, 8],
+        default=8,
+        help="Weight quantization bit-width: 8 (W8A16 for v69+) or 4 (group-32 W4A16 for v73+/v79)",
     )
     args = parser.parse_args()
 
@@ -675,12 +705,13 @@ def main():
 
     fp16_down_layers = detect_outlier_down_layers(trace, enc_ref.LAYERS)
 
-    b1_path = os.path.join(args.out_dir, "locenc_v2_real_b1_w8a16.onnx")
-    b4_path = os.path.join(args.out_dir, "locenc_v2_real_b4_w8a16.onnx")
-    export_locenc_qdq_onnx(enc_ref, trace, b1_path, batch_size=1, dtype_act="uint16", fp16_down_layers=fp16_down_layers)
-    export_locenc_qdq_onnx(enc_ref, trace, b4_path, batch_size=4, dtype_act="uint16", fp16_down_layers=fp16_down_layers)
+    ptag = "w4a16" if args.weight_bits == 4 else "w8a16"
+    b1_path = os.path.join(args.out_dir, f"locenc_v2_real_b1_{ptag}.onnx")
+    b4_path = os.path.join(args.out_dir, f"locenc_v2_real_b4_{ptag}.onnx")
+    export_locenc_qdq_onnx(enc_ref, trace, b1_path, batch_size=1, dtype_act="uint16", fp16_down_layers=fp16_down_layers, weight_bits=args.weight_bits)
+    export_locenc_qdq_onnx(enc_ref, trace, b4_path, batch_size=4, dtype_act="uint16", fp16_down_layers=fp16_down_layers, weight_bits=args.weight_bits)
 
-    verify_locenc_models(enc_ref, eval_patches, b1_path, b4_path)
+    verify_locenc_models(enc_ref, eval_patches, b1_path, b4_path, weight_bits=args.weight_bits)
 
 
 if __name__ == "__main__":
