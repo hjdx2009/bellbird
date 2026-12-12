@@ -132,6 +132,17 @@ def classify_module(name: str) -> TensorModule:
     return TensorModule.OTHER
 
 
+def validate_g32_linear(name: str, shape: tuple[int, ...], group_size: int) -> None:
+    """The runtime binds these weights as 2D Q4/Q8 matrices with 32-element groups."""
+    if group_size != 32:
+        raise ValueError(f"{name}: expected group_size=32, got {group_size}")
+    if len(shape) != 2 or min(shape) <= 0 or shape[1] % 32:
+        raise ValueError(
+            f"{name}: expected positive [out_features, in_features] with "
+            f"in_features divisible by 32, got shape {shape}"
+        )
+
+
 def select_quant_dtype(
     name: str,
     module: TensorModule,
@@ -141,7 +152,10 @@ def select_quant_dtype(
     """Mixed-precision layer-wise quantization policy aligned with `docs/SPEC.md`."""
     low = name.lower()
     # Keep 1D norms, biases, and Snake alpha parameters in FP32 for numerical stability
-    if len(shape) == 1 or "norm" in low or "bias" in low or "snake" in low or "alpha" in low:
+    if "norm" in low or "bias" in low or "snake" in low or "alpha" in low:
+        return QuantDType.F32, 0
+    quantized_module = module in (TensorModule.CODE_PREDICTOR, TensorModule.TALKER)
+    if len(shape) == 1 and not (quantized_module and low.endswith(".weight")):
         return QuantDType.F32, 0
 
     if module == TensorModule.TEXT_EMBEDDING:
@@ -151,10 +165,9 @@ def select_quant_dtype(
         # Vocoder weights remain FP16 to preserve 24kHz high-frequency fidelity
         return QuantDType.F16, 0
 
-    # Quantizable 2D linear projections must have K divisible by group_size (32)
-    can_block_quant = len(shape) == 2 and (shape[1] % cfg.group_size == 0)
-    if not can_block_quant:
+    if not quantized_module:
         return QuantDType.F16, 0
+    validate_g32_linear(name, shape, cfg.group_size)
 
     if module == TensorModule.CODE_PREDICTOR:
         if "lm_head" in low or "embed" in low or "codebook" in low or "small_to_mtp_projection" in low:
@@ -163,14 +176,11 @@ def select_quant_dtype(
             return QuantDType.Q8_0G32, cfg.group_size
         return QuantDType.Q4_0G32, cfg.group_size
 
-    if module == TensorModule.TALKER:
-        if "embed" in low or "codec_head" in low or "lm_head" in low:
-            return QuantDType.Q8_0G32, cfg.group_size
-        if cfg.high_precision_sensitive_talker and ("v_proj" in low or "down_proj" in low):
-            return QuantDType.Q8_0G32, cfg.group_size
-        return QuantDType.Q4_0G32, cfg.group_size
-
-    return QuantDType.F16, 0
+    if "embed" in low or "codec_head" in low or "lm_head" in low:
+        return QuantDType.Q8_0G32, cfg.group_size
+    if cfg.high_precision_sensitive_talker and ("v_proj" in low or "down_proj" in low):
+        return QuantDType.Q8_0G32, cfg.group_size
+    return QuantDType.Q4_0G32, cfg.group_size
 
 
 def encode_tensor_payload(arr_f32: np.ndarray, dtype: QuantDType, group_size: int) -> bytes:

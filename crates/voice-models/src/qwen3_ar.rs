@@ -157,6 +157,14 @@ enum LinearWeight<'a> {
 }
 
 impl<'a> LinearWeight<'a> {
+    fn matches(&self, rows: usize, cols: usize) -> bool {
+        let k = match self {
+            Self::Q4(v) => v.k,
+            Self::Q8(v) => v.k,
+        };
+        self.n() == rows && k == cols && rows > 0 && cols > 0
+    }
+
     #[inline]
     fn n(&self) -> usize {
         match self {
@@ -257,6 +265,65 @@ struct DecoderLayerWeights<'a> {
     down_proj: LinearWeight<'a>,
 }
 
+/// Validate the shared dimensions before deriving head counts or building RoPE.
+fn validate_decoder_layers(layers: &[DecoderLayerWeights<'_>], name: &str) -> Result<(), TtsError> {
+    let first = layers
+        .first()
+        .ok_or_else(|| TtsError::InvalidModel(format!("empty {name}")))?;
+    let h = first.input_norm.len();
+    let d = first.q_norm.len();
+    let q = first.q_proj.n();
+    let kv = first.k_proj.n();
+    let inter = first.gate_proj.n();
+    if d == 0 || d % 2 != 0 || q == 0 || kv == 0 || kv % d != 0 || q % kv != 0 {
+        return Err(TtsError::InvalidModel(format!(
+            "invalid {name} GQA q={q}, kv={kv}, head_dim={d}"
+        )));
+    }
+    for (i, l) in layers.iter().enumerate() {
+        if l.input_norm.len() != h
+            || l.post_attn_norm.len() != h
+            || l.q_norm.len() != d
+            || l.k_norm.len() != d
+            || !l.q_proj.matches(q, h)
+            || !l.k_proj.matches(kv, h)
+            || !l.v_proj.matches(kv, h)
+            || !l.o_proj.matches(h, q)
+            || !l.gate_proj.matches(inter, h)
+            || !l.up_proj.matches(inter, h)
+            || !l.down_proj.matches(h, inter)
+        {
+            return Err(TtsError::InvalidModel(format!(
+                "inconsistent {name} layer {i}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_layer_indices(
+    container: &QttsContainer,
+    prefix: &str,
+    count: usize,
+) -> Result<(), TtsError> {
+    for entry in &container.tensors {
+        if let Some(suffix) = entry.name.strip_prefix(prefix) {
+            if suffix
+                .split('.')
+                .next()
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_none_or(|i| i >= count)
+            {
+                return Err(TtsError::InvalidModel(format!(
+                    "unexpected layer tensor {}",
+                    entry.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 struct TextProjectionWeights<'a> {
     fc1_w: LinearWeight<'a>,
     fc1_b: Vec<f32>,
@@ -329,6 +396,7 @@ impl Qwen3ArSharedCache {
 /// Zero-copy `Qwen3-TTS-12Hz-1.7B-CustomVoice` AR engine borrowing weights directly from
 /// `QttsContainer` (`mmap`) and `RepackCache` (`mmap`).
 pub struct Qwen3ArEngine<'a> {
+    pub(crate) thermal_status: Option<Arc<std::sync::atomic::AtomicU8>>,
     pub dims: Qwen3ArDims,
     pub tokenizer: Arc<Qwen3Tokenizer>,
     backend: KleidiCpuBackend,
@@ -394,6 +462,8 @@ impl<'a> Qwen3ArEngine<'a> {
             ));
         }
 
+        check_layer_indices(container, "talker.model.layers.", talker_layers.len())?;
+        validate_decoder_layers(&talker_layers, "Talker")?;
         let t0 = &talker_layers[0];
         let talker_hidden = t0.input_norm.len();
         let talker_head_dim = t0.q_norm.len();
@@ -420,6 +490,12 @@ impl<'a> Qwen3ArEngine<'a> {
             ));
         }
 
+        check_layer_indices(
+            container,
+            "talker.code_predictor.model.layers.",
+            cp_layers.len(),
+        )?;
+        validate_decoder_layers(&cp_layers, "Code Predictor")?;
         let cp0 = &cp_layers[0];
         let cp_hidden = cp0.input_norm.len();
         let cp_head_dim = cp0.q_norm.len();
@@ -438,9 +514,11 @@ impl<'a> Qwen3ArEngine<'a> {
                 repack,
                 "talker.code_predictor.small_to_mtp_projection.weight",
             )?;
+            let bias_name = "talker.code_predictor.small_to_mtp_projection.bias";
             let b = container
-                .tensor_f32_vec("talker.code_predictor.small_to_mtp_projection.bias")
-                .ok();
+                .tensor_bytes(bias_name)
+                .map(|_| container.tensor_f32_vec(bias_name))
+                .transpose()?;
             (Some(w), b)
         } else {
             (None, None)
@@ -464,6 +542,42 @@ impl<'a> Qwen3ArEngine<'a> {
         }
         let cp_vocab = lm_heads[0].n();
         let cp_steps = lm_heads.len();
+
+        let mid = text_projection.fc1_b.len();
+        if text_embedding.rows() != tokenizer.vocab_size
+            || !text_projection.fc1_w.matches(mid, text_embedding.dim())
+            || !text_projection.fc2_w.matches(talker_hidden, mid)
+            || text_projection.fc2_b.len() != talker_hidden
+            || talker_final_norm.len() != talker_hidden
+            || talker_codec_embedding.dim() != talker_hidden
+            || talker_codec_embedding.rows() != talker_codec_vocab
+            || !talker_codec_head.matches(talker_codec_vocab, talker_hidden)
+            || talker_codec_vocab > u16::MAX as usize + 1
+        {
+            return Err(TtsError::InvalidModel(
+                "inconsistent Talker embedding, projection or output shape".into(),
+            ));
+        }
+        if cp_steps != NUM_CODEBOOKS - 1
+            || cp_final_norm.len() != cp_hidden
+            || cp_vocab > u16::MAX as usize + 1
+            || !small_to_mtp_w
+                .as_ref()
+                .map_or(cp_hidden == talker_hidden, |w| {
+                    w.matches(cp_hidden, talker_hidden)
+                })
+            || small_to_mtp_b
+                .as_ref()
+                .is_some_and(|b| b.len() != cp_hidden)
+            || lm_heads.iter().any(|w| !w.matches(cp_vocab, cp_hidden))
+            || codec_embeddings
+                .iter()
+                .any(|e| e.rows() != cp_vocab || e.dim() != talker_hidden)
+        {
+            return Err(TtsError::InvalidModel(
+                "inconsistent Code Predictor projection, heads or embeddings".into(),
+            ));
+        }
 
         let dims = Qwen3ArDims {
             talker_layers: talker_layers.len(),
@@ -511,6 +625,7 @@ impl<'a> Qwen3ArEngine<'a> {
         };
 
         Ok(Self {
+            thermal_status: None,
             dims,
             tokenizer,
             backend: KleidiCpuBackend::new(isa),
@@ -1189,6 +1304,7 @@ impl<'a> Qwen3ArEngine<'a> {
         let mut talker_lane_ids: Vec<usize> = Vec::with_capacity(batch);
         let mut talker_lane_pos: Vec<usize> = Vec::with_capacity(batch);
 
+        let mut limited = None;
         loop {
             if let Some(tok) = cancel {
                 if tok.is_cancelled() {
@@ -1196,6 +1312,8 @@ impl<'a> Qwen3ArEngine<'a> {
                 }
             }
             active_cp.clear();
+            let pool =
+                crate::qwen3_tts::frame_pool(pool, &mut limited, self.thermal_status.as_deref());
             for b in 0..batch {
                 if !finished[b] {
                     active_cp.push(b);
@@ -1231,7 +1349,8 @@ impl<'a> Qwen3ArEngine<'a> {
                 &mut cp_scratch,
                 &mut batch_frames[..m_cp],
                 &mut batch_next_talker_in[..m_cp * h],
-            );
+                cancel,
+            )?;
             let cp_step_ms = t_cp.elapsed().as_secs_f64() * 1000.0;
             let cp_share = cp_step_ms / (m_cp as f64);
 
@@ -1520,7 +1639,10 @@ impl<'a> Qwen3ArEngine<'a> {
             &mut rng,
         );
 
+        let mut limited = None;
         for step in 0..cfg.max_frames {
+            let pool =
+                crate::qwen3_tts::frame_pool(pool, &mut limited, self.thermal_status.as_deref());
             if let Some(tok) = cancel {
                 if tok.is_cancelled() {
                     return Err(TtsError::Cancelled);
@@ -1551,7 +1673,8 @@ impl<'a> Qwen3ArEngine<'a> {
                 &mut cp_scratch,
                 &mut frame,
                 &mut next_talker_in,
-            );
+                cancel,
+            )?;
             cp_total_ms += t_cp.elapsed().as_secs_f64() * 1000.0;
             frames.push(frame);
             on_frame(frame)?;
@@ -1921,7 +2044,8 @@ impl<'a> Qwen3ArEngine<'a> {
         sc: &mut CpScratch,
         frame_out: &mut [u16; NUM_CODEBOOKS],
         talker_sum_out: &mut [f32],
-    ) {
+        cancel: Option<&CancelToken>,
+    ) -> Result<(), TtsError> {
         let cp = &self.cp;
         let h = cp.hidden_size;
         let q_dim = cp.num_heads * cp.head_dim;
@@ -1936,7 +2060,16 @@ impl<'a> Qwen3ArEngine<'a> {
 
         // Run 5 CP layers for 2 prefill tokens (pos 0, pos 1)
         for (l_idx, layer) in cp.layers.iter().enumerate() {
-            rmsnorm_batch(&sc.hidden_2, &layer.input_norm, h, DEFAULT_RMS_EPS, &mut sc.normed_2);
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                return Err(TtsError::Cancelled);
+            }
+            rmsnorm_batch(
+                &sc.hidden_2,
+                &layer.input_norm,
+                h,
+                DEFAULT_RMS_EPS,
+                &mut sc.normed_2,
+            );
             layer
                 .q_proj
                 .matmul(&self.backend, pool, arena, 2, &sc.normed_2, &mut sc.q_2);
@@ -2028,6 +2161,9 @@ impl<'a> Qwen3ArEngine<'a> {
 
         // Step B: Autoregressive CP steps `g = 1 .. cp.num_steps` (generating `cb2..cb15`)
         for g in 1..cp.num_steps {
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                return Err(TtsError::Cancelled);
+            }
             // Embed `prev_cb` (`cb_g`) using `cp.codec_embeddings[g - 1]` (2048-d), accumulate into `talker_sum_out`,
             // and project through `small_to_mtp_projection` (2048 -> 1024).
             cp.codec_embeddings[g - 1].lookup(prev_cb as usize, &mut sc.emb_2048);
@@ -2040,7 +2176,15 @@ impl<'a> Qwen3ArEngine<'a> {
             let seq_len = pos + 1;
 
             for (l_idx, layer) in cp.layers.iter().enumerate() {
-                rmsnorm(&sc.hidden_1, &layer.input_norm, DEFAULT_RMS_EPS, &mut sc.normed_1);
+                if cancel.is_some_and(CancelToken::is_cancelled) {
+                    return Err(TtsError::Cancelled);
+                }
+                rmsnorm(
+                    &sc.hidden_1,
+                    &layer.input_norm,
+                    DEFAULT_RMS_EPS,
+                    &mut sc.normed_1,
+                );
                 layer
                     .q_proj
                     .matmul(&self.backend, pool, arena, 1, &sc.normed_1, &mut sc.q_1);
@@ -2121,6 +2265,7 @@ impl<'a> Qwen3ArEngine<'a> {
 
         // Accumulate final codebook embedding `cp.codec_embeddings[cp_steps - 1][cb_last]` into `talker_sum_out`!
         cp.codec_embeddings[cp.num_steps - 1].add_lookup(prev_cb as usize, talker_sum_out);
+        Ok(())
     }
 
     /// Batched 5-layer Code Predictor (`L <= 16` L1-resident KV per lane) decoding `cb1..cb15`
@@ -2139,7 +2284,8 @@ impl<'a> Qwen3ArEngine<'a> {
         sc: &mut CpBatchScratch,
         frames_out: &mut [[u16; NUM_CODEBOOKS]],
         talker_sum_out: &mut [f32],
-    ) {
+        cancel: Option<&CancelToken>,
+    ) -> Result<(), TtsError> {
         let cp = &self.cp;
         let h = cp.hidden_size;
         let q_dim = cp.num_heads * cp.head_dim;
@@ -2167,6 +2313,9 @@ impl<'a> Qwen3ArEngine<'a> {
         );
 
         for (l_idx, layer) in cp.layers.iter().enumerate() {
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                return Err(TtsError::Cancelled);
+            }
             rmsnorm_batch(
                 &sc.hidden_2[..m2 * h],
                 &layer.input_norm,
@@ -2326,6 +2475,9 @@ impl<'a> Qwen3ArEngine<'a> {
 
         // Step B: Autoregressive CP steps `g = 1 .. cp.num_steps` (`cb2..cb15`, batched `m`)
         for g in 1..cp.num_steps {
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                return Err(TtsError::Cancelled);
+            }
             for a in 0..m {
                 let emb_slice = &mut sc.emb_2048[a * talker_h..(a + 1) * talker_h];
                 cp.codec_embeddings[g - 1].lookup(prev_cb[a] as usize, emb_slice);
@@ -2346,6 +2498,9 @@ impl<'a> Qwen3ArEngine<'a> {
             let seq_len = pos + 1;
 
             for (l_idx, layer) in cp.layers.iter().enumerate() {
+                if cancel.is_some_and(CancelToken::is_cancelled) {
+                    return Err(TtsError::Cancelled);
+                }
                 rmsnorm_batch(
                     &sc.hidden_1[..m * h],
                     &layer.input_norm,
@@ -2504,6 +2659,7 @@ impl<'a> Qwen3ArEngine<'a> {
                 &mut talker_sum_out[a * talker_h..(a + 1) * talker_h],
             );
         }
+        Ok(())
     }
 
     #[inline]
@@ -2868,6 +3024,11 @@ fn load_linear<'a>(
             let view = repack.get(name).ok_or_else(|| {
                 TtsError::InvalidModel(format!("missing repacked Q4 tensor in RepackCache: {name}"))
             })?;
+            if entry.ndim != 2 || entry.shape[..2] != [view.n as u64, view.k as u64] {
+                return Err(TtsError::InvalidModel(format!(
+                    "repacked dimensions differ for {name}"
+                )));
+            }
             Ok(LinearWeight::Q4(view))
         }
         QuantDType::Q8_0G32 => Ok(LinearWeight::Q8(container.tensor_q8_view(name)?)),
@@ -2894,7 +3055,7 @@ fn load_embedding<'a>(
     let dim = entry.shape[1] as usize;
     match entry.dtype {
         QuantDType::F16 => {
-            if bytes.len() < rows * dim * 2 {
+            if rows.checked_mul(dim).and_then(|n| n.checked_mul(2)) != Some(bytes.len()) {
                 return Err(TtsError::InvalidModel(format!(
                     "truncated F16 embedding {name}"
                 )));
@@ -3411,6 +3572,50 @@ mod tests {
     }
 
     #[test]
+    fn rejects_mismatched_late_decoder_layers_and_invalid_gqa() {
+        let tmp = std::env::temp_dir().join(format!("voice_ar_shapes_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("tiny.qtts");
+        build_tiny_qtts(&path);
+        let profile = DeviceProfile::probe();
+        let mut container =
+            QttsContainer::open(&ModelSource::FilePath(path.to_string_lossy().into_owned()))
+                .unwrap();
+        let repack = container
+            .open_or_build_repack_cache(&tmp.join("repack"), profile.isa_tier)
+            .unwrap();
+        for name in [
+            "talker.model.layers.1.self_attn.v_proj.weight",
+            "talker.code_predictor.lm_head.14.weight",
+        ] {
+            let idx = container
+                .tensors
+                .iter()
+                .position(|e| e.name == name)
+                .unwrap();
+            // Preserve payload size, group alignment, and rank while changing matrix dimensions.
+            let original = container.tensors[idx].shape;
+            container.tensors[idx].shape[0] /= 2;
+            container.tensors[idx].shape[1] *= 2;
+            assert!(matches!(
+                Qwen3ArEngine::load(&container, &repack, profile.isa_tier),
+                Err(TtsError::InvalidModel(_))
+            ));
+            container.tensors[idx].shape = original;
+        }
+        let mut engine = Qwen3ArEngine::load(&container, &repack, profile.isa_tier).unwrap();
+        engine.talker_layers[0].q_norm.clear();
+        assert!(validate_decoder_layers(&engine.talker_layers, "Talker").is_err());
+        if let LinearWeight::Q4(ref mut k) = engine.cp.layers[0].k_proj {
+            k.n = 48; // 4 query heads cannot be grouped into 3 KV heads.
+        }
+        assert!(
+            matches!(validate_decoder_layers(&engine.cp.layers, "CP"), Err(TtsError::InvalidModel(msg)) if msg.contains("GQA"))
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn tiny_qwen3_ar_engine_runs_end_to_end_both_modes() {
         let tmp = std::env::temp_dir().join(format!("voice_tiny_ar_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -3433,6 +3638,31 @@ mod tests {
         assert_eq!(engine.dims.cp_steps, 15);
 
         let pool = ClusterThreadPool::for_role(&profile, ClusterRole::PerfSteady, Some(2));
+        // Call CP directly so no outer Talker cancellation check can mask a missing CP check.
+        let token = CancelToken::new();
+        token.cancel();
+        let h = engine.dims.talker_hidden;
+        let arena = StaticArena::new(1024 * 1024);
+        let mut scratch = CpScratch::new(&engine.cp);
+        let mut frame = [0; NUM_CODEBOOKS];
+        let mut sum = vec![0.; h];
+        let input = vec![0.; h];
+        let mut rng = SplitMix64::new(42);
+        assert_eq!(
+            engine.run_code_predictor_frame(
+                &pool,
+                &arena,
+                &input,
+                &input,
+                &ArGenerateConfig::default(),
+                &mut rng,
+                &mut scratch,
+                &mut frame,
+                &mut sum,
+                Some(&token)
+            ),
+            Err(TtsError::Cancelled)
+        );
         for non_streaming in [true, false] {
             let out = engine
                 .generate_codes(

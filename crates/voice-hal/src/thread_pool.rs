@@ -7,12 +7,30 @@
 //!   barrier latency on short GEMV / TinyGEMM dispatches while sleeping cleanly between
 //!   utterances for audiobook battery life.
 
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 use crate::topology::DeviceProfile;
+
+thread_local! {
+    // Identity only. The pointer is never dereferenced.
+    static ACTIVE_POOL: Cell<*const SharedPool> = const { Cell::new(std::ptr::null()) };
+}
+
+fn in_callback(pool: &SharedPool, f: impl FnOnce()) {
+    struct Reset(*const SharedPool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ACTIVE_POOL.set(self.0);
+        }
+    }
+    let _reset = Reset(ACTIVE_POOL.replace(pool));
+    f();
+}
 
 /// Default active spin iterations (~12k pause cycles ≈ 150–250 µs on mobile/desktop CPUs)
 /// before background workers park on `Condvar` for rapid C-state entry & audiobook battery savings.
@@ -101,6 +119,9 @@ struct SharedPool {
     cold_wakeups: CachePadded<AtomicUsize>,
     /// Lock-free job descriptor synchronized by `epoch` (caller->workers) and `done_count` (workers->caller).
     job: UnsafeCell<JobDesc>,
+    affinity_failures: AtomicUsize,
+    failed: AtomicBool,
+    panic_payloads: Mutex<Vec<Box<dyn std::any::Any + Send>>>,
     /// Cold-path sleep lock/condvar; untouched during active bursts when `parked_workers == 0`.
     park_lock: Mutex<()>,
     wake_cv: Condvar,
@@ -165,7 +186,11 @@ pub struct ClusterThreadPool {
 
 impl ClusterThreadPool {
     /// Build a pool sized and pinned according to `DeviceProfile` and `ClusterRole`.
-    pub fn for_role(profile: &DeviceProfile, role: ClusterRole, max_threads: Option<usize>) -> Self {
+    pub fn for_role(
+        profile: &DeviceProfile,
+        role: ClusterRole,
+        max_threads: Option<usize>,
+    ) -> Self {
         let mut cores = match role {
             ClusterRole::PerfSteady => profile.steady_perf_cores(),
             ClusterRole::PrimeBurst => profile.prime_cores(),
@@ -189,7 +214,11 @@ impl ClusterThreadPool {
     }
 
     fn with_cores_and_spin(role: ClusterRole, core_ids: Vec<usize>, spin_iters: usize) -> Self {
-        let core_ids = if core_ids.is_empty() { vec![0] } else { core_ids };
+        let core_ids = if core_ids.is_empty() {
+            vec![0]
+        } else {
+            core_ids
+        };
         let num_bg = core_ids.len().saturating_sub(1);
 
         let shared = Arc::new(SharedPool {
@@ -198,6 +227,9 @@ impl ClusterThreadPool {
             done_count: CachePadded(AtomicUsize::new(0)),
             parked_workers: CachePadded(AtomicUsize::new(0)),
             cold_wakeups: CachePadded(AtomicUsize::new(0)),
+            affinity_failures: AtomicUsize::new(0),
+            failed: AtomicBool::new(false),
+            panic_payloads: Mutex::new(Vec::new()),
             job: UnsafeCell::new(JobDesc {
                 func: None,
                 ctx: std::ptr::null(),
@@ -242,6 +274,18 @@ impl ClusterThreadPool {
         &self.core_ids
     }
 
+    /// Workers that could not pin and retained their inherited OS affinity.
+    pub fn affinity_failures(&self) -> usize {
+        self.shared.affinity_failures.load(Ordering::Relaxed)
+    }
+
+    fn check_health(&self) {
+        assert!(
+            !self.shared.failed.load(Ordering::Acquire),
+            "voice worker pool poisoned by callback panic"
+        );
+    }
+
     /// Number of background workers currently parked in idle sleep.
     pub fn parked_workers(&self) -> usize {
         self.shared.parked_workers.0.load(Ordering::Acquire)
@@ -272,24 +316,42 @@ impl ClusterThreadPool {
     }
 
     /// Execute `f(start, end)` in parallel across `[0, total_items)` in multiples of `grain`.
+    /// Same-pool recursion runs locally. A worker panic is resumed on the caller
+    /// after the barrier, and subsequent dispatches panic before publishing work.
     /// Every chunk `[start, end)` satisfies `start % grain == 0` (ideal for KleidiAI `n_step` tiles!).
     pub fn parallel_for<F>(&self, total_items: usize, grain: usize, f: F)
     where
         F: Fn(usize, usize) + Sync,
     {
+        self.check_health();
         if total_items == 0 {
             return;
         }
         let grain = grain.max(1);
         let n_threads = self.core_ids.len();
-        let total_tiles = (total_items + grain - 1) / grain;
-        if n_threads <= 1 || total_tiles <= 1 {
-            f(0, total_items);
+        let total_tiles = total_items.div_ceil(grain);
+        let active = ACTIVE_POOL.get();
+        if std::ptr::eq(active, Arc::as_ptr(&self.shared)) || n_threads <= 1 || total_tiles <= 1 {
+            in_callback(&self.shared, || f(0, total_items));
             return;
         }
 
         let num_bg = n_threads - 1;
-        let _dispatch_guard = self.acquire_dispatch_lock();
+        let _dispatch_guard = if active.is_null() {
+            self.acquire_dispatch_lock()
+        } else if self
+            .dispatch_busy
+            .0
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            DispatchGuard(&self.dispatch_busy.0)
+        } else {
+            // A nested call must never block on an ancestor or a cross-pool cycle.
+            in_callback(&self.shared, || f(0, total_items));
+            return;
+        };
+        self.check_health(); // another caller may have failed while we waited
         let active_threads = n_threads.min(total_tiles);
 
         unsafe fn trampoline<F: Fn(usize, usize) + Sync>(ctx: *const (), start: usize, end: usize) {
@@ -331,7 +393,13 @@ impl ClusterThreadPool {
 
         // Caller thread executes slice 0 immediately (zero handoff latency!).
         if let Some((start, end)) = compute_slice(0, active_threads, total_items, grain) {
-            f(start, end);
+            in_callback(&self.shared, || f(start, end));
+        }
+        // No worker may still borrow f when the original panic is resumed.
+        drop(_wait_guard);
+        if self.shared.failed.load(Ordering::Acquire) {
+            let payload = self.shared.panic_payloads.lock().unwrap().remove(0);
+            resume_unwind(payload);
         }
     }
 }
@@ -361,7 +429,7 @@ fn compute_slice(
     if worker_id >= active_workers {
         return None;
     }
-    let total_tiles = (total_items + grain - 1) / grain;
+    let total_tiles = total_items.div_ceil(grain);
     let base_tiles = total_tiles / active_workers;
     let rem_tiles = total_tiles % active_workers;
     let start_tile = worker_id * base_tiles + worker_id.min(rem_tiles);
@@ -370,7 +438,9 @@ fn compute_slice(
         return None;
     }
     let start = start_tile * grain;
-    let end = ((start_tile + my_tiles) * grain).min(total_items);
+    let end = (start_tile + my_tiles)
+        .saturating_mul(grain)
+        .min(total_items);
     if start < end {
         Some((start, end))
     } else {
@@ -379,7 +449,9 @@ fn compute_slice(
 }
 
 fn worker_loop(worker_id: usize, core_id: usize, shared: Arc<SharedPool>) {
-    let _ = pin_current_thread_to_core(core_id);
+    if !pin_current_thread_to_core(core_id) {
+        shared.affinity_failures.fetch_add(1, Ordering::Relaxed);
+    }
     let mut seen_epoch = 0usize;
 
     loop {
@@ -421,14 +493,29 @@ fn worker_loop(worker_id: usize, core_id: usize, shared: Arc<SharedPool>) {
         // Caller stays blocked in `EpochWaitGuard` until all `num_bg` workers drop `_done_guard`.
         let (func, ctx, total_items, grain, active_workers) = unsafe {
             let job = &*shared.job.get();
-            (job.func, job.ctx, job.total_items, job.grain, job.active_workers)
+            (
+                job.func,
+                job.ctx,
+                job.total_items,
+                job.grain,
+                job.active_workers,
+            )
         };
 
         if worker_id < active_workers {
-            if let (Some(f), Some((start, end))) =
-                (func, compute_slice(worker_id, active_workers, total_items, grain))
-            {
-                unsafe { f(ctx, start, end) };
+            if let (Some(f), Some((start, end))) = (
+                func,
+                compute_slice(worker_id, active_workers, total_items, grain),
+            ) {
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    in_callback(&shared, || unsafe { f(ctx, start, end) });
+                }));
+                if let Err(payload) = result {
+                    // Publish before WorkerDoneGuard acknowledges this epoch. Never
+                    // drop arbitrary user panic payloads on a persistent worker.
+                    shared.panic_payloads.lock().unwrap().push(payload);
+                    shared.failed.store(true, Ordering::Release);
+                }
             }
         }
     }
@@ -499,11 +586,8 @@ mod tests {
         );
 
         // Now test idle parking with a short-spin pool.
-        let idle_pool = ClusterThreadPool::with_cores_and_spin(
-            ClusterRole::PerfSteady,
-            vec![0, 1, 2, 3],
-            64,
-        );
+        let idle_pool =
+            ClusterThreadPool::with_cores_and_spin(ClusterRole::PerfSteady, vec![0, 1, 2, 3], 64);
         idle_pool.parallel_for(128, 16, |_, _| {});
         // Wait briefly for all 3 background workers to exhaust 64 spins and park on Condvar.
         for _ in 0..100 {
@@ -564,5 +648,71 @@ mod tests {
             p.parallel_for(64, 16, |_, _| {});
             drop(p);
         }
+    }
+
+    #[test]
+    fn worker_panic_propagates_and_poison_rejects_waiters() {
+        let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0, usize::MAX]);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            pool.parallel_for(2, 1, |start, _| {
+                if start != 0 {
+                    panic!("worker sentinel");
+                }
+            })
+        }));
+        assert_eq!(
+            result.unwrap_err().downcast_ref::<&str>(),
+            Some(&"worker sentinel")
+        );
+        assert_eq!(pool.affinity_failures(), 1);
+        for n in [1, 2] {
+            assert!(catch_unwind(AssertUnwindSafe(|| pool.parallel_for(n, 1, |_, _| {}))).is_err());
+        }
+    }
+
+    #[test]
+    fn same_pool_recursion_runs_on_caller_and_worker_locally() {
+        let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0, 1]);
+        let hits = AtomicUsize::new(0);
+        pool.parallel_for(2, 1, |_, _| {
+            let tid = thread::current().id();
+            pool.parallel_for(64, 8, |start, end| {
+                assert_eq!(tid, thread::current().id());
+                assert_eq!((start, end), (0, 64));
+                hits.fetch_add(1, Ordering::Relaxed);
+            });
+        });
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn queued_caller_observes_worker_failure_before_dispatch() {
+        let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0, 1]);
+        let barrier = std::sync::Barrier::new(2);
+        let ran = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                barrier.wait();
+                catch_unwind(AssertUnwindSafe(|| {
+                    pool.parallel_for(2, 1, |_, _| {
+                        ran.store(true, Ordering::Relaxed);
+                    })
+                }))
+                .is_err()
+            });
+            let dispatch = catch_unwind(AssertUnwindSafe(|| {
+                pool.parallel_for(2, 1, |start, _| {
+                    if start != 0 {
+                        barrier.wait();
+                        // Allow the other caller to contend for this dispatch.
+                        thread::sleep(Duration::from_millis(5));
+                        panic!("background failure");
+                    }
+                })
+            }));
+            assert!(dispatch.is_err());
+            assert!(waiter.join().unwrap());
+        });
+        assert!(!ran.load(Ordering::Relaxed));
     }
 }

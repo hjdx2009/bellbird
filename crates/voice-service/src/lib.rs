@@ -3,19 +3,19 @@
 pub mod ffi;
 
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
 
 use voice_contract::{
     CancelToken, ChunkMeta, ModelSource, SynthesisRequest, ThermalLevel, TtsError, VoiceInfo,
 };
 use voice_hal::DeviceProfile;
-#[cfg(feature = "mock-backend")]
+#[cfg(all(feature = "mock-backend", not(feature = "kleidiai-backend")))]
 use voice_models::mock::MockPipeline;
-#[cfg(all(not(feature = "mock-backend"), feature = "kleidiai-backend"))]
+#[cfg(feature = "kleidiai-backend")]
 use voice_models::qtts_format::{ModelArch, QttsContainer};
-#[cfg(all(not(feature = "mock-backend"), feature = "kleidiai-backend"))]
+#[cfg(feature = "kleidiai-backend")]
 use voice_models::qwen3_tts::Qwen3TtsPipeline;
-#[cfg(all(not(feature = "mock-backend"), feature = "kleidiai-backend"))]
+#[cfg(feature = "kleidiai-backend")]
 use voice_models::voxcpm15::VoxCpm15Pipeline;
 use voice_models::{PcmStream, VoicePipeline};
 
@@ -27,48 +27,103 @@ pub struct StreamHandle {
 struct EngineState {
     profile: DeviceProfile,
     pipeline: Arc<dyn VoicePipeline>,
-    thermal: AtomicU8,
+    thermal: Arc<AtomicU8>,
+    source: SourceKey,
 }
 
-static GLOBAL_ENGINE: OnceLock<RwLock<Option<Arc<EngineState>>>> = OnceLock::new();
-
-fn slot() -> &'static RwLock<Option<Arc<EngineState>>> {
-    GLOBAL_ENGINE.get_or_init(|| RwLock::new(None))
+#[derive(PartialEq, Eq)]
+enum SourceKey {
+    Path(String),
+    #[cfg(unix)]
+    Region {
+        dev: u64,
+        ino: u64,
+        offset: u64,
+        len: u64,
+    },
 }
 
-/// API #1: Initialize the global singleton engine from a cross-platform `ModelSource`.
-/// Idempotent when already initialized so Kotlin Service and Flutter UI share one instance.
-pub fn init_engine(source: ModelSource, cache_dir: String) -> Result<(), TtsError> {
-    let mut guard = slot()
-        .write()
-        .map_err(|_| TtsError::Internal("engine lock poisoned".into()))?;
-    if guard.is_some() {
-        return Ok(());
+impl SourceKey {
+    fn new(source: &ModelSource) -> Result<Self, TtsError> {
+        match source {
+            ModelSource::FilePath(path) if path.is_empty() => {
+                Err(TtsError::InvalidArgument("empty model path".into()))
+            }
+            ModelSource::FilePath(path) => Ok(Self::Path(path.clone())),
+            #[cfg(unix)]
+            ModelSource::MemoryMappedFd { fd, offset, len } => {
+                use std::os::fd::FromRawFd;
+                use std::os::unix::fs::MetadataExt;
+                unsafe extern "C" {
+                    fn dup(fd: i32) -> i32;
+                }
+                // A caller may close and reuse the descriptor number between init calls.
+                let copy = unsafe { dup(*fd) };
+                if copy < 0 {
+                    return Err(TtsError::InvalidArgument("invalid model fd".into()));
+                }
+                // SAFETY: dup succeeded, transferring ownership of a fresh descriptor.
+                let file = unsafe { std::fs::File::from_raw_fd(copy) };
+                let meta = file
+                    .metadata()
+                    .map_err(|e| TtsError::InvalidArgument(e.to_string()))?;
+                if *len == 0 || offset.checked_add(*len).is_none_or(|end| end > meta.len()) {
+                    return Err(TtsError::InvalidArgument("invalid model fd region".into()));
+                }
+                Ok(Self::Region {
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                    offset: *offset,
+                    len: *len,
+                })
+            }
+            #[cfg(not(unix))]
+            ModelSource::MemoryMappedFd { .. } => {
+                Err(TtsError::InvalidArgument("unsupported model fd".into()))
+            }
+        }
     }
+}
 
+static GLOBAL_ENGINE: OnceLock<EngineState> = OnceLock::new();
+
+fn check_source(engine: &EngineState, key: &SourceKey) -> Result<(), TtsError> {
+    if engine.source == *key {
+        Ok(())
+    } else {
+        Err(TtsError::AlreadyInitialized)
+    }
+}
+
+/// API #1: Build without holding the publication lock. Concurrent callers compare
+/// against the winning source, leaving active streams and thermal state intact.
+pub fn init_engine(source: ModelSource, cache_dir: String) -> Result<(), TtsError> {
+    let key = SourceKey::new(&source)?;
+    if let Some(engine) = GLOBAL_ENGINE.get() {
+        return check_source(engine, &key);
+    }
+    let thermal = Arc::new(AtomicU8::new(ThermalLevel::None as u8));
     let profile = DeviceProfile::probe();
 
-    #[cfg(feature = "mock-backend")]
+    #[cfg(all(feature = "mock-backend", not(feature = "kleidiai-backend")))]
     let pipeline: Arc<dyn VoicePipeline> = {
         let _ = (source, cache_dir); // Mock accepts any ModelSource without requiring weights on disk
         Arc::new(MockPipeline::new())
     };
 
-    #[cfg(all(not(feature = "mock-backend"), feature = "kleidiai-backend"))]
+    #[cfg(feature = "kleidiai-backend")]
     let pipeline: Arc<dyn VoicePipeline> = {
         let cache_path = std::path::Path::new(&cache_dir);
         let container = Arc::new(QttsContainer::open(&source)?);
         match container.arch() {
-            ModelArch::Qwen3Tts => Arc::new(Qwen3TtsPipeline::from_container(
-                container,
-                cache_path,
-                profile.clone(),
-            )?),
-            ModelArch::VoxCpm15 => Arc::new(VoxCpm15Pipeline::from_container(
-                container,
-                cache_path,
-                profile.clone(),
-            )?),
+            ModelArch::Qwen3Tts => Arc::new(
+                Qwen3TtsPipeline::from_container(container, cache_path, profile.clone())?
+                    .with_thermal_status(thermal.clone()),
+            ),
+            ModelArch::VoxCpm15 => Arc::new(
+                VoxCpm15Pipeline::from_container(container, cache_path, profile.clone())?
+                    .with_thermal_status(thermal.clone()),
+            ),
             ModelArch::Unknown(other) => {
                 return Err(TtsError::InvalidModel(format!(
                     "unsupported .qtts model_arch: {other}"
@@ -80,24 +135,25 @@ pub fn init_engine(source: ModelSource, cache_dir: String) -> Result<(), TtsErro
     #[cfg(all(not(feature = "mock-backend"), not(feature = "kleidiai-backend")))]
     let pipeline: Arc<dyn VoicePipeline> = {
         let _ = (source, cache_dir);
-        return Err(TtsError::InvalidModel(
+        Err(TtsError::InvalidModel(
             "no compute backend feature enabled".into(),
-        ));
+        ))?
     };
 
-    *guard = Some(Arc::new(EngineState {
+    let engine = EngineState {
         profile,
         pipeline,
-        thermal: AtomicU8::new(ThermalLevel::None as u8),
-    }));
+        thermal,
+        source: key,
+    };
+    if let Err(loser) = GLOBAL_ENGINE.set(engine) {
+        return check_source(current_engine()?, &loser.source);
+    }
     Ok(())
 }
 
-fn current_engine() -> Result<Arc<EngineState>, TtsError> {
-    let guard = slot()
-        .read()
-        .map_err(|_| TtsError::Internal("engine lock poisoned".into()))?;
-    guard.clone().ok_or(TtsError::NotInitialized)
+fn current_engine() -> Result<&'static EngineState, TtsError> {
+    GLOBAL_ENGINE.get().ok_or(TtsError::NotInitialized)
 }
 
 /// Inspect discovered hardware profile (used by CLI bench & internal adaptive policy).
@@ -144,11 +200,11 @@ pub fn notify_thermal_status(level: u8) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "mock-backend", feature = "kleidiai-backend")))]
 mod tests {
     use super::*;
 
-    #[cfg(feature = "mock-backend")]
+    #[cfg(all(feature = "mock-backend", not(feature = "kleidiai-backend")))]
     #[test]
     fn end_to_end_6_api_mock_flow() {
         init_engine(
@@ -159,11 +215,7 @@ mod tests {
 
         // Idempotent second init (UI + Kotlin Service sharing singleton)
         init_engine(
-            ModelSource::MemoryMappedFd {
-                fd: 0,
-                offset: 0,
-                len: 0,
-            },
+            ModelSource::FilePath("mock.qtts".into()),
             "/tmp/voice_cache".into(),
         )
         .expect("idempotent init");
@@ -210,7 +262,7 @@ mod tests {
         notify_thermal_status(2);
     }
 
-    #[cfg(all(not(feature = "mock-backend"), feature = "kleidiai-backend"))]
+    #[cfg(feature = "kleidiai-backend")]
     #[test]
     fn kleidiai_backend_6_api_contract_and_error_handling() {
         // Uninitialized engine rejects synthesis cleanly

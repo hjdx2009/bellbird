@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import mmap
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from qtts_packer.cli import build_synthetic_qwen3_checkpoint
 from qtts_packer.format import (
@@ -12,16 +14,19 @@ from qtts_packer.format import (
     QTTS_FLAG_HAS_PREFIX_KV,
     QTTS_FLAG_VOCAB_PRUNED,
     QuantDType,
+    TensorBlob,
     TensorModule,
     inspect_qtts_container,
+    write_qtts_container,
 )
-from qtts_packer.packer import PackConfig, pack_qwen3_tts
+from qtts_packer.packer import PackConfig, pack_qwen3_tts, select_quant_dtype
 from qtts_packer.quant import (
     dequantize_q4_0_g32,
     dequantize_q8_0_g32,
     quantize_q4_0_g32,
     quantize_q8_0_g32,
 )
+from qtts_packer.voxcpm15 import VoxCpm15PackConfig, select_voxcpm15_quant_dtype
 
 
 def test_q4_and_q8_canonical_quantization_roundtrip() -> None:
@@ -362,3 +367,69 @@ def test_pack_voxcpm15_end_to_end(tmp_path: Path) -> None:
     np.testing.assert_allclose(
         packed_f16, dec_tconv.weight.detach().numpy().transpose(2, 1, 0), atol=2e-3, rtol=2e-3
     )
+
+
+@pytest.mark.parametrize("dtype", [QuantDType.Q4_0G32, QuantDType.Q8_0G32])
+def test_fingerprint_tracks_quantized_payload_with_identical_layout(tmp_path: Path, dtype: QuantDType) -> None:
+    path = tmp_path / "weights.qtts"
+    weights = np.ones((4, 32), dtype=np.float32)
+    quantize = quantize_q4_0_g32 if dtype == QuantDType.Q4_0G32 else quantize_q8_0_g32
+
+    def pack() -> bytes:
+        blob = TensorBlob("projection", TensorModule.TALKER, dtype, 32, weights.shape, quantize(weights))
+        return write_qtts_container(path, {}, [blob], None, [], 0)
+
+    first = pack()
+    assert pack() == first
+    old = inspect_qtts_container(path)
+    with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mapping:
+        previous = mapping[:]
+        weights[-1, -1] = -1.0  # Change only the last quant, preserving the scales.
+        second = pack()
+        assert mapping[:] == previous
+    new = inspect_qtts_container(path)
+    assert old.tensors == new.tensors
+    assert old.model_fingerprint == first
+    assert new.model_fingerprint == second
+    assert first != second
+
+
+def test_failed_replace_preserves_previous_container(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "weights.qtts"
+    path.write_bytes(b"previous")
+
+    def fail_replace(src, dst):
+        assert Path(src).parent == tmp_path
+        assert Path(dst) == path
+        raise OSError("replace failed")
+
+    monkeypatch.setattr("qtts_packer.format.os.replace", fail_replace)
+    with pytest.raises(OSError, match="replace failed"):
+        write_qtts_container(path, {}, [], None, [], 0)
+    assert path.read_bytes() == b"previous"
+    assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("shape", [(8, 33), (8, 0), (32,), (32, 32, 1)])
+def test_reject_invalid_quantized_projection_shapes(shape: tuple[int, ...]) -> None:
+    for name, module in (
+        ("talker.model.layers.0.self_attn.q_proj.weight", TensorModule.TALKER),
+        ("code_predictor.lm_heads.0.weight", TensorModule.CODE_PREDICTOR),
+    ):
+        with pytest.raises(ValueError, match="in_features divisible by 32"):
+            select_quant_dtype(name, module, shape, PackConfig())
+    for name in ("base_lm.layers.0.self_attn.q_proj.weight", "feat_encoder.in_proj.weight"):
+        with pytest.raises(ValueError, match="in_features divisible by 32"):
+            select_voxcpm15_quant_dtype(name, shape, VoxCpm15PackConfig())
+
+
+def test_g32_group_size_and_float_exemptions() -> None:
+    with pytest.raises(ValueError, match="group_size=32"):
+        select_quant_dtype("talker.codec_head.weight", TensorModule.TALKER, (32, 64), PackConfig(group_size=64))
+    with pytest.raises(ValueError, match="group_size=32"):
+        select_voxcpm15_quant_dtype("stop_head.weight", (2, 64), VoxCpm15PackConfig(group_size=0))
+    conv = select_quant_dtype("conv.weight", TensorModule.CODE2WAV, (8, 33, 3), PackConfig())
+    embedding = select_voxcpm15_quant_dtype(
+        "base_lm.embed_tokens.weight", (8, 33), VoxCpm15PackConfig()
+    )
+    assert conv == embedding == (QuantDType.F16, 0)

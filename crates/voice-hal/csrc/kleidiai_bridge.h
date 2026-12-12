@@ -8,6 +8,30 @@
 extern "C" {
 #endif
 
+/* Buffer lengths are checked against the Rust slices before crossing the FFI.
+ * These internal guards also reject invalid or overflowing index arithmetic. */
+static inline int voice_valid_matrix(size_t rows, size_t cols, size_t stride) {
+    const size_t max = PTRDIFF_MAX / sizeof(float);
+    return rows && cols && cols <= max && stride >= cols &&
+           (rows - 1) <= (max - cols) / stride;
+}
+
+static inline int voice_valid_output(size_t m, size_t start, size_t count, size_t cs) {
+    return count && start <= cs && count <= cs - start && voice_valid_matrix(m, start + count, cs);
+}
+
+static inline int voice_valid_sgemm(size_t m, size_t start, size_t count, size_t k,
+                                    size_t as, size_t bs, size_t cs) {
+    return voice_valid_output(m, start, count, cs) &&
+           voice_valid_matrix(m, k, as) && voice_valid_matrix(start + count, k, bs);
+}
+
+static inline int voice_valid_q8(size_t m, size_t start, size_t count, size_t k,
+                                 size_t bl, size_t stride) {
+    return bl && bl % 32 == 0 && bl <= INT32_MAX / (128 * 128) && k % bl == 0 &&
+           voice_valid_sgemm(m, start, count, k, k, k, stride);
+}
+
 /* ISA dispatch tags (must match Rust `IsaTier` / `.repack` header). */
 enum VoiceKaiIsaTag {
     VOICE_KAI_ISA_PORTABLE = 0,
@@ -67,6 +91,10 @@ int32_t voice_kai_pack_lhs_f32(
     size_t lhs_packed_capacity
 );
 
+/* expected_bias: -1 for either, otherwise 0 or 1. */
+int32_t voice_kai_validate_portable_q4(size_t n, size_t k, size_t bl,
+    const void* rhs, size_t bytes, int32_t expected_bias);
+
 /* Run matmul for output column slice [n_start, n_start + n_count).
  * n_start must be a multiple of layout.n_step.
  * dst_f32 points to the start of the full [M, dst_stride_elems] output matrix.
@@ -80,6 +108,9 @@ int32_t voice_kai_matmul_q4_g32_slice(
     size_t bl,
     const void* lhs_packed,
     const void* rhs_packed,
+    size_t lhs_bytes,
+    size_t rhs_bytes,
+    size_t nr,
     float* dst_f32,
     size_t dst_stride_elems
 );
@@ -101,6 +132,21 @@ int32_t voice_kai_quantize_lhs_q8_g32(
  * on AArch64+DotProd, and an exact portable C fallback on non-AArch64 hosts.
  */
 int32_t voice_kai_matmul_q8_g32_slice(
+    size_t m,
+    size_t n_start,
+    size_t n_count,
+    size_t k,
+    size_t bl,
+    const int8_t* lhs_q8,
+    const float* lhs_scales,
+    const int8_t* rhs_q8_nxk,
+    const uint16_t* rhs_scales_bf16,
+    float* dst_f32,
+    size_t dst_stride_elems
+);
+
+/* AArch64 only. Caller must check the corresponding hardware feature. */
+int32_t voice_kai_matmul_q8_g32_dotprod_slice(
     size_t m,
     size_t n_start,
     size_t n_count,
@@ -188,6 +234,22 @@ int32_t voice_kai_sgemm_nt_f32_f16_slice(
 
 /* Bias-fused strided NT SGEMM (FP32 activations x IEEE-754 FP16 weights). */
 int32_t voice_kai_sgemm_nt_f32_f16_bias_slice(
+    size_t m,
+    size_t n_start,
+    size_t n_count,
+    size_t k,
+    const float* a,
+    size_t a_stride,
+    const uint16_t* b_f16,
+    size_t b_stride,
+    const float* bias_opt,
+    float* c,
+    size_t c_stride,
+    float beta
+);
+
+/* AArch64 only. Caller must check the corresponding hardware feature. */
+int32_t voice_kai_sgemm_nt_f32_f16_native_slice(
     size_t m,
     size_t n_start,
     size_t n_count,

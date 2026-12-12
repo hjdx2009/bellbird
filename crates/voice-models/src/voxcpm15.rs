@@ -24,15 +24,14 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::f32::consts::PI;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use serde::Deserialize;
 use voice_contract::{
-    CancelToken, ChunkMeta, ModelSource, SynthesisRequest, ThermalLevel, TtsError, VoiceInfo,
+    CancelToken, ModelSource, SynthesisRequest, ThermalLevel, TtsError, VoiceInfo,
     AUDIO_BYTES_PER_SAMPLE, AUDIO_SAMPLE_RATE,
 };
 use voice_hal::dsp::{f32_to_pcm16_le, SonicStreamScaler};
@@ -47,7 +46,10 @@ use voice_hal::{
 };
 
 use crate::qtts_format::QttsContainer;
-use crate::qwen3_tts::{split_balanced_sentences, INTER_SENTENCE_PAUSE_MS};
+use crate::qwen3_tts::{
+    send_stream_item_cancellable, split_balanced_sentences, StreamItem, WorkerPcmStream,
+    INTER_SENTENCE_PAUSE_MS,
+};
 use crate::{PcmStream, VoicePipeline};
 
 pub const VOXCPM15_SAMPLE_RATE: u32 = 44_100;
@@ -143,6 +145,46 @@ impl VoxCpm15Dims {
             .unwrap_or(max_position_embeddings as u64)
             as usize;
 
+        // Reject impossible metadata before allocating RoPE tables or layer vectors.
+        if hidden_size < 4
+            || hidden_size % 2 != 0
+            || intermediate_size == 0
+            || num_heads == 0
+            || num_kv_heads == 0
+            || num_heads % num_kv_heads != 0
+            || head_dim == 0
+            || head_dim % 2 != 0
+            || num_heads.checked_mul(head_dim) != Some(hidden_size)
+            || [
+                base_lm_layers,
+                residual_lm_layers,
+                encoder_layers,
+                dit_layers,
+            ]
+            .iter()
+            .any(|&n| n == 0 || n > container.tensors.len())
+            || container
+                .tensor_bytes("base_lm.embed_tokens.weight")
+                .is_none_or(|(entry, _)| {
+                    entry.ndim != 2 || entry.shape[..2] != [vocab_size as u64, hidden_size as u64]
+                })
+        {
+            return Err(TtsError::InvalidModel(
+                "invalid VoxCPM embedding, layer count or GQA dimensions".into(),
+            ));
+        }
+        for sub in [enc, dit] {
+            for (key, expected) in [
+                ("hidden_dim", hidden_size),
+                ("ffn_dim", intermediate_size),
+                ("num_heads", num_heads),
+            ] {
+                if sub[key].as_u64().is_some_and(|n| n != expected as u64) {
+                    return Err(TtsError::InvalidModel(format!("incompatible VoxCPM {key}")));
+                }
+            }
+        }
+
         let parse_factors = |v: &serde_json::Value| -> Vec<f32> {
             if let Some(arr) = v.as_array() {
                 let parsed: Vec<f32> = arr
@@ -192,8 +234,32 @@ impl VoxCpm15Dims {
             })
             .filter(|v: &Vec<usize>| !v.is_empty())
             .unwrap_or_else(|| vec![7, 7, 6, 3, 2]);
-        let hop_length: usize = decoder_rates.iter().product();
+        let hop_length = decoder_rates
+            .iter()
+            .try_fold(1usize, |n, &stride| {
+                if stride == 0 || stride.checked_mul(2).is_none() {
+                    None
+                } else {
+                    n.checked_mul(stride)
+                }
+            })
+            .ok_or_else(|| TtsError::InvalidModel("invalid AudioVAE decoder stride".into()))?;
+        if feat_dim == 0
+            || patch_size == 0
+            || patch_size.checked_mul(hop_length).is_none()
+            || patch_size.checked_mul(feat_dim).is_none()
+            || patch_size > (max_position_embeddings.saturating_sub(1) / 2)
+        {
+            return Err(TtsError::InvalidModel(
+                "invalid VoxCPM patch dimensions".into(),
+            ));
+        }
         let max_length = cfg["max_length"].as_u64().unwrap_or(8192) as usize;
+        if patch_size > (max_length.clamp(512, 4096) - 1) / 2 {
+            return Err(TtsError::InvalidModel(
+                "LocDiT patch exceeds RoPE window".into(),
+            ));
+        }
 
         Ok(Self {
             hidden_size,
@@ -700,6 +766,11 @@ impl<'a> LinearWeight<'a> {
                 let view = repack.get(name).ok_or_else(|| {
                     TtsError::InvalidModel(format!("missing repacked Q4 tensor: {name}"))
                 })?;
+                if entry.ndim != 2 || entry.shape[..2] != [view.n as u64, view.k as u64] {
+                    return Err(TtsError::InvalidModel(format!(
+                        "repacked dimensions differ for {name}"
+                    )));
+                }
                 Ok(Self::Q4(view))
             }
             QuantDType::Q8_0G32 => Ok(Self::Q8(container.tensor_q8_view(name)?)),
@@ -707,6 +778,14 @@ impl<'a> LinearWeight<'a> {
                 "VoxCPM linear weight {name} expected Q4_0G32 or Q8_0G32, got {other:?}"
             ))),
         }
+    }
+
+    fn matches(&self, rows: usize, cols: usize) -> bool {
+        let k = match self {
+            Self::Q4(v) => v.k,
+            Self::Q8(v) => v.k,
+        };
+        self.n() == rows && k == cols && rows > 0 && cols > 0
     }
 
     #[inline]
@@ -868,6 +947,7 @@ impl<'a> MiniCpmBackbone<'a> {
         num_layers: usize,
         dims: &VoxCpm15Dims,
     ) -> Result<Self, TtsError> {
+        crate::qwen3_ar::check_layer_indices(container, &format!("{prefix}.layers."), num_layers)?;
         let mut layers = Vec::with_capacity(num_layers);
         for i in 0..num_layers {
             layers.push(MiniCpmBlock::load(
@@ -877,6 +957,31 @@ impl<'a> MiniCpmBackbone<'a> {
             )?);
         }
         let final_norm = container.tensor_f32_vec(&format!("{prefix}.norm.weight"))?;
+        let h = dims.hidden_size;
+        let inter = dims.intermediate_size;
+        let q = dims.num_heads * dims.head_dim;
+        let kv = dims.num_kv_heads * dims.head_dim;
+        if final_norm.len() != h {
+            return Err(TtsError::InvalidModel(format!(
+                "{prefix} final norm length mismatch"
+            )));
+        }
+        for (i, l) in layers.iter().enumerate() {
+            if l.input_norm.len() != h
+                || l.post_attn_norm.len() != h
+                || !l.q_proj.matches(q, h)
+                || !l.k_proj.matches(kv, h)
+                || !l.v_proj.matches(kv, h)
+                || !l.o_proj.matches(h, q)
+                || !l.gate_proj.matches(inter, h)
+                || !l.up_proj.matches(inter, h)
+                || !l.down_proj.matches(h, inter)
+            {
+                return Err(TtsError::InvalidModel(format!(
+                    "inconsistent {prefix}.layers.{i}"
+                )));
+            }
+        }
         let residual_scale = if dims.use_mup {
             dims.scale_depth / (num_layers as f32).sqrt()
         } else {
@@ -1637,6 +1742,17 @@ impl<'a> VoxCpmLocDiT<'a> {
 
         // Precompute `delta_time_mlp(sinusoidal_pos_emb(0.0))` on a 1-thread dummy call
         let h = dims.hidden_size;
+        if !in_proj.weight.matches(h, dims.feat_dim)
+            || !cond_proj.weight.matches(h, dims.feat_dim)
+            || !out_proj.weight.matches(dims.feat_dim, h)
+            || [&time_mlp, &delta_time_mlp]
+                .iter()
+                .any(|mlp| !mlp.linear_1.weight.matches(h, h) || !mlp.linear_2.weight.matches(h, h))
+        {
+            return Err(TtsError::InvalidModel(
+                "invalid LocDiT projection or timestep MLP".into(),
+            ));
+        }
         let mut sin0 = vec![0.0f32; h];
         sinusoidal_pos_emb(0.0, h, 1000.0, &mut sin0);
         let mut tmp = vec![0.0f32; h];
@@ -1907,7 +2023,7 @@ impl<'a> FloatWeightView<'a> {
                 )));
             }
         }
-        Ok(Self {
+        let view = Self {
             dtype: entry.dtype,
             bytes,
             shape: [
@@ -1917,7 +2033,25 @@ impl<'a> FloatWeightView<'a> {
                 entry.shape[3] as usize,
             ],
             ndim: entry.ndim as usize,
-        })
+        };
+        let width = if view.dtype == QuantDType::F32 { 4 } else { 2 };
+        if view.checked_elements(width).is_none() {
+            return Err(TtsError::InvalidModel(format!(
+                "invalid float tensor extent for {name}"
+            )));
+        }
+        Ok(view)
+    }
+
+    fn checked_elements(&self, width: usize) -> Option<usize> {
+        let n = self
+            .shape
+            .get(..self.ndim)?
+            .iter()
+            .try_fold(1usize, |n, &d| n.checked_mul(d))?;
+        let bytes = n.checked_mul(width)?;
+        (self.ndim > 0 && n != 0 && bytes <= isize::MAX as usize && bytes <= self.bytes.len())
+            .then_some(n)
     }
 
     #[inline]
@@ -1958,8 +2092,8 @@ impl<'a> FloatWeightView<'a> {
         if self.dtype != QuantDType::F16 {
             return None;
         }
-        let n = self.num_elems();
-        if self.bytes.len() < n * 2 || (self.bytes.as_ptr() as usize) % 2 != 0 {
+        let n = self.checked_elements(2)?;
+        if (self.bytes.as_ptr() as usize) % 2 != 0 {
             return None;
         }
         Some(unsafe { std::slice::from_raw_parts(self.bytes.as_ptr() as *const u16, n) })
@@ -1970,8 +2104,8 @@ impl<'a> FloatWeightView<'a> {
         if self.dtype != QuantDType::F32 {
             return None;
         }
-        let n = self.num_elems();
-        if self.bytes.len() < n * 4 || (self.bytes.as_ptr() as usize) % 4 != 0 {
+        let n = self.checked_elements(4)?;
+        if (self.bytes.as_ptr() as usize) % 4 != 0 {
             return None;
         }
         Some(unsafe { std::slice::from_raw_parts(self.bytes.as_ptr() as *const f32, n) })
@@ -2726,6 +2860,15 @@ impl<'a> AudioVaeDecoder<'a> {
         let init_dw = DepthwiseConv1d::load(container, &format!("{root}.0"), 1)?;
         let init_pw = PointwiseConv1d::load(container, &format!("{root}.1"))?;
 
+        if init_dw.channels != dims.feat_dim
+            || init_pw.c_in != init_dw.channels
+            || init_pw.c_out != dims.decoder_dim
+        {
+            return Err(TtsError::InvalidModel(
+                "AudioVAE input channel mismatch".into(),
+            ));
+        }
+        let mut channels = init_pw.c_out;
         let mut blocks = Vec::with_capacity(dims.decoder_rates.len());
         for (i, &stride) in dims.decoder_rates.iter().enumerate() {
             let bp = format!("{root}.{}.block", 2 + i);
@@ -2741,6 +2884,22 @@ impl<'a> AudioVaeDecoder<'a> {
                     pw_conv: PointwiseConv1d::load(container, &format!("{rp}.3"))?,
                 });
             }
+            let out = transconv.c_out;
+            if act.alpha.len() != channels
+                || transconv.c_in != channels
+                || res_units.iter().any(|r| {
+                    r.act1.alpha.len() != out
+                        || r.act2.alpha.len() != out
+                        || r.dw_conv.channels != out
+                        || r.pw_conv.c_in != out
+                        || r.pw_conv.c_out != out
+                })
+            {
+                return Err(TtsError::InvalidModel(format!(
+                    "inconsistent AudioVAE block {bp}"
+                )));
+            }
+            channels = out;
             blocks.push(VaeDecoderBlock {
                 act,
                 transconv,
@@ -2752,6 +2911,11 @@ impl<'a> AudioVaeDecoder<'a> {
         let final_act = Snake1dParams::load(container, &format!("{root}.{final_idx}.alpha"))?;
         let final_conv = FinalAudioConv1d::load(container, &format!("{root}.{}", final_idx + 1))?;
 
+        if final_act.alpha.len() != channels || final_conv.c_in != channels {
+            return Err(TtsError::InvalidModel(
+                "AudioVAE output channel mismatch".into(),
+            ));
+        }
         Ok(Self {
             sample_rate: dims.sample_rate,
             latent_dim: init_dw.channels,
@@ -3060,14 +3224,22 @@ pub struct VoxCpmVoicePrompt {
 /// persists across every sentence and utterance!
 pub struct VoxCpmSharedCache {
     pub tokenizer: Arc<VoxCpmTokenizer>,
-    pub locked_prompt: Arc<Mutex<Option<VoxCpmVoicePrompt>>>,
+    prompts: Mutex<HashMap<String, VoxCpmVoicePrompt>>,
 }
 
 impl VoxCpmSharedCache {
+    fn publish_prompt(&self, voice_id: &str, candidate: VoxCpmVoicePrompt) -> VoxCpmVoicePrompt {
+        let mut prompts = self.prompts.lock().unwrap_or_else(|e| e.into_inner());
+        prompts
+            .entry(voice_id.to_owned())
+            .or_insert(candidate)
+            .clone()
+    }
+
     pub fn from_qtts(container: &QttsContainer) -> Result<Self, TtsError> {
         Ok(Self {
             tokenizer: Arc::new(VoxCpmTokenizer::from_qtts(container)?),
-            locked_prompt: Arc::new(Mutex::new(None)),
+            prompts: Mutex::new(HashMap::new()),
         })
     }
 }
@@ -3126,6 +3298,7 @@ pub struct VoxCpmSynthStats {
 
 /// Zero-copy `VoxCPM 1.5` inference engine borrowing weights from `QttsContainer` & `RepackCache`.
 pub struct VoxCpm15Engine<'a> {
+    thermal_status: Option<Arc<AtomicU8>>,
     pub dims: VoxCpm15Dims,
     pub tokenizer: Arc<VoxCpmTokenizer>,
     backend: KleidiCpuBackend,
@@ -3193,9 +3366,24 @@ impl<'a> VoxCpm15Engine<'a> {
         let lm_to_dit_proj = BiasedLinear::load(container, repack, "lm_to_dit_proj")?;
         let res_to_dit_proj = BiasedLinear::load(container, repack, "res_to_dit_proj")?;
         let stop_predictor = StopPredictor::load(container, repack)?;
+        let h = dims.hidden_size;
+        if !feat_encoder.in_proj.weight.matches(h, dims.feat_dim)
+            || !feat_encoder.enc_to_lm_proj.weight.matches(h, h)
+            || !fsq_layer.in_proj.weight.matches(dims.fsq_latent_dim, h)
+            || !fsq_layer.out_proj.weight.matches(h, dims.fsq_latent_dim)
+            || !lm_to_dit_proj.weight.matches(h, h)
+            || !res_to_dit_proj.weight.matches(h, h)
+            || !stop_predictor.stop_proj.weight.matches(h, h)
+            || !stop_predictor.stop_head.matches(2, h)
+        {
+            return Err(TtsError::InvalidModel(
+                "inconsistent VoxCPM feature, FSQ or stop projection".into(),
+            ));
+        }
         let audio_vae = AudioVaeDecoder::load(container, &dims)?;
 
         Ok(Self {
+            thermal_status: None,
             dims,
             tokenizer,
             backend,
@@ -3436,7 +3624,10 @@ impl<'a> VoxCpm15Engine<'a> {
         let mut all_latents = Vec::with_capacity(effective_max_len.min(128) * pd);
         let mut stopped_by_head = false;
 
+        let mut limited = None;
         for step in 0..effective_max_len {
+            let pool =
+                crate::qwen3_tts::frame_pool(pool, &mut limited, self.thermal_status.as_deref());
             if cancel.is_cancelled() {
                 return Err(TtsError::Cancelled);
             }
@@ -3736,6 +3927,7 @@ pub struct VoxCpmLoadStats {
 /// Serves the frozen `24 kHz` `voice-contract` C-ABI via stateful `44.1 kHz -> 24 kHz`
 /// windowed-sinc resampling while running AR+LocDiT on Perf cores and causal AudioVAE on Prime cores.
 pub struct VoxCpm15Pipeline {
+    thermal_status: Option<Arc<AtomicU8>>,
     container: Arc<QttsContainer>,
     repack: Arc<RepackCache>,
     shared: Arc<VoxCpmSharedCache>,
@@ -3745,6 +3937,12 @@ pub struct VoxCpm15Pipeline {
 }
 
 impl VoxCpm15Pipeline {
+    /// Subscribe service streams to thermal changes. Standalone callers retain their snapshot.
+    pub fn with_thermal_status(mut self, status: Arc<AtomicU8>) -> Self {
+        self.thermal_status = Some(status);
+        self
+    }
+
     pub fn load(
         source: &ModelSource,
         cache_dir: &Path,
@@ -3796,6 +3994,7 @@ impl VoxCpm15Pipeline {
         }
 
         Ok(Self {
+            thermal_status: None,
             container,
             repack,
             shared,
@@ -3806,115 +4005,12 @@ impl VoxCpm15Pipeline {
     }
 }
 
-enum StreamItem {
-    PcmBytes(Vec<u8>),
-    Error(TtsError),
-    Done,
-}
-
-struct VoxCpmPcmStream {
-    rx: Receiver<StreamItem>,
-    cancel: CancelToken,
-    pending: Vec<u8>,
-    pending_pos: usize,
-    finished: bool,
-    worker: Option<JoinHandle<()>>,
-}
-
-impl Drop for VoxCpmPcmStream {
-    fn drop(&mut self) {
-        self.cancel.cancel();
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-fn send_item_cancellable(tx: &SyncSender<StreamItem>, mut item: StreamItem, cancel: &CancelToken) -> bool {
-    loop {
-        if cancel.is_cancelled() {
-            return false;
-        }
-        match tx.try_send(item) {
-            Ok(()) => return true,
-            Err(TrySendError::Full(returned)) => {
-                item = returned;
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            Err(TrySendError::Disconnected(_)) => return false,
-        }
-    }
-}
-
-impl PcmStream for VoxCpmPcmStream {
-    fn read_pcm_into(&mut self, out_buf: &mut [u8]) -> Result<Option<ChunkMeta>, TtsError> {
-        if self.cancel.is_cancelled() {
-            return Err(TtsError::Cancelled);
-        }
-        if self.finished && self.pending_pos >= self.pending.len() {
-            return Ok(None);
-        }
-
-        let max_bytes = (out_buf.len() / AUDIO_BYTES_PER_SAMPLE) * AUDIO_BYTES_PER_SAMPLE;
-        if max_bytes == 0 {
-            return Ok(Some(ChunkMeta {
-                bytes_written: 0,
-                is_final: false,
-            }));
-        }
-
-        let mut written = 0usize;
-        while written < max_bytes {
-            if self.cancel.is_cancelled() {
-                return Err(TtsError::Cancelled);
-            }
-            if self.pending_pos < self.pending.len() {
-                let avail = self.pending.len() - self.pending_pos;
-                let take = avail.min(max_bytes - written);
-                out_buf[written..written + take]
-                    .copy_from_slice(&self.pending[self.pending_pos..self.pending_pos + take]);
-                self.pending_pos += take;
-                written += take;
-                continue;
-            }
-            if self.finished {
-                break;
-            }
-            if written > 0 {
-                break;
-            }
-            match self.rx.recv_timeout(Duration::from_millis(5)) {
-                Ok(StreamItem::PcmBytes(bytes)) => {
-                    if !bytes.is_empty() {
-                        self.pending = bytes;
-                        self.pending_pos = 0;
-                    }
-                }
-                Ok(StreamItem::Error(err)) => {
-                    self.finished = true;
-                    return Err(err);
-                }
-                Ok(StreamItem::Done) => {
-                    self.finished = true;
-                    break;
-                }
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => {
-                    self.finished = true;
-                    break;
-                }
-            }
-        }
-
-        if written == 0 && self.finished {
-            return Ok(None);
-        }
-
-        Ok(Some(ChunkMeta {
-            bytes_written: written as u32,
-            is_final: self.finished && self.pending_pos >= self.pending.len(),
-        }))
-    }
+fn send_item_cancellable(
+    tx: &SyncSender<StreamItem>,
+    item: StreamItem,
+    cancel: &CancelToken,
+) -> bool {
+    send_stream_item_cancellable(tx, item, cancel).is_ok()
 }
 
 impl VoicePipeline for VoxCpm15Pipeline {
@@ -3940,19 +4036,32 @@ impl VoicePipeline for VoxCpm15Pipeline {
             return Err(TtsError::InvalidArgument("text must not be empty".into()));
         }
 
-        let speech_rate = req.speech_rate.clamp(0.5, 2.5);
+        let speech_rate = req.clamped_rate();
+        let voice_id = req.voice_id;
+        if !self.voices.iter().any(|voice| voice.voice_id == voice_id) {
+            return Err(TtsError::UnknownVoice(voice_id));
+        }
         let container = Arc::clone(&self.container);
         let repack = Arc::clone(&self.repack);
         let shared = Arc::clone(&self.shared);
         let profile = self.profile.clone();
+        let status = self
+            .thermal_status
+            .clone()
+            .unwrap_or_else(|| Arc::new(AtomicU8::new(thermal as u8)));
         let cancel_worker = cancel.clone();
 
+        let permit = crate::qwen3_tts::WorkerPermit::acquire(&status)?;
         let (tx, rx) = mpsc::sync_channel::<StreamItem>(STREAM_CHANNEL_CAPACITY);
 
         let worker = std::thread::Builder::new()
             .name("voxcpm15-synth".into())
             .spawn(move || {
-                let eng = match VoxCpm15Engine::load_with_shared(
+                let _permit = permit;
+                if cancel_worker.is_cancelled() {
+                    return;
+                }
+                let mut eng = match VoxCpm15Engine::load_with_shared(
                     &container,
                     &repack,
                     profile.isa_tier,
@@ -3960,26 +4069,21 @@ impl VoicePipeline for VoxCpm15Pipeline {
                 ) {
                     Ok(e) => e,
                     Err(e) => {
-                        let _ = tx.send(StreamItem::Error(e));
+                        let _ = send_item_cancellable(&tx, StreamItem::Error(e), &cancel_worker);
                         return;
                     }
                 };
 
-                // Sacred dual-cluster L2 isolation: AR+LocDiT on Perf cluster (12MB L2 A),
-                // AudioVAE on Prime cluster (12MB L2 B), then Eco Perf-Only tail takeover!
-                let ar_avail = profile.ar_worker_cores().len().max(1);
-                let voc_avail = profile.vocoder_worker_cores().len().max(1);
-                let (ar_threads, voc_threads) = match thermal {
-                    ThermalLevel::None | ThermalLevel::Light => {
-                        (ar_avail.clamp(1, 6), voc_avail.clamp(1, 4))
-                    }
-                    ThermalLevel::Moderate => (ar_avail.clamp(1, 4), voc_avail.clamp(1, 2)),
-                    ThermalLevel::Severe | ThermalLevel::Critical => (ar_avail.clamp(1, 2), 1),
-                };
-
-                let ar_pool =
-                    ClusterThreadPool::for_role(&profile, ClusterRole::PerfSteady, Some(ar_threads));
-                let voc_pool = ClusterThreadPool::for_role(
+                eng.thermal_status = Some(status.clone());
+                let level = || ThermalLevel::from(status.load(Ordering::Acquire));
+                let (ar_threads, voc_threads) =
+                    crate::qwen3_tts::select_thermal_threads(&profile, level());
+                let mut ar_pool = ClusterThreadPool::for_role(
+                    &profile,
+                    ClusterRole::PerfSteady,
+                    Some(ar_threads),
+                );
+                let mut voc_pool = ClusterThreadPool::for_role(
                     &profile,
                     ClusterRole::VocoderAsync,
                     Some(voc_threads),
@@ -4003,13 +4107,12 @@ impl VoicePipeline for VoxCpm15Pipeline {
                 let failed = Arc::new(AtomicBool::new(false));
                 let failed_voc = Arc::clone(&failed);
                 let ar_done_flag = AtomicBool::new(false);
-                let can_takeover = profile.ar_worker_cores().len() > voc_pool.num_threads();
 
                 let res = std::thread::scope(|s| {
                     let tx_voc = tx.clone();
                     let cancel_voc = cancel_worker.clone();
                     let audio_vae = &eng.audio_vae;
-                    let voc_pool_ref = &voc_pool;
+
                     let profile_ref = &profile;
                     let ar_done_ref = &ar_done_flag;
                     let voc_handle = s.spawn(move || -> Result<(), TtsError> {
@@ -4021,7 +4124,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
                             (AUDIO_SAMPLE_RATE as usize * INTER_SENTENCE_PAUSE_MS) / 1000;
                         let silence_bytes = vec![0u8; pause_samples * AUDIO_BYTES_PER_SAMPLE];
                         let mut emitted_first = false;
-                        let mut tail_pool: Option<ClusterThreadPool> = None;
+
                         let mut batch_buf: Vec<f32> = Vec::new();
 
                         let emit_24k = |samples_24k: &[f32]| -> bool {
@@ -4084,17 +4187,15 @@ impl VoicePipeline for VoxCpm15Pipeline {
                                             }
                                         }
                                     }
-                                    if can_takeover
-                                        && tail_pool.is_none()
-                                        && ar_done_ref.load(Ordering::Acquire)
-                                    {
-                                        tail_pool = Some(ClusterThreadPool::for_role(
-                                            profile_ref,
-                                            ClusterRole::PerfSteady,
-                                            None,
-                                        ));
-                                    }
-                                    let active_pool = tail_pool.as_ref().unwrap_or(voc_pool_ref);
+                                    crate::qwen3_tts::refresh_vocoder_pool(
+                                        &mut voc_pool,
+                                        profile_ref,
+                                        level(),
+                                        ar_done_ref.load(Ordering::Acquire),
+                                        true,
+                                        None,
+                                    );
+                                    let active_pool = &voc_pool;
                                     let pcm_44k = audio_vae.decode_chunk_stateful(
                                         active_pool,
                                         &mut state,
@@ -4156,11 +4257,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
 
                     // Stream every sentence with persistent voice-locking prompt!
                     let mut ar_res: Result<(), TtsError> = Ok(());
-                    let mut active_prompt = shared
-                        .locked_prompt
-                        .lock()
-                        .ok()
-                        .and_then(|g| g.clone());
+                    let mut active_prompt = None;
 
                     for (s_idx, sentence) in sentences.iter().enumerate() {
                         if cancel_worker.is_cancelled() {
@@ -4170,6 +4267,23 @@ impl VoicePipeline for VoxCpm15Pipeline {
                         if s_idx > 0 && patch_tx.send(VocMsg::SentenceBreak).is_err() {
                             ar_res = Err(TtsError::Cancelled);
                             break;
+                        }
+                        let (threads, _) =
+                            crate::qwen3_tts::select_thermal_threads(&profile, level());
+                        if ar_pool.num_threads() != threads {
+                            ar_pool = ClusterThreadPool::for_role(
+                                &profile,
+                                ClusterRole::PerfSteady,
+                                Some(threads),
+                            );
+                        }
+                        if active_prompt.is_none() {
+                            active_prompt = shared
+                                .prompts
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(&voice_id)
+                                .cloned();
                         }
                         let cfg = VoxCpmGenerateConfig {
                             text: sentence.clone(),
@@ -4203,22 +4317,24 @@ impl VoicePipeline for VoxCpm15Pipeline {
                                     && stopped
                                     && (6..=80).contains(&captured_patches.len())
                                 {
-                                    let cached_embeds = eng.preencode_prompt_patches(
+                                    let cached_embeds = match eng.preencode_prompt_patches(
                                         &ar_pool,
                                         &captured_patches,
                                         &cancel_worker,
-                                    ).ok();
+                                    ) {
+                                        Ok(embeds) => Some(embeds),
+                                        Err(err) => {
+                                            ar_res = Err(err);
+                                            break;
+                                        }
+                                    };
                                     let vp = VoxCpmVoicePrompt {
                                         prompt_text: sentence.clone(),
                                         prompt_patches: captured_patches,
                                         cached_feat_embeds: cached_embeds,
                                     };
-                                    if let Ok(mut g) = shared.locked_prompt.lock() {
-                                        if g.is_none() {
-                                            *g = Some(vp.clone());
-                                        }
-                                    }
-                                    active_prompt = Some(vp);
+                                    // Concurrent cold starts must adopt the same winning prompt.
+                                    active_prompt = Some(shared.publish_prompt(&voice_id, vp));
                                 }
                             }
                             Err(e) => {
@@ -4231,35 +4347,31 @@ impl VoicePipeline for VoxCpm15Pipeline {
                     if ar_res.is_err() {
                         failed.store(true, Ordering::Release);
                     }
+                    drop(ar_pool);
                     ar_done_ref.store(true, Ordering::Release);
                     drop(patch_tx);
 
                     let voc_res = voc_handle.join().unwrap_or_else(|_| {
                         Err(TtsError::Internal("AudioVAE thread panicked".into()))
                     });
-                    ar_res.and(voc_res)
+                    match (ar_res, voc_res) {
+                        (Err(TtsError::Cancelled), Err(err)) => Err(err),
+                        (ar, voc) => ar.and(voc),
+                    }
                 });
 
                 match res {
                     Ok(()) => {
                         let _ = send_item_cancellable(&tx, StreamItem::Done, &cancel_worker);
                     }
-                    Err(TtsError::Cancelled) => {}
                     Err(e) => {
-                        let _ = tx.send(StreamItem::Error(e));
+                        let _ = send_item_cancellable(&tx, StreamItem::Error(e), &cancel_worker);
                     }
                 }
             })
             .map_err(|e| TtsError::Internal(format!("spawn voxcpm15 worker failed: {e}")))?;
 
-        Ok(Box::new(VoxCpmPcmStream {
-            rx,
-            cancel,
-            pending: Vec::new(),
-            pending_pos: 0,
-            finished: false,
-            worker: Some(worker),
-        }))
+        Ok(Box::new(WorkerPcmStream::new(rx, cancel, worker)))
     }
 }
 
@@ -4270,6 +4382,53 @@ impl VoicePipeline for VoxCpm15Pipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn float_views_reject_dimension_and_byte_overflow() {
+        for shape in [
+            [usize::MAX, 2, 0, 0],
+            [usize::MAX / 2 + 1, 1, 0, 0],
+            [4, 4, 0, 0],
+        ] {
+            let mut view = FloatWeightView {
+                dtype: QuantDType::F16,
+                bytes: &[0; 8],
+                shape,
+                ndim: 2,
+            };
+            assert!(view.as_f16_slice().is_none());
+            view.dtype = QuantDType::F32;
+            assert!(view.as_f32_slice().is_none());
+        }
+    }
+
+    #[test]
+    fn concurrent_prompt_publication_is_voice_local_and_first_writer_wins() {
+        let tok = VoxCpmTokenizer::from_json_bytes(
+            br#"{"model":{"type":"BPE","vocab":{"<unk>":0},"merges":[]}}"#,
+        )
+        .unwrap();
+        let cache = VoxCpmSharedCache {
+            tokenizer: Arc::new(tok),
+            prompts: Mutex::new(HashMap::new()),
+        };
+        let candidate = |id: &str| VoxCpmVoicePrompt {
+            prompt_text: id.into(),
+            prompt_patches: vec![vec![1.0]],
+            cached_feat_embeds: None,
+        };
+        std::thread::scope(|scope| {
+            let a = scope.spawn(|| cache.publish_prompt("voice1", candidate("a")));
+            let b = scope.spawn(|| cache.publish_prompt("voice1", candidate("b")));
+            assert_eq!(a.join().unwrap().prompt_text, b.join().unwrap().prompt_text);
+        });
+        assert_eq!(
+            cache
+                .publish_prompt("voice2", candidate("other"))
+                .prompt_text,
+            "other"
+        );
+    }
 
     #[test]
     fn tokenizer_bpe_and_multichar_chinese_mask_work() {

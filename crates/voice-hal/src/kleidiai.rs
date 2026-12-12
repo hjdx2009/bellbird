@@ -6,11 +6,11 @@ use std::ffi::c_void;
 use crate::arena::StaticArena;
 use crate::quant::{CanonicalQ4G32, DEFAULT_GROUP_SIZE};
 use crate::thread_pool::ClusterThreadPool;
-use crate::topology::IsaTier;
+use crate::topology::{runtime_features, IsaTier};
 use crate::ComputeBackend;
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct KaiLayoutInfo {
     pub packed_bytes: usize,
     pub nr: usize,
@@ -49,6 +49,14 @@ extern "C" {
         lhs_packed_out: *mut c_void,
         lhs_packed_capacity: usize,
     ) -> i32;
+    fn voice_kai_validate_portable_q4(
+        n: usize,
+        k: usize,
+        bl: usize,
+        rhs: *const c_void,
+        bytes: usize,
+        bias: i32,
+    ) -> i32;
     fn voice_kai_matmul_q4_g32_slice(
         isa_tag: u32,
         m: usize,
@@ -58,6 +66,9 @@ extern "C" {
         bl: usize,
         lhs_packed: *const c_void,
         rhs_packed: *const c_void,
+        lhs_bytes: usize,
+        rhs_bytes: usize,
+        nr: usize,
         dst_f32: *mut f32,
         dst_stride_elems: usize,
     ) -> i32;
@@ -70,6 +81,20 @@ extern "C" {
         lhs_scales_out: *mut f32,
     ) -> i32;
     pub(crate) fn voice_kai_matmul_q8_g32_slice(
+        m: usize,
+        n_start: usize,
+        n_count: usize,
+        k: usize,
+        bl: usize,
+        lhs_q8: *const i8,
+        lhs_scales: *const f32,
+        rhs_q8_nxk: *const i8,
+        rhs_scales_bf16: *const u16,
+        dst_f32: *mut f32,
+        dst_stride_elems: usize,
+    ) -> i32;
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn voice_kai_matmul_q8_g32_dotprod_slice(
         m: usize,
         n_start: usize,
         n_count: usize,
@@ -149,6 +174,21 @@ extern "C" {
         c_stride: usize,
         beta: f32,
     ) -> i32;
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn voice_kai_sgemm_nt_f32_f16_native_slice(
+        m: usize,
+        n_start: usize,
+        n_count: usize,
+        k: usize,
+        a: *const f32,
+        a_stride: usize,
+        b_f16: *const u16,
+        b_stride: usize,
+        bias_opt: *const f32,
+        c: *mut f32,
+        c_stride: usize,
+        beta: f32,
+    ) -> i32;
     pub(crate) fn voice_kai_snake_beta_f32(
         src: *const f32,
         dst: *mut f32,
@@ -165,13 +205,57 @@ pub fn has_arm_kleidiai_kernels() -> bool {
 }
 
 /// Query exact repacked RHS tile parameters and byte size for `(isa, n, k, bl)`.
-pub fn query_q4_layout(isa: IsaTier, n: usize, k: usize, bl: usize) -> Result<KaiLayoutInfo, String> {
+pub fn query_q4_layout(
+    isa: IsaTier,
+    n: usize,
+    k: usize,
+    bl: usize,
+) -> Result<KaiLayoutInfo, String> {
+    // Bound both row rounding (SME VL <= 256 bytes) and per-row metadata.
+    if n == 0
+        || k == 0
+        || bl == 0
+        || bl % 32 != 0
+        || k % bl != 0
+        || n.checked_add(256)
+            .and_then(|rows| rows.checked_mul(k.checked_add(256)?))
+            .is_none_or(|size| size > isize::MAX as usize)
+    {
+        return Err("invalid Q4 shape or group size".into());
+    }
     let mut info = KaiLayoutInfo::default();
-    let rc = unsafe { voice_kai_layout_info(isa.kleidiai_isa_tag(), n, k, bl, &mut info) };
+    let rc = unsafe { voice_kai_layout_info(runtime_features().q4_tag(isa), n, k, bl, &mut info) };
     if rc != 0 {
-        return Err(format!("voice_kai_layout_info failed (rc={rc}, n={n}, k={k}, bl={bl})"));
+        return Err(format!(
+            "voice_kai_layout_info failed (rc={rc}, n={n}, k={k}, bl={bl})"
+        ));
     }
     Ok(info)
+}
+
+pub(crate) fn validate_q4_data(
+    view: RepackedQ4View<'_>,
+    expected_bias: Option<bool>,
+) -> Result<(), String> {
+    if view.data.len() != view.layout.packed_bytes || (view.data.as_ptr() as usize) % 8 != 0 {
+        return Err("invalid Q4 data capacity or alignment".into());
+    }
+    if runtime_features().q4_tag(view.isa) == 0 {
+        let rc = unsafe {
+            voice_kai_validate_portable_q4(
+                view.n,
+                view.k,
+                view.bl,
+                view.data.as_ptr().cast(),
+                view.data.len(),
+                expected_bias.map_or(-1, i32::from),
+            )
+        };
+        if rc != 0 {
+            return Err(format!("invalid portable Q4 header (rc={rc})"));
+        }
+    }
+    Ok(())
 }
 
 /// Repack canonical `Q4_0_G32` (`qsu4c32s1s0` nibbles + `bf16` scales) into `dst_buf`.
@@ -192,6 +276,9 @@ pub fn repack_q4_g32_into(
     if scales_bf16.len() < n * (k / bl) {
         return Err("scales_bf16 buffer too small".into());
     }
+    if dst_buf.as_ptr() as usize % 8 != 0 {
+        return Err("misaligned Q4 output".into());
+    }
     if dst_buf.len() < info.packed_bytes {
         return Err(format!(
             "dst_buf too small: {} < {}",
@@ -210,7 +297,7 @@ pub fn repack_q4_g32_into(
     };
     let rc = unsafe {
         voice_kai_repack_q4_g32(
-            isa.kleidiai_isa_tag(),
+            runtime_features().q4_tag(isa),
             n,
             k,
             bl,
@@ -256,6 +343,12 @@ impl RepackedQ4Matrix {
         bias_opt: Option<&[f32]>,
     ) -> Result<Self, String> {
         let layout = query_q4_layout(isa, canonical.n, canonical.k, canonical.group_size)?;
+        if canonical.quants_qsu4.len() != canonical.n * (canonical.k / 2)
+            || canonical.scales_bf16.len() != canonical.n * (canonical.k / canonical.group_size)
+            || bias_opt.is_some_and(|b| b.len() != canonical.n)
+        {
+            return Err("invalid canonical Q4 buffers".into());
+        }
         let mut data = vec![0u8; layout.packed_bytes];
         repack_q4_g32_into(
             isa,
@@ -284,7 +377,12 @@ impl RepackedQ4Matrix {
         k: usize,
         bias_opt: Option<&[f32]>,
     ) -> Result<Self, String> {
-        let canonical = CanonicalQ4G32::quantize_from_f32(weights_nxk_f32, n, k, DEFAULT_GROUP_SIZE);
+        query_q4_layout(isa, n, k, DEFAULT_GROUP_SIZE)?;
+        if n.checked_mul(k) != Some(weights_nxk_f32.len()) {
+            return Err("invalid Q4 weight length".into());
+        }
+        let canonical =
+            CanonicalQ4G32::quantize_from_f32(weights_nxk_f32, n, k, DEFAULT_GROUP_SIZE);
         Self::from_canonical(isa, &canonical, bias_opt)
     }
 
@@ -322,13 +420,20 @@ impl KleidiCpuBackend {
         rhs: RepackedQ4View<'_>,
         dst_f32: &mut [f32],
     ) {
-        debug_assert_eq!(lhs_f32.len(), m * rhs.k);
-        debug_assert_eq!(dst_f32.len(), m * rhs.n);
-        debug_assert_eq!(rhs.isa, self.isa_tier);
+        assert_eq!(Some(lhs_f32.len()), m.checked_mul(rhs.k));
+        assert_eq!(Some(dst_f32.len()), m.checked_mul(rhs.n));
+        if m == 0 {
+            return;
+        }
+        let layout = query_q4_layout(rhs.isa, rhs.n, rhs.k, rhs.bl).expect("invalid Q4 dimensions");
+        assert_eq!(rhs.layout, layout, "incompatible Q4 layout");
+        validate_q4_data(rhs, None).expect("invalid Q4 packed view");
+        assert_eq!(rhs.isa, self.isa_tier);
 
-        let isa_tag = self.isa_tier.kleidiai_isa_tag();
+        let isa_tag = runtime_features().q4_tag(self.isa_tier);
         let lhs_bytes = unsafe { voice_kai_lhs_packed_size(isa_tag, m, rhs.k) };
 
+        assert!(lhs_bytes != 0, "invalid Q4 scratch size");
         arena.with_temp_bytes(lhs_bytes, |lhs_packed| {
             let rc = unsafe {
                 voice_kai_pack_lhs_f32(
@@ -340,7 +445,7 @@ impl KleidiCpuBackend {
                     lhs_packed.len(),
                 )
             };
-            debug_assert_eq!(rc, 0, "voice_kai_pack_lhs_f32 failed");
+            assert_eq!(rc, 0, "voice_kai_pack_lhs_f32 failed");
 
             let lhs_ptr = lhs_packed.as_ptr() as usize;
             let rhs_ptr = rhs.data.as_ptr() as usize;
@@ -361,11 +466,14 @@ impl KleidiCpuBackend {
                         rhs.bl,
                         lhs_ptr as *const c_void,
                         rhs_ptr as *const c_void,
+                        lhs_bytes,
+                        layout.packed_bytes,
+                        layout.nr,
                         dst_ptr as *mut f32,
                         rhs.n,
                     )
                 };
-                debug_assert_eq!(rc_slice, 0);
+                assert_eq!(rc_slice, 0, "voice_kai_matmul_q4_g32_slice failed");
             });
         });
     }
@@ -411,9 +519,8 @@ mod tests {
         let bias: Vec<f32> = (0..n).map(|i| (i as f32) * 0.01 - 0.3).collect();
         let canonical = CanonicalQ4G32::quantize_from_f32(&weights, n, k, 32);
         let deq_weights = canonical.dequantize_to_f32();
-        let repacked =
-            RepackedQ4Matrix::from_canonical(profile.isa_tier, &canonical, Some(&bias))
-                .expect("repack ok");
+        let repacked = RepackedQ4Matrix::from_canonical(profile.isa_tier, &canonical, Some(&bias))
+            .expect("repack ok");
 
         for m in [1usize, 4usize] {
             let lhs: Vec<f32> = (0..m * k)
@@ -461,5 +568,55 @@ mod tests {
             nb += (y as f64) * (y as f64);
         }
         dot / (na.sqrt() * nb.sqrt())
+    }
+
+    #[test]
+    fn malformed_q4_views_never_reach_kernel() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        let backend = KleidiCpuBackend::new(IsaTier::Scalar);
+        let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0, 1]);
+        let arena = StaticArena::new(1024);
+        let mut matrix =
+            RepackedQ4Matrix::quantize_and_repack(IsaTier::Scalar, &[1.; 64], 2, 32, None).unwrap();
+        assert!(query_q4_layout(IsaTier::Scalar, usize::MAX, 32, 32).is_err());
+        assert!(query_q4_layout(IsaTier::Scalar, 2, 32, 0).is_err());
+        matrix.data[40..48].fill(255);
+        for case in 0..3 {
+            let mut view = matrix.as_view();
+            match case {
+                0 => view.layout.n_step = usize::MAX,
+                1 => view.data = &view.data[..64],
+                _ => {}
+            }
+            let mut dst = [2.; 2];
+            assert!(catch_unwind(AssertUnwindSafe(
+                || backend.matmul_q4_g32(&pool, &arena, 1, &[1.; 32], view, &mut dst)
+            ))
+            .is_err());
+            assert_eq!(dst, [2.; 2]);
+        }
+    }
+
+    #[test]
+    fn portable_pack_errors_propagate_and_release_scratch() {
+        let backend = KleidiCpuBackend::new(IsaTier::Scalar);
+        let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0]);
+        let arena = StaticArena::new(1024);
+        let matrix =
+            RepackedQ4Matrix::quantize_and_repack(IsaTier::Scalar, &[1.; 32], 1, 32, None).unwrap();
+        let mut out = [7.];
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            backend.matmul_q4_g32(
+                &pool,
+                &arena,
+                1,
+                &[f32::NAN; 32],
+                matrix.as_view(),
+                &mut out,
+            )
+        }));
+        assert!(result.is_err());
+        assert_eq!(arena.used_bytes(), 0);
+        assert_eq!(out, [7.]);
     }
 }

@@ -8,8 +8,11 @@
 //! - Speech Decoder primitives (`causal_conv1d`, `snake_activation`)
 
 use std::mem::MaybeUninit;
-use std::sync::OnceLock;
 
+#[cfg(target_arch = "aarch64")]
+use crate::kleidiai::{
+    voice_kai_matmul_q8_g32_dotprod_slice, voice_kai_sgemm_nt_f32_f16_native_slice,
+};
 use crate::kleidiai::{
     voice_kai_matmul_q8_g32_i8mm_slice, voice_kai_matmul_q8_g32_slice,
     voice_kai_quantize_lhs_q8_g32, voice_kai_sgemm_nt_f32_f16_bias_slice,
@@ -18,25 +21,30 @@ use crate::kleidiai::{
 };
 use crate::quant::{CanonicalQ8G32, CanonicalQ8G32View};
 use crate::thread_pool::ClusterThreadPool;
-use crate::topology::{DeviceProfile, IsaTier};
+use crate::topology::runtime_features;
 
 #[inline]
-fn has_arm_i8mm() -> bool {
-    static HAS_I8MM: OnceLock<bool> = OnceLock::new();
-    *HAS_I8MM.get_or_init(|| {
-        matches!(
-            DeviceProfile::probe().isa_tier,
-            IsaTier::ArmI8mm | IsaTier::ArmSme2
-        )
-    })
+fn elements(rows: usize, cols: usize) -> usize {
+    rows.checked_mul(cols).expect("matrix dimensions overflow")
+}
+
+#[inline]
+fn check_stride(len: usize, rows: usize, cols: usize, stride: usize) {
+    assert!(
+        stride >= cols
+            && elements(rows - 1, stride)
+                .checked_add(cols)
+                .is_some_and(|end| end <= len),
+        "invalid matrix stride or truncated buffer"
+    );
 }
 
 /// RMSNorm: `out[i] = x[i] / sqrt(mean(x^2) + eps) * weight[i]`.
 #[inline]
 pub fn rmsnorm(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
     let n = x.len();
-    debug_assert_eq!(weight.len(), n);
-    debug_assert_eq!(out.len(), n);
+    assert_eq!(weight.len(), n);
+    assert_eq!(out.len(), n);
 
     let mut sum_sq = 0.0f32;
     for &v in x {
@@ -52,7 +60,7 @@ pub fn rmsnorm(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
 #[inline]
 pub fn rmsnorm_inplace(x: &mut [f32], weight: &[f32], eps: f32) {
     let n = x.len();
-    debug_assert_eq!(weight.len(), n);
+    assert_eq!(weight.len(), n);
     let mut sum_sq = 0.0f32;
     for &v in x.iter() {
         sum_sq += v * v;
@@ -65,6 +73,9 @@ pub fn rmsnorm_inplace(x: &mut [f32], weight: &[f32], eps: f32) {
 
 /// Batched RMSNorm over `batch` contiguous rows of length `hidden`.
 pub fn rmsnorm_batch(x: &[f32], weight: &[f32], hidden: usize, eps: f32, out: &mut [f32]) {
+    assert!(hidden > 0 && x.len() % hidden == 0);
+    assert_eq!(x.len(), out.len());
+    assert_eq!(weight.len(), hidden);
     let batch = x.len() / hidden;
     for b in 0..batch {
         rmsnorm(
@@ -80,8 +91,8 @@ pub fn rmsnorm_batch(x: &[f32], weight: &[f32], hidden: usize, eps: f32, out: &m
 #[inline]
 pub fn silu_mul(gate: &[f32], up: &[f32], out: &mut [f32]) {
     let n = gate.len();
-    debug_assert_eq!(up.len(), n);
-    debug_assert_eq!(out.len(), n);
+    assert_eq!(up.len(), n);
+    assert_eq!(out.len(), n);
     for i in 0..n {
         let g = gate[i];
         let sig = 1.0f32 / (1.0f32 + (-g).exp());
@@ -100,9 +111,10 @@ pub struct RopeTable {
 
 impl RopeTable {
     pub fn new(head_dim: usize, max_seq: usize, theta: f32) -> Self {
+        assert!(head_dim > 0 && head_dim % 2 == 0);
         let half = head_dim / 2;
-        let mut cos = vec![0.0f32; max_seq * half];
-        let mut sin = vec![0.0f32; max_seq * half];
+        let mut cos = vec![0.0f32; elements(max_seq, half)];
+        let mut sin = vec![0.0f32; elements(max_seq, half)];
         for pos in 0..max_seq {
             for i in 0..half {
                 let freq = 1.0f32 / theta.powf((2 * i) as f32 / head_dim as f32);
@@ -123,8 +135,10 @@ impl RopeTable {
     #[inline]
     pub fn apply_inplace(&self, vec: &mut [f32], num_heads: usize, pos: usize) {
         let half = self.head_dim / 2;
-        debug_assert!(pos < self.max_seq);
-        debug_assert_eq!(vec.len(), num_heads * self.head_dim);
+        assert!(pos < self.max_seq && self.head_dim > 0 && self.head_dim % 2 == 0);
+        assert_eq!(self.cos.len(), elements(self.max_seq, half));
+        assert_eq!(self.sin.len(), self.cos.len());
+        assert_eq!(vec.len(), elements(num_heads, self.head_dim));
         let c = &self.cos[pos * half..(pos + 1) * half];
         let s = &self.sin[pos * half..(pos + 1) * half];
         for h in 0..num_heads {
@@ -162,8 +176,13 @@ pub fn gqa_short_seq_attn(
     head_dim: usize,
     out: &mut [f32],
 ) {
-    debug_assert!(seq_len >= 1 && seq_len <= 16);
-    debug_assert_eq!(num_heads % num_kv_heads, 0);
+    assert!(seq_len >= 1 && seq_len <= 16);
+    assert!(num_heads > 0 && num_kv_heads > 0 && head_dim > 0);
+    assert_eq!(num_heads % num_kv_heads, 0);
+    assert_eq!(q.len(), elements(num_heads, head_dim));
+    assert_eq!(out.len(), q.len());
+    let needed = elements(seq_len, elements(num_kv_heads, head_dim));
+    assert!(k_cache.len() >= needed && v_cache.len() >= needed);
     let group_size = num_heads / num_kv_heads;
     let inv_sqrt_d = 1.0f32 / (head_dim as f32).sqrt();
     let kv_step_stride = num_kv_heads * head_dim;
@@ -241,17 +260,22 @@ pub fn matmul_q8_g32_view(
     let n = weight.n;
     let k = weight.k;
     let bl = weight.group_size;
+    assert!(
+        k > 0 && bl > 0 && bl % 32 == 0 && k % bl == 0 && bl <= i32::MAX as usize / (128 * 128)
+    );
     let blocks_per_row = k / bl;
-    debug_assert_eq!(lhs_f32.len(), m * k);
-    debug_assert_eq!(dst_f32.len(), m * n);
+    assert!(weight.quants_i8.len() >= elements(n, k));
+    assert!(weight.scales_bf16.len() >= elements(n, blocks_per_row));
+    assert_eq!(lhs_f32.len(), elements(m, k));
+    assert_eq!(dst_f32.len(), elements(m, n));
     if m == 0 || n == 0 {
         return;
     }
 
     const STACK_Q8_CAP: usize = 32 * 1024;
     const STACK_SC_CAP: usize = 1024;
-    let need_q8 = m * k;
-    let need_sc = m * blocks_per_row;
+    let need_q8 = elements(m, k);
+    let need_sc = elements(m, blocks_per_row);
 
     let mut stack_q8 = MaybeUninit::<[i8; STACK_Q8_CAP]>::uninit();
     let mut stack_sc = MaybeUninit::<[f32; STACK_SC_CAP]>::uninit();
@@ -274,7 +298,7 @@ pub fn matmul_q8_g32_view(
     let rc_pack = unsafe {
         voice_kai_quantize_lhs_q8_g32(m, k, bl, lhs_f32.as_ptr(), lhs_q8_ptr, lhs_sc_ptr)
     };
-    debug_assert_eq!(rc_pack, 0, "voice_kai_quantize_lhs_q8_g32 failed");
+    assert_eq!(rc_pack, 0, "voice_kai_quantize_lhs_q8_g32 failed");
 
     let lhs_q8_addr = lhs_q8_ptr as usize;
     let lhs_sc_addr = lhs_sc_ptr as usize;
@@ -282,43 +306,37 @@ pub fn matmul_q8_g32_view(
     let rhs_sc_addr = weight.scales_bf16.as_ptr() as usize;
     let dst_addr = dst_f32.as_mut_ptr() as usize;
     let grain = if n >= 64 { 16 } else { 4 };
-    let use_i8mm = m >= 2 && has_arm_i8mm();
+    let features = runtime_features();
+    // The i8mm tail uses SDOT too. SME2 alone guarantees neither.
+    let mut kernel =
+        voice_kai_matmul_q8_g32_slice as unsafe extern "C" fn(_, _, _, _, _, _, _, _, _, _, _) -> _;
+    #[cfg(target_arch = "aarch64")]
+    if features.arm_dotprod {
+        kernel = voice_kai_matmul_q8_g32_dotprod_slice;
+    }
+    if m >= 2 && features.arm_i8mm && features.arm_dotprod {
+        kernel = voice_kai_matmul_q8_g32_i8mm_slice;
+    }
 
     pool.parallel_for(n, grain, |n_start, n_end| {
         let n_count = n_end - n_start;
         // Safety: each worker writes disjoint columns `[n_start, n_end)` of every row in `dst_f32`.
         let rc = unsafe {
-            if use_i8mm {
-                voice_kai_matmul_q8_g32_i8mm_slice(
-                    m,
-                    n_start,
-                    n_count,
-                    k,
-                    bl,
-                    lhs_q8_addr as *const i8,
-                    lhs_sc_addr as *const f32,
-                    rhs_q8_addr as *const i8,
-                    rhs_sc_addr as *const u16,
-                    dst_addr as *mut f32,
-                    n,
-                )
-            } else {
-                voice_kai_matmul_q8_g32_slice(
-                    m,
-                    n_start,
-                    n_count,
-                    k,
-                    bl,
-                    lhs_q8_addr as *const i8,
-                    lhs_sc_addr as *const f32,
-                    rhs_q8_addr as *const i8,
-                    rhs_sc_addr as *const u16,
-                    dst_addr as *mut f32,
-                    n,
-                )
-            }
+            kernel(
+                m,
+                n_start,
+                n_count,
+                k,
+                bl,
+                lhs_q8_addr as *const i8,
+                lhs_sc_addr as *const f32,
+                rhs_q8_addr as *const i8,
+                rhs_sc_addr as *const u16,
+                dst_addr as *mut f32,
+                n,
+            )
         };
-        debug_assert_eq!(rc, 0, "voice_kai_matmul_q8_g32_slice failed");
+        assert_eq!(rc, 0, "voice_kai_matmul_q8_g32_slice failed");
     });
 }
 
@@ -326,8 +344,8 @@ pub fn matmul_q8_g32_view(
 /// `y[c, t] = x[c, t] + (1 / alpha[c]) * sin^2(alpha[c] * x[c, t])`.
 /// Always kept in FP32 accumulation to prevent metallic high-frequency artifacts.
 pub fn snake_activation_inplace(data: &mut [f32], channels: usize, frames: usize, alpha: &[f32]) {
-    debug_assert_eq!(data.len(), channels * frames);
-    debug_assert_eq!(alpha.len(), channels);
+    assert_eq!(data.len(), elements(channels, frames));
+    assert_eq!(alpha.len(), channels);
     for c in 0..channels {
         let a = alpha[c];
         let inv_a = if a.abs() > 1e-8 { 1.0 / a } else { 0.0 };
@@ -352,9 +370,13 @@ pub fn causal_conv1d(
     dilation: usize,
     output: &mut [f32],
 ) {
-    debug_assert_eq!(input.len(), c_in * frames);
-    debug_assert_eq!(weight.len(), c_out * c_in * kernel_size);
-    debug_assert_eq!(output.len(), c_out * frames);
+    assert!(kernel_size > 0 && (kernel_size - 1).checked_mul(dilation).is_some());
+    if let Some(b) = bias {
+        assert!(b.len() >= c_out);
+    }
+    assert_eq!(input.len(), elements(c_in, frames));
+    assert_eq!(weight.len(), elements(elements(c_out, c_in), kernel_size));
+    assert_eq!(output.len(), elements(c_out, frames));
 
     for oc in 0..c_out {
         let b_val = bias.map_or(0.0, |b| b[oc]);
@@ -396,15 +418,20 @@ pub fn sgemm_nt_f32_f32(
     if m == 0 || n == 0 {
         return;
     }
-    debug_assert!(a_stride >= k);
-    debug_assert!(b_stride >= k);
-    debug_assert!(c_stride >= n);
-    debug_assert!(a.len() >= (m - 1) * a_stride + k);
-    debug_assert!(b.len() >= (n - 1) * b_stride + k);
-    debug_assert!(c.len() >= (m - 1) * c_stride + n);
+    check_stride(c.len(), m, n, c_stride);
     if let Some(bv) = bias {
-        debug_assert!(bv.len() >= n);
+        assert!(bv.len() >= n);
     }
+    if k == 0 {
+        for row in c.chunks_mut(c_stride).take(m) {
+            for (col, value) in row[..n].iter_mut().enumerate() {
+                *value = bias.map_or(0., |v| v[col]) + if beta == 0. { 0. } else { beta * *value };
+            }
+        }
+        return;
+    }
+    check_stride(a.len(), m, k, a_stride);
+    check_stride(b.len(), n, k, b_stride);
 
     let a_addr = a.as_ptr() as usize;
     let b_addr = b.as_ptr() as usize;
@@ -439,7 +466,7 @@ pub fn sgemm_nt_f32_f32(
                 )
             }
         };
-        debug_assert_eq!(rc, 0, "voice_kai_sgemm_nt_f32_f32 failed");
+        assert_eq!(rc, 0, "voice_kai_sgemm_nt_f32_f32 failed");
     };
 
     if threads <= 1 || (m < 8 && n < 8) {
@@ -485,15 +512,20 @@ pub fn sgemm_nt_f32_f16(
     if m == 0 || n == 0 {
         return;
     }
-    debug_assert!(a_stride >= k);
-    debug_assert!(b_stride >= k);
-    debug_assert!(c_stride >= n);
-    debug_assert!(a.len() >= (m - 1) * a_stride + k);
-    debug_assert!(b_f16.len() >= (n - 1) * b_stride + k);
-    debug_assert!(c.len() >= (m - 1) * c_stride + n);
+    check_stride(c.len(), m, n, c_stride);
     if let Some(bv) = bias {
-        debug_assert!(bv.len() >= n);
+        assert!(bv.len() >= n);
     }
+    if k == 0 {
+        for row in c.chunks_mut(c_stride).take(m) {
+            for (col, value) in row[..n].iter_mut().enumerate() {
+                *value = bias.map_or(0., |v| v[col]) + if beta == 0. { 0. } else { beta * *value };
+            }
+        }
+        return;
+    }
+    check_stride(a.len(), m, k, a_stride);
+    check_stride(b_f16.len(), n, k, b_stride);
 
     let a_addr = a.as_ptr() as usize;
     let b_addr = b_f16.as_ptr() as usize;
@@ -505,6 +537,27 @@ pub fn sgemm_nt_f32_f16(
         let a_ptr = unsafe { (a_addr as *const f32).add(m_start * a_stride) };
         let b_ptr = b_addr as *const u16;
         let c_ptr = unsafe { (c_addr as *mut f32).add(m_start * c_stride) };
+        #[cfg(target_arch = "aarch64")]
+        if runtime_features().arm_fp16 && m_count >= 4 && n_count >= 16 {
+            let rc = unsafe {
+                voice_kai_sgemm_nt_f32_f16_native_slice(
+                    m_count,
+                    n_start,
+                    n_count,
+                    k,
+                    a_ptr,
+                    a_stride,
+                    b_ptr,
+                    b_stride,
+                    bias_addr as *const f32,
+                    c_ptr,
+                    c_stride,
+                    beta,
+                )
+            };
+            assert_eq!(rc, 0, "native FP16 SGEMM failed");
+            return;
+        }
         let rc = unsafe {
             if bias_addr == 0 {
                 voice_kai_sgemm_nt_f32_f16_slice(
@@ -528,7 +581,7 @@ pub fn sgemm_nt_f32_f16(
                 )
             }
         };
-        debug_assert_eq!(rc, 0, "voice_kai_sgemm_nt_f32_f16 failed");
+        assert_eq!(rc, 0, "voice_kai_sgemm_nt_f32_f16 failed");
     };
 
     if threads <= 1 || (m < 8 && n < 8) {
@@ -562,9 +615,9 @@ pub fn snake_beta_time_major(
     inv_beta: &[f32],
 ) {
     let channels = alpha_exp.len();
-    debug_assert_eq!(inv_beta.len(), channels);
-    debug_assert_eq!(src.len(), frames * channels);
-    debug_assert_eq!(dst.len(), frames * channels);
+    assert_eq!(inv_beta.len(), channels);
+    assert_eq!(src.len(), elements(frames, channels));
+    assert_eq!(dst.len(), elements(frames, channels));
     if frames == 0 || channels == 0 {
         return;
     }
@@ -585,7 +638,7 @@ pub fn snake_beta_time_major(
                 b_addr as *const f32,
             )
         };
-        debug_assert_eq!(rc, 0, "voice_kai_snake_beta_f32 failed");
+        assert_eq!(rc, 0, "voice_kai_snake_beta_f32 failed");
     });
 }
 
@@ -598,8 +651,8 @@ pub fn snake_beta_inplace_time_major(
     inv_beta: &[f32],
 ) {
     let channels = alpha_exp.len();
-    debug_assert_eq!(inv_beta.len(), channels);
-    debug_assert_eq!(data.len(), frames * channels);
+    assert_eq!(inv_beta.len(), channels);
+    assert_eq!(data.len(), elements(frames, channels));
     if frames == 0 || channels == 0 {
         return;
     }
@@ -620,7 +673,7 @@ pub fn snake_beta_inplace_time_major(
                 b_addr as *const f32,
             )
         };
-        debug_assert_eq!(rc, 0, "voice_kai_snake_beta_f32 failed");
+        assert_eq!(rc, 0, "voice_kai_snake_beta_f32 failed");
     });
 }
 
@@ -644,7 +697,16 @@ mod tests {
             }
         }
         let mut out = vec![0.0f32; num_heads * head_dim];
-        gqa_short_seq_attn(&q, &k, &v, seq_len, num_heads, num_kv_heads, head_dim, &mut out);
+        gqa_short_seq_attn(
+            &q,
+            &k,
+            &v,
+            seq_len,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            &mut out,
+        );
         // Since keys increase monotonically with t and q > 0, attention weights skew toward larger v.
         assert!(out[0] > 4.0 && out[0] < 8.0);
         // Heads sharing the same kv group with identical q must match identically.
@@ -844,8 +906,7 @@ mod tests {
                     for col in 0..n {
                         let mut acc = 0.0f64;
                         for p in 0..k {
-                            acc +=
-                                (a[row * a_stride + p] as f64) * (b_f16_deq[col * k + p] as f64);
+                            acc += (a[row * a_stride + p] as f64) * (b_f16_deq[col * k + p] as f64);
                         }
                         if use_bias {
                             acc += bias[col] as f64;
@@ -881,8 +942,12 @@ mod tests {
         let pool = ClusterThreadPool::for_role(&profile, ClusterRole::PerfSteady, Some(2));
         let frames = 17usize;
         let channels = 19usize; // non-multiple of 4 to test vector + scalar tail
-        let alpha_exp: Vec<f32> = (0..channels).map(|c| (0.2 * c as f32 - 1.5).exp()).collect();
-        let inv_beta: Vec<f32> = (0..channels).map(|c| 1.0 / ((0.15 * c as f32 - 0.8).exp() + 1e-9)).collect();
+        let alpha_exp: Vec<f32> = (0..channels)
+            .map(|c| (0.2 * c as f32 - 1.5).exp())
+            .collect();
+        let inv_beta: Vec<f32> = (0..channels)
+            .map(|c| 1.0 / ((0.15 * c as f32 - 0.8).exp() + 1e-9))
+            .collect();
         let src: Vec<f32> = (0..frames * channels)
             .map(|i| ((i as f32) * 0.37).sin() * 12.0)
             .collect();
@@ -910,6 +975,105 @@ mod tests {
                     inplace[idx]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn rejects_truncated_q8_strides_and_overflow_before_ffi() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        let pool = ClusterThreadPool::with_cores(crate::ClusterRole::PerfSteady, vec![0, 1]);
+        let mut out = [7.; 4];
+        for (scales, quants) in [(1, 64), (2, 63)] {
+            let view = CanonicalQ8G32View {
+                n: 2,
+                k: 32,
+                group_size: 32,
+                scales_bf16: &[0; 2][..scales],
+                quants_i8: &[0; 64][..quants],
+            };
+            assert!(catch_unwind(AssertUnwindSafe(|| matmul_q8_g32_view(
+                &pool, 2, &[0.; 64], view, &mut out
+            )))
+            .is_err());
+        }
+        for stride in [1, 3, usize::MAX] {
+            assert!(catch_unwind(AssertUnwindSafe(|| sgemm_nt_f32_f16(
+                &pool, 2, 2, 2, &[0.; 4], stride, &[0; 4], 2, None, &mut out, 2, 0.
+            )))
+            .is_err());
+        }
+        assert!(catch_unwind(AssertUnwindSafe(|| sgemm_nt_f32_f32(
+            &pool,
+            2,
+            2,
+            2,
+            &[0.; 4],
+            2,
+            &[0.; 4],
+            2,
+            Some(&[0.]),
+            &mut out,
+            2,
+            0.
+        )))
+        .is_err());
+        assert_eq!(out, [7.; 4]);
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| snake_beta_inplace_time_major(
+                &pool,
+                &mut out,
+                usize::MAX / 2 + 3,
+                &[1.; 2],
+                &[1.; 2]
+            )))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn fp16_extremes_use_fp32_without_reapplying_beta_or_bias() {
+        use crate::quant::f16_from_f32;
+        let pool = ClusterThreadPool::with_cores(crate::ClusterRole::PerfSteady, vec![0]);
+        // Trigger 8/4/1 row kernels, second K panel, and a trailing column.
+        let (m, n, k) = (13, 17, 65);
+        for (x, w) in [(48., 1024.), (131072., 1.), (1., 65504.), (2., -16.)] {
+            let a = vec![x; m * k];
+            let b = vec![f16_from_f32(w); n * k];
+            let mut c = vec![4.; m * n];
+            sgemm_nt_f32_f16(
+                &pool,
+                m,
+                n,
+                k,
+                &a,
+                k,
+                &b,
+                k,
+                Some(&[3.; 17]),
+                &mut c,
+                n,
+                0.5,
+            );
+            assert!(c.iter().all(|&v| v == x * w * k as f32 + 5.));
+        }
+    }
+
+    #[test]
+    fn fp16_nonfinite_fallback_preserves_ieee_and_neighbor_columns() {
+        use crate::quant::f16_from_f32;
+        let pool = ClusterThreadPool::with_cores(crate::ClusterRole::PerfSteady, vec![0]);
+        let mut a = [1.; 4 * 9];
+        let mut b = [f16_from_f32(1.); 16 * 9];
+        let mut c = [f32::NAN; 4 * 16];
+        a[8] = f32::NAN;
+        b[0] = f16_from_f32(f32::INFINITY);
+        b[9] = f16_from_f32(f32::NAN);
+        sgemm_nt_f32_f16(&pool, 4, 16, 9, &a, 9, &b, 9, None, &mut c, 16, 0.);
+        assert!(c[..16].iter().all(|v| v.is_nan()));
+        for row in c[16..].chunks_exact(16) {
+            assert_eq!(row[0], f32::INFINITY);
+            assert!(row[1].is_nan());
+            assert_eq!(&row[2..], &[9.; 14]);
         }
     }
 }

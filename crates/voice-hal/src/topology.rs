@@ -88,11 +88,17 @@ impl IsaFeatures {
         }
     }
 
+    const fn supports_sme2_q4(&self) -> bool {
+        // The MOPA kernel issues SMOPA za.s, z.b, z.b (SME_I8I32).
+        const HWCAP2_SME_I8I32: u64 = 1 << 26;
+        self.arm_sve2 && self.arm_sme && self.arm_sme2 && self.raw_hwcap2 & HWCAP2_SME_I8I32 != 0
+    }
+
     /// Resolve highest supported `IsaTier` (`SME2 -> i8mm -> sdot -> x86 -> Scalar`).
     pub const fn best_tier(&self) -> IsaTier {
-        if self.arm_sme2 {
+        if self.supports_sme2_q4() {
             IsaTier::ArmSme2
-        } else if self.arm_i8mm {
+        } else if self.arm_i8mm && self.arm_dotprod {
             IsaTier::ArmI8mm
         } else if self.arm_dotprod {
             IsaTier::ArmDotProd
@@ -102,6 +108,24 @@ impl IsaFeatures {
             IsaTier::X86Avx2
         } else {
             IsaTier::Scalar
+        }
+    }
+}
+
+/// Never trust a user-supplied tier or a simulated DeviceProfile for instruction safety.
+pub(crate) fn runtime_features() -> &'static IsaFeatures {
+    static FEATURES: std::sync::OnceLock<IsaFeatures> = std::sync::OnceLock::new();
+    FEATURES.get_or_init(probe_isa_features)
+}
+
+impl IsaFeatures {
+    pub(crate) fn q4_tag(&self, requested: IsaTier) -> u32 {
+        // M=1 on the i8mm path shares the DotProd packer and kernel.
+        match requested {
+            IsaTier::ArmSme2 if self.supports_sme2_q4() => 3,
+            IsaTier::ArmI8mm if self.arm_i8mm && self.arm_dotprod => 2,
+            IsaTier::ArmDotProd if self.arm_dotprod => 1,
+            _ => 0,
         }
     }
 }
@@ -145,7 +169,12 @@ impl DeviceProfile {
             .unwrap_or(4);
         let isa_features = probe_isa_features();
         let clusters = probe_linux_cpu_clusters(logical_cores);
-        Self::from_discovered(std::env::consts::ARCH, isa_features, logical_cores, clusters)
+        Self::from_discovered(
+            std::env::consts::ARCH,
+            isa_features,
+            logical_cores,
+            clusters,
+        )
     }
 
     /// Construct a `DeviceProfile` from already-discovered topology (useful for unit tests
@@ -363,12 +392,11 @@ fn probe_linux_cpu_clusters(logical_cores: usize) -> Vec<CpuCluster> {
         .and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(0);
 
-        let l2_kb = std::fs::read_to_string(format!(
-            "/sys/devices/system/cpu/cpu{id}/cache/index2/size"
-        ))
-        .ok()
-        .map(|s| parse_sysfs_cache_kb(&s))
-        .unwrap_or(0);
+        let l2_kb =
+            std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{id}/cache/index2/size"))
+                .ok()
+                .map(|s| parse_sysfs_cache_kb(&s))
+                .unwrap_or(0);
 
         if freq > 0 {
             by_freq.entry(freq).or_default().push(id);
@@ -409,7 +437,10 @@ fn probe_linux_cpu_clusters(logical_cores: usize) -> Vec<CpuCluster> {
 /// Probe runtime CPU ISA features.
 /// On AArch64 Linux/Android, calls `libc::getauxval(AT_HWCAP)` and `libc::getauxval(AT_HWCAP2)`.
 pub fn probe_isa_features() -> IsaFeatures {
-    #[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android")))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "android")
+    ))]
     {
         // Safety: `getauxval` is async-signal-safe and standard on Linux glibc & Android Bionic.
         let hwcap = unsafe { libc::getauxval(libc::AT_HWCAP) as u64 };
@@ -417,7 +448,10 @@ pub fn probe_isa_features() -> IsaFeatures {
         return IsaFeatures::from_arm64_hwcaps(hwcap, hwcap2);
     }
 
-    #[cfg(all(target_arch = "aarch64", not(any(target_os = "linux", target_os = "android"))))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        not(any(target_os = "linux", target_os = "android"))
+    ))]
     {
         return IsaFeatures {
             arm_fp16: cfg!(target_feature = "fp16"),
@@ -459,7 +493,7 @@ mod tests {
         // SM8850 (Snapdragon 8 Elite Gen 5): dotprod + i8mm + sve2 + sme + sme2
         let sm8850 = IsaFeatures::from_arm64_hwcaps(
             (1 << 10) | (1 << 20),
-            (1 << 1) | (1 << 13) | (1 << 23) | (1 << 37),
+            (1 << 1) | (1 << 13) | (1 << 23) | (1 << 26) | (1 << 37),
         );
         assert!(sm8850.arm_sme2);
         assert_eq!(sm8850.best_tier(), IsaTier::ArmSme2);
@@ -503,7 +537,8 @@ mod tests {
 
     #[test]
     fn excludes_little_a520_cores_on_tri_cluster_sm8650() {
-        let sm8650_isa = IsaFeatures::from_arm64_hwcaps((1 << 10) | (1 << 20), (1 << 1) | (1 << 13));
+        let sm8650_isa =
+            IsaFeatures::from_arm64_hwcaps((1 << 10) | (1 << 20), (1 << 1) | (1 << 13));
         let raw = vec![
             CpuCluster {
                 kind: ClusterKind::Uniform,
@@ -531,5 +566,19 @@ mod tests {
         assert_eq!(profile.ar_worker_cores_for_batch(1), vec![2, 3, 4, 5, 6]);
         assert_eq!(profile.ar_worker_cores_for_batch(4), vec![2, 3, 4, 5]);
         assert_eq!(profile.recommended_batch_size, 4);
+    }
+
+    #[test]
+    fn q4_checks_real_dependencies_even_for_forced_tiers() {
+        let partial = IsaFeatures::from_arm64_hwcaps(1 << 10, (1 << 13) | (1 << 37));
+        for tier in [IsaTier::ArmDotProd, IsaTier::ArmI8mm, IsaTier::ArmSme2] {
+            assert_eq!(partial.q4_tag(tier), 0);
+        }
+        assert_eq!(partial.best_tier(), IsaTier::Scalar);
+        let no_smopa = IsaFeatures::from_arm64_hwcaps(0, (1 << 1) | (1 << 23) | (1 << 37));
+        assert_eq!(no_smopa.q4_tag(IsaTier::ArmSme2), 0);
+        let dot = IsaFeatures::from_arm64_hwcaps(1 << 20, 0);
+        assert_eq!(dot.q4_tag(IsaTier::ArmDotProd), 1);
+        assert_eq!(dot.q4_tag(IsaTier::ArmI8mm), 0);
     }
 }

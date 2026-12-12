@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
+use std::ops::Range;
 use std::path::Path;
 
 use memmap2::{Mmap, MmapOptions};
@@ -18,6 +19,7 @@ use voice_hal::{
 pub const QTTS_MAGIC: &[u8; 8] = b"QTTS0001";
 pub const QTTS_VERSION: u32 = 1;
 pub const QTTS_HEADER_LEN: usize = 128;
+const MAX_TENSORS: usize = 65_536;
 
 pub const QTTS_FLAG_ENCODER_STRIPPED: u32 = 1 << 0;
 pub const QTTS_FLAG_VOCAB_PRUNED: u32 = 1 << 1;
@@ -161,6 +163,58 @@ pub struct QttsTensorEntry {
     pub data_len: usize,
 }
 
+impl QttsTensorEntry {
+    /// Check the exact canonical payload size before exposing any typed view.
+    fn validate_layout(&self) -> Result<(), TtsError> {
+        let invalid = || {
+            TtsError::InvalidModel(format!(
+                "invalid {:?} layout for {} (ndim={}, shape={:?}, group_size={}, bytes={})",
+                self.dtype, self.name, self.ndim, self.shape, self.group_size, self.data_len
+            ))
+        };
+        if !(1..=4).contains(&self.ndim) {
+            return Err(invalid());
+        }
+        let mut elements = 1usize;
+        for &dim in &self.shape[..usize::from(self.ndim)] {
+            if dim == 0 {
+                return Err(invalid());
+            }
+            elements = elements
+                .checked_mul(checked_size(dim)?)
+                .ok_or_else(size_error)?;
+        }
+        isize::try_from(elements).map_err(|_| size_error())?;
+        let expected = match self.dtype {
+            QuantDType::F32 | QuantDType::F16 | QuantDType::Bf16 => {
+                if self.group_size != 0 {
+                    return Err(invalid());
+                }
+                let width = if self.dtype == QuantDType::F32 { 4 } else { 2 };
+                elements.checked_mul(width).ok_or_else(size_error)?
+            }
+            QuantDType::Q4_0G32 | QuantDType::Q8_0G32 => {
+                if self.ndim != 2 || self.group_size != 32 || self.shape[1] % 32 != 0 {
+                    return Err(invalid());
+                }
+                // BF16 scales, zero padding to 64 bytes, then packed quants.
+                let scales = (elements / 32).checked_mul(2).ok_or_else(size_error)?;
+                let quants_offset = scales.checked_add(63).ok_or_else(size_error)? & !63;
+                let quants = if self.dtype == QuantDType::Q4_0G32 {
+                    elements / 2
+                } else {
+                    elements
+                };
+                quants_offset.checked_add(quants).ok_or_else(size_error)?
+            }
+        };
+        if expected != self.data_len {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
 /// Memory-mapped `.qtts` container supporting zero-copy inspection & online ISA repack.
 pub struct QttsContainer {
     mmap: Mmap,
@@ -181,11 +235,7 @@ impl QttsContainer {
             ModelSource::FilePath(path) => {
                 let file = File::open(path)
                     .map_err(|e| TtsError::InvalidModel(format!("cannot open {path}: {e}")))?;
-                // Safety: `.qtts` asset files are immutable read-only model bundles.
-                unsafe {
-                    Mmap::map(&file)
-                        .map_err(|e| TtsError::InvalidModel(format!("mmap failed for {path}: {e}")))?
-                }
+                map_asset(&file, 0, None)?
             }
             ModelSource::MemoryMappedFd { fd, offset, len } => {
                 #[cfg(unix)]
@@ -197,16 +247,7 @@ impl QttsContainer {
                         return Err(TtsError::InvalidModel(format!("dup(fd={fd}) failed")));
                     }
                     let file = unsafe { File::from_raw_fd(dup_fd) };
-                    let mut opts = MmapOptions::new();
-                    opts.offset(*offset);
-                    if *len > 0 {
-                        opts.len(*len as usize);
-                    }
-                    unsafe {
-                        opts.map(&file).map_err(|e| {
-                            TtsError::InvalidModel(format!("mmap fd={fd} offset={offset} failed: {e}"))
-                        })?
-                    }
+                    map_asset(&file, *offset, Some(*len))?
                 }
                 #[cfg(not(unix))]
                 {
@@ -223,10 +264,14 @@ impl QttsContainer {
 
     fn from_mmap(mmap: Mmap) -> Result<Self, TtsError> {
         if mmap.len() < QTTS_HEADER_LEN {
-            return Err(TtsError::InvalidModel("file smaller than 128B QTTS header".into()));
+            return Err(TtsError::InvalidModel(
+                "file smaller than 128B QTTS header".into(),
+            ));
         }
         if &mmap[0..8] != QTTS_MAGIC {
-            return Err(TtsError::InvalidModel("invalid QTTS magic (expected QTTS0001)".into()));
+            return Err(TtsError::InvalidModel(
+                "invalid QTTS magic (expected QTTS0001)".into(),
+            ));
         }
         let version = read_u32_le(&mmap, 8);
         if version != QTTS_VERSION {
@@ -238,15 +283,6 @@ impl QttsContainer {
         let mut model_fingerprint = [0u8; 16];
         model_fingerprint.copy_from_slice(&mmap[16..32]);
 
-        let metadata_offset = read_u64_le(&mmap, 32) as usize;
-        let metadata_len = read_u64_le(&mmap, 40) as usize;
-        let vocab_offset = read_u64_le(&mmap, 48) as usize;
-        let vocab_len = read_u64_le(&mmap, 56) as usize;
-        let prefix_kv_offset = read_u64_le(&mmap, 64) as usize;
-        let prefix_kv_len = read_u64_le(&mmap, 72) as usize;
-        let tensor_index_offset = read_u64_le(&mmap, 80) as usize;
-        let tensor_index_len = read_u64_le(&mmap, 88) as usize;
-        let tensor_count = read_u32_le(&mmap, 96) as usize;
         let expected_crc = read_u32_le(&mmap, 100);
         let actual_crc = crc32_ieee(&mmap[0..100]);
         if actual_crc != expected_crc {
@@ -255,139 +291,133 @@ impl QttsContainer {
             )));
         }
 
-        // Section 1: Metadata JSON
-        let meta_slice = checked_slice(&mmap, metadata_offset, metadata_len, "metadata")?;
-        let metadata: QttsMetadata = serde_json::from_slice(meta_slice)
+        // All four index sections precede the aligned payload area. Empty optional
+        // sections have zero offsets in existing v1 containers.
+        let mut end = QTTS_HEADER_LEN;
+        let mut section = |field, label| {
+            let range = read_region(&mmap, &mmap, field, end, label)?;
+            if !range.is_empty() {
+                end = range.end;
+            }
+            Ok::<_, TtsError>(range)
+        };
+        let meta = section(32, "metadata")?;
+        let vocab_range = section(48, "vocab")?;
+        let prefix = section(64, "prefix_kv")?;
+        let index = section(80, "tensor_index")?;
+        let tensor_count = checked_size(read_u32_le(&mmap, 96).into())?;
+        // Every index record requires a u32 name length and 56 fixed bytes.
+        if tensor_count > MAX_TENSORS || tensor_count > index.len() / 60 {
+            return Err(TtsError::InvalidModel(format!(
+                "invalid tensor_count {tensor_count}"
+            )));
+        }
+
+        let metadata: QttsMetadata = serde_json::from_slice(&mmap[meta])
             .map_err(|e| TtsError::InvalidModel(format!("invalid metadata JSON: {e}")))?;
 
-        // Section 2: Pruned Vocabulary & Token Remap Table
-        let vocab = if vocab_len >= 16 {
-            let v_slice = checked_slice(&mmap, vocab_offset, vocab_len, "vocab")?;
-            let vocab_count = read_u32_le(v_slice, 0);
-            let orig_vocab_size = read_u32_le(v_slice, 4);
-            let tokenizer_json_len = read_u32_le(v_slice, 8) as usize;
-            let remap_bytes = (vocab_count as usize) * 4;
-            if 16 + remap_bytes + tokenizer_json_len > vocab_len {
-                return Err(TtsError::InvalidModel("vocab section truncated".into()));
-            }
+        let vocab = if vocab_range.is_empty() {
+            None
+        } else {
+            let mut bytes = &mmap[vocab_range.clone()];
+            let header = take(&mut bytes, 16, "vocab header")?;
+            let vocab_count = read_u32_le(header, 0);
+            let orig_vocab_size = read_u32_le(header, 4);
+            let tokenizer_json_len = checked_size(read_u32_le(header, 8).into())?;
+            let remap_bytes = checked_size(vocab_count.into())?
+                .checked_mul(4)
+                .ok_or_else(size_error)?;
+            take(&mut bytes, remap_bytes, "vocab remap")?;
+            take(&mut bytes, tokenizer_json_len, "tokenizer JSON")?;
+            let remap_offset = vocab_range.start.checked_add(16).ok_or_else(size_error)?;
             Some(QttsVocabSummary {
                 vocab_count,
                 orig_vocab_size,
-                remap_offset: vocab_offset + 16,
-                tokenizer_json_offset: vocab_offset + 16 + remap_bytes,
+                remap_offset,
+                tokenizer_json_offset: remap_offset
+                    .checked_add(remap_bytes)
+                    .ok_or_else(size_error)?,
                 tokenizer_json_len,
             })
-        } else {
-            None
         };
 
-        // Section 3: Pre-baked Prefix KV Index
+        let mut payloads = Vec::with_capacity(tensor_count);
         let mut prefix_kv = HashMap::new();
-        if prefix_kv_len >= 8 {
-            let p_slice = checked_slice(&mmap, prefix_kv_offset, prefix_kv_len, "prefix_kv")?;
-            let voice_count = read_u32_le(p_slice, 0) as usize;
-            let mut pos = 8usize;
+        if !prefix.is_empty() {
+            let mut bytes = &mmap[prefix];
+            let voice_count = read_u32_le(take(&mut bytes, 8, "prefix_kv header")?, 0);
             for _ in 0..voice_count {
-                if pos + 4 > p_slice.len() {
-                    return Err(TtsError::InvalidModel("prefix_kv voice_id_len truncated".into()));
-                }
-                let id_len = read_u32_le(p_slice, pos) as usize;
-                pos += 4;
-                if pos + id_len + 52 > p_slice.len() {
-                    return Err(TtsError::InvalidModel("prefix_kv entry truncated".into()));
-                }
-                let voice_id = std::str::from_utf8(&p_slice[pos..pos + id_len])
-                    .map_err(|_| TtsError::InvalidModel("invalid utf8 voice_id".into()))?
-                    .to_owned();
-                pos += id_len;
-
-                let num_layers = read_u32_le(p_slice, pos);
-                let prefix_len = read_u32_le(p_slice, pos + 4);
-                let num_kv_heads = read_u32_le(p_slice, pos + 8);
-                let head_dim = read_u32_le(p_slice, pos + 12);
-                let kv_dtype_raw = read_u16_le(p_slice, pos + 16);
+                let voice_id = read_name(&mut bytes, "voice_id")?;
+                let entry = take(&mut bytes, 52, "prefix_kv entry")?;
+                let kv_dtype_raw = read_u16_le(entry, 16);
                 let kv_dtype = QuantDType::from_u16(kv_dtype_raw).ok_or_else(|| {
                     TtsError::InvalidModel(format!("unknown prefix_kv dtype {kv_dtype_raw}"))
                 })?;
-                let k_offset = read_u64_le(p_slice, pos + 20) as usize;
-                let k_len = read_u64_le(p_slice, pos + 28) as usize;
-                let v_offset = read_u64_le(p_slice, pos + 36) as usize;
-                let v_len = read_u64_le(p_slice, pos + 44) as usize;
-                pos += 52;
-
-                checked_slice(&mmap, k_offset, k_len, "prefix_kv.k")?;
-                checked_slice(&mmap, v_offset, v_len, "prefix_kv.v")?;
+                let k = read_region(&mmap, entry, 20, end, "prefix_kv.k")?;
+                let v = read_region(&mmap, entry, 36, end, "prefix_kv.v")?;
+                if k.is_empty() || v.is_empty() || prefix_kv.contains_key(&voice_id) {
+                    return Err(TtsError::InvalidModel(format!(
+                        "invalid prefix_kv for {voice_id}"
+                    )));
+                }
                 prefix_kv.insert(
                     voice_id.clone(),
                     PrefixKvEntry {
                         voice_id,
-                        num_layers,
-                        prefix_len,
-                        num_kv_heads,
-                        head_dim,
+                        num_layers: read_u32_le(entry, 0),
+                        prefix_len: read_u32_le(entry, 4),
+                        num_kv_heads: read_u32_le(entry, 8),
+                        head_dim: read_u32_le(entry, 12),
                         kv_dtype,
-                        k_offset,
-                        k_len,
-                        v_offset,
-                        v_len,
+                        k_offset: k.start,
+                        k_len: k.len(),
+                        v_offset: v.start,
+                        v_len: v.len(),
                     },
                 );
+                payloads.extend([k, v]);
             }
         }
 
-        // Section 4: Tensor Index
-        let idx_slice = checked_slice(&mmap, tensor_index_offset, tensor_index_len, "tensor_index")?;
+        let mut bytes = &mmap[index];
         let mut tensors = Vec::with_capacity(tensor_count);
         let mut tensor_by_name = HashMap::with_capacity(tensor_count);
-        let mut pos = 0usize;
         for i in 0..tensor_count {
-            if pos + 4 > idx_slice.len() {
-                return Err(TtsError::InvalidModel("tensor_index name_len truncated".into()));
+            let name = read_name(&mut bytes, "tensor name")?;
+            if tensor_by_name.insert(name.clone(), i).is_some() {
+                return Err(TtsError::InvalidModel(format!("duplicate tensor {name}")));
             }
-            let name_len = read_u32_le(idx_slice, pos) as usize;
-            pos += 4;
-            if pos + name_len + 56 > idx_slice.len() {
-                return Err(TtsError::InvalidModel("tensor_index entry truncated".into()));
-            }
-            let name = std::str::from_utf8(&idx_slice[pos..pos + name_len])
-                .map_err(|_| TtsError::InvalidModel("invalid utf8 tensor name".into()))?
-                .to_owned();
-            pos += name_len;
-
-            let module = TensorModule::from_u16(read_u16_le(idx_slice, pos));
-            let dtype_raw = read_u16_le(idx_slice, pos + 2);
+            let entry = take(&mut bytes, 56, "tensor_index entry")?;
+            let dtype_raw = read_u16_le(entry, 2);
             let dtype = QuantDType::from_u16(dtype_raw).ok_or_else(|| {
                 TtsError::InvalidModel(format!("unknown tensor dtype {dtype_raw} for {name}"))
             })?;
-            let group_size = read_u16_le(idx_slice, pos + 4);
-            let ndim = read_u16_le(idx_slice, pos + 6);
-            let shape = [
-                read_u64_le(idx_slice, pos + 8),
-                read_u64_le(idx_slice, pos + 16),
-                read_u64_le(idx_slice, pos + 24),
-                read_u64_le(idx_slice, pos + 32),
-            ];
-            let data_offset = read_u64_le(idx_slice, pos + 40) as usize;
-            let data_len = read_u64_le(idx_slice, pos + 48) as usize;
-            pos += 56;
-
-            if data_offset % 64 != 0 {
-                return Err(TtsError::InvalidModel(format!(
-                    "tensor {name} offset 0x{data_offset:x} is not 64-byte aligned"
-                )));
-            }
-            checked_slice(&mmap, data_offset, data_len, &name)?;
-            tensor_by_name.insert(name.clone(), i);
-            tensors.push(QttsTensorEntry {
+            let data = read_region(&mmap, entry, 40, end, &name)?;
+            let tensor = QttsTensorEntry {
                 name,
-                module,
+                module: TensorModule::from_u16(read_u16_le(entry, 0)),
                 dtype,
-                group_size,
-                ndim,
-                shape,
-                data_offset,
-                data_len,
-            });
+                group_size: read_u16_le(entry, 4),
+                ndim: read_u16_le(entry, 6),
+                shape: [
+                    read_u64_le(entry, 8),
+                    read_u64_le(entry, 16),
+                    read_u64_le(entry, 24),
+                    read_u64_le(entry, 32),
+                ],
+                data_offset: data.start,
+                data_len: data.len(),
+            };
+            tensor.validate_layout()?;
+            payloads.push(data);
+            tensors.push(tensor);
+        }
+        if !bytes.is_empty() {
+            return Err(TtsError::InvalidModel("trailing tensor index data".into()));
+        }
+        payloads.sort_unstable_by_key(|range| range.start);
+        if payloads.windows(2).any(|pair| pair[0].end > pair[1].start) {
+            return Err(TtsError::InvalidModel("overlapping QTTS payloads".into()));
         }
 
         Ok(Self {
@@ -423,8 +453,10 @@ impl QttsContainer {
     /// Borrow a tensor's raw canonical payload bytes directly from `mmap` (zero-copy).
     pub fn tensor_bytes(&self, name: &str) -> Option<(&QttsTensorEntry, &[u8])> {
         let &idx = self.tensor_by_name.get(name)?;
-        let entry = &self.tensors[idx];
-        let bytes = &self.mmap[entry.data_offset..entry.data_offset + entry.data_len];
+        let entry = self.tensors.get(idx)?;
+        let bytes = self
+            .mmap
+            .get(entry.data_offset..entry.data_offset.checked_add(entry.data_len)?)?;
         Some((entry, bytes))
     }
 
@@ -439,9 +471,9 @@ impl QttsContainer {
                 entry.dtype, entry.ndim
             )));
         }
-        let n = entry.shape[0] as usize;
-        let k = entry.shape[1] as usize;
-        let gs = entry.group_size as usize;
+        let n = checked_size(entry.shape[0])?;
+        let k = checked_size(entry.shape[1])?;
+        let gs = usize::from(entry.group_size);
         CanonicalQ8G32View::from_payload(bytes, n, k, gs).ok_or_else(|| {
             TtsError::InvalidModel(format!(
                 "invalid Q8_0G32 payload for {name} (shape=[{n}, {k}], gs={gs}, bytes={})",
@@ -455,52 +487,41 @@ impl QttsContainer {
         let (entry, bytes) = self
             .tensor_bytes(name)
             .ok_or_else(|| TtsError::InvalidModel(format!("missing tensor: {name}")))?;
-        let mut elems = 1usize;
-        for d in 0..(entry.ndim as usize).min(4) {
-            elems = elems.saturating_mul(entry.shape[d] as usize);
+        entry.validate_layout()?;
+        let width = match entry.dtype {
+            QuantDType::F32 => 4,
+            QuantDType::F16 | QuantDType::Bf16 => 2,
+            other => {
+                return Err(TtsError::InvalidModel(format!(
+                    "tensor {name} has quantized dtype {other:?}, cannot decode as raw float vec"
+                )))
+            }
+        };
+        let mut out = Vec::new();
+        out.try_reserve_exact(bytes.len() / width)
+            .map_err(|_| size_error())?;
+        for chunk in bytes.chunks_exact(width) {
+            out.push(if width == 4 {
+                f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+            } else {
+                let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                if entry.dtype == QuantDType::F16 {
+                    f16_to_f32(bits)
+                } else {
+                    bf16_to_f32(bits)
+                }
+            });
         }
-        match entry.dtype {
-            QuantDType::F32 => {
-                if bytes.len() < elems * 4 {
-                    return Err(TtsError::InvalidModel(format!("truncated F32 tensor {name}")));
-                }
-                let mut out = Vec::with_capacity(elems);
-                for chunk in bytes[..elems * 4].chunks_exact(4) {
-                    out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-                }
-                Ok(out)
-            }
-            QuantDType::F16 => {
-                if bytes.len() < elems * 2 {
-                    return Err(TtsError::InvalidModel(format!("truncated F16 tensor {name}")));
-                }
-                let mut out = Vec::with_capacity(elems);
-                for chunk in bytes[..elems * 2].chunks_exact(2) {
-                    out.push(f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]])));
-                }
-                Ok(out)
-            }
-            QuantDType::Bf16 => {
-                if bytes.len() < elems * 2 {
-                    return Err(TtsError::InvalidModel(format!("truncated BF16 tensor {name}")));
-                }
-                let mut out = Vec::with_capacity(elems);
-                for chunk in bytes[..elems * 2].chunks_exact(2) {
-                    out.push(bf16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]])));
-                }
-                Ok(out)
-            }
-            other => Err(TtsError::InvalidModel(format!(
-                "tensor {name} has quantized dtype {other:?}, cannot decode as raw float vec"
-            ))),
-        }
+        Ok(out)
     }
 
     /// Read the `pruned_id -> orig_id` vocabulary remap table from section 2.
     pub fn vocab_remap_ids(&self) -> Option<Vec<u32>> {
         let v = self.vocab.as_ref()?;
-        let count = v.vocab_count as usize;
-        let bytes = self.mmap.get(v.remap_offset..v.remap_offset + count * 4)?;
+        let count = usize::try_from(v.vocab_count).ok()?;
+        let bytes = self
+            .mmap
+            .get(v.remap_offset..v.remap_offset.checked_add(count.checked_mul(4)?)?)?;
         let mut out = Vec::with_capacity(count);
         for chunk in bytes.chunks_exact(4) {
             out.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
@@ -511,15 +532,20 @@ impl QttsContainer {
     /// Borrow the pruned tokenizer JSON bytes directly from section 2 of `mmap`.
     pub fn tokenizer_json_bytes(&self) -> Option<&[u8]> {
         let v = self.vocab.as_ref()?;
-        self.mmap
-            .get(v.tokenizer_json_offset..v.tokenizer_json_offset + v.tokenizer_json_len)
+        self.mmap.get(
+            v.tokenizer_json_offset..v.tokenizer_json_offset.checked_add(v.tokenizer_json_len)?,
+        )
     }
 
     /// Borrow pre-baked `(K_bytes, V_bytes)` for a curated voice directly from `mmap`.
     pub fn voice_prefix_kv_bytes(&self, voice_id: &str) -> Option<(&PrefixKvEntry, &[u8], &[u8])> {
         let entry = self.prefix_kv.get(voice_id)?;
-        let k = &self.mmap[entry.k_offset..entry.k_offset + entry.k_len];
-        let v = &self.mmap[entry.v_offset..entry.v_offset + entry.v_len];
+        let k = self
+            .mmap
+            .get(entry.k_offset..entry.k_offset.checked_add(entry.k_len)?)?;
+        let v = self
+            .mmap
+            .get(entry.v_offset..entry.v_offset.checked_add(entry.v_len)?)?;
         Some((entry, k, v))
     }
 
@@ -533,12 +559,17 @@ impl QttsContainer {
         let mut sources = Vec::new();
         for t in &self.tensors {
             if t.dtype == QuantDType::Q4_0G32 && t.ndim == 2 {
-                let payload = &self.mmap[t.data_offset..t.data_offset + t.data_len];
+                t.validate_layout()?;
+                let end = t
+                    .data_offset
+                    .checked_add(t.data_len)
+                    .ok_or_else(size_error)?;
+                let payload = self.mmap.get(t.data_offset..end).ok_or_else(size_error)?;
                 sources.push(CanonicalQ4Source {
                     name: &t.name,
-                    n: t.shape[0] as usize,
-                    k: t.shape[1] as usize,
-                    group_size: t.group_size as usize,
+                    n: checked_size(t.shape[0])?,
+                    k: checked_size(t.shape[1])?,
+                    group_size: usize::from(t.group_size),
                     canonical_payload: payload,
                     bias_opt: None,
                 });
@@ -557,22 +588,71 @@ unsafe fn libc_dup(fd: i32) -> i32 {
     dup(fd)
 }
 
-fn checked_slice<'a>(
-    buf: &'a [u8],
-    offset: usize,
-    len: usize,
-    label: &str,
-) -> Result<&'a [u8], TtsError> {
-    let end = offset
-        .checked_add(len)
-        .ok_or_else(|| TtsError::InvalidModel(format!("overflow in section {label}")))?;
-    if end > buf.len() {
+fn map_asset(file: &File, offset: u64, requested_len: Option<u64>) -> Result<Mmap, TtsError> {
+    // File::metadata is the standard library's descriptor-based fstat wrapper on Unix.
+    // Query the owned (duplicated) descriptor so a path replacement cannot change the file.
+    let file_size = file
+        .metadata()
+        .map_err(|e| TtsError::InvalidModel(format!("cannot stat model file: {e}")))?
+        .len();
+    let len = requested_len.unwrap_or(file_size);
+    let end = offset.checked_add(len).ok_or_else(size_error)?;
+    if len == 0 || end > file_size {
         return Err(TtsError::InvalidModel(format!(
-            "section {label} [{offset}..{end}] exceeds file length {}",
-            buf.len()
+            "invalid QTTS mapping [{offset}..{end}] for file size {file_size}"
         )));
     }
-    Ok(&buf[offset..end])
+    let len = checked_size(len)?;
+    // Safety: the requested extent exists and model assets must remain immutable
+    // for the lifetime of the mapping. The packer publishes by atomic replacement.
+    unsafe { MmapOptions::new().offset(offset).len(len).map(file) }
+        .map_err(|e| TtsError::InvalidModel(format!("mmap failed at offset {offset}: {e}")))
+}
+
+fn size_error() -> TtsError {
+    TtsError::InvalidModel("QTTS size or offset overflow".into())
+}
+
+fn checked_size(value: u64) -> Result<usize, TtsError> {
+    let size = usize::try_from(value).map_err(|_| size_error())?;
+    isize::try_from(size).map_err(|_| size_error())?;
+    Ok(size)
+}
+
+/// Read an offset/length pair from a fixed-size record already checked by the caller.
+fn read_region(
+    mmap: &[u8],
+    record: &[u8],
+    field: usize,
+    minimum: usize,
+    label: &str,
+) -> Result<Range<usize>, TtsError> {
+    let offset = checked_size(read_u64_le(record, field))?;
+    let len = checked_size(read_u64_le(record, field + 8))?;
+    let end = offset.checked_add(len).ok_or_else(size_error)?;
+    if offset % 64 != 0 || (len != 0 && offset < minimum) || end > mmap.len() {
+        return Err(TtsError::InvalidModel(format!(
+            "invalid {label} range [{offset}..{end}]"
+        )));
+    }
+    Ok(offset..end)
+}
+
+/// Advance only after confirming that the complete field fits in this section.
+fn take<'a>(bytes: &mut &'a [u8], len: usize, label: &str) -> Result<&'a [u8], TtsError> {
+    let (field, rest) = bytes
+        .split_at_checked(len)
+        .ok_or_else(|| TtsError::InvalidModel(format!("truncated {label}")))?;
+    *bytes = rest;
+    Ok(field)
+}
+
+fn read_name(bytes: &mut &[u8], label: &str) -> Result<String, TtsError> {
+    let len = checked_size(read_u32_le(take(bytes, 4, label)?, 0).into())?;
+    let name = take(bytes, len, label)?;
+    std::str::from_utf8(name)
+        .map(str::to_owned)
+        .map_err(|_| TtsError::InvalidModel(format!("invalid UTF-8 {label}")))
 }
 
 #[inline]
@@ -615,6 +695,168 @@ pub fn crc32_ieee(data: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const INDEX: usize = 256;
+    const FIRST: usize = INDEX + 8; // u32 length + four-byte name
+
+    fn seal_header(bytes: &mut [u8]) {
+        let crc = crc32_ieee(&bytes[..100]);
+        bytes[100..104].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    fn fixture() -> Vec<u8> {
+        let mut bytes = vec![0; 608];
+        let meta =
+            br#"{"model_id":"tiny","preset":"test","sample_rate":24000,"frame_rate_hz":12.5}"#;
+        bytes[..8].copy_from_slice(QTTS_MAGIC);
+        bytes[8..12].copy_from_slice(&QTTS_VERSION.to_le_bytes());
+        bytes[16..32].fill(42); // v1 fingerprints are opaque to the reader.
+        bytes[32..40].copy_from_slice(&128u64.to_le_bytes());
+        bytes[40..48].copy_from_slice(&(meta.len() as u64).to_le_bytes());
+        bytes[80..88].copy_from_slice(&(INDEX as u64).to_le_bytes());
+        bytes[88..96].copy_from_slice(&128u64.to_le_bytes());
+        bytes[96..100].copy_from_slice(&2u32.to_le_bytes());
+        bytes[128..128 + meta.len()].copy_from_slice(meta);
+        for (off, name, dtype, start, len) in [
+            (INDEX, b"proj", 4u16, 384u64, 80u64),
+            (INDEX + 64, b"head", 3, 512, 96),
+        ] {
+            let entry = &mut bytes[off..off + 64];
+            entry[..4].copy_from_slice(&4u32.to_le_bytes());
+            entry[4..8].copy_from_slice(name);
+            entry[10..12].copy_from_slice(&dtype.to_le_bytes());
+            entry[12..14].copy_from_slice(&32u16.to_le_bytes());
+            entry[14..16].copy_from_slice(&2u16.to_le_bytes());
+            entry[16..24].copy_from_slice(&1u64.to_le_bytes());
+            entry[24..32].copy_from_slice(&32u64.to_le_bytes());
+            entry[48..56].copy_from_slice(&start.to_le_bytes());
+            entry[56..64].copy_from_slice(&len.to_le_bytes());
+        }
+        seal_header(&mut bytes);
+        bytes
+    }
+
+    fn parse(bytes: &[u8]) -> Result<QttsContainer, TtsError> {
+        let mut map = memmap2::MmapMut::map_anon(bytes.len()).unwrap();
+        map.copy_from_slice(bytes);
+        QttsContainer::from_mmap(map.make_read_only().unwrap())
+    }
+
+    fn reject(bytes: &[u8]) {
+        assert!(matches!(parse(bytes), Err(TtsError::InvalidModel(_))));
+    }
+
+    #[test]
+    fn legacy_v1_quantized_payloads_are_readable() {
+        let model = parse(&fixture()).unwrap();
+        assert_eq!(model.model_fingerprint, [42; 16]);
+        assert_eq!(model.tensor_bytes("proj").unwrap().1.len(), 80);
+        assert!(model.tensor_q8_view("head").is_ok());
+    }
+
+    #[test]
+    fn rejects_corrupt_header_and_truncation() {
+        let mut bytes = fixture();
+        for len in [1, 127, 128, INDEX, 607] {
+            reject(&bytes[..len]);
+        }
+        bytes[16] ^= 1;
+        reject(&bytes);
+        bytes[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
+        seal_header(&mut bytes);
+        reject(&bytes);
+    }
+
+    #[test]
+    fn rejects_excessive_tensor_count_before_allocation() {
+        let mut bytes = fixture();
+        for count in [3u32, 65_537, u32::MAX] {
+            bytes[96..100].copy_from_slice(&count.to_le_bytes());
+            seal_header(&mut bytes);
+            reject(&bytes);
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_and_truncated_names() {
+        let mut bytes = fixture();
+        bytes[INDEX + 68..INDEX + 72].copy_from_slice(b"proj");
+        reject(&bytes);
+        bytes[INDEX..INDEX + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        reject(&bytes);
+    }
+
+    #[test]
+    fn rejects_overflowing_dimensions_and_byte_lengths() {
+        for (rows, cols) in [(u64::MAX, 32u64), (1 << 60, 32), (0, 32), (1, 33)] {
+            let mut bytes = fixture();
+            bytes[FIRST + 8..FIRST + 16].copy_from_slice(&rows.to_le_bytes());
+            bytes[FIRST + 16..FIRST + 24].copy_from_slice(&cols.to_le_bytes());
+            reject(&bytes);
+        }
+        let mut bytes = fixture();
+        bytes[FIRST + 2..FIRST + 6].fill(0); // F32, no groups
+        bytes[FIRST + 8..FIRST + 16].copy_from_slice(&(1u64 << 57).to_le_bytes());
+        reject(&bytes); // 2^62 elements times four bytes
+    }
+
+    #[test]
+    fn rejects_invalid_rank_group_and_payload_ranges() {
+        for (field, value) in [(6, 0u16), (6, 5), (4, 0), (4, 16), (4, 64)] {
+            let mut bytes = fixture();
+            bytes[FIRST + field..FIRST + field + 2].copy_from_slice(&value.to_le_bytes());
+            reject(&bytes);
+        }
+        for (field, value) in [
+            (40, 128u64),
+            (40, 385),
+            (40, 448),
+            (40, 576),
+            (40, u64::MAX),
+            (48, 79),
+            (48, 81),
+            (48, u64::MAX),
+            (64 + 48, 95),
+        ] {
+            let mut bytes = fixture();
+            bytes[FIRST + field..FIRST + field + 8].copy_from_slice(&value.to_le_bytes());
+            reject(&bytes);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fd_extent_checked_before_mapping_and_original_fd_preserved() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+
+        let path = std::env::temp_dir().join(format!("qtts-fd-{}", std::process::id()));
+        let mut file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let bytes = fixture();
+        let len = bytes.len() as u64;
+        file.write_all(&[0; 12]).unwrap(); // non-page-aligned APK asset
+        file.write_all(&bytes).unwrap();
+        let open = |offset, len| {
+            QttsContainer::open(&ModelSource::MemoryMappedFd {
+                fd: file.as_raw_fd(),
+                offset,
+                len,
+            })
+        };
+        for (offset, size) in [(12, 0), (12, len + 1), (u64::MAX, len), (12, u64::MAX)] {
+            assert!(matches!(open(offset, size), Err(TtsError::InvalidModel(_))));
+        }
+        assert_eq!(open(12, len).unwrap().tensors.len(), 2);
+        file.set_len(12 + len - 1).unwrap();
+        assert!(matches!(open(12, len), Err(TtsError::InvalidModel(_))));
+        assert_eq!(file.metadata().unwrap().len(), 12 + len - 1);
+    }
 
     #[test]
     fn metadata_backward_compat_defaults_to_qwen3_tts() {

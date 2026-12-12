@@ -19,6 +19,7 @@ pub struct StaticArena {
     ptr: NonNull<u8>,
     capacity: usize,
     offset: Cell<usize>,
+    temp_active: Cell<bool>,
 }
 
 // Safety: `StaticArena` owns a disjoint heap allocation; `Cell<usize>` keeps it `!Sync`
@@ -37,6 +38,7 @@ impl StaticArena {
             ptr,
             capacity: cap,
             offset: Cell::new(0),
+            temp_active: Cell::new(false),
         }
     }
 
@@ -64,7 +66,7 @@ impl StaticArena {
     /// slices borrowed from the arena can exist across the rewind.
     #[inline]
     pub fn restore(&mut self, checkpoint: usize) {
-        debug_assert!(checkpoint <= self.offset.get());
+        assert!(checkpoint <= self.offset.get());
         self.offset.set(checkpoint);
     }
 
@@ -76,6 +78,10 @@ impl StaticArena {
     /// Allocate a 64-byte aligned mutable byte slice from the arena without heap allocation.
     #[allow(clippy::mut_from_ref)]
     pub fn alloc_bytes(&self, len: usize) -> &mut [u8] {
+        assert!(
+            !self.temp_active.get(),
+            "nested allocation in with_temp_bytes"
+        );
         let start = align_up(self.offset.get(), CACHE_LINE_ALIGN);
         let end = start.checked_add(len).expect("StaticArena overflow");
         assert!(
@@ -94,10 +100,18 @@ impl StaticArena {
     pub fn with_temp_bytes<R>(&self, len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
         let cp = self.offset.get();
         let buf = self.alloc_bytes(len);
-        let res = f(buf);
-        // Safety: `buf` is no longer accessible after `f` returns, and `StaticArena` is `!Sync`.
-        self.offset.set(cp);
-        res
+        // The closure can capture &self independently of its short-lived buffer.
+        // Block *all* bumps until it returns, including while it unwinds.
+        struct Temp<'a>(&'a StaticArena, usize);
+        impl Drop for Temp<'_> {
+            fn drop(&mut self) {
+                self.0.offset.set(self.1);
+                self.0.temp_active.set(false);
+            }
+        }
+        self.temp_active.set(true);
+        let _guard = Temp(self, cp);
+        f(buf)
     }
 
     /// Allocate a 64-byte aligned mutable `f32` slice.
@@ -131,7 +145,8 @@ impl Drop for StaticArena {
 
 #[inline]
 pub const fn align_up(v: usize, align: usize) -> usize {
-    (v + align - 1) & !(align - 1)
+    assert!(align.is_power_of_two());
+    v.checked_add(align - 1).expect("alignment overflow") & !(align - 1)
 }
 
 #[cfg(test)]
@@ -157,5 +172,33 @@ mod tests {
         }
         arena.restore(cp);
         assert_eq!(arena.used_bytes(), 0);
+    }
+
+    #[test]
+    fn temp_rejects_nested_allocations_and_recovers_on_unwind() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        let arena = StaticArena::new(256);
+        let first = arena.alloc_bytes(5);
+        first.fill(7);
+        for nested in [false, true] {
+            assert!(
+                catch_unwind(AssertUnwindSafe(|| arena.with_temp_bytes(32, |_| {
+                    if nested {
+                        arena.with_temp_bytes(1, |_| {});
+                    }
+                    arena.alloc_f32(1)
+                })))
+                .is_err()
+            );
+            assert_eq!(arena.used_bytes(), 5);
+        }
+        arena.with_temp_bytes(128, |b| b.fill(1));
+        assert_eq!(first, &[7; 5]);
+    }
+
+    #[test]
+    #[should_panic(expected = "alignment overflow")]
+    fn alignment_rejects_wraparound() {
+        align_up(usize::MAX, 64);
     }
 }

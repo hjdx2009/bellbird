@@ -6,12 +6,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import struct
+import tempfile
 import zlib
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO, Iterator
 
 import numpy as np
 
@@ -76,6 +79,24 @@ class QttsReadback:
     pruned_to_orig_ids: np.ndarray | None
     prefix_kv: dict[str, dict[str, Any]] = field(default_factory=dict)
     tensors: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+
+@contextmanager
+def _atomic_output(path: Path) -> Iterator[BinaryIO]:
+    """Publish a complete file without truncating an inode still mapped by readers."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = tempfile.NamedTemporaryFile(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
+    )
+    try:
+        with tmp:
+            yield tmp
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp.name, path)
+    except BaseException:
+        Path(tmp.name).unlink(missing_ok=True)
+        raise
 
 
 def write_qtts_container(
@@ -192,11 +213,15 @@ def write_qtts_container(
     tensor_index_bytes = b"".join(tensor_index_parts)
     assert len(tensor_index_bytes) == tensor_index_len
 
-    # Compute deterministic 128-bit model fingerprint for on-device `RepackCache` keying
+    # Hash the canonical bytes in file order, including every scale and quant.
+    # The v1 header still stores the first 128 bits of SHA-256.
     fp_hash = hashlib.sha256()
     fp_hash.update(meta_bytes)
-    fp_hash.update(tensor_index_bytes)
+    fp_hash.update(vocab_bytes)
     fp_hash.update(prefix_kv_index_bytes)
+    fp_hash.update(tensor_index_bytes)
+    for _, blob in payload_writes:
+        fp_hash.update(blob)
     fingerprint = fp_hash.digest()[:16]
 
     # Build 128-byte fixed header + IEEE CRC32 over first 100 bytes
@@ -221,8 +246,7 @@ def write_qtts_container(
     header = hdr_prefix + struct.pack("<I24s", crc, b"\x00" * 24)
     assert len(header) == QTTS_HEADER_LEN
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(output_path, "wb") as f:
+    with _atomic_output(output_path) as f:
         def write_at(offset: int, data: bytes) -> None:
             if not data:
                 return

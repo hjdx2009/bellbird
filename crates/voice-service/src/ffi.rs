@@ -33,7 +33,7 @@ pub struct VoiceChunkMeta {
 fn map_err(err: TtsError) -> VoiceStatus {
     match err {
         TtsError::NotInitialized => VoiceStatus::ErrNotInit,
-        TtsError::AlreadyInitialized => VoiceStatus::Ok,
+        TtsError::AlreadyInitialized => VoiceStatus::ErrInvalidModel,
         TtsError::InvalidArgument(_) => VoiceStatus::ErrInvalidArg,
         TtsError::InvalidModel(_) => VoiceStatus::ErrInvalidModel,
         TtsError::UnknownVoice(_) => VoiceStatus::ErrUnknownVoice,
@@ -163,6 +163,7 @@ pub unsafe extern "C" fn voice_synthesize_stream(
     if out_handle.is_null() {
         return VoiceStatus::ErrInvalidArg;
     }
+    *out_handle = ptr::null_mut();
     let text = match cstr_to_string(text) {
         Ok(s) => s,
         Err(st) => return st,
@@ -201,7 +202,18 @@ pub unsafe extern "C" fn voice_read_pcm_into(
     let Some(stream) = handle.as_mut() else {
         return VoiceStatus::ErrInvalidArg;
     };
-    if out_buf.is_null() || out_meta.is_null() {
+    if out_meta.is_null() {
+        return VoiceStatus::ErrInvalidArg;
+    }
+    *out_meta = VoiceChunkMeta {
+        bytes_written: 0,
+        is_final: 0,
+    };
+    if out_buf.is_null()
+        || out_buf_len < 2
+        || out_buf_len > isize::MAX as usize
+        || out_buf_len > u32::MAX as usize
+    {
         return VoiceStatus::ErrInvalidArg;
     }
     let slice = std::slice::from_raw_parts_mut(out_buf, out_buf_len);
@@ -234,4 +246,121 @@ pub unsafe extern "C" fn voice_stream_free(handle: *mut StreamHandle) {
 #[no_mangle]
 pub extern "C" fn voice_notify_thermal_status(level: u8) {
     notify_thermal_status(level);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_nulls_and_bad_fd() {
+        unsafe {
+            assert_eq!(
+                voice_init_from_path(ptr::null(), ptr::null()),
+                VoiceStatus::ErrInvalidArg
+            );
+            assert_eq!(
+                voice_init_from_fd(-1, 0, 1, c".".as_ptr()),
+                VoiceStatus::ErrInvalidArg
+            );
+            assert_eq!(
+                voice_synthesize_stream(
+                    ptr::null(),
+                    ptr::null(),
+                    1.0,
+                    ptr::null(),
+                    ptr::null_mut()
+                ),
+                VoiceStatus::ErrInvalidArg
+            );
+            assert_eq!(
+                voice_read_pcm_into(ptr::null_mut(), ptr::null_mut(), 0, ptr::null_mut()),
+                VoiceStatus::ErrInvalidArg
+            );
+            voice_cancel(ptr::null());
+            voice_cancel_token_free(ptr::null_mut());
+            voice_stream_free(ptr::null_mut());
+        }
+    }
+
+    #[test]
+    fn ffi_propagates_stream_failure_and_clears_metadata() {
+        struct Failed;
+        impl voice_models::PcmStream for Failed {
+            fn read_pcm_into(
+                &mut self,
+                _: &mut [u8],
+            ) -> Result<Option<voice_contract::ChunkMeta>, TtsError> {
+                Err(TtsError::Internal("worker failed".into()))
+            }
+        }
+        let mut handle = StreamHandle {
+            inner: Box::new(Failed),
+        };
+        let mut meta = VoiceChunkMeta {
+            bytes_written: 9,
+            is_final: 1,
+        };
+        let mut buf = [0; 2];
+        unsafe {
+            for n in [1, usize::MAX] {
+                assert_eq!(
+                    voice_read_pcm_into(&mut handle, buf.as_mut_ptr(), n, &mut meta),
+                    VoiceStatus::ErrInvalidArg
+                );
+            }
+            assert_eq!(
+                voice_read_pcm_into(&mut handle, buf.as_mut_ptr(), 2, &mut meta),
+                VoiceStatus::ErrInternal
+            );
+        }
+        assert_eq!((meta.bytes_written, meta.is_final), (0, 0));
+    }
+
+    #[cfg(all(feature = "mock-backend", not(feature = "kleidiai-backend")))]
+    #[test]
+    fn ffi_init_identity_unknown_voice_and_cancel() {
+        unsafe {
+            let cache = c".".as_ptr();
+            for _ in 0..2 {
+                assert_eq!(
+                    voice_init_from_path(c"mock.qtts".as_ptr(), cache),
+                    VoiceStatus::Ok
+                );
+            }
+            assert_eq!(
+                voice_init_from_path(c"other.qtts".as_ptr(), cache),
+                VoiceStatus::ErrInvalidModel
+            );
+            let token = voice_cancel_token_new();
+            let mut handle = ptr::null_mut();
+            assert_eq!(
+                voice_synthesize_stream(c"text".as_ptr(), c"bad".as_ptr(), 1.0, token, &mut handle),
+                VoiceStatus::ErrUnknownVoice
+            );
+            assert!(handle.is_null());
+            assert_eq!(
+                voice_synthesize_stream(
+                    c"text".as_ptr(),
+                    c"zh_story_warm".as_ptr(),
+                    1.0,
+                    token,
+                    &mut handle
+                ),
+                VoiceStatus::Ok
+            );
+            voice_cancel(token);
+            voice_cancel_token_free(token);
+            let mut meta = VoiceChunkMeta {
+                bytes_written: 0,
+                is_final: 0,
+            };
+            let mut buf = [0; 2];
+            assert_eq!(
+                voice_read_pcm_into(handle, buf.as_mut_ptr(), 2, &mut meta),
+                VoiceStatus::ErrCancelled
+            );
+            voice_stream_free(handle);
+        }
+    }
 }

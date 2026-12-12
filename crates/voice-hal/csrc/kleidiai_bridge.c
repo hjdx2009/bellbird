@@ -25,12 +25,44 @@ typedef struct PortableLhsRowHeader {
     int32_t zero_point;
 } PortableLhsRowHeader;
 
+static int valid_q4(size_t rows, size_t k, size_t bl) {
+    // Conservative upper bound including maximum SME row padding + metadata.
+    return rows && k && bl && bl % 32 == 0 && k % bl == 0 && bl <= 65536 &&
+           rows <= PTRDIFF_MAX - 256 && k <= PTRDIFF_MAX - 256 &&
+           rows + 256 <= PTRDIFF_MAX / (k + 256);
+}
+
+static int valid_q4_slice(uint32_t tag, size_t m, size_t start, size_t count,
+                          size_t k, size_t bl, size_t lhs_bytes, size_t rhs_bytes,
+                          size_t nr, size_t n) {
+    if (!voice_valid_sgemm(m, start, count, k, k, k, n) || !nr || start % nr) return 0;
+    // SME streaming vector length is per-thread. Recheck nr even when two
+    // different vector lengths happen to produce the same padded byte count.
+    VoiceKaiLayoutInfo local;
+    return voice_kai_layout_info(tag, n, k, bl, &local) == 0 &&
+           local.nr == nr && local.packed_bytes == rhs_bytes &&
+           lhs_bytes && voice_kai_lhs_packed_size(tag, m, k) == lhs_bytes;
+}
+
 static size_t portable_rhs_packed_size(size_t n, size_t k, size_t bl) {
     size_t blocks_per_row = k / bl;
     size_t scales_bytes = voice_align_up(n * blocks_per_row * sizeof(uint16_t), 64);
     size_t quants_bytes = voice_align_up(n * (k / 2), 64);
     size_t bias_bytes = voice_align_up(n * sizeof(float), 64);
     return 64 + scales_bytes + quants_bytes + bias_bytes;
+}
+
+int32_t voice_kai_validate_portable_q4(size_t n, size_t k, size_t bl,
+        const void* rhs, size_t bytes, int32_t expected_bias) {
+    if (!rhs || !valid_q4(n, k, bl) || bytes != portable_rhs_packed_size(n, k, bl)) return -1;
+    uint64_t hdr[8];
+    memcpy(hdr, rhs, sizeof(hdr));
+    size_t quants = 64 + voice_align_up(n * (k / bl) * sizeof(uint16_t), 64);
+    size_t bias = quants + voice_align_up(n * (k / 2), 64);
+    if (hdr[0] != n || hdr[1] != k || hdr[2] != bl || hdr[3] > 1 ||
+        (expected_bias >= 0 && hdr[3] != (uint64_t)expected_bias) ||
+        hdr[4] != 64 || hdr[5] != quants || hdr[6] != bias || hdr[7] != 0) return -2;
+    return 0;
 }
 
 static size_t portable_lhs_packed_size(size_t m, size_t k) {
@@ -48,6 +80,8 @@ static int32_t portable_repack_q4_g32(
     void* rhs_packed_out,
     size_t rhs_packed_capacity
 ) {
+    if (!valid_q4(n, k, bl) || !rhs_qsu4_nxk || !scales_bf16 || !rhs_packed_out ||
+        (uintptr_t)rhs_packed_out % 8 != 0) return -1;
     size_t needed = portable_rhs_packed_size(n, k, bl);
     if (rhs_packed_capacity < needed) {
         return -1;
@@ -87,6 +121,7 @@ static int32_t portable_pack_lhs_f32(
     void* lhs_packed_out,
     size_t lhs_packed_capacity
 ) {
+    if (!valid_q4(m, k, 32) || !lhs_f32 || !lhs_packed_out) return -1;
     size_t row_bytes = voice_align_up(sizeof(PortableLhsRowHeader) + k, 64);
     if (lhs_packed_capacity < m * row_bytes) {
         return -1;
@@ -98,6 +133,7 @@ static int32_t portable_pack_lhs_f32(
         float max_v = -FLT_MAX;
         for (size_t col = 0; col < k; ++col) {
             float v = src[col];
+            if (!isfinite(v)) return -2;
             if (v < min_v) min_v = v;
             if (v > max_v) max_v = v;
         }
@@ -107,6 +143,7 @@ static int32_t portable_pack_lhs_f32(
         float range = max_v - min_v;
         float scale = (range > 0.0f) ? (range / 255.0f) : 1.0f;
         float inv_scale = (range > 0.0f) ? (1.0f / scale) : 0.0f;
+        if (!isfinite(inv_scale) || !isfinite(range)) return -2;
         int32_t zp = (range > 0.0f) ? (int32_t)lrintf(-min_v * inv_scale) - 128 : 0;
         if (zp < -128) zp = -128;
         if (zp > 127) zp = 127;
@@ -139,16 +176,14 @@ static int32_t portable_matmul_q4_g32_slice(
     size_t dst_stride_elems
 ) {
     const uint8_t* rhs_base = (const uint8_t*)rhs_packed;
-    const uint64_t* hdr = (const uint64_t*)rhs_base;
-    const size_t total_n = (size_t)hdr[0];
+    uint64_t hdr[8];
+    memcpy(hdr, rhs_base, sizeof(hdr));
+    if (voice_kai_validate_portable_q4(dst_stride_elems, k, bl, rhs_packed,
+            portable_rhs_packed_size(dst_stride_elems, k, bl), -1)) return -2;
     const size_t blocks_per_row = k / bl;
     const uint16_t* scales = (const uint16_t*)(rhs_base + (size_t)hdr[4]);
     const uint8_t* quants = rhs_base + (size_t)hdr[5];
     const float* bias = hdr[3] ? (const float*)(rhs_base + (size_t)hdr[6]) : NULL;
-
-    if (n_start + n_count > total_n) {
-        return -2;
-    }
 
     const size_t lhs_row_bytes = voice_align_up(sizeof(PortableLhsRowHeader) + k, 64);
     const uint8_t* lhs_base = (const uint8_t*)lhs_packed;
@@ -213,7 +248,7 @@ int32_t voice_kai_layout_info(
     size_t bl,
     VoiceKaiLayoutInfo* out_info
 ) {
-    if (!out_info || bl == 0 || (bl % 32) != 0 || (k % bl) != 0) {
+    if (!out_info || !valid_q4(n, k, bl) || isa_tag > VOICE_KAI_ISA_ARM_SME2) {
         return -1;
     }
 
@@ -278,7 +313,8 @@ int32_t voice_kai_repack_q4_g32(
     if (voice_kai_layout_info(isa_tag, n, k, bl, &info) != 0) {
         return -1;
     }
-    if (rhs_packed_capacity < info.packed_bytes) {
+    if (!rhs_qsu4_nxk || !scales_bf16 || !rhs_packed_out || (uintptr_t)rhs_packed_out % 8 ||
+        rhs_packed_capacity < info.packed_bytes) {
         return -2;
     }
 
@@ -314,6 +350,7 @@ int32_t voice_kai_repack_q4_g32(
 }
 
 size_t voice_kai_lhs_packed_size(uint32_t isa_tag, size_t m, size_t k) {
+    if (!valid_q4(m, k, 32)) return 0;
     if (isa_tag == VOICE_KAI_ISA_ARM_SME2) {
         size_t mr = (m == 1)
             ? kai_get_mr_matmul_clamp_f32_qai8dxp1x4_qsi4c32p4vlx4_1x4vl_sme2_dot()
@@ -346,7 +383,7 @@ int32_t voice_kai_pack_lhs_f32(
     size_t lhs_packed_capacity
 ) {
     size_t needed = voice_kai_lhs_packed_size(isa_tag, m, k);
-    if (lhs_packed_capacity < needed) {
+    if (!needed || !lhs_f32 || !lhs_packed_out || lhs_packed_capacity < needed) {
         return -1;
     }
     if (isa_tag == VOICE_KAI_ISA_PORTABLE) {
@@ -381,12 +418,15 @@ int32_t voice_kai_matmul_q4_g32_slice(
     size_t bl,
     const void* lhs_packed,
     const void* rhs_packed,
+    size_t lhs_bytes,
+    size_t rhs_bytes,
+    size_t nr,
     float* dst_f32,
     size_t dst_stride_elems
 ) {
-    if (m == 0 || n_count == 0) {
-        return 0;
-    }
+    if (!lhs_packed || !rhs_packed || !dst_f32 ||
+        !valid_q4_slice(isa_tag, m, n_start, n_count, k, bl,
+                        lhs_bytes, rhs_bytes, nr, dst_stride_elems)) return -1;
     if (isa_tag == VOICE_KAI_ISA_PORTABLE) {
         return portable_matmul_q4_g32_slice(
             m, n_start, n_count, k, bl, lhs_packed, rhs_packed, dst_f32, dst_stride_elems
@@ -395,7 +435,7 @@ int32_t voice_kai_matmul_q4_g32_slice(
 
     const size_t dst_stride_row = dst_stride_elems * sizeof(float);
     const size_t dst_stride_col = sizeof(float);
-    const uint8_t* rhs_bytes = (const uint8_t*)rhs_packed;
+    const uint8_t* rhs_base = (const uint8_t*)rhs_packed;
     float* dst_slice = dst_f32 + n_start;
 
     if (isa_tag == VOICE_KAI_ISA_ARM_SME2) {
@@ -404,7 +444,7 @@ int32_t voice_kai_matmul_q4_g32_slice(
                 n_start, k, bl
             );
             kai_run_matmul_clamp_f32_qai8dxp1x4_qsi4c32p4vlx4_1x4vl_sme2_dot(
-                m, n_count, k, bl, lhs_packed, rhs_bytes + rhs_off,
+                m, n_count, k, bl, lhs_packed, rhs_base + rhs_off,
                 dst_slice, dst_stride_row, dst_stride_col, -FLT_MAX, FLT_MAX
             );
         } else {
@@ -412,7 +452,7 @@ int32_t voice_kai_matmul_q4_g32_slice(
                 n_start, k, bl
             );
             kai_run_matmul_clamp_f32_qai8dxp1vlx4_qsi4c32p4vlx4_1vlx4vl_sme2_mopa(
-                m, n_count, k, bl, lhs_packed, rhs_bytes + rhs_off,
+                m, n_count, k, bl, lhs_packed, rhs_base + rhs_off,
                 dst_slice, dst_stride_row, dst_stride_col, -FLT_MAX, FLT_MAX
             );
         }
@@ -424,7 +464,7 @@ int32_t voice_kai_matmul_q4_g32_slice(
             n_start, k, bl
         );
         kai_run_matmul_clamp_f32_qai8dxp4x8_qsi4c32p4x8_8x4x32_neon_i8mm(
-            m, n_count, k, bl, lhs_packed, rhs_bytes + rhs_off,
+            m, n_count, k, bl, lhs_packed, rhs_base + rhs_off,
             dst_slice, dst_stride_row, dst_stride_col, -FLT_MAX, FLT_MAX
         );
         return 0;
@@ -435,7 +475,7 @@ int32_t voice_kai_matmul_q4_g32_slice(
         n_start, k, bl
     );
     kai_run_matmul_clamp_f32_qai8dxp1x8_qsi4c32p4x8_1x4x32_neon_dotprod(
-        m, n_count, k, bl, lhs_packed, rhs_bytes + rhs_off,
+        m, n_count, k, bl, lhs_packed, rhs_base + rhs_off,
         dst_slice, dst_stride_row, dst_stride_col, -FLT_MAX, FLT_MAX
     );
     return 0;
@@ -455,7 +495,7 @@ int32_t voice_kai_layout_info(
     VoiceKaiLayoutInfo* out_info
 ) {
     (void)isa_tag;
-    if (!out_info || bl == 0 || (bl % 32) != 0 || (k % bl) != 0) {
+    if (!out_info || !valid_q4(n, k, bl) || isa_tag > VOICE_KAI_ISA_ARM_SME2) {
         return -1;
     }
     out_info->nr = 4;
@@ -485,6 +525,7 @@ int32_t voice_kai_repack_q4_g32(
 }
 
 size_t voice_kai_lhs_packed_size(uint32_t isa_tag, size_t m, size_t k) {
+    if (!valid_q4(m, k, 32)) return 0;
     (void)isa_tag;
     return portable_lhs_packed_size(m, k);
 }
@@ -510,9 +551,15 @@ int32_t voice_kai_matmul_q4_g32_slice(
     size_t bl,
     const void* lhs_packed,
     const void* rhs_packed,
+    size_t lhs_bytes,
+    size_t rhs_bytes,
+    size_t nr,
     float* dst_f32,
     size_t dst_stride_elems
 ) {
+    if (!lhs_packed || !rhs_packed || !dst_f32 ||
+        !valid_q4_slice(isa_tag, m, n_start, n_count, k, bl,
+                        lhs_bytes, rhs_bytes, nr, dst_stride_elems)) return -1;
     (void)isa_tag;
     return portable_matmul_q4_g32_slice(
         m, n_start, n_count, k, bl, lhs_packed, rhs_packed, dst_f32, dst_stride_elems
@@ -526,29 +573,8 @@ int32_t voice_kai_matmul_q4_g32_slice(
  * (ARM64 NEON vdotq_s32 4-col parallel with 4x4/2x4/1x4 tiles, portable fallback)
  * ============================================================================ */
 
-#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(__ARM_FEATURE_DOTPROD)
-
+#if defined(__aarch64__) || defined(_M_ARM64)
 #include <arm_neon.h>
-
-static inline float32x4_t voice_load_bf16x4_f32(
-    uint16_t b0, uint16_t b1, uint16_t b2, uint16_t b3
-) {
-    uint32_t u[4] = {
-        ((uint32_t)b0) << 16,
-        ((uint32_t)b1) << 16,
-        ((uint32_t)b2) << 16,
-        ((uint32_t)b3) << 16,
-    };
-    return vreinterpretq_f32_u32(vld1q_u32(u));
-}
-
-static inline float32x4_t voice_hsum4_s32_to_f32(
-    int32x4_t d0, int32x4_t d1, int32x4_t d2, int32x4_t d3
-) {
-    int32x4_t p01 = vpaddq_s32(d0, d1);
-    int32x4_t p23 = vpaddq_s32(d2, d3);
-    return vcvtq_f32_s32(vpaddq_s32(p01, p23));
-}
 
 int32_t voice_kai_quantize_lhs_q8_g32(
     size_t m,
@@ -564,7 +590,7 @@ int32_t voice_kai_quantize_lhs_q8_g32(
     if (m == 0 || k == 0) {
         return 0;
     }
-    if (!lhs_f32 || !lhs_q8_out || !lhs_scales_out) {
+    if (!voice_valid_matrix(m, k, k) || !lhs_f32 || !lhs_q8_out || !lhs_scales_out) {
         return -1;
     }
 
@@ -611,307 +637,6 @@ int32_t voice_kai_quantize_lhs_q8_g32(
     return 0;
 }
 
-static inline float neon_q8_dot_1x1(
-    size_t blocks_per_row,
-    size_t bl,
-    const int8_t* lx,
-    const float* ls,
-    const int8_t* w,
-    const uint16_t* ws
-) {
-    float acc = 0.0f;
-    const int32x4_t z = vdupq_n_s32(0);
-    for (size_t b = 0; b < blocks_per_row; ++b) {
-        const size_t base = b * bl;
-        int32x4_t d = z;
-        for (size_t i = 0; i < bl; i += 32) {
-            d = vdotq_s32(d, vld1q_s8(lx + base + i), vld1q_s8(w + base + i));
-            d = vdotq_s32(d, vld1q_s8(lx + base + i + 16), vld1q_s8(w + base + i + 16));
-        }
-        acc += (float)vaddvq_s32(d) * (ls[b] * voice_bf16_to_f32(ws[b]));
-    }
-    return acc;
-}
-
-int32_t voice_kai_matmul_q8_g32_slice(
-    size_t m,
-    size_t n_start,
-    size_t n_count,
-    size_t k,
-    size_t bl,
-    const int8_t* lhs_q8,
-    const float* lhs_scales,
-    const int8_t* rhs_q8_nxk,
-    const uint16_t* rhs_scales_bf16,
-    float* dst_f32,
-    size_t dst_stride_elems
-) {
-    if (bl == 0 || (bl % 32) != 0 || (k % bl) != 0) {
-        return -1;
-    }
-    if (m == 0 || n_count == 0) {
-        return 0;
-    }
-    if (!lhs_q8 || !lhs_scales || !rhs_q8_nxk || !rhs_scales_bf16 || !dst_f32) {
-        return -1;
-    }
-
-    const size_t blocks_per_row = k / bl;
-    const size_t n_end = n_start + n_count;
-    const int32x4_t z = vdupq_n_s32(0);
-    size_t row = 0;
-
-    /* 4x4 register-blocked tile: loads each 4-column weight block ONCE for 4 batch rows (4x BW cut!) */
-    for (; row + 4 <= m; row += 4) {
-        const int8_t* lx0 = lhs_q8 + (row + 0) * k;
-        const int8_t* lx1 = lhs_q8 + (row + 1) * k;
-        const int8_t* lx2 = lhs_q8 + (row + 2) * k;
-        const int8_t* lx3 = lhs_q8 + (row + 3) * k;
-        const float* ls0 = lhs_scales + (row + 0) * blocks_per_row;
-        const float* ls1 = lhs_scales + (row + 1) * blocks_per_row;
-        const float* ls2 = lhs_scales + (row + 2) * blocks_per_row;
-        const float* ls3 = lhs_scales + (row + 3) * blocks_per_row;
-        float* dst0 = dst_f32 + (row + 0) * dst_stride_elems;
-        float* dst1 = dst_f32 + (row + 1) * dst_stride_elems;
-        float* dst2 = dst_f32 + (row + 2) * dst_stride_elems;
-        float* dst3 = dst_f32 + (row + 3) * dst_stride_elems;
-
-        size_t col = n_start;
-        for (; col + 4 <= n_end; col += 4) {
-            const int8_t* w0 = rhs_q8_nxk + (col + 0) * k;
-            const int8_t* w1 = rhs_q8_nxk + (col + 1) * k;
-            const int8_t* w2 = rhs_q8_nxk + (col + 2) * k;
-            const int8_t* w3 = rhs_q8_nxk + (col + 3) * k;
-            const uint16_t* s0 = rhs_scales_bf16 + (col + 0) * blocks_per_row;
-            const uint16_t* s1 = rhs_scales_bf16 + (col + 1) * blocks_per_row;
-            const uint16_t* s2 = rhs_scales_bf16 + (col + 2) * blocks_per_row;
-            const uint16_t* s3 = rhs_scales_bf16 + (col + 3) * blocks_per_row;
-
-            float32x4_t acc0 = vdupq_n_f32(0.0f);
-            float32x4_t acc1 = vdupq_n_f32(0.0f);
-            float32x4_t acc2 = vdupq_n_f32(0.0f);
-            float32x4_t acc3 = vdupq_n_f32(0.0f);
-
-            if (bl == 32) {
-                for (size_t b = 0; b < blocks_per_row; ++b) {
-                    const size_t off = b * 32;
-                    int8x16_t w0_lo = vld1q_s8(w0 + off);
-                    int8x16_t w0_hi = vld1q_s8(w0 + off + 16);
-                    int8x16_t w1_lo = vld1q_s8(w1 + off);
-                    int8x16_t w1_hi = vld1q_s8(w1 + off + 16);
-                    int8x16_t w2_lo = vld1q_s8(w2 + off);
-                    int8x16_t w2_hi = vld1q_s8(w2 + off + 16);
-                    int8x16_t w3_lo = vld1q_s8(w3 + off);
-                    int8x16_t w3_hi = vld1q_s8(w3 + off + 16);
-                    float32x4_t w_sc = voice_load_bf16x4_f32(s0[b], s1[b], s2[b], s3[b]);
-
-                    {
-                        int8x16_t a_lo = vld1q_s8(lx0 + off);
-                        int8x16_t a_hi = vld1q_s8(lx0 + off + 16);
-                        int32x4_t d0 = vdotq_s32(vdotq_s32(z, a_lo, w0_lo), a_hi, w0_hi);
-                        int32x4_t d1 = vdotq_s32(vdotq_s32(z, a_lo, w1_lo), a_hi, w1_hi);
-                        int32x4_t d2 = vdotq_s32(vdotq_s32(z, a_lo, w2_lo), a_hi, w2_hi);
-                        int32x4_t d3 = vdotq_s32(vdotq_s32(z, a_lo, w3_lo), a_hi, w3_hi);
-                        acc0 = vfmaq_f32(acc0, voice_hsum4_s32_to_f32(d0, d1, d2, d3), vmulq_n_f32(w_sc, ls0[b]));
-                    }
-                    {
-                        int8x16_t a_lo = vld1q_s8(lx1 + off);
-                        int8x16_t a_hi = vld1q_s8(lx1 + off + 16);
-                        int32x4_t d0 = vdotq_s32(vdotq_s32(z, a_lo, w0_lo), a_hi, w0_hi);
-                        int32x4_t d1 = vdotq_s32(vdotq_s32(z, a_lo, w1_lo), a_hi, w1_hi);
-                        int32x4_t d2 = vdotq_s32(vdotq_s32(z, a_lo, w2_lo), a_hi, w2_hi);
-                        int32x4_t d3 = vdotq_s32(vdotq_s32(z, a_lo, w3_lo), a_hi, w3_hi);
-                        acc1 = vfmaq_f32(acc1, voice_hsum4_s32_to_f32(d0, d1, d2, d3), vmulq_n_f32(w_sc, ls1[b]));
-                    }
-                    {
-                        int8x16_t a_lo = vld1q_s8(lx2 + off);
-                        int8x16_t a_hi = vld1q_s8(lx2 + off + 16);
-                        int32x4_t d0 = vdotq_s32(vdotq_s32(z, a_lo, w0_lo), a_hi, w0_hi);
-                        int32x4_t d1 = vdotq_s32(vdotq_s32(z, a_lo, w1_lo), a_hi, w1_hi);
-                        int32x4_t d2 = vdotq_s32(vdotq_s32(z, a_lo, w2_lo), a_hi, w2_hi);
-                        int32x4_t d3 = vdotq_s32(vdotq_s32(z, a_lo, w3_lo), a_hi, w3_hi);
-                        acc2 = vfmaq_f32(acc2, voice_hsum4_s32_to_f32(d0, d1, d2, d3), vmulq_n_f32(w_sc, ls2[b]));
-                    }
-                    {
-                        int8x16_t a_lo = vld1q_s8(lx3 + off);
-                        int8x16_t a_hi = vld1q_s8(lx3 + off + 16);
-                        int32x4_t d0 = vdotq_s32(vdotq_s32(z, a_lo, w0_lo), a_hi, w0_hi);
-                        int32x4_t d1 = vdotq_s32(vdotq_s32(z, a_lo, w1_lo), a_hi, w1_hi);
-                        int32x4_t d2 = vdotq_s32(vdotq_s32(z, a_lo, w2_lo), a_hi, w2_hi);
-                        int32x4_t d3 = vdotq_s32(vdotq_s32(z, a_lo, w3_lo), a_hi, w3_hi);
-                        acc3 = vfmaq_f32(acc3, voice_hsum4_s32_to_f32(d0, d1, d2, d3), vmulq_n_f32(w_sc, ls3[b]));
-                    }
-                }
-            } else {
-                for (size_t b = 0; b < blocks_per_row; ++b) {
-                    const size_t base = b * bl;
-                    int32x4_t r0d0 = z, r0d1 = z, r0d2 = z, r0d3 = z;
-                    int32x4_t r1d0 = z, r1d1 = z, r1d2 = z, r1d3 = z;
-                    int32x4_t r2d0 = z, r2d1 = z, r2d2 = z, r2d3 = z;
-                    int32x4_t r3d0 = z, r3d1 = z, r3d2 = z, r3d3 = z;
-                    for (size_t i = 0; i < bl; i += 16) {
-                        const size_t off = base + i;
-                        int8x16_t w0v = vld1q_s8(w0 + off);
-                        int8x16_t w1v = vld1q_s8(w1 + off);
-                        int8x16_t w2v = vld1q_s8(w2 + off);
-                        int8x16_t w3v = vld1q_s8(w3 + off);
-
-                        int8x16_t a0 = vld1q_s8(lx0 + off);
-                        r0d0 = vdotq_s32(r0d0, a0, w0v);
-                        r0d1 = vdotq_s32(r0d1, a0, w1v);
-                        r0d2 = vdotq_s32(r0d2, a0, w2v);
-                        r0d3 = vdotq_s32(r0d3, a0, w3v);
-
-                        int8x16_t a1 = vld1q_s8(lx1 + off);
-                        r1d0 = vdotq_s32(r1d0, a1, w0v);
-                        r1d1 = vdotq_s32(r1d1, a1, w1v);
-                        r1d2 = vdotq_s32(r1d2, a1, w2v);
-                        r1d3 = vdotq_s32(r1d3, a1, w3v);
-
-                        int8x16_t a2 = vld1q_s8(lx2 + off);
-                        r2d0 = vdotq_s32(r2d0, a2, w0v);
-                        r2d1 = vdotq_s32(r2d1, a2, w1v);
-                        r2d2 = vdotq_s32(r2d2, a2, w2v);
-                        r2d3 = vdotq_s32(r2d3, a2, w3v);
-
-                        int8x16_t a3 = vld1q_s8(lx3 + off);
-                        r3d0 = vdotq_s32(r3d0, a3, w0v);
-                        r3d1 = vdotq_s32(r3d1, a3, w1v);
-                        r3d2 = vdotq_s32(r3d2, a3, w2v);
-                        r3d3 = vdotq_s32(r3d3, a3, w3v);
-                    }
-                    float32x4_t w_sc = voice_load_bf16x4_f32(s0[b], s1[b], s2[b], s3[b]);
-                    acc0 = vfmaq_f32(acc0, voice_hsum4_s32_to_f32(r0d0, r0d1, r0d2, r0d3), vmulq_n_f32(w_sc, ls0[b]));
-                    acc1 = vfmaq_f32(acc1, voice_hsum4_s32_to_f32(r1d0, r1d1, r1d2, r1d3), vmulq_n_f32(w_sc, ls1[b]));
-                    acc2 = vfmaq_f32(acc2, voice_hsum4_s32_to_f32(r2d0, r2d1, r2d2, r2d3), vmulq_n_f32(w_sc, ls2[b]));
-                    acc3 = vfmaq_f32(acc3, voice_hsum4_s32_to_f32(r3d0, r3d1, r3d2, r3d3), vmulq_n_f32(w_sc, ls3[b]));
-                }
-            }
-
-            vst1q_f32(dst0 + col, acc0);
-            vst1q_f32(dst1 + col, acc1);
-            vst1q_f32(dst2 + col, acc2);
-            vst1q_f32(dst3 + col, acc3);
-        }
-
-        for (; col < n_end; ++col) {
-            const int8_t* w = rhs_q8_nxk + col * k;
-            const uint16_t* ws = rhs_scales_bf16 + col * blocks_per_row;
-            dst0[col] = neon_q8_dot_1x1(blocks_per_row, bl, lx0, ls0, w, ws);
-            dst1[col] = neon_q8_dot_1x1(blocks_per_row, bl, lx1, ls1, w, ws);
-            dst2[col] = neon_q8_dot_1x1(blocks_per_row, bl, lx2, ls2, w, ws);
-            dst3[col] = neon_q8_dot_1x1(blocks_per_row, bl, lx3, ls3, w, ws);
-        }
-    }
-
-    /* 2x4 tile for Batch=2 (thermal Moderate) or remainder rows */
-    for (; row + 2 <= m; row += 2) {
-        const int8_t* lx0 = lhs_q8 + (row + 0) * k;
-        const int8_t* lx1 = lhs_q8 + (row + 1) * k;
-        const float* ls0 = lhs_scales + (row + 0) * blocks_per_row;
-        const float* ls1 = lhs_scales + (row + 1) * blocks_per_row;
-        float* dst0 = dst_f32 + (row + 0) * dst_stride_elems;
-        float* dst1 = dst_f32 + (row + 1) * dst_stride_elems;
-
-        size_t col = n_start;
-        for (; col + 4 <= n_end; col += 4) {
-            const int8_t* w0 = rhs_q8_nxk + (col + 0) * k;
-            const int8_t* w1 = rhs_q8_nxk + (col + 1) * k;
-            const int8_t* w2 = rhs_q8_nxk + (col + 2) * k;
-            const int8_t* w3 = rhs_q8_nxk + (col + 3) * k;
-            const uint16_t* s0 = rhs_scales_bf16 + (col + 0) * blocks_per_row;
-            const uint16_t* s1 = rhs_scales_bf16 + (col + 1) * blocks_per_row;
-            const uint16_t* s2 = rhs_scales_bf16 + (col + 2) * blocks_per_row;
-            const uint16_t* s3 = rhs_scales_bf16 + (col + 3) * blocks_per_row;
-
-            float32x4_t acc0 = vdupq_n_f32(0.0f);
-            float32x4_t acc1 = vdupq_n_f32(0.0f);
-
-            for (size_t b = 0; b < blocks_per_row; ++b) {
-                const size_t base = b * bl;
-                int32x4_t r0d0 = z, r0d1 = z, r0d2 = z, r0d3 = z;
-                int32x4_t r1d0 = z, r1d1 = z, r1d2 = z, r1d3 = z;
-                for (size_t i = 0; i < bl; i += 16) {
-                    const size_t off = base + i;
-                    int8x16_t w0v = vld1q_s8(w0 + off);
-                    int8x16_t w1v = vld1q_s8(w1 + off);
-                    int8x16_t w2v = vld1q_s8(w2 + off);
-                    int8x16_t w3v = vld1q_s8(w3 + off);
-
-                    int8x16_t a0 = vld1q_s8(lx0 + off);
-                    r0d0 = vdotq_s32(r0d0, a0, w0v);
-                    r0d1 = vdotq_s32(r0d1, a0, w1v);
-                    r0d2 = vdotq_s32(r0d2, a0, w2v);
-                    r0d3 = vdotq_s32(r0d3, a0, w3v);
-
-                    int8x16_t a1 = vld1q_s8(lx1 + off);
-                    r1d0 = vdotq_s32(r1d0, a1, w0v);
-                    r1d1 = vdotq_s32(r1d1, a1, w1v);
-                    r1d2 = vdotq_s32(r1d2, a1, w2v);
-                    r1d3 = vdotq_s32(r1d3, a1, w3v);
-                }
-                float32x4_t w_sc = voice_load_bf16x4_f32(s0[b], s1[b], s2[b], s3[b]);
-                acc0 = vfmaq_f32(acc0, voice_hsum4_s32_to_f32(r0d0, r0d1, r0d2, r0d3), vmulq_n_f32(w_sc, ls0[b]));
-                acc1 = vfmaq_f32(acc1, voice_hsum4_s32_to_f32(r1d0, r1d1, r1d2, r1d3), vmulq_n_f32(w_sc, ls1[b]));
-            }
-            vst1q_f32(dst0 + col, acc0);
-            vst1q_f32(dst1 + col, acc1);
-        }
-
-        for (; col < n_end; ++col) {
-            const int8_t* w = rhs_q8_nxk + col * k;
-            const uint16_t* ws = rhs_scales_bf16 + col * blocks_per_row;
-            dst0[col] = neon_q8_dot_1x1(blocks_per_row, bl, lx0, ls0, w, ws);
-            dst1[col] = neon_q8_dot_1x1(blocks_per_row, bl, lx1, ls1, w, ws);
-        }
-    }
-
-    /* 1x4 tile for Batch=1 (streaming S1) or odd tail row */
-    for (; row < m; ++row) {
-        const int8_t* lx = lhs_q8 + row * k;
-        const float* ls = lhs_scales + row * blocks_per_row;
-        float* dst_row = dst_f32 + row * dst_stride_elems;
-
-        size_t col = n_start;
-        for (; col + 4 <= n_end; col += 4) {
-            const int8_t* w0 = rhs_q8_nxk + (col + 0) * k;
-            const int8_t* w1 = rhs_q8_nxk + (col + 1) * k;
-            const int8_t* w2 = rhs_q8_nxk + (col + 2) * k;
-            const int8_t* w3 = rhs_q8_nxk + (col + 3) * k;
-            const uint16_t* s0 = rhs_scales_bf16 + (col + 0) * blocks_per_row;
-            const uint16_t* s1 = rhs_scales_bf16 + (col + 1) * blocks_per_row;
-            const uint16_t* s2 = rhs_scales_bf16 + (col + 2) * blocks_per_row;
-            const uint16_t* s3 = rhs_scales_bf16 + (col + 3) * blocks_per_row;
-
-            float32x4_t acc = vdupq_n_f32(0.0f);
-            for (size_t b = 0; b < blocks_per_row; ++b) {
-                const size_t base = b * bl;
-                int32x4_t d0 = z, d1 = z, d2 = z, d3 = z;
-                for (size_t i = 0; i < bl; i += 32) {
-                    const size_t off = base + i;
-                    int8x16_t a_lo = vld1q_s8(lx + off);
-                    int8x16_t a_hi = vld1q_s8(lx + off + 16);
-                    d0 = vdotq_s32(vdotq_s32(d0, a_lo, vld1q_s8(w0 + off)), a_hi, vld1q_s8(w0 + off + 16));
-                    d1 = vdotq_s32(vdotq_s32(d1, a_lo, vld1q_s8(w1 + off)), a_hi, vld1q_s8(w1 + off + 16));
-                    d2 = vdotq_s32(vdotq_s32(d2, a_lo, vld1q_s8(w2 + off)), a_hi, vld1q_s8(w2 + off + 16));
-                    d3 = vdotq_s32(vdotq_s32(d3, a_lo, vld1q_s8(w3 + off)), a_hi, vld1q_s8(w3 + off + 16));
-                }
-                float32x4_t w_sc = voice_load_bf16x4_f32(s0[b], s1[b], s2[b], s3[b]);
-                acc = vfmaq_f32(acc, voice_hsum4_s32_to_f32(d0, d1, d2, d3), vmulq_n_f32(w_sc, ls[b]));
-            }
-            vst1q_f32(dst_row + col, acc);
-        }
-
-        for (; col < n_end; ++col) {
-            const int8_t* w = rhs_q8_nxk + col * k;
-            const uint16_t* ws = rhs_scales_bf16 + col * blocks_per_row;
-            dst_row[col] = neon_q8_dot_1x1(blocks_per_row, bl, lx, ls, w, ws);
-        }
-    }
-
-    return 0;
-}
-
 #else /* Portable C fallback for Q8_0_G32 on non-AArch64 hosts */
 
 int32_t voice_kai_quantize_lhs_q8_g32(
@@ -928,7 +653,7 @@ int32_t voice_kai_quantize_lhs_q8_g32(
     if (m == 0 || k == 0) {
         return 0;
     }
-    if (!lhs_f32 || !lhs_q8_out || !lhs_scales_out) {
+    if (!voice_valid_matrix(m, k, k) || !lhs_f32 || !lhs_q8_out || !lhs_scales_out) {
         return -1;
     }
 
@@ -964,6 +689,8 @@ int32_t voice_kai_quantize_lhs_q8_g32(
     return 0;
 }
 
+#endif
+
 int32_t voice_kai_matmul_q8_g32_slice(
     size_t m,
     size_t n_start,
@@ -983,7 +710,8 @@ int32_t voice_kai_matmul_q8_g32_slice(
     if (m == 0 || n_count == 0) {
         return 0;
     }
-    if (!lhs_q8 || !lhs_scales || !rhs_q8_nxk || !rhs_scales_bf16 || !dst_f32) {
+    if (!voice_valid_q8(m, n_start, n_count, k, bl, dst_stride_elems) ||
+        !lhs_q8 || !lhs_scales || !rhs_q8_nxk || !rhs_scales_bf16 || !dst_f32) {
         return -1;
     }
 
@@ -1013,7 +741,7 @@ int32_t voice_kai_matmul_q8_g32_slice(
     return 0;
 }
 
-#endif
+
 
 /* ============================================================================
  * Code2Wav Strided NT SGEMM (FP32 x FP32 and FP32 x FP16) + SnakeBeta Kernels
@@ -1021,9 +749,7 @@ int32_t voice_kai_matmul_q8_g32_slice(
 
 #if (defined(__aarch64__) || defined(_M_ARM64))
 
-#ifndef __ARM_NEON
-#include <arm_neon.h>
-#endif
+
 
 static inline float voice_f16_to_f32_neon_scalar(uint16_t h) {
     return vgetq_lane_f32(vcvt_f32_f16(vreinterpret_f16_u16(vdup_n_u16(h))), 0);
@@ -1666,7 +1392,9 @@ int32_t voice_kai_sgemm_nt_f32_f32_bias_slice(
     if (m == 0 || n_count == 0) {
         return 0;
     }
-    if (!a || !b || !c) {
+    if (!voice_valid_output(m, n_start, n_count, c_stride) ||
+        (k && !voice_valid_sgemm(m, n_start, n_count, k, a_stride, b_stride, c_stride)) ||
+        !a || !b || !c) {
         return -1;
     }
     if (k == 0) {
@@ -1743,309 +1471,6 @@ int32_t voice_kai_sgemm_nt_f32_f32_bias_slice(
     return 0;
 }
 
-#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
-
-/* Pack 16 rows of raw IEEE-754 FP16 B[col..col+16, k0..k0+kb] -> bp[kb, 16] (FP16).
- * Halves L1 panel bandwidth and avoids FP16->FP32 widening during packing!
- */
-static inline void pack_b_panel_16_f16_raw(
-    const uint16_t* b_f16,
-    size_t b_stride,
-    size_t col,
-    size_t k0,
-    size_t kb,
-    float16_t* bp
-) {
-    uint16_t* bp_u16 = (uint16_t*)bp;
-    for (size_t g = 0; g < 4; ++g) {
-        const uint16_t* r0 = b_f16 + (col + g * 4 + 0) * b_stride + k0;
-        const uint16_t* r1 = b_f16 + (col + g * 4 + 1) * b_stride + k0;
-        const uint16_t* r2 = b_f16 + (col + g * 4 + 2) * b_stride + k0;
-        const uint16_t* r3 = b_f16 + (col + g * 4 + 3) * b_stride + k0;
-        size_t p = 0;
-        for (; p + 4 <= kb; p += 4) {
-            uint16x4_t t0 = vld1_u16(r0 + p);
-            uint16x4_t t1 = vld1_u16(r1 + p);
-            uint16x4_t t2 = vld1_u16(r2 + p);
-            uint16x4_t t3 = vld1_u16(r3 + p);
-            uint16x4x2_t z01 = vtrn_u16(t0, t1);
-            uint16x4x2_t z23 = vtrn_u16(t2, t3);
-            uint32x2x2_t q0 = vtrn_u32(vreinterpret_u32_u16(z01.val[0]), vreinterpret_u32_u16(z23.val[0]));
-            uint32x2x2_t q1 = vtrn_u32(vreinterpret_u32_u16(z01.val[1]), vreinterpret_u32_u16(z23.val[1]));
-            vst1_u16(bp_u16 + (p + 0) * 16 + g * 4, vreinterpret_u16_u32(q0.val[0]));
-            vst1_u16(bp_u16 + (p + 1) * 16 + g * 4, vreinterpret_u16_u32(q1.val[0]));
-            vst1_u16(bp_u16 + (p + 2) * 16 + g * 4, vreinterpret_u16_u32(q0.val[1]));
-            vst1_u16(bp_u16 + (p + 3) * 16 + g * 4, vreinterpret_u16_u32(q1.val[1]));
-        }
-        for (; p < kb; ++p) {
-            uint16_t* dst = bp_u16 + p * 16 + g * 4;
-            dst[0] = r0[p];
-            dst[1] = r1[p];
-            dst[2] = r2[p];
-            dst[3] = r3[p];
-        }
-    }
-}
-
-/* Convert A[0..mb, k0..k0+kb] (FP32) -> ap[mb, 64] (FP16) once per (m0, k0) tile.
- * Returns 1 if max(|A|) <= 48.0f (safe for 64-step FP16 inner accumulation with zero overflow).
- */
-static inline int pack_a_block_f32_to_f16(
-    const float* a_blk,
-    size_t a_stride,
-    size_t mb,
-    size_t k0,
-    size_t kb,
-    float16_t* ap_64
-) {
-    float32x4_t vmax = vdupq_n_f32(0.0f);
-    for (size_t r = 0; r < mb; ++r) {
-        const float* src = a_blk + r * a_stride + k0;
-        float16_t* dst = ap_64 + r * 64;
-        size_t p = 0;
-        for (; p + 8 <= kb; p += 8) {
-            float32x4_t v0 = vld1q_f32(src + p);
-            float32x4_t v1 = vld1q_f32(src + p + 4);
-            vmax = vmaxq_f32(vmax, vabsq_f32(v0));
-            vmax = vmaxq_f32(vmax, vabsq_f32(v1));
-            vst1q_f16(dst + p, vcombine_f16(vcvt_f16_f32(v0), vcvt_f16_f32(v1)));
-        }
-        for (; p + 4 <= kb; p += 4) {
-            float32x4_t v0 = vld1q_f32(src + p);
-            vmax = vmaxq_f32(vmax, vabsq_f32(v0));
-            vst1_f16(dst + p, vcvt_f16_f32(v0));
-        }
-        for (; p < kb; ++p) {
-            float v = src[p];
-            float av = fabsf(v);
-            if (av > 48.0f) {
-                return 0;
-            }
-            dst[p] = (float16_t)v;
-        }
-    }
-    return vmaxvq_f32(vmax) <= 48.0f ? 1 : 0;
-}
-
-static inline void store_f16x8_epilogue(
-    float* dst,
-    float16x8_t acc_f16,
-    float beta,
-    const float* bias_opt
-) {
-    float32x4_t lo = vcvt_f32_f16(vget_low_f16(acc_f16));
-    float32x4_t hi = vcvt_f32_f16(vget_high_f16(acc_f16));
-    store_vec4_epilogue(dst + 0, lo, beta, bias_opt);
-    store_vec4_epilogue(dst + 4, hi, beta, bias_opt ? (bias_opt + 4) : NULL);
-}
-
-/* Native ARMv8.2-FP16 8x16 outer-product microkernel:
- * 16 float16x8_t accumulators = 128 FP16 FMAs per K (2.0x throughput vs kernel_8x8_neon!).
- * Flushed to FP32 every KC=64 elements for <1e-3 accuracy and zero overflow.
- */
-static inline void kernel_8x16_f16_neon(
-    size_t kb,
-    const float16_t* ap_base,
-    const float16_t* bp,
-    float* c_base,
-    size_t c_stride,
-    float beta,
-    const float* bias_opt
-) {
-    const float16_t* a0 = ap_base + 0 * 64;
-    const float16_t* a1 = ap_base + 1 * 64;
-    const float16_t* a2 = ap_base + 2 * 64;
-    const float16_t* a3 = ap_base + 3 * 64;
-    const float16_t* a4 = ap_base + 4 * 64;
-    const float16_t* a5 = ap_base + 5 * 64;
-    const float16_t* a6 = ap_base + 6 * 64;
-    const float16_t* a7 = ap_base + 7 * 64;
-
-    const float16x8_t z = vdupq_n_f16((float16_t)0.0f);
-    float16x8_t c0l = z, c0h = z;
-    float16x8_t c1l = z, c1h = z;
-    float16x8_t c2l = z, c2h = z;
-    float16x8_t c3l = z, c3h = z;
-    float16x8_t c4l = z, c4h = z;
-    float16x8_t c5l = z, c5h = z;
-    float16x8_t c6l = z, c6h = z;
-    float16x8_t c7l = z, c7h = z;
-
-    size_t p = 0;
-    for (; p + 8 <= kb; p += 8) {
-        float16x8_t va0 = vld1q_f16(a0 + p);
-        float16x8_t va1 = vld1q_f16(a1 + p);
-        float16x8_t va2 = vld1q_f16(a2 + p);
-        float16x8_t va3 = vld1q_f16(a3 + p);
-        float16x8_t va4 = vld1q_f16(a4 + p);
-        float16x8_t va5 = vld1q_f16(a5 + p);
-        float16x8_t va6 = vld1q_f16(a6 + p);
-        float16x8_t va7 = vld1q_f16(a7 + p);
-
-#define VOICE_STEP_8X16_F16(LANE) do { \
-        float16x8_t vbl = vld1q_f16(bp + 0); \
-        float16x8_t vbh = vld1q_f16(bp + 8); \
-        bp += 16; \
-        c0l = vfmaq_laneq_f16(c0l, vbl, va0, LANE); c0h = vfmaq_laneq_f16(c0h, vbh, va0, LANE); \
-        c1l = vfmaq_laneq_f16(c1l, vbl, va1, LANE); c1h = vfmaq_laneq_f16(c1h, vbh, va1, LANE); \
-        c2l = vfmaq_laneq_f16(c2l, vbl, va2, LANE); c2h = vfmaq_laneq_f16(c2h, vbh, va2, LANE); \
-        c3l = vfmaq_laneq_f16(c3l, vbl, va3, LANE); c3h = vfmaq_laneq_f16(c3h, vbh, va3, LANE); \
-        c4l = vfmaq_laneq_f16(c4l, vbl, va4, LANE); c4h = vfmaq_laneq_f16(c4h, vbh, va4, LANE); \
-        c5l = vfmaq_laneq_f16(c5l, vbl, va5, LANE); c5h = vfmaq_laneq_f16(c5h, vbh, va5, LANE); \
-        c6l = vfmaq_laneq_f16(c6l, vbl, va6, LANE); c6h = vfmaq_laneq_f16(c6h, vbh, va6, LANE); \
-        c7l = vfmaq_laneq_f16(c7l, vbl, va7, LANE); c7h = vfmaq_laneq_f16(c7h, vbh, va7, LANE); \
-    } while (0)
-
-        VOICE_STEP_8X16_F16(0);
-        VOICE_STEP_8X16_F16(1);
-        VOICE_STEP_8X16_F16(2);
-        VOICE_STEP_8X16_F16(3);
-        VOICE_STEP_8X16_F16(4);
-        VOICE_STEP_8X16_F16(5);
-        VOICE_STEP_8X16_F16(6);
-        VOICE_STEP_8X16_F16(7);
-#undef VOICE_STEP_8X16_F16
-    }
-
-    for (; p < kb; ++p) {
-        float16x8_t vbl = vld1q_f16(bp + 0);
-        float16x8_t vbh = vld1q_f16(bp + 8);
-        bp += 16;
-        c0l = vfmaq_f16(c0l, vbl, vdupq_n_f16(a0[p])); c0h = vfmaq_f16(c0h, vbh, vdupq_n_f16(a0[p]));
-        c1l = vfmaq_f16(c1l, vbl, vdupq_n_f16(a1[p])); c1h = vfmaq_f16(c1h, vbh, vdupq_n_f16(a1[p]));
-        c2l = vfmaq_f16(c2l, vbl, vdupq_n_f16(a2[p])); c2h = vfmaq_f16(c2h, vbh, vdupq_n_f16(a2[p]));
-        c3l = vfmaq_f16(c3l, vbl, vdupq_n_f16(a3[p])); c3h = vfmaq_f16(c3h, vbh, vdupq_n_f16(a3[p]));
-        c4l = vfmaq_f16(c4l, vbl, vdupq_n_f16(a4[p])); c4h = vfmaq_f16(c4h, vbh, vdupq_n_f16(a4[p]));
-        c5l = vfmaq_f16(c5l, vbl, vdupq_n_f16(a5[p])); c5h = vfmaq_f16(c5h, vbh, vdupq_n_f16(a5[p]));
-        c6l = vfmaq_f16(c6l, vbl, vdupq_n_f16(a6[p])); c6h = vfmaq_f16(c6h, vbh, vdupq_n_f16(a6[p]));
-        c7l = vfmaq_f16(c7l, vbl, vdupq_n_f16(a7[p])); c7h = vfmaq_f16(c7h, vbh, vdupq_n_f16(a7[p]));
-    }
-
-    const float* bias_hi = bias_opt ? (bias_opt + 8) : NULL;
-    store_f16x8_epilogue(c_base + 0 * c_stride + 0, c0l, beta, bias_opt);
-    store_f16x8_epilogue(c_base + 0 * c_stride + 8, c0h, beta, bias_hi);
-    store_f16x8_epilogue(c_base + 1 * c_stride + 0, c1l, beta, bias_opt);
-    store_f16x8_epilogue(c_base + 1 * c_stride + 8, c1h, beta, bias_hi);
-    store_f16x8_epilogue(c_base + 2 * c_stride + 0, c2l, beta, bias_opt);
-    store_f16x8_epilogue(c_base + 2 * c_stride + 8, c2h, beta, bias_hi);
-    store_f16x8_epilogue(c_base + 3 * c_stride + 0, c3l, beta, bias_opt);
-    store_f16x8_epilogue(c_base + 3 * c_stride + 8, c3h, beta, bias_hi);
-    store_f16x8_epilogue(c_base + 4 * c_stride + 0, c4l, beta, bias_opt);
-    store_f16x8_epilogue(c_base + 4 * c_stride + 8, c4h, beta, bias_hi);
-    store_f16x8_epilogue(c_base + 5 * c_stride + 0, c5l, beta, bias_opt);
-    store_f16x8_epilogue(c_base + 5 * c_stride + 8, c5h, beta, bias_hi);
-    store_f16x8_epilogue(c_base + 6 * c_stride + 0, c6l, beta, bias_opt);
-    store_f16x8_epilogue(c_base + 6 * c_stride + 8, c6h, beta, bias_hi);
-    store_f16x8_epilogue(c_base + 7 * c_stride + 0, c7l, beta, bias_opt);
-    store_f16x8_epilogue(c_base + 7 * c_stride + 8, c7h, beta, bias_hi);
-}
-
-static inline void kernel_4x16_f16_neon(
-    size_t kb,
-    const float16_t* ap_base,
-    const float16_t* bp,
-    float* c_base,
-    size_t c_stride,
-    float beta,
-    const float* bias_opt
-) {
-    const float16_t* a0 = ap_base + 0 * 64;
-    const float16_t* a1 = ap_base + 1 * 64;
-    const float16_t* a2 = ap_base + 2 * 64;
-    const float16_t* a3 = ap_base + 3 * 64;
-
-    const float16x8_t z = vdupq_n_f16((float16_t)0.0f);
-    float16x8_t c0l = z, c0h = z;
-    float16x8_t c1l = z, c1h = z;
-    float16x8_t c2l = z, c2h = z;
-    float16x8_t c3l = z, c3h = z;
-
-    size_t p = 0;
-    for (; p + 8 <= kb; p += 8) {
-        float16x8_t va0 = vld1q_f16(a0 + p);
-        float16x8_t va1 = vld1q_f16(a1 + p);
-        float16x8_t va2 = vld1q_f16(a2 + p);
-        float16x8_t va3 = vld1q_f16(a3 + p);
-
-#define VOICE_STEP_4X16_F16(LANE) do { \
-        float16x8_t vbl = vld1q_f16(bp + 0); \
-        float16x8_t vbh = vld1q_f16(bp + 8); \
-        bp += 16; \
-        c0l = vfmaq_laneq_f16(c0l, vbl, va0, LANE); c0h = vfmaq_laneq_f16(c0h, vbh, va0, LANE); \
-        c1l = vfmaq_laneq_f16(c1l, vbl, va1, LANE); c1h = vfmaq_laneq_f16(c1h, vbh, va1, LANE); \
-        c2l = vfmaq_laneq_f16(c2l, vbl, va2, LANE); c2h = vfmaq_laneq_f16(c2h, vbh, va2, LANE); \
-        c3l = vfmaq_laneq_f16(c3l, vbl, va3, LANE); c3h = vfmaq_laneq_f16(c3h, vbh, va3, LANE); \
-    } while (0)
-
-        VOICE_STEP_4X16_F16(0);
-        VOICE_STEP_4X16_F16(1);
-        VOICE_STEP_4X16_F16(2);
-        VOICE_STEP_4X16_F16(3);
-        VOICE_STEP_4X16_F16(4);
-        VOICE_STEP_4X16_F16(5);
-        VOICE_STEP_4X16_F16(6);
-        VOICE_STEP_4X16_F16(7);
-#undef VOICE_STEP_4X16_F16
-    }
-
-    for (; p < kb; ++p) {
-        float16x8_t vbl = vld1q_f16(bp + 0);
-        float16x8_t vbh = vld1q_f16(bp + 8);
-        bp += 16;
-        c0l = vfmaq_f16(c0l, vbl, vdupq_n_f16(a0[p])); c0h = vfmaq_f16(c0h, vbh, vdupq_n_f16(a0[p]));
-        c1l = vfmaq_f16(c1l, vbl, vdupq_n_f16(a1[p])); c1h = vfmaq_f16(c1h, vbh, vdupq_n_f16(a1[p]));
-        c2l = vfmaq_f16(c2l, vbl, vdupq_n_f16(a2[p])); c2h = vfmaq_f16(c2h, vbh, vdupq_n_f16(a2[p]));
-        c3l = vfmaq_f16(c3l, vbl, vdupq_n_f16(a3[p])); c3h = vfmaq_f16(c3h, vbh, vdupq_n_f16(a3[p]));
-    }
-
-    const float* bias_hi = bias_opt ? (bias_opt + 8) : NULL;
-    store_f16x8_epilogue(c_base + 0 * c_stride + 0, c0l, beta, bias_opt);
-    store_f16x8_epilogue(c_base + 0 * c_stride + 8, c0h, beta, bias_hi);
-    store_f16x8_epilogue(c_base + 1 * c_stride + 0, c1l, beta, bias_opt);
-    store_f16x8_epilogue(c_base + 1 * c_stride + 8, c1h, beta, bias_hi);
-    store_f16x8_epilogue(c_base + 2 * c_stride + 0, c2l, beta, bias_opt);
-    store_f16x8_epilogue(c_base + 2 * c_stride + 8, c2h, beta, bias_hi);
-    store_f16x8_epilogue(c_base + 3 * c_stride + 0, c3l, beta, bias_opt);
-    store_f16x8_epilogue(c_base + 3 * c_stride + 8, c3h, beta, bias_hi);
-}
-
-static inline void kernel_1x16_f16_neon(
-    size_t kb,
-    const float16_t* a0,
-    const float16_t* bp,
-    float* c0,
-    float beta,
-    const float* bias_opt
-) {
-    float16x8_t cl = vdupq_n_f16((float16_t)0.0f);
-    float16x8_t ch = vdupq_n_f16((float16_t)0.0f);
-    size_t p = 0;
-    for (; p + 8 <= kb; p += 8) {
-        float16x8_t va = vld1q_f16(a0 + p);
-#define VOICE_STEP_1X16_F16(LANE) do { \
-        cl = vfmaq_laneq_f16(cl, vld1q_f16(bp + 0), va, LANE); \
-        ch = vfmaq_laneq_f16(ch, vld1q_f16(bp + 8), va, LANE); \
-        bp += 16; \
-    } while (0)
-        VOICE_STEP_1X16_F16(0); VOICE_STEP_1X16_F16(1);
-        VOICE_STEP_1X16_F16(2); VOICE_STEP_1X16_F16(3);
-        VOICE_STEP_1X16_F16(4); VOICE_STEP_1X16_F16(5);
-        VOICE_STEP_1X16_F16(6); VOICE_STEP_1X16_F16(7);
-#undef VOICE_STEP_1X16_F16
-    }
-    for (; p < kb; ++p) {
-        float16x8_t va = vdupq_n_f16(a0[p]);
-        cl = vfmaq_f16(cl, vld1q_f16(bp + 0), va);
-        ch = vfmaq_f16(ch, vld1q_f16(bp + 8), va);
-        bp += 16;
-    }
-    const float* bias_hi = bias_opt ? (bias_opt + 8) : NULL;
-    store_f16x8_epilogue(c0 + 0, cl, beta, bias_opt);
-    store_f16x8_epilogue(c0 + 8, ch, beta, bias_hi);
-}
-
-#endif /* __ARM_FEATURE_FP16_VECTOR_ARITHMETIC */
-
 int32_t voice_kai_sgemm_nt_f32_f16_bias_slice(
     size_t m,
     size_t n_start,
@@ -2063,7 +1488,9 @@ int32_t voice_kai_sgemm_nt_f32_f16_bias_slice(
     if (m == 0 || n_count == 0) {
         return 0;
     }
-    if (!a || !b_f16 || !c) {
+    if (!voice_valid_output(m, n_start, n_count, c_stride) ||
+        (k && !voice_valid_sgemm(m, n_start, n_count, k, a_stride, b_stride, c_stride)) ||
+        !a || !b_f16 || !c) {
         return -1;
     }
     if (k == 0) {
@@ -2083,101 +1510,7 @@ int32_t voice_kai_sgemm_nt_f32_f16_bias_slice(
 
     const size_t n_end = n_start + n_count;
 
-#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
-    /* Native ARMv8.2-FP16 8x16 fast path:
-     * MC=256, KC=64 keeps ap_f16 (32KB) + bp_f16 (2KB) completely L1-resident!
-     * Automatically falls back per (m0, k0) tile to exact FP32 if max(|A|) > 48.0f.
-     */
-    if (n_count >= 16) {
-        const size_t MC = 256;
-        const size_t KC = 64;
-        float16_t ap_buf[256 * 64] __attribute__((aligned(64)));
-        float16_t bp_f16[64 * 16] __attribute__((aligned(64)));
-        float bp_f32[64 * 8] __attribute__((aligned(64)));
 
-        for (size_t m0 = 0; m0 < m; m0 += MC) {
-            const size_t mb = (m - m0 < MC) ? (m - m0) : MC;
-            const float* a_blk = a + m0 * a_stride;
-            float* c_blk = c + m0 * c_stride;
-
-            for (size_t k0 = 0; k0 < k; k0 += KC) {
-                const size_t kb = (k - k0 < KC) ? (k - k0) : KC;
-                const float blk_beta = (k0 == 0) ? beta : 1.0f;
-                const float* blk_bias = (k0 == 0) ? bias_opt : NULL;
-
-                if (pack_a_block_f32_to_f16(a_blk, a_stride, mb, k0, kb, ap_buf)) {
-                    size_t col = n_start;
-                    for (; col + 16 <= n_end; col += 16) {
-                        pack_b_panel_16_f16_raw(b_f16, b_stride, col, k0, kb, bp_f16);
-                        const float* col_bias = blk_bias ? (blk_bias + col) : NULL;
-
-                        size_t r = 0;
-                        for (; r + 8 <= mb; r += 8) {
-                            kernel_8x16_f16_neon(
-                                kb, ap_buf + r * 64, bp_f16,
-                                c_blk + r * c_stride + col, c_stride,
-                                blk_beta, col_bias
-                            );
-                        }
-                        for (; r + 4 <= mb; r += 4) {
-                            kernel_4x16_f16_neon(
-                                kb, ap_buf + r * 64, bp_f16,
-                                c_blk + r * c_stride + col, c_stride,
-                                blk_beta, col_bias
-                            );
-                        }
-                        for (; r < mb; ++r) {
-                            kernel_1x16_f16_neon(
-                                kb, ap_buf + r * 64, bp_f16,
-                                c_blk + r * c_stride + col,
-                                blk_beta, col_bias
-                            );
-                        }
-                    }
-                    for (; col + 8 <= n_end; col += 8) {
-                        pack_b_panel_8_f16(b_f16, b_stride, col, k0, kb, bp_f32);
-                        const float* col_bias = blk_bias ? (blk_bias + col) : NULL;
-                        size_t r = 0;
-                        for (; r + 8 <= mb; r += 8) {
-                            kernel_8x8_neon(kb, a_blk + r * a_stride + k0, a_stride, bp_f32, c_blk + r * c_stride + col, c_stride, blk_beta, col_bias);
-                        }
-                        for (; r + 4 <= mb; r += 4) {
-                            kernel_4x8_neon(kb, a_blk + r * a_stride + k0, a_stride, bp_f32, c_blk + r * c_stride + col, c_stride, blk_beta, col_bias);
-                        }
-                        for (; r < mb; ++r) {
-                            kernel_1x8_neon(kb, a_blk + r * a_stride + k0, bp_f32, c_blk + r * c_stride + col, blk_beta, col_bias);
-                        }
-                    }
-                    if (col < n_end) {
-                        sgemm_direct_f32_f16_neon(mb, col, n_end - col, kb, a_blk + k0, a_stride, b_f16 + k0, b_stride, blk_bias, c_blk, c_stride, blk_beta);
-                    }
-                    continue;
-                }
-
-                /* High-magnitude fallback tile: exact FP32 accumulation */
-                size_t col = n_start;
-                for (; col + 8 <= n_end; col += 8) {
-                    pack_b_panel_8_f16(b_f16, b_stride, col, k0, kb, bp_f32);
-                    const float* col_bias = blk_bias ? (blk_bias + col) : NULL;
-                    size_t r = 0;
-                    for (; r + 8 <= mb; r += 8) {
-                        kernel_8x8_neon(kb, a_blk + r * a_stride + k0, a_stride, bp_f32, c_blk + r * c_stride + col, c_stride, blk_beta, col_bias);
-                    }
-                    for (; r + 4 <= mb; r += 4) {
-                        kernel_4x8_neon(kb, a_blk + r * a_stride + k0, a_stride, bp_f32, c_blk + r * c_stride + col, c_stride, blk_beta, col_bias);
-                    }
-                    for (; r < mb; ++r) {
-                        kernel_1x8_neon(kb, a_blk + r * a_stride + k0, bp_f32, c_blk + r * c_stride + col, blk_beta, col_bias);
-                    }
-                }
-                if (col < n_end) {
-                    sgemm_direct_f32_f16_neon(mb, col, n_end - col, kb, a_blk + k0, a_stride, b_f16 + k0, b_stride, blk_bias, c_blk, c_stride, blk_beta);
-                }
-            }
-        }
-        return 0;
-    }
-#endif
 
     /* Cache-blocked 8x8 FP32 outer-product path for n_count < 16 or non-FP16-arith targets */
     const size_t MC = 256;
@@ -2251,7 +1584,7 @@ int32_t voice_kai_snake_beta_f32(
     if (frames == 0 || channels == 0) {
         return 0;
     }
-    if (!src || !dst || !alpha_exp || !inv_beta) {
+    if (!voice_valid_matrix(frames, channels, channels) || !src || !dst || !alpha_exp || !inv_beta) {
         return -1;
     }
 
@@ -2367,15 +1700,17 @@ int32_t voice_kai_sgemm_nt_f32_f32_bias_slice(
     if (m == 0 || n_count == 0) {
         return 0;
     }
-    if (!a || !b || !c) {
+    if (!voice_valid_output(m, n_start, n_count, c_stride) ||
+        (k && !voice_valid_sgemm(m, n_start, n_count, k, a_stride, b_stride, c_stride)) ||
+        !a || !b || !c) {
         return -1;
     }
     const size_t n_end = n_start + n_count;
     for (size_t row = 0; row < m; ++row) {
-        const float* ar = a + row * a_stride;
+        const float* ar = k ? a + row * a_stride : a;
         float* cr = c + row * c_stride;
         for (size_t col = n_start; col < n_end; ++col) {
-            const float* br = b + col * b_stride;
+            const float* br = k ? b + col * b_stride : b;
             float acc = 0.0f;
             for (size_t p = 0; p < k; ++p) {
                 acc += ar[p] * br[p];
@@ -2412,15 +1747,17 @@ int32_t voice_kai_sgemm_nt_f32_f16_bias_slice(
     if (m == 0 || n_count == 0) {
         return 0;
     }
-    if (!a || !b_f16 || !c) {
+    if (!voice_valid_output(m, n_start, n_count, c_stride) ||
+        (k && !voice_valid_sgemm(m, n_start, n_count, k, a_stride, b_stride, c_stride)) ||
+        !a || !b_f16 || !c) {
         return -1;
     }
     const size_t n_end = n_start + n_count;
     for (size_t row = 0; row < m; ++row) {
-        const float* ar = a + row * a_stride;
+        const float* ar = k ? a + row * a_stride : a;
         float* cr = c + row * c_stride;
         for (size_t col = n_start; col < n_end; ++col) {
-            const uint16_t* br = b_f16 + col * b_stride;
+            const uint16_t* br = k ? b_f16 + col * b_stride : b_f16;
             float acc = 0.0f;
             for (size_t p = 0; p < k; ++p) {
                 acc += ar[p] * voice_f16_to_f32_portable(br[p]);
@@ -2451,7 +1788,7 @@ int32_t voice_kai_snake_beta_f32(
     if (frames == 0 || channels == 0) {
         return 0;
     }
-    if (!src || !dst || !alpha_exp || !inv_beta) {
+    if (!voice_valid_matrix(frames, channels, channels) || !src || !dst || !alpha_exp || !inv_beta) {
         return -1;
     }
     for (size_t t = 0; t < frames; ++t) {

@@ -65,7 +65,8 @@ int32_t voice_kai_matmul_q8_g32_i8mm_slice(
     if (m == 0 || n_count == 0) {
         return 0;
     }
-    if (!lhs_q8 || !lhs_scales || !rhs_q8_nxk || !rhs_scales_bf16 || !dst_f32) {
+    if (!voice_valid_q8(m, n_start, n_count, k, bl, dst_stride_elems) ||
+        !lhs_q8 || !lhs_scales || !rhs_q8_nxk || !rhs_scales_bf16 || !dst_f32) {
         return -1;
     }
 
@@ -300,7 +301,7 @@ int32_t voice_kai_matmul_q8_g32_i8mm_slice(
 
     /* Odd tail row delegates cleanly to the DotProd 1x4 kernel */
     if (row < m) {
-        return voice_kai_matmul_q8_g32_slice(
+        return voice_kai_matmul_q8_g32_dotprod_slice(
             m - row,
             n_start,
             n_count,

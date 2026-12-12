@@ -64,7 +64,7 @@ impl<'a> FloatWeightView<'a> {
                 )));
             }
         }
-        Ok(Self {
+        let view = Self {
             dtype: entry.dtype,
             bytes,
             shape: [
@@ -74,7 +74,25 @@ impl<'a> FloatWeightView<'a> {
                 entry.shape[3] as usize,
             ],
             ndim: entry.ndim as usize,
-        })
+        };
+        let width = if view.dtype == QuantDType::F32 { 4 } else { 2 };
+        if view.checked_elements(width).is_none() {
+            return Err(TtsError::InvalidModel(format!(
+                "invalid float tensor extent for {name}"
+            )));
+        }
+        Ok(view)
+    }
+
+    fn checked_elements(&self, width: usize) -> Option<usize> {
+        let n = self
+            .shape
+            .get(..self.ndim)?
+            .iter()
+            .try_fold(1usize, |n, &d| n.checked_mul(d))?;
+        let bytes = n.checked_mul(width)?;
+        (self.ndim > 0 && n != 0 && bytes <= isize::MAX as usize && bytes <= self.bytes.len())
+            .then_some(n)
     }
 
     #[inline]
@@ -136,23 +154,14 @@ impl<'a> FloatWeightView<'a> {
         self.decode_range(0, dst);
     }
 
-    #[inline]
-    fn num_elems(&self) -> usize {
-        let mut elems = 1usize;
-        for d in 0..self.ndim.min(4) {
-            elems *= self.shape[d];
-        }
-        elems
-    }
-
     /// Zero-copy view as IEEE-754 `u16` FP16 slice when `dtype == F16` and 2-byte aligned.
     #[inline]
     fn as_f16_slice(&self) -> Option<&'a [u16]> {
         if self.dtype != QuantDType::F16 {
             return None;
         }
-        let n = self.num_elems();
-        if self.bytes.len() < n * 2 || (self.bytes.as_ptr() as usize) % 2 != 0 {
+        let n = self.checked_elements(2)?;
+        if (self.bytes.as_ptr() as usize) % 2 != 0 {
             return None;
         }
         Some(unsafe { std::slice::from_raw_parts(self.bytes.as_ptr() as *const u16, n) })
@@ -164,8 +173,8 @@ impl<'a> FloatWeightView<'a> {
         if self.dtype != QuantDType::F32 {
             return None;
         }
-        let n = self.num_elems();
-        if self.bytes.len() < n * 4 || (self.bytes.as_ptr() as usize) % 4 != 0 {
+        let n = self.checked_elements(4)?;
+        if (self.bytes.as_ptr() as usize) % 4 != 0 {
             return None;
         }
         Some(unsafe { std::slice::from_raw_parts(self.bytes.as_ptr() as *const f32, n) })
@@ -345,6 +354,10 @@ struct LinearWeights<'a> {
 }
 
 impl<'a> LinearWeights<'a> {
+    fn matches(&self, rows: usize, cols: usize) -> bool {
+        self.out_dim == rows && self.in_dim == cols
+    }
+
     fn load(container: &'a QttsContainer, prefix: &str, has_bias: bool) -> Result<Self, TtsError> {
         let weight = FloatWeightView::from_qtts(container, &format!("{prefix}.weight"))?;
         if weight.ndim != 2 {
@@ -358,6 +371,11 @@ impl<'a> LinearWeights<'a> {
         } else {
             None
         };
+        if bias.as_ref().is_some_and(|b| b.len() != weight.shape[0]) {
+            return Err(TtsError::InvalidModel(format!(
+                "invalid bias length at {prefix}"
+            )));
+        }
         Ok(Self {
             out_dim: weight.shape[0],
             in_dim: weight.shape[1],
@@ -509,6 +527,21 @@ impl<'a> Code2WavDecoder<'a> {
         // 2. pre_conv
         let pre_conv = Conv1dWeights::load(container, &format!("{root}.pre_conv"))?;
 
+        let cb_dim = rvq_first_cb.codebook_dim;
+        if rvq_rest_cbs.len() != NUM_CODEBOOKS - 1
+            || rvq_rest_cbs.iter().any(|cb| {
+                cb.codebook_dim != cb_dim || cb.codebook_size != rvq_first_cb.codebook_size
+            })
+            || [rvq_first_proj_view, rvq_rest_proj_view]
+                .iter()
+                .any(|w| w.ndim != 3 || w.shape[..3] != [vq_out_dim, cb_dim, 1])
+            || pre_conv.c_in != vq_out_dim
+        {
+            return Err(TtsError::InvalidModel(
+                "inconsistent Code2Wav RVQ or pre_conv shape".into(),
+            ));
+        }
+
         // 3. pre_transformer (8L causal sliding-window Transformer)
         let pt_root = format!("{root}.pre_transformer");
         let pt_input_proj = LinearWeights::load(container, &format!("{pt_root}.input_proj"), true)?;
@@ -557,9 +590,42 @@ impl<'a> Code2WavDecoder<'a> {
         } else {
             pt_q_dim
         };
+        if pt_head_dim == 0
+            || pt_head_dim % 2 != 0
+            || !pt_input_proj.matches(pt_hidden, pre_conv.c_out)
+            || !pt_output_proj.matches(pre_conv.c_out, pt_hidden)
+        {
+            return Err(TtsError::InvalidModel(
+                "invalid Code2Wav transformer dimensions".into(),
+            ));
+        }
         let pt_num_heads = pt_q_dim / pt_head_dim;
         let pt_intermediate = pt_layers[0].gate_proj.out_dim;
 
+        crate::qwen3_ar::check_layer_indices(
+            container,
+            &format!("{pt_root}.layers."),
+            pt_layers.len(),
+        )?;
+        // The sliding-window kernel uses standard MHA: K and V have exactly as many heads as Q.
+        for (i, l) in pt_layers.iter().enumerate() {
+            if l.input_norm.len() != pt_hidden
+                || l.post_attn_norm.len() != pt_hidden
+                || l.attn_layer_scale.len() != pt_hidden
+                || l.mlp_layer_scale.len() != pt_hidden
+                || !l.q_proj.matches(pt_q_dim, pt_hidden)
+                || !l.k_proj.matches(pt_q_dim, pt_hidden)
+                || !l.v_proj.matches(pt_q_dim, pt_hidden)
+                || !l.o_proj.matches(pt_hidden, pt_q_dim)
+                || !l.gate_proj.matches(pt_intermediate, pt_hidden)
+                || !l.up_proj.matches(pt_intermediate, pt_hidden)
+                || !l.down_proj.matches(pt_hidden, pt_intermediate)
+            {
+                return Err(TtsError::InvalidModel(format!(
+                    "inconsistent {pt_root}.layers.{i}"
+                )));
+            }
+        }
         let pre_transformer = PreTransformer {
             input_proj: pt_input_proj,
             layers: pt_layers,
@@ -573,6 +639,7 @@ impl<'a> Code2WavDecoder<'a> {
         };
 
         // 4. upsample stages (ConvTranspose1d k=s=2 + ConvNeXtBlock)
+        let mut next_channels = pre_transformer.output_proj.out_dim;
         let mut upsample_stages = Vec::new();
         let mut upsample_ratios = Vec::new();
         loop {
@@ -593,6 +660,16 @@ impl<'a> Code2WavDecoder<'a> {
                 FloatWeightView::from_qtts(container, &format!("{cn_prefix}.dwconv.conv.weight"))?;
             let channels = dw_view.shape[0];
             let dw_kernel = dw_view.shape[2];
+            if dw_view.ndim != 3
+                || dw_view.shape[1] != 1
+                || transconv.c_in != next_channels
+                || transconv.c_out != channels
+            {
+                return Err(TtsError::InvalidModel(format!(
+                    "inconsistent channels at {up}"
+                )));
+            }
+            next_channels = channels;
             // Unpack depthwise conv [C, 1, K] -> [K, C] for contiguous unit-stride access
             let mut dwconv_weight = vec![0.0f32; dw_kernel * channels];
             for c in 0..channels {
@@ -612,6 +689,17 @@ impl<'a> Code2WavDecoder<'a> {
                 channels,
             };
 
+            if convnext.dwconv_bias.len() != channels
+                || convnext.norm_weight.len() != channels
+                || convnext.norm_bias.len() != channels
+                || convnext.gamma.len() != channels
+                || convnext.pwconv1.in_dim != channels
+                || !convnext.pwconv2.matches(channels, convnext.pwconv1.out_dim)
+            {
+                return Err(TtsError::InvalidModel(format!(
+                    "invalid ConvNeXt dimensions at {cn_prefix}"
+                )));
+            }
             upsample_ratios.push(stride);
             upsample_stages.push(UpsampleStage {
                 transconv,
@@ -621,6 +709,12 @@ impl<'a> Code2WavDecoder<'a> {
 
         // 5. decoder.0..6
         let dec_init_conv = Conv1dWeights::load(container, &format!("{root}.decoder.0"))?;
+        if dec_init_conv.c_in != next_channels {
+            return Err(TtsError::InvalidModel(
+                "decoder input channel mismatch".into(),
+            ));
+        }
+        next_channels = dec_init_conv.c_out;
         let mut dec_blocks = Vec::new();
         let mut decoder_rates = Vec::new();
         let mut idx = 1usize;
@@ -650,6 +744,26 @@ impl<'a> Code2WavDecoder<'a> {
                 });
             }
 
+            let out = transconv.c_out;
+            if act.alpha_exp.len() != next_channels
+                || transconv.c_in != next_channels
+                || kernel != 2 * stride
+                || res_units.len() != RESUNIT_DILATIONS.len()
+                || res_units.iter().any(|r| {
+                    r.act1.alpha_exp.len() != out
+                        || r.act2.alpha_exp.len() != out
+                        || r.conv1.c_in != out
+                        || r.conv1.c_out != out
+                        || r.conv2.c_in != out
+                        || r.conv2.c_out != out
+                        || r.conv2.kernel != 1
+                })
+            {
+                return Err(TtsError::InvalidModel(format!(
+                    "invalid decoder block {bp}"
+                )));
+            }
+            next_channels = out;
             decoder_rates.push(stride);
             dec_blocks.push(DecoderBlock {
                 act,
@@ -667,11 +781,19 @@ impl<'a> Code2WavDecoder<'a> {
         let dec_final_act = SnakeBetaParams::load(container, &format!("{root}.decoder.{idx}"))?;
         let dec_final_conv = Conv1dWeights::load(container, &format!("{root}.decoder.{}", idx + 1))?;
 
+        if dec_final_act.alpha_exp.len() != next_channels
+            || dec_final_conv.c_in != next_channels
+            || dec_final_conv.c_out != 1
+        {
+            return Err(TtsError::InvalidModel(
+                "invalid mono decoder output dimensions".into(),
+            ));
+        }
         let total_upsample_rate = upsample_ratios
             .iter()
             .chain(decoder_rates.iter())
-            .product::<usize>()
-            .max(1);
+            .try_fold(1usize, |rate, &stride| rate.checked_mul(stride))
+            .ok_or_else(|| TtsError::InvalidModel("Code2Wav upsample ratio overflow".into()))?;
 
         let dims = Code2WavDims {
             num_codebooks: 1 + rvq_rest_cbs.len(),
@@ -2539,12 +2661,32 @@ fn erf_approx(x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::qtts_format::{crc32_ieee, QTTS_HEADER_LEN, QTTS_MAGIC, QTTS_VERSION};
     use std::io::Write;
     use voice_contract::ModelSource;
     use voice_hal::arena::align_up;
     use voice_hal::quant::f16_from_f32;
     use voice_hal::{ClusterRole, DeviceProfile};
+
+    #[test]
+    fn float_views_reject_dimension_and_byte_overflow() {
+        for shape in [
+            [usize::MAX, 2, 0, 0],
+            [usize::MAX / 2 + 1, 1, 0, 0],
+            [4, 4, 0, 0],
+        ] {
+            let mut view = FloatWeightView {
+                dtype: QuantDType::F16,
+                bytes: &[0; 8],
+                shape,
+                ndim: 2,
+            };
+            assert!(view.as_f16_slice().is_none());
+            view.dtype = QuantDType::F32;
+            assert!(view.as_f32_slice().is_none());
+        }
+    }
 
     fn test_pool() -> ClusterThreadPool {
         let profile = DeviceProfile::probe();
@@ -3019,10 +3161,22 @@ mod tests {
             .write_all(&file_buf)
             .unwrap();
 
-        let container = QttsContainer::open(&ModelSource::FilePath(
+        let mut container = QttsContainer::open(&ModelSource::FilePath(
             qtts_path.to_string_lossy().into_owned(),
         ))
         .expect("open synthetic code2wav qtts");
+        // An incompatible second K projection must fail before any attention kernel runs.
+        let idx = container
+            .tensors
+            .iter()
+            .position(|e| e.name.ends_with("layers.1.self_attn.k_proj.weight"))
+            .unwrap();
+        container.tensors[idx].shape.swap(0, 1);
+        assert!(matches!(
+            Code2WavDecoder::load(&container),
+            Err(TtsError::InvalidModel(_))
+        ));
+        container.tensors[idx].shape.swap(0, 1);
         let decoder = Code2WavDecoder::load(&container).expect("load Code2WavDecoder");
         assert_eq!(decoder.dims.total_upsample_rate, 2 * 4 * 3); // 24x
 

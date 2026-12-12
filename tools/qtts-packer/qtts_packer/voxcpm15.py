@@ -39,7 +39,7 @@ from .format import (
     TensorModule,
     write_qtts_container,
 )
-from .packer import PackReport, encode_tensor_payload
+from .packer import PackReport, encode_tensor_payload, validate_g32_linear
 from .safetensors_io import iter_safetensors_file
 from .vocab_prune import PrunedVocab
 
@@ -251,20 +251,20 @@ def select_voxcpm15_quant_dtype(
         return QuantDType.F16, 0
 
     # 1D norms, biases, and learned CLS special_token kept in F32
+    linear_weight = low.endswith(".weight") and name.startswith(
+        _TRANSFORMER_LAYER_PREFIXES + _SMALL_PROJ_PREFIXES
+    )
     if (
-        len(shape) == 1
+        (len(shape) == 1 and not linear_weight)
         or low.endswith(".bias")
         or "norm" in low
         or name.endswith("special_token")
     ):
         return QuantDType.F32, 0
 
-    can_block_quant = len(shape) == 2 and (shape[1] % cfg.group_size == 0)
-
     # Transformer backbone linear layers (48 layers across 4 identical-width MiniCPM-4 stacks)
     if name.startswith(_TRANSFORMER_LAYER_PREFIXES):
-        if not can_block_quant:
-            return QuantDType.F16, 0
+        validate_g32_linear(name, shape, cfg.group_size)
         if cfg.high_precision_sensitive_linear and (
             low.endswith(".v_proj.weight") or low.endswith(".down_proj.weight")
         ):
@@ -273,9 +273,8 @@ def select_voxcpm15_quant_dtype(
 
     # Small projection layers (FSQ, DiT time MLPs, enc/lm/res projections, stop predictor)
     if name.startswith(_SMALL_PROJ_PREFIXES):
-        if can_block_quant:
-            return QuantDType.Q8_0G32, cfg.group_size
-        return QuantDType.F16, 0
+        validate_g32_linear(name, shape, cfg.group_size)
+        return QuantDType.Q8_0G32, cfg.group_size
 
     return QuantDType.F16, 0
 
