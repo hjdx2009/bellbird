@@ -1,0 +1,246 @@
+import 'dart:async';
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'package:qwen_voice/models/voice_models.dart';
+import 'package:qwen_voice/screens/braun_voice_home.dart';
+import 'package:qwen_voice/services/tts_platform_channel.dart';
+
+class FakeVoicePlatformBridge implements VoicePlatformBridge {
+  FakeVoicePlatformBridge({
+    this.systemDefaultTts = false,
+    this.defaultVoiceId = 'zh_story_warm',
+    this.speechRate = 1.25,
+  });
+
+  bool systemDefaultTts;
+  String defaultVoiceId;
+  double speechRate;
+
+  bool openedTtsSettings = false;
+  bool openedBatterySettings = false;
+  bool openedAutoStartSettings = false;
+
+  String? lastPreviewVoiceId;
+  String? lastPreviewText;
+  double? lastPreviewRate;
+  int stopCount = 0;
+
+  final StreamController<PreviewPlaybackEvent> controller =
+      StreamController<PreviewPlaybackEvent>.broadcast();
+
+  @override
+  Future<List<VoiceItem>> listVoices() async => VoiceItem.fallbackDefaults();
+
+  @override
+  Future<bool> isDefaultTtsEngine() async => systemDefaultTts;
+
+  @override
+  Future<String> getDefaultVoiceId() async => defaultVoiceId;
+
+  @override
+  Future<void> setDefaultVoiceId(String voiceId) async {
+    defaultVoiceId = voiceId;
+  }
+
+  @override
+  Future<double> getSpeechRate() async => speechRate;
+
+  @override
+  Future<void> setSpeechRate(double rate) async {
+    speechRate = rate;
+  }
+
+  @override
+  Future<void> openTtsSettings() async {
+    openedTtsSettings = true;
+  }
+
+  @override
+  Future<void> openHyperOsBatterySettings() async {
+    openedBatterySettings = true;
+  }
+
+  @override
+  Future<void> openHyperOsAutoStartSettings() async {
+    openedAutoStartSettings = true;
+  }
+
+  @override
+  Future<void> startPreview({
+    required String voiceId,
+    required String text,
+    required double speechRate,
+    double startProgress = 0.0,
+  }) async {
+    lastPreviewVoiceId = voiceId;
+    lastPreviewText = text;
+    lastPreviewRate = speechRate;
+    controller.add(PreviewPlaybackEvent(
+      playing: true,
+      progress: startProgress,
+      elapsedMs: 0,
+      totalMs: 12000,
+      completed: false,
+    ));
+  }
+
+  @override
+  Future<void> stopPreview() async {
+    stopCount++;
+    controller.add(const PreviewPlaybackEvent(
+      playing: false,
+      progress: -1,
+      elapsedMs: -1,
+      totalMs: -1,
+      completed: false,
+    ));
+  }
+
+  @override
+  Stream<PreviewPlaybackEvent> get playbackEvents => controller.stream;
+}
+
+void main() {
+  testWidgets('Renders Braun Vertical Vernier Home with unenabled TTS bar and switches voices',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1200, 2670);
+    tester.view.devicePixelRatio = 3.0;
+    addTearDown(tester.view.reset);
+
+    final fake = FakeVoicePlatformBridge(systemDefaultTts: false);
+    await tester.pumpWidget(MaterialApp(home: BraunVoiceHome(bridge: fake)));
+    await tester.pumpAndSettle();
+
+    // 1. Verify pure single faceplate (NO redundant Bellbird bar / NO `···` / NO defensive genre tag)
+    expect(find.byKey(const Key('hyperos_menu_btn')), findsNothing);
+    expect(find.text('温润女播音'), findsOneWidget);
+    expect(find.text('文学 · 都市'), findsNothing);
+    expect(find.text('已默认'), findsOneWidget);
+    expect(find.text('尚未设为系统默认语音'), findsOneWidget);
+    expect(find.text('一键开启 →'), findsOneWidget);
+    // Verify zero 24kHz jargon on home screen
+    expect(find.textContaining('24kHz'), findsNothing);
+
+    // 2. Tap "一键开启 →" triggers system TTS settings intent
+    await tester.tap(find.byKey(const Key('open_tts_settings_btn')));
+    await tester.pump();
+    expect(fake.openedTtsSettings, isTrue);
+
+    // 3. Control Inversion: Tap Next (`⏭`) switches to next voice ("沉稳男旁白")
+    await tester.tap(find.byKey(const Key('next_voice_btn')));
+    await tester.pumpAndSettle();
+    expect(find.text('沉稳男旁白'), findsOneWidget);
+    expect(find.text('悬疑 · 历史'), findsNothing);
+    expect(find.text('设为默认'), findsOneWidget);
+
+    // 3b. Tapping the Voice Title directly opens the Voice List Sheet & lets user pick "清朗青年音"
+    await tester.tap(find.byKey(const Key('voice_title_picker_trigger')));
+    await tester.pumpAndSettle();
+    expect(find.text('选择朗读音色'), findsOneWidget);
+    expect(find.textContaining('烟粉陶灰'), findsNothing);
+    await tester.tap(find.text('清朗青年音'));
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.byKey(const ValueKey('voice_title_zh_youth_clear')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('play_pause_btn')));
+    await tester.pumpAndSettle();
+
+    // Switch back to "沉稳男旁白" to verify default lock
+    await tester.tap(find.byKey(const Key('prev_voice_btn')));
+    await tester.pumpAndSettle();
+    expect(find.text('沉稳男旁白'), findsOneWidget);
+
+    // 4. Lock as default voice via pill
+    await tester.tap(find.byKey(const Key('default_voice_pill')));
+    await tester.pumpAndSettle();
+    expect(fake.defaultVoiceId, 'zh_narrator_calm');
+    expect(find.text('已默认'), findsOneWidget);
+
+    // 5. Cycle speed 1.25× -> 1.5×
+    expect(find.text('1.25×'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('speed_cycle_btn')));
+    await tester.pumpAndSettle();
+    expect(find.text('1.5×'), findsOneWidget);
+    expect(fake.speechRate, 1.5);
+  });
+
+  testWidgets('Custom audition text editor sheet & HyperOS anti-kill sheet work cleanly',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1200, 2670);
+    tester.view.devicePixelRatio = 3.0;
+    addTearDown(tester.view.reset);
+
+    final fake = FakeVoicePlatformBridge(systemDefaultTts: true);
+    await tester.pumpWidget(MaterialApp(home: BraunVoiceHome(bridge: fake)));
+    await tester.pumpAndSettle();
+
+    // Enabled TTS hides the dark espresso prompt bar
+    expect(find.byKey(const Key('enable_system_tts_bar')), findsNothing);
+
+    // Open Custom Excerpt Editor sheet via "秋风旧信 · ✎"
+    await tester.tap(find.byKey(const Key('excerpt_editor_trigger')));
+    await tester.pumpAndSettle();
+    expect(find.text('试听文本'), findsOneWidget);
+
+    await tester.enterText(
+      find.byKey(const Key('custom_audition_text_field')),
+      '这是我在地铁上自己输入的一段测试小说台词。',
+    );
+    await tester.tap(find.byKey(const Key('audition_custom_text_btn')));
+    await tester.pump(const Duration(milliseconds: 400));
+
+    expect(fake.lastPreviewText, contains('这是我在地铁上自己输入的一段测试小说台词'));
+    expect(find.textContaining('自定义试听'), findsOneWidget);
+
+    // Stop playback before opening next sheet
+    await tester.tap(find.byKey(const Key('play_pause_btn')));
+    await tester.pumpAndSettle();
+    expect(fake.stopCount, greaterThan(0));
+
+    // Open Voice List sheet (`≡`) -> tap integrated HyperOS entry
+    await tester.tap(find.byKey(const Key('voice_list_btn')));
+    await tester.pumpAndSettle();
+    expect(find.text('选择朗读音色'), findsOneWidget);
+    expect(find.text('Bellbird v1.0'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('sheet_hyperos_entry_btn')));
+    await tester.pumpAndSettle();
+    expect(find.text('小米 HyperOS 息屏保活'), findsOneWidget);
+    expect(find.text('省电策略设为「无限制」'), findsOneWidget);
+    expect(find.text('允许后台自启动'), findsOneWidget);
+    expect(find.text('Bellbird · 本地离线语音引擎 · v1.0'), findsOneWidget);
+
+    await tester.tap(find.text('省电策略设为「无限制」'));
+    await tester.pump();
+    expect(fake.openedBatterySettings, isTrue);
+
+    await tester.tap(find.text('允许后台自启动'));
+    await tester.pump();
+    expect(fake.openedAutoStartSettings, isTrue);
+  });
+
+  testWidgets('Bottom 1.25x speed button never overflows at 1.35x HyperOS large font scale',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1176, 2616); // 392x872 dp @ 3.0x
+    tester.view.devicePixelRatio = 3.0;
+    addTearDown(tester.view.reset);
+
+    final fake = FakeVoicePlatformBridge(systemDefaultTts: true);
+    await tester.pumpWidget(
+      MaterialApp(
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(context).copyWith(
+            textScaler: const TextScaler.linear(1.35),
+          ),
+          child: child!,
+        ),
+        home: BraunVoiceHome(bridge: fake),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('1.25×'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+}

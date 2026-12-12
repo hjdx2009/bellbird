@@ -1,0 +1,4 @@
+# Keep GitHub language statistics focused on Bellbird's first-party code
+crates/voice-hal/third_party/** linguist-vendored
+design/** linguist-documentation
+docs/** linguist-documentation

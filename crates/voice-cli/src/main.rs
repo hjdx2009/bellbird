@@ -1,0 +1,1301 @@
+//! Developer CLI & Xiaomi 15 Benchmark Harness (`voice-cli`).
+//!
+//! Subcommands:
+//! - `voice-cli` / `voice-cli smoke`          : Run 6-API Mock end-to-end streaming smoke check
+//! - `voice-cli bench-cp [--batch 1|4] [--threads N] [--frames F]` : Benchmark 5L Code Predictor (L<=16)
+//! - `voice-cli inspect-qtts <path> [--repack-dir <dir>]`          : Validate `.qtts` container & test online ISA Repack
+//! - `voice-cli synth-codes --qtts <path> --repack-dir <dir> --text <txt> [--speaker uncle_fu] [--max-frames 80] [--out-codes <file.bin>]`
+//! - `voice-cli synth --qtts <path> --repack-dir <dir> --text <txt> [--speaker uncle_fu] [--mode auto|single|paragraph] [--rate 1.0] --out <file.wav>`
+//! - `voice-cli bench-paragraph --qtts <path> --repack-dir <dir> [--text <paragraph>] [--batch-size 4] [--out <file.wav>]`
+
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use voice_contract::{
+    CancelToken, ModelSource, SynthesisRequest, ThermalLevel, AUDIO_BYTES_PER_SAMPLE,
+    AUDIO_SAMPLE_RATE,
+};
+use voice_engine::{device_profile, init_engine, list_voices, read_pcm_into, synthesize_stream};
+use voice_hal::dsp::SonicTimeScaler;
+use voice_hal::{
+    has_arm_kleidiai_kernels, ClusterRole, ClusterThreadPool, CodePredictorConfig,
+    CodePredictorRunner, DeviceProfile,
+};
+use voice_models::code2wav::Code2WavDecoder;
+use voice_models::qtts_format::{ModelArch, QttsContainer};
+use voice_models::qwen3_ar::{write_codes_bin, ArGenerateConfig, Qwen3ArEngine};
+use voice_models::qwen3_tts::{
+    resolve_voice_and_language, split_balanced_sentences, synthesize_paragraph_f32,
+    ParagraphSynthOptions, INTER_SENTENCE_PAUSE_MS,
+};
+use voice_models::voxcpm15::{VoxCpm15Engine, VoxCpmGenerateConfig};
+
+const DEFAULT_AUDIOBOOK_PARAGRAPH: &str = "夜色如墨，风穿过青石长街，远处的灯笼在雨雾里轻轻摇晃。他停下脚步，抬头望向黑沉沉的屋檐，心里忽然升起一丝不安。片刻后，一阵急促的马蹄声从巷口传来，打破了整条街的寂静。门扉吱呀一声被推开，微弱的烛光映出一张苍白而沉静的脸。两人对视片刻，谁也没有先开口，只有檐角的雨水滴答作响。";
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let cmd = args.get(1).map(String::as_str).unwrap_or("smoke");
+
+    match cmd {
+        "smoke" => run_smoke(),
+        "bench-cp" => run_bench_cp(&args[2..]),
+        "inspect-qtts" => run_inspect_qtts(&args[2..]),
+        "synth-codes" => run_synth_codes(&args[2..]),
+        "synth" => run_synth(&args[2..]),
+        "bench-paragraph" => run_bench_paragraph(&args[2..]),
+        "stress" => run_stress(&args[2..]),
+        "profile" => print_profile(&DeviceProfile::probe()),
+        other => {
+            eprintln!("Unknown subcommand: {other}");
+            eprintln!("Usage:");
+            eprintln!("  voice-cli smoke");
+            eprintln!("  voice-cli profile");
+            eprintln!("  voice-cli bench-cp [--batch 1|4] [--threads N] [--frames F] [--warmup W]");
+            eprintln!("  voice-cli inspect-qtts <file.qtts> [--repack-dir <dir>]");
+            eprintln!("  voice-cli synth-codes --qtts <file.qtts> --repack-dir <dir> --text <text> [--speaker uncle_fu] [--language chinese] [--max-frames 80] [--threads N] [--out-codes <file.bin>] [--greedy] [--streaming-text] [--seed 42]");
+            eprintln!("  voice-cli synth --qtts <file.qtts> --repack-dir <dir> --text <text> [--speaker uncle_fu] [--language auto] [--mode auto|single|paragraph] [--batch-size N] [--rate 1.0] [--max-frames 120] [--threads N] [--batch-threads N] [--vocoder-threads N] --out <file.wav>");
+            eprintln!("  voice-cli bench-paragraph --qtts <file.qtts> --repack-dir <dir> [--text <paragraph>] [--speaker uncle_fu] [--batch-size 4] [--threads N] [--batch-threads 4] [--vocoder-threads N] [--max-frames 120] [--compare-b1] --out <file.wav>");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn print_profile(profile: &DeviceProfile) {
+    println!(
+        "DeviceProfile: arch={} isa={:?} arm_kleidiai={} cores={} clusters={} rec_batch={}",
+        profile.arch,
+        profile.isa_tier,
+        has_arm_kleidiai_kernels(),
+        profile.logical_cores,
+        profile.clusters.len(),
+        profile.recommended_batch_size,
+    );
+    for (i, c) in profile.clusters.iter().enumerate() {
+        println!(
+            "  cluster[{i}]: kind={:?} max_freq={}kHz l2={}KB cores={:?}",
+            c.kind, c.max_freq_khz, c.l2_cache_kb, c.core_ids
+        );
+    }
+    println!(
+        "  affinity_plan: prime={:?} ar_b1={:?} ar_batch4={:?} vocoder={:?}",
+        profile.prime_cores(),
+        profile.ar_worker_cores_for_batch(1),
+        profile.ar_worker_cores_for_batch(4),
+        profile.vocoder_worker_cores(),
+    );
+}
+
+fn run_smoke() {
+    init_engine(
+        ModelSource::FilePath("mock.qtts".into()),
+        "/tmp/voice_cache".into(),
+    )
+    .expect("engine init");
+
+    let profile = device_profile().expect("device profile");
+    print_profile(&profile);
+
+    let voices = list_voices();
+    println!("Available voices ({}):", voices.len());
+    for v in &voices {
+        println!("  - {} [{}] {}", v.voice_id, v.language_tag, v.display_name);
+    }
+
+    let sample_text = &voices[0].preview_text;
+    let t0 = Instant::now();
+    let mut stream = synthesize_stream(
+        SynthesisRequest {
+            text: sample_text.clone(),
+            voice_id: voices[0].voice_id.clone(),
+            speech_rate: 1.0,
+        },
+        CancelToken::new(),
+    )
+    .expect("open stream");
+
+    let mut buf = vec![0u8; 9600];
+    let mut total_bytes = 0usize;
+    let mut ttfa_ms = None;
+    while let Some(meta) = read_pcm_into(&mut stream, &mut buf).expect("read pcm") {
+        if ttfa_ms.is_none() {
+            ttfa_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        total_bytes += meta.bytes_written as usize;
+        if meta.is_final {
+            break;
+        }
+    }
+    let elapsed_s = t0.elapsed().as_secs_f64();
+    let audio_s = (total_bytes / AUDIO_BYTES_PER_SAMPLE) as f64 / AUDIO_SAMPLE_RATE as f64;
+    println!(
+        "Synthesized {:.2}s audio ({} bytes) in {:.2}ms | TTFA={:.2}ms | RTF={:.4}",
+        audio_s,
+        total_bytes,
+        elapsed_s * 1000.0,
+        ttfa_ms.unwrap_or(0.0),
+        elapsed_s / audio_s.max(1e-6)
+    );
+}
+
+fn parse_usize_flag(args: &[String], flag: &str, default: usize) -> usize {
+    for i in 0..args.len() {
+        if args[i] == flag {
+            if let Some(val) = args.get(i + 1) {
+                return val.parse::<usize>().unwrap_or(default);
+            }
+        }
+    }
+    default
+}
+
+fn run_bench_cp(args: &[String]) {
+    let profile = DeviceProfile::probe();
+    print_profile(&profile);
+
+    let batch = parse_usize_flag(args, "--batch", 1);
+    let threads = parse_usize_flag(args, "--threads", profile.ar_worker_cores().len().min(6));
+    let frames = parse_usize_flag(args, "--frames", 5);
+    let warmup = parse_usize_flag(args, "--warmup", 1);
+
+    let cfg = CodePredictorConfig::qwen3_tts_12hz_official();
+    println!(
+        "\nPreparing official 5L Code Predictor (L={} H={} I={} heads={}/{} steps={} vocab={})...",
+        cfg.num_layers,
+        cfg.hidden_size,
+        cfg.intermediate_size,
+        cfg.num_heads,
+        cfg.num_kv_heads,
+        cfg.num_steps,
+        cfg.vocab_size
+    );
+    let t_init = Instant::now();
+    let runner = CodePredictorRunner::synthetic(cfg, profile.isa_tier).expect("init cp runner");
+    println!(
+        "Repacked 5L Q4_0_G32 backbone ({:.2} MB) + 15x Q8_0 lm_heads in {:.1} ms",
+        runner.backbone_weight_bytes() as f64 / (1024.0 * 1024.0),
+        t_init.elapsed().as_secs_f64() * 1000.0
+    );
+
+    let pool = ClusterThreadPool::for_role(&profile, ClusterRole::PerfSteady, Some(threads));
+    let report = runner.benchmark(&pool, batch, warmup, frames);
+    println!(
+        "CodePredictor Bench [backend={} isa={:?} threads={} batch={} frames={}]:\n  \
+         total={:.2}ms | per_batch_frame={:.2}ms | per_effective_frame={:.2}ms | CP_RTF={:.4}\n  \
+         kv_cache={:.1}KB (L<=16) | sample_codes[0..5]={:?}",
+        report.backend_name,
+        report.isa_tier,
+        report.threads,
+        report.batch_size,
+        report.frames_run,
+        report.total_ms,
+        report.ms_per_batch_frame,
+        report.ms_per_effective_frame,
+        report.cp_effective_rtf,
+        report.kv_cache_kb,
+        &report.sample_codes[..report.sample_codes.len().min(5)],
+    );
+}
+
+fn run_inspect_qtts(args: &[String]) {
+    let Some(path) = args.first() else {
+        eprintln!("Usage: voice-cli inspect-qtts <file.qtts> [--repack-dir <dir>]");
+        std::process::exit(2);
+    };
+    let mut repack_dir: Option<PathBuf> = None;
+    for i in 1..args.len() {
+        if args[i] == "--repack-dir" {
+            if let Some(d) = args.get(i + 1) {
+                repack_dir = Some(PathBuf::from(d));
+            }
+        }
+    }
+
+    let t0 = Instant::now();
+    let container = QttsContainer::open(&ModelSource::FilePath(path.clone())).expect("open qtts");
+    let open_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let size_mib = container.file_size_bytes() as f64 / (1024.0 * 1024.0);
+    let mut q4_cnt = 0usize;
+    let mut q8_cnt = 0usize;
+    let mut f16_cnt = 0usize;
+    let mut f32_cnt = 0usize;
+    for t in &container.tensors {
+        match t.dtype {
+            voice_hal::QuantDType::Q4_0G32 => q4_cnt += 1,
+            voice_hal::QuantDType::Q8_0G32 => q8_cnt += 1,
+            voice_hal::QuantDType::F16 => f16_cnt += 1,
+            voice_hal::QuantDType::F32 => f32_cnt += 1,
+            _ => {}
+        }
+    }
+    println!(
+        "Opened .qtts in {:.2}ms | arch={} model={} preset={} size={:.2} MiB sr={}Hz rate={:.2}Hz flags=0x{:x} tensors={} (Q4={} Q8={} F16={} F32={}) voices={} prefix_kv={}",
+        open_ms,
+        container.arch(),
+        container.metadata.model_id,
+        container.metadata.preset,
+        size_mib,
+        container.metadata.sample_rate,
+        container.metadata.frame_rate_hz,
+        container.flags,
+        container.tensors.len(),
+        q4_cnt,
+        q8_cnt,
+        f16_cnt,
+        f32_cnt,
+        container.metadata.voices.len(),
+        container.prefix_kv.len(),
+    );
+    if !container.metadata.model_config.is_null() {
+        println!(
+            "  Embedded config.json: present ({} top-level keys)",
+            container
+                .metadata
+                .model_config
+                .as_object()
+                .map(|m| m.len())
+                .unwrap_or(0)
+        );
+    }
+    if let Some(v) = &container.vocab {
+        let pruned = (container.flags & voice_models::qtts_format::QTTS_FLAG_VOCAB_PRUNED) != 0;
+        println!(
+            "  {} Vocab: {} / {} tokens ({:.1}% kept), tokenizer_json={} bytes",
+            if pruned { "Pruned" } else { "Full" },
+            v.vocab_count,
+            v.orig_vocab_size,
+            (v.vocab_count as f64 / v.orig_vocab_size.max(1) as f64) * 100.0,
+            v.tokenizer_json_len
+        );
+    }
+    if let Some(dir) = repack_dir {
+        let profile = DeviceProfile::probe();
+        let t1 = Instant::now();
+        let cache = container
+            .open_or_build_repack_cache(&dir, profile.isa_tier)
+            .expect("repack cache");
+        println!(
+            "  RepackCache [isa={:?} hit={} tensors={}]: {:.2}ms -> {}",
+            cache.isa(),
+            cache.was_cache_hit(),
+            cache.tensor_count(),
+            t1.elapsed().as_secs_f64() * 1000.0,
+            cache.path().display()
+        );
+    }
+}
+
+fn parse_string_flag(args: &[String], flag: &str) -> Option<String> {
+    for i in 0..args.len() {
+        if args[i] == flag {
+            return args.get(i + 1).cloned();
+        }
+    }
+    None
+}
+
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| a == flag)
+}
+
+fn run_synth_codes(args: &[String]) {
+    let qtts_path = parse_string_flag(args, "--qtts").unwrap_or_else(|| {
+        eprintln!("Missing required --qtts <path>");
+        std::process::exit(2);
+    });
+    let repack_dir = parse_string_flag(args, "--repack-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp/qtts_repack"));
+    let text = parse_string_flag(args, "--text")
+        .unwrap_or_else(|| "你好，欢迎收听有声书。".to_string());
+    let speaker = parse_string_flag(args, "--speaker").unwrap_or_else(|| "uncle_fu".to_string());
+    let language = parse_string_flag(args, "--language").unwrap_or_else(|| "chinese".to_string());
+    let max_frames = parse_usize_flag(args, "--max-frames", 80);
+    let out_codes = parse_string_flag(args, "--out-codes").map(PathBuf::from);
+    let greedy = has_flag(args, "--greedy");
+    let streaming_text = has_flag(args, "--streaming-text");
+    let seed = parse_string_flag(args, "--seed")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(42);
+    let temperature = parse_string_flag(args, "--temperature")
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(0.9);
+
+    let profile = DeviceProfile::probe();
+    print_profile(&profile);
+    let default_threads = profile.ar_worker_cores().len().clamp(1, 6);
+    let threads = parse_usize_flag(args, "--threads", default_threads);
+
+    let t_load = Instant::now();
+    let container =
+        QttsContainer::open(&ModelSource::FilePath(qtts_path.clone())).expect("open .qtts");
+    let open_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+
+    let t_repack = Instant::now();
+    let repack = container
+        .open_or_build_repack_cache(&repack_dir, profile.isa_tier)
+        .expect("open/build repack cache");
+    let repack_ms = t_repack.elapsed().as_secs_f64() * 1000.0;
+
+    let t_eng = Instant::now();
+    let engine =
+        Qwen3ArEngine::load(&container, &repack, profile.isa_tier).expect("load Qwen3ArEngine");
+    let eng_ms = t_eng.elapsed().as_secs_f64() * 1000.0;
+
+    println!(
+        "\nLoaded Qwen3-TTS AR Engine [backend={} isa={:?} threads={}]:\n  \
+         open={:.2}ms | repack={:.2}ms (hit={}) | bind={:.2}ms\n  \
+         Talker: {}L H={} I={} heads={}/{} hd={} codec_vocab={}\n  \
+         CodePredictor: {}L H={} I={} heads={}/{} hd={} steps={} vocab={}",
+        engine.backend_name(),
+        profile.isa_tier,
+        threads,
+        open_ms,
+        repack_ms,
+        repack.was_cache_hit(),
+        eng_ms,
+        engine.dims.talker_layers,
+        engine.dims.talker_hidden,
+        engine.dims.talker_intermediate,
+        engine.dims.talker_heads,
+        engine.dims.talker_kv_heads,
+        engine.dims.talker_head_dim,
+        engine.dims.talker_codec_vocab,
+        engine.dims.cp_layers,
+        engine.dims.cp_hidden,
+        engine.dims.cp_intermediate,
+        engine.dims.cp_heads,
+        engine.dims.cp_kv_heads,
+        engine.dims.cp_head_dim,
+        engine.dims.cp_steps,
+        engine.dims.cp_vocab,
+    );
+
+    let pool = ClusterThreadPool::for_role(&profile, ClusterRole::PerfSteady, Some(threads));
+    let mut cfg = ArGenerateConfig {
+        text: text.clone(),
+        speaker: speaker.clone(),
+        language: language.clone(),
+        max_frames,
+        non_streaming_mode: !streaming_text,
+        seed,
+        temperature,
+        subtalker_temperature: temperature,
+        ..Default::default()
+    };
+    if greedy {
+        cfg.do_sample = false;
+        cfg.subtalker_do_sample = false;
+    }
+
+    let out = engine
+        .generate_codes(&pool, &cfg)
+        .expect("AR generate_codes failed");
+
+    let t = &out.timing;
+    let audio_s = (out.frames.len() as f64) / 12.5;
+    let unique_cb0: std::collections::HashSet<u16> = out.frames.iter().map(|f| f[0]).collect();
+
+    println!(
+        "\nAR Synthesis Result:\n  \
+         text={:?} (tokens={}) | speaker={} (id={:?}) | language={} (id={:?}) | mode={}\n  \
+         frames={} ({:.2}s @ 12.5Hz) | stopped_by_eos={} | unique_cb0={}/{}\n  \
+         Timing: Prefill={:.2}ms ({} tok) | Talker={:.2}ms/frame ({:.2}ms) | CodePredictor={:.2}ms/frame ({:.2}ms)\n  \
+         Total={:.2}ms | Steady AR={:.2}ms/frame | AR_RTF={:.4}",
+        text,
+        out.text_tokens.len(),
+        speaker,
+        out.speaker_id,
+        language,
+        out.language_id,
+        if cfg.non_streaming_mode { "non-streaming" } else { "streaming" },
+        out.frames.len(),
+        audio_s,
+        out.stopped_by_eos,
+        unique_cb0.len(),
+        out.frames.len(),
+        t.prefill_ms,
+        t.prefill_tokens,
+        t.talker_ms_per_frame(),
+        t.talker_decode_ms,
+        t.cp_ms_per_frame(),
+        t.cp_total_ms,
+        t.total_ms,
+        t.total_ms_per_frame(),
+        t.steady_ar_rtf(),
+    );
+
+    let preview = out.frames.len().min(6);
+    for (i, frame) in out.frames.iter().take(preview).enumerate() {
+        println!("  frame[{i:02}]: {:?}", frame);
+    }
+
+    if let Some(out_path) = out_codes {
+        write_codes_bin(&out_path, &out.frames).expect("write --out-codes");
+        println!(
+            "Wrote [{}, 16] codes to {}",
+            out.frames.len(),
+            out_path.display()
+        );
+    }
+}
+
+fn read_peak_rss_mb() -> f64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("VmHWM:") {
+                    if let Some(kb_str) = rest.split_whitespace().next() {
+                        if let Ok(kb) = kb_str.parse::<f64>() {
+                            return kb / 1024.0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "android")]
+    {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("VmHWM:") {
+                    if let Some(kb_str) = rest.split_whitespace().next() {
+                        if let Ok(kb) = kb_str.parse::<f64>() {
+                            return kb / 1024.0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    0.0
+}
+
+/// Write mono 24 kHz 16-bit PCM standard RIFF WAV file.
+fn write_wav_pcm16_mono(path: &Path, sample_rate: u32, samples: &[f32]) -> std::io::Result<()> {
+    let num_channels: u16 = 1;
+    let bits_per_sample: u16 = 16;
+    let byte_rate: u32 = sample_rate * num_channels as u32 * (bits_per_sample as u32 / 8);
+    let block_align: u16 = num_channels * (bits_per_sample / 8);
+    let data_bytes: u32 = (samples.len() * 2) as u32;
+    let riff_size: u32 = 36 + data_bytes;
+
+    let mut f = File::create(path)?;
+    f.write_all(b"RIFF")?;
+    f.write_all(&riff_size.to_le_bytes())?;
+    f.write_all(b"WAVE")?;
+    f.write_all(b"fmt ")?;
+    f.write_all(&16u32.to_le_bytes())?; // PCM fmt chunk size
+    f.write_all(&1u16.to_le_bytes())?; // AudioFormat = 1 (PCM)
+    f.write_all(&num_channels.to_le_bytes())?;
+    f.write_all(&sample_rate.to_le_bytes())?;
+    f.write_all(&byte_rate.to_le_bytes())?;
+    f.write_all(&block_align.to_le_bytes())?;
+    f.write_all(&bits_per_sample.to_le_bytes())?;
+    f.write_all(b"data")?;
+    f.write_all(&data_bytes.to_le_bytes())?;
+
+    let mut pcm_bytes = Vec::with_capacity(samples.len() * 2);
+    for &s in samples {
+        let clamped = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+        let q = (clamped * i16::MAX as f32).round() as i16;
+        pcm_bytes.extend_from_slice(&q.to_le_bytes());
+    }
+    f.write_all(&pcm_bytes)?;
+    f.flush()
+}
+
+fn compute_pcm_quality(pcm: &[f32]) -> (f64, f32, usize) {
+    let mut sum_sq = 0.0f64;
+    let mut peak = 0.0f32;
+    let mut non_finite = 0usize;
+    for &s in pcm {
+        if !s.is_finite() {
+            non_finite += 1;
+        } else {
+            sum_sq += (s as f64) * (s as f64);
+            let a = s.abs();
+            if a > peak {
+                peak = a;
+            }
+        }
+    }
+    let rms = if !pcm.is_empty() {
+        (sum_sq / pcm.len() as f64).sqrt()
+    } else {
+        0.0
+    };
+    let rms_db = 20.0 * rms.max(1e-12).log10();
+    (rms_db, peak, non_finite)
+}
+
+fn parse_optional_usize_flag(args: &[String], flag: &str) -> Option<usize> {
+    parse_string_flag(args, flag).and_then(|s| s.parse::<usize>().ok())
+}
+
+fn run_synth(args: &[String]) {
+    let qtts_path = parse_string_flag(args, "--qtts").unwrap_or_else(|| {
+        eprintln!("Missing required --qtts <path>");
+        std::process::exit(2);
+    });
+    let repack_dir = parse_string_flag(args, "--repack-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp/qtts_repack"));
+    let text = parse_string_flag(args, "--text")
+        .unwrap_or_else(|| "你好，欢迎收听有声书。".to_string());
+    let speaker_arg = parse_string_flag(args, "--speaker").unwrap_or_else(|| "uncle_fu".to_string());
+    let (resolved_spk, auto_lang) = resolve_voice_and_language(&speaker_arg, &text);
+    let speaker = if resolved_spk.is_empty() {
+        speaker_arg.clone()
+    } else {
+        resolved_spk.to_string()
+    };
+    let language = parse_string_flag(args, "--language").unwrap_or_else(|| auto_lang.to_string());
+    let mode = parse_string_flag(args, "--mode").unwrap_or_else(|| "auto".to_string());
+    let rate = parse_string_flag(args, "--rate")
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(1.0)
+        .clamp(0.5, 2.5);
+    let max_frames = parse_usize_flag(args, "--max-frames", 120);
+    let out_wav = parse_string_flag(args, "--out")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp/qwen3_synth.wav"));
+    let greedy = has_flag(args, "--greedy");
+    let no_chunk = has_flag(args, "--no-chunk");
+    let seed = parse_string_flag(args, "--seed")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(42);
+    let temperature = parse_string_flag(args, "--temperature")
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(0.9);
+    let batch_size_override = parse_optional_usize_flag(args, "--batch-size");
+    let ar_b1_threads_override = parse_optional_usize_flag(args, "--threads");
+    let ar_batch_threads_override = parse_optional_usize_flag(args, "--batch-threads");
+    let voc_threads_override = parse_optional_usize_flag(args, "--vocoder-threads");
+    let pause_ms = parse_usize_flag(args, "--pause-ms", INTER_SENTENCE_PAUSE_MS);
+
+    let profile = DeviceProfile::probe();
+    print_profile(&profile);
+
+    let t_open = Instant::now();
+    let container =
+        QttsContainer::open(&ModelSource::FilePath(qtts_path.clone())).expect("open .qtts");
+    let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
+
+    let t_repack = Instant::now();
+    let repack = container
+        .open_or_build_repack_cache(&repack_dir, profile.isa_tier)
+        .expect("open/build repack cache");
+    let repack_ms = t_repack.elapsed().as_secs_f64() * 1000.0;
+
+    if container.arch() == ModelArch::VoxCpm15 {
+        let timesteps = parse_usize_flag(args, "--timesteps", 6);
+        let cfg_value = parse_string_flag(args, "--cfg")
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(2.0);
+        let vox_temp = parse_string_flag(args, "--temperature")
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(1.0);
+        let max_patches = parse_usize_flag(args, "--max-patches", 2000);
+        let no_retry = has_flag(args, "--no-retry");
+
+        let t_bind = Instant::now();
+        let vox = VoxCpm15Engine::load(&container, &repack, profile.isa_tier)
+            .expect("load VoxCpm15Engine");
+        let bind_ms = t_bind.elapsed().as_secs_f64() * 1000.0;
+
+        let vox_cfg = VoxCpmGenerateConfig {
+            text: text.clone(),
+            max_len: max_patches,
+            inference_timesteps: timesteps,
+            cfg_value,
+            temperature: vox_temp,
+            retry_badcase: !no_retry,
+            seed,
+            ..Default::default()
+        };
+
+        let (mut pcm_f32, stats) = vox
+            .synthesize_native_44k(
+                &profile,
+                &vox_cfg,
+                ar_b1_threads_override,
+                voc_threads_override,
+                &CancelToken::new(),
+            )
+            .expect("VoxCPM 1.5 synthesis failed");
+
+        let native_sr = vox.dims.sample_rate;
+        if (rate - 1.0).abs() >= 1e-3 && !pcm_f32.is_empty() {
+            let scaler = SonicTimeScaler::new(native_sr as usize);
+            pcm_f32 = scaler.process(&pcm_f32, rate);
+        }
+
+        let (rms_db, peak, non_finite) = compute_pcm_quality(&pcm_f32);
+        let peak_rss_mb = read_peak_rss_mb();
+        write_wav_pcm16_mono(&out_wav, native_sr, &pcm_f32).expect("write 44.1kHz WAV file");
+
+        println!(
+            "\nVoxCPM 1.5 E2E Synthesis Complete [backend={} isa={:?}] -> {}\n  \
+             text_tokens={} | patches={} (6.25Hz) | stopped_by_head={} | timesteps={} | cfg={:.2} | rate={:.2}x\n  \
+             threads(ar={}, voc={}) | samples={} ({}Hz PCM16 mono) | non_finite={} | peak={:.4}\n  \
+             open_ms={:.2} | repack_ms={:.2} (hit={}) | bind_ms={:.2} | ttfa_ms={:.2}\n  \
+             prefill_ms={:.2} | ar_dit_ms={:.2} | vae_ms={:.2} | wall_ms={:.2} | audio_sec={:.3} | rtf={:.4}\n  \
+             peak_rss_mb={:.1} | rms_db={:.2}",
+            vox.backend_name(),
+            profile.isa_tier,
+            out_wav.display(),
+            stats.text_tokens,
+            stats.patches_generated,
+            stats.stopped_by_head,
+            timesteps,
+            cfg_value,
+            rate,
+            stats.ar_threads,
+            stats.vocoder_threads,
+            pcm_f32.len(),
+            native_sr,
+            non_finite,
+            peak,
+            open_ms,
+            repack_ms,
+            repack.was_cache_hit(),
+            bind_ms,
+            stats.ttfa_ms,
+            stats.prefill_ms,
+            stats.ar_dit_ms,
+            stats.vae_ms,
+            stats.wall_ms,
+            stats.audio_sec,
+            stats.rtf,
+            peak_rss_mb,
+            rms_db,
+        );
+        return;
+    }
+
+    let ar_engine =
+        Qwen3ArEngine::load(&container, &repack, profile.isa_tier).expect("load Qwen3ArEngine");
+    let c2w = Code2WavDecoder::load(&container).expect("load Code2WavDecoder");
+
+    if no_chunk && mode != "paragraph" {
+        let ar_threads = ar_b1_threads_override
+            .unwrap_or_else(|| profile.ar_worker_cores_for_batch(1).len().clamp(1, 6));
+        let voc_threads = voc_threads_override
+            .unwrap_or_else(|| profile.vocoder_worker_cores().len().clamp(1, 4));
+        let ar_pool =
+            ClusterThreadPool::for_role(&profile, ClusterRole::PerfSteady, Some(ar_threads));
+        let voc_pool =
+            ClusterThreadPool::for_role(&profile, ClusterRole::VocoderAsync, Some(voc_threads));
+
+        let mut cfg = ArGenerateConfig {
+            text: text.clone(),
+            speaker: speaker.clone(),
+            language: language.clone(),
+            max_frames,
+            seed,
+            temperature,
+            subtalker_temperature: temperature,
+            ..Default::default()
+        };
+        if greedy {
+            cfg.do_sample = false;
+            cfg.subtalker_do_sample = false;
+        }
+
+        let t_synth = Instant::now();
+        let ar_out = ar_engine
+            .generate_codes(&ar_pool, &cfg)
+            .expect("AR generate_codes failed");
+        let s1_ms = t_synth.elapsed().as_secs_f64() * 1000.0;
+        let t_c2w = Instant::now();
+        let mut pcm_f32 = c2w
+            .decode_codes(&voc_pool, &ar_out.frames)
+            .expect("Code2Wav decode failed");
+        let code2wav_ms = t_c2w.elapsed().as_secs_f64() * 1000.0;
+
+        if (rate - 1.0).abs() >= 1e-3 && !pcm_f32.is_empty() {
+            let scaler = SonicTimeScaler::new(AUDIO_SAMPLE_RATE as usize);
+            pcm_f32 = scaler.process(&pcm_f32, rate);
+        }
+
+        let wall_ms = t_synth.elapsed().as_secs_f64() * 1000.0;
+        let audio_sec = (pcm_f32.len() as f64) / (AUDIO_SAMPLE_RATE as f64);
+        let rtf = if audio_sec > 1e-6 {
+            wall_ms / (audio_sec * 1000.0)
+        } else {
+            0.0
+        };
+        let (rms_db, peak, non_finite) = compute_pcm_quality(&pcm_f32);
+        let peak_rss_mb = read_peak_rss_mb();
+
+        write_wav_pcm16_mono(&out_wav, AUDIO_SAMPLE_RATE, &pcm_f32).expect("write WAV file");
+        println!(
+            "\nQwen3-TTS E2E Synthesis Complete [mode=no-chunk] -> {}\n  \
+             sentences=1 | batch_size=1 | speaker={} | lang={} | rate={:.2}x\n  \
+             frames={} | stopped_by_eos={} | samples={} (24kHz PCM16 mono) | non_finite={} | peak={:.4}\n  \
+             open_ms={:.2} | repack_ms={:.2} (hit={}) | ttfa_ms={:.2} | s1_ms={:.2} | batch_ar_ms=0.00 | code2wav_ms={:.2}\n  \
+             wall_ms={:.2} | audio_sec={:.3} | rtf={:.4} | peak_rss_mb={:.1} | rms_db={:.2}",
+            out_wav.display(),
+            speaker,
+            language,
+            rate,
+            ar_out.frames.len(),
+            ar_out.stopped_by_eos,
+            pcm_f32.len(),
+            non_finite,
+            peak,
+            open_ms,
+            repack_ms,
+            repack.was_cache_hit(),
+            wall_ms,
+            s1_ms,
+            code2wav_ms,
+            wall_ms,
+            audio_sec,
+            rtf,
+            peak_rss_mb,
+            rms_db,
+        );
+        return;
+    }
+
+    let force_single = match mode.as_str() {
+        "single" => true,
+        "paragraph" => false,
+        _ => split_balanced_sentences(&text).len() < 2,
+    };
+
+    let opts = ParagraphSynthOptions {
+        text: text.clone(),
+        speaker: speaker.clone(),
+        language: language.clone(),
+        speech_rate: rate,
+        thermal: ThermalLevel::None,
+        max_frames_per_sentence: Some(max_frames),
+        batch_size_override,
+        ar_b1_threads_override,
+        ar_batch_threads_override,
+        vocoder_threads_override: voc_threads_override,
+        eco_cool_mode: !has_flag(args, "--burst"),
+        force_single_sentence: force_single,
+        do_sample: !greedy,
+        subtalker_do_sample: !greedy,
+        temperature,
+        seed,
+        inter_sentence_pause_ms: pause_ms,
+    };
+
+    let (pcm_f32, stats) = synthesize_paragraph_f32(
+        &ar_engine,
+        &c2w,
+        &profile,
+        &opts,
+        &CancelToken::new(),
+    )
+    .expect("Qwen3-TTS synthesis failed");
+
+    let (rms_db, peak, non_finite) = compute_pcm_quality(&pcm_f32);
+    let peak_rss_mb = read_peak_rss_mb();
+    write_wav_pcm16_mono(&out_wav, AUDIO_SAMPLE_RATE, &pcm_f32).expect("write WAV file");
+
+    let effective_mode = if stats.sentences >= 2 && stats.batch_size >= 2 {
+        "paragraph-batch"
+    } else if stats.sentences >= 2 {
+        "paragraph-seq"
+    } else {
+        "single-stream"
+    };
+
+    println!(
+        "\nQwen3-TTS E2E Synthesis Complete [mode={}] -> {}\n  \
+         sentences={} | batch_size={} | threads(b1={}, batch={}, voc={}) | speaker={} | lang={} | rate={:.2}x\n  \
+         frames={} (s1={}, batch={}) | samples={} (24kHz PCM16 mono) | non_finite={} | peak={:.4}\n  \
+         open_ms={:.2} | repack_ms={:.2} (hit={}) | ttfa_ms={:.2} | s1_ms={:.2} | batch_ar_ms={:.2} | code2wav_ms={:.2}\n  \
+         wall_ms={:.2} | audio_sec={:.3} | rtf={:.4} | peak_rss_mb={:.1} | rms_db={:.2}",
+        effective_mode,
+        out_wav.display(),
+        stats.sentences,
+        stats.batch_size,
+        stats.ar_b1_threads,
+        stats.ar_batch_threads,
+        stats.vocoder_threads,
+        speaker,
+        language,
+        rate,
+        stats.total_frames,
+        stats.s1_frames,
+        stats.batch_frames,
+        pcm_f32.len(),
+        non_finite,
+        peak,
+        open_ms,
+        repack_ms,
+        repack.was_cache_hit(),
+        stats.ttfa_ms,
+        stats.s1_ms,
+        stats.batch_ar_ms,
+        stats.code2wav_ms,
+        stats.wall_ms,
+        stats.audio_sec,
+        stats.rtf,
+        peak_rss_mb,
+        rms_db,
+    );
+}
+
+fn run_bench_paragraph(args: &[String]) {
+    let qtts_path = parse_string_flag(args, "--qtts").unwrap_or_else(|| {
+        eprintln!("Missing required --qtts <path>");
+        std::process::exit(2);
+    });
+    let repack_dir = parse_string_flag(args, "--repack-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp/qtts_repack"));
+    let text = parse_string_flag(args, "--text")
+        .unwrap_or_else(|| DEFAULT_AUDIOBOOK_PARAGRAPH.to_string());
+    let speaker_arg = parse_string_flag(args, "--speaker").unwrap_or_else(|| "uncle_fu".to_string());
+    let (resolved_spk, auto_lang) = resolve_voice_and_language(&speaker_arg, &text);
+    let speaker = if resolved_spk.is_empty() {
+        speaker_arg.clone()
+    } else {
+        resolved_spk.to_string()
+    };
+    let language = parse_string_flag(args, "--language").unwrap_or_else(|| auto_lang.to_string());
+    let rate = parse_string_flag(args, "--rate")
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(1.0)
+        .clamp(0.5, 2.5);
+    let max_frames = parse_usize_flag(args, "--max-frames", 120);
+    let out_wav = parse_string_flag(args, "--out")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp/qwen3_paragraph.wav"));
+    let greedy = has_flag(args, "--greedy");
+    let compare_b1 = has_flag(args, "--compare-b1");
+    let seed = parse_string_flag(args, "--seed")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(42);
+    let temperature = parse_string_flag(args, "--temperature")
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(0.9);
+    let batch_size_override = parse_optional_usize_flag(args, "--batch-size");
+    let ar_b1_threads_override = parse_optional_usize_flag(args, "--threads");
+    let ar_batch_threads_override = parse_optional_usize_flag(args, "--batch-threads");
+    let voc_threads_override = parse_optional_usize_flag(args, "--vocoder-threads");
+    let pause_ms = parse_usize_flag(args, "--pause-ms", INTER_SENTENCE_PAUSE_MS);
+
+    let profile = DeviceProfile::probe();
+    print_profile(&profile);
+
+    let t_open = Instant::now();
+    let container =
+        QttsContainer::open(&ModelSource::FilePath(qtts_path.clone())).expect("open .qtts");
+    let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
+
+    let t_repack = Instant::now();
+    let repack = container
+        .open_or_build_repack_cache(&repack_dir, profile.isa_tier)
+        .expect("open/build repack cache");
+    let repack_ms = t_repack.elapsed().as_secs_f64() * 1000.0;
+
+    let ar_engine =
+        Qwen3ArEngine::load(&container, &repack, profile.isa_tier).expect("load Qwen3ArEngine");
+    let c2w = Code2WavDecoder::load(&container).expect("load Code2WavDecoder");
+
+    let opts = ParagraphSynthOptions {
+        text: text.clone(),
+        speaker: speaker.clone(),
+        language: language.clone(),
+        speech_rate: rate,
+        thermal: ThermalLevel::None,
+        max_frames_per_sentence: Some(max_frames),
+        batch_size_override,
+        ar_b1_threads_override,
+        ar_batch_threads_override,
+        vocoder_threads_override: voc_threads_override,
+        eco_cool_mode: !has_flag(args, "--burst"),
+        force_single_sentence: false,
+        do_sample: !greedy,
+        subtalker_do_sample: !greedy,
+        temperature,
+        seed,
+        inter_sentence_pause_ms: pause_ms,
+    };
+
+    let (pcm_f32, stats) = synthesize_paragraph_f32(
+        &ar_engine,
+        &c2w,
+        &profile,
+        &opts,
+        &CancelToken::new(),
+    )
+    .expect("bench-paragraph failed");
+
+    let (rms_db, peak, non_finite) = compute_pcm_quality(&pcm_f32);
+    let peak_rss_mb = read_peak_rss_mb();
+    write_wav_pcm16_mono(&out_wav, AUDIO_SAMPLE_RATE, &pcm_f32).expect("write WAV file");
+
+    let s1_ms_per_frame = if stats.s1_frames > 0 {
+        stats.s1_ms / stats.s1_frames as f64
+    } else {
+        0.0
+    };
+    let batch_ms_per_eff_frame = if stats.batch_frames > 0 {
+        stats.batch_ar_ms / stats.batch_frames as f64
+    } else {
+        0.0
+    };
+    let batch_ar_rtf = batch_ms_per_eff_frame / 80.0;
+
+    println!(
+        "\nAudiobook Paragraph Benchmark [backend={} isa={:?}] -> {}",
+        ar_engine.backend_name(),
+        profile.isa_tier,
+        out_wav.display(),
+    );
+    for (i, s) in stats.sentence_texts.iter().enumerate() {
+        let role = if i == 0 { "S1(B=1 stream)" } else { "Batch(S2..Sn)" };
+        println!(
+            "  [{:02}] {:<14} frames={:3} eos={:<5} text={:?}",
+            i + 1,
+            role,
+            stats.per_sentence_frames.get(i).copied().unwrap_or(0),
+            stats.per_sentence_eos.get(i).copied().unwrap_or(false),
+            s,
+        );
+    }
+    println!(
+        "  sentences={} | batch_size={} | threads(b1={}, batch={}, voc={}) | speaker={} | lang={} | rate={:.2}x\n  \
+         open_ms={:.2} | repack_ms={:.2} (hit={})\n  \
+         S1:    frames={} | s1_ms={:.2} ({:.2} ms/frame) | ttfa_ms={:.2}\n  \
+         Batch: frames={} | batch_ar_ms={:.2} ({:.2} ms/eff_frame, batch_ar_rtf={:.4})\n  \
+         Voc:   code2wav_ms={:.2} | samples={} (24kHz PCM16 mono) | non_finite={} | peak={:.4}\n  \
+         E2E:   wall_ms={:.2} | audio_sec={:.3} | rtf={:.4} | peak_rss_mb={:.1} | rms_db={:.2}",
+        stats.sentences,
+        stats.batch_size,
+        stats.ar_b1_threads,
+        stats.ar_batch_threads,
+        stats.vocoder_threads,
+        speaker,
+        language,
+        rate,
+        open_ms,
+        repack_ms,
+        repack.was_cache_hit(),
+        stats.s1_frames,
+        stats.s1_ms,
+        s1_ms_per_frame,
+        stats.ttfa_ms,
+        stats.batch_frames,
+        stats.batch_ar_ms,
+        batch_ms_per_eff_frame,
+        batch_ar_rtf,
+        stats.code2wav_ms,
+        pcm_f32.len(),
+        non_finite,
+        peak,
+        stats.wall_ms,
+        stats.audio_sec,
+        stats.rtf,
+        peak_rss_mb,
+        rms_db,
+    );
+
+    if compare_b1 && stats.batch_size >= 2 {
+        let mut b1_opts = opts;
+        b1_opts.batch_size_override = Some(1);
+        let (_, b1_stats) = synthesize_paragraph_f32(
+            &ar_engine,
+            &c2w,
+            &profile,
+            &b1_opts,
+            &CancelToken::new(),
+        )
+        .expect("bench-paragraph B=1 baseline failed");
+        let ar_speedup = if stats.batch_ar_ms > 1e-6 {
+            b1_stats.batch_ar_ms / stats.batch_ar_ms
+        } else {
+            1.0
+        };
+        let e2e_speedup = if stats.rtf > 1e-6 {
+            b1_stats.rtf / stats.rtf
+        } else {
+            1.0
+        };
+        println!(
+            "  Compare vs B=1 sequential: b1_rest_ar_ms={:.2} -> batch_ar_ms={:.2} ({:.2}x AR speedup) | b1_rtf={:.4} -> batch_rtf={:.4} ({:.2}x E2E speedup)",
+            b1_stats.batch_ar_ms,
+            stats.batch_ar_ms,
+            ar_speedup,
+            b1_stats.rtf,
+            stats.rtf,
+            e2e_speedup,
+        );
+    }
+}
+
+const STRESS_NOVEL_PARAGRAPHS: &[&str] = &[
+    "夜色如墨，风穿过青石长街，远处的灯笼在雨雾里轻轻摇晃。他停下脚步，抬头望向黑沉沉的屋檐，听见瓦片上细密的雨声。片刻后，一阵急促的马蹄声从巷口由远及近传来，打破了整条街的死寂。来人勒住缰绳，翻身下马，手中紧握着一封沾满泥水的密信。灯火映照在他疲惫却坚定的脸上，仿佛一场席卷全城的风暴即将拉开序幕。",
+    "茶楼二层的木窗微微颤动，窗外雨丝斜织成一片灰白的幕布。老掌柜端起粗瓷茶碗，轻轻吹散浮在水面的热气，目光却始终没有离开楼下的石板路。三个身披蓑衣的身影在牌坊下短暂停留，低声交谈了几句，便各自隐入不同的暗巷。屋内的铜漏滴答作响，每一声都像是敲在众人心头的警钟。谁都明白，天亮之前，这座古城恐怕再难恢复往日的宁静。",
+    "书房里只点着一盏油灯，跳动的火苗将书架的影子拉得很长。少年展开泛黄的舆图，指尖沿着江岸的虚线缓缓移动，最终停在渡口旁的一处标记上。那里的水势一向湍急，寻常商船夜里绝不敢靠岸，却恰恰是最容易避开耳目的通道。窗外忽然传来三声轻叩，节奏不急不缓，正是约定的暗号。他迅速收起舆图，吹熄油灯，转身推开了通往后院的侧门。",
+];
+
+fn read_vm_rss_mb() -> f64 {
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                let kb: f64 = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0.0);
+                return kb / 1024.0;
+            }
+        }
+    }
+    0.0
+}
+
+fn read_battery_temp_c() -> Option<f64> {
+    for path in &[
+        "/sys/class/power_supply/battery/temp",
+        "/sys/class/thermal/thermal_zone0/temp",
+    ] {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            if let Ok(v) = raw.trim().parse::<f64>() {
+                return Some(if v > 1000.0 { v / 1000.0 } else if v > 100.0 { v / 10.0 } else { v });
+            }
+        }
+    }
+    None
+}
+
+fn run_stress(args: &[String]) {
+    let qtts_path = parse_string_flag(args, "--qtts").unwrap_or_else(|| {
+        eprintln!("Missing required --qtts <path>");
+        std::process::exit(2);
+    });
+    let repack_dir = parse_string_flag(args, "--repack-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp/qtts_repack"));
+    let speaker_arg = parse_string_flag(args, "--speaker").unwrap_or_else(|| "uncle_fu".to_string());
+    let rounds = parse_usize_flag(args, "--rounds", 3).max(1);
+    let timesteps = parse_usize_flag(args, "--timesteps", 6);
+    let max_frames = parse_usize_flag(args, "--max-frames", 120);
+    let paced_speed = parse_string_flag(args, "--paced")
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|&v| v > 0.0);
+    let burst_mode = has_flag(args, "--burst");
+    let out_wav = parse_string_flag(args, "--out").map(PathBuf::from);
+    let seed_base = parse_string_flag(args, "--seed")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(42);
+
+    let profile = DeviceProfile::probe();
+    print_profile(&profile);
+
+    let t_open = Instant::now();
+    let container =
+        QttsContainer::open(&ModelSource::FilePath(qtts_path.clone())).expect("open .qtts");
+    let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
+    let t_repack = Instant::now();
+    let repack = container
+        .open_or_build_repack_cache(&repack_dir, profile.isa_tier)
+        .expect("open/build repack cache");
+    let repack_ms = t_repack.elapsed().as_secs_f64() * 1000.0;
+
+    let total_paras = rounds * STRESS_NOVEL_PARAGRAPHS.len();
+    let total_chars: usize = (0..total_paras)
+        .map(|i| STRESS_NOVEL_PARAGRAPHS[i % STRESS_NOVEL_PARAGRAPHS.len()].chars().count())
+        .sum();
+    println!(
+        "\n=== Sustained Chapter Stress Test: arch={:?} paragraphs={} chars={} open={:.2}ms repack={:.2}ms (hit={}) ===",
+        container.arch(),
+        total_paras,
+        total_chars,
+        open_ms,
+        repack_ms,
+        repack.was_cache_hit(),
+    );
+
+    let mut all_pcm: Vec<f32> = Vec::new();
+    let mut total_audio_sec = 0.0f64;
+    let mut total_wall_ms = 0.0f64;
+    let mut min_rtf = f64::INFINITY;
+    let mut max_rtf = 0.0f64;
+    let rss_start = read_vm_rss_mb();
+    let temp_start = read_battery_temp_c();
+    let mut temp_peak = temp_start.unwrap_or(0.0);
+
+    let out_sr: u32 = match container.arch() {
+        ModelArch::VoxCpm15 => {
+            let vox = VoxCpm15Engine::load(&container, &repack, profile.isa_tier)
+                .expect("load VoxCpm15Engine");
+            let sr = vox.dims.sample_rate;
+            for p_idx in 0..total_paras {
+                let text = STRESS_NOVEL_PARAGRAPHS[p_idx % STRESS_NOVEL_PARAGRAPHS.len()];
+                let sentences = split_balanced_sentences(text);
+                let mut para_wall_ms = 0.0f64;
+                let mut para_audio_sec = 0.0f64;
+                let mut para_ttfa = 0.0f64;
+                for (si, sent) in sentences.iter().enumerate() {
+                    let cfg = VoxCpmGenerateConfig {
+                        text: sent.clone(),
+                        inference_timesteps: timesteps,
+                        seed: seed_base + (p_idx * 16 + si) as u64,
+                        ..Default::default()
+                    };
+                    let (pcm, st) = vox
+                        .synthesize_native_44k(&profile, &cfg, None, None, &CancelToken::new())
+                        .expect("VoxCPM stress synth");
+                    if si == 0 {
+                        para_ttfa = st.ttfa_ms;
+                    }
+                    para_wall_ms += st.wall_ms;
+                    para_audio_sec += st.audio_sec;
+                    if out_wav.is_some() {
+                        all_pcm.extend_from_slice(&pcm);
+                        all_pcm.resize(all_pcm.len() + (sr as usize * 160) / 1000, 0.0);
+                    }
+                }
+                let rtf = para_wall_ms / (para_audio_sec * 1000.0).max(1e-6);
+                min_rtf = min_rtf.min(rtf);
+                max_rtf = max_rtf.max(rtf);
+                total_audio_sec += para_audio_sec;
+                total_wall_ms += para_wall_ms;
+                let rss = read_vm_rss_mb();
+                let peak_rss = read_peak_rss_mb();
+                let temp = read_battery_temp_c();
+                if let Some(t) = temp {
+                    temp_peak = temp_peak.max(t);
+                }
+                println!(
+                    "  [para {}/{}] chars={} audio={:.2}s wall={:.2}s rtf={:.4} ttfa={:.1}ms vm_rss={:.1}MB peak_rss={:.1}MB temp={}",
+                    p_idx + 1,
+                    total_paras,
+                    text.chars().count(),
+                    para_audio_sec,
+                    para_wall_ms / 1000.0,
+                    rtf,
+                    para_ttfa,
+                    rss,
+                    peak_rss,
+                    temp.map(|t| format!("{t:.1}C")).unwrap_or_else(|| "n/a".into()),
+                );
+                if let Some(spd) = paced_speed {
+                    let play_ms = (para_audio_sec * 1000.0) / spd;
+                    let sleep_ms = (play_ms - para_wall_ms).max(0.0) as u64;
+                    if sleep_ms > 0 && p_idx + 1 < total_paras {
+                        std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+                    }
+                }
+            }
+            sr
+        }
+        ModelArch::Qwen3Tts => {
+            let ar_engine =
+                Qwen3ArEngine::load(&container, &repack, profile.isa_tier).expect("load Qwen3ArEngine");
+            let c2w = Code2WavDecoder::load(&container).expect("load Code2WavDecoder");
+            let (resolved_spk, auto_lang) =
+                resolve_voice_and_language(&speaker_arg, STRESS_NOVEL_PARAGRAPHS[0]);
+            let speaker = if resolved_spk.is_empty() {
+                speaker_arg.clone()
+            } else {
+                resolved_spk.to_string()
+            };
+            for p_idx in 0..total_paras {
+                let text = STRESS_NOVEL_PARAGRAPHS[p_idx % STRESS_NOVEL_PARAGRAPHS.len()];
+                let opts = ParagraphSynthOptions {
+                    text: text.to_string(),
+                    speaker: speaker.clone(),
+                    language: auto_lang.to_string(),
+                    max_frames_per_sentence: Some(max_frames),
+                    eco_cool_mode: !burst_mode,
+                    seed: seed_base + (p_idx * 16) as u64,
+                    ..Default::default()
+                };
+                let (pcm, st) = synthesize_paragraph_f32(
+                    &ar_engine,
+                    &c2w,
+                    &profile,
+                    &opts,
+                    &CancelToken::new(),
+                )
+                .expect("Qwen3 stress synth");
+                min_rtf = min_rtf.min(st.rtf);
+                max_rtf = max_rtf.max(st.rtf);
+                total_audio_sec += st.audio_sec;
+                total_wall_ms += st.wall_ms;
+                let rss = read_vm_rss_mb();
+                let peak_rss = read_peak_rss_mb();
+                let temp = read_battery_temp_c();
+                if let Some(t) = temp {
+                    temp_peak = temp_peak.max(t);
+                }
+                println!(
+                    "  [para {}/{}] chars={} audio={:.2}s wall={:.2}s (s1={:.2}s b4_ar={:.2}s c2w={:.2}s) rtf={:.4} ttfa={:.1}ms vm_rss={:.1}MB peak_rss={:.1}MB temp={}",
+                    p_idx + 1,
+                    total_paras,
+                    text.chars().count(),
+                    st.audio_sec,
+                    st.wall_ms / 1000.0,
+                    st.s1_ms / 1000.0,
+                    st.batch_ar_ms / 1000.0,
+                    st.code2wav_ms / 1000.0,
+                    st.rtf,
+                    st.ttfa_ms,
+                    rss,
+                    peak_rss,
+                    temp.map(|t| format!("{t:.1}C")).unwrap_or_else(|| "n/a".into()),
+                );
+                if out_wav.is_some() {
+                    all_pcm.extend_from_slice(&pcm);
+                    all_pcm.resize(all_pcm.len() + (AUDIO_SAMPLE_RATE as usize * 300) / 1000, 0.0);
+                }
+                if let Some(spd) = paced_speed {
+                    let play_ms = (st.audio_sec * 1000.0) / spd;
+                    let sleep_ms = (play_ms - st.wall_ms).max(0.0) as u64;
+                    if sleep_ms > 0 && p_idx + 1 < total_paras {
+                        std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+                    }
+                }
+            }
+            AUDIO_SAMPLE_RATE
+        }
+        ModelArch::Unknown(other) => {
+            eprintln!("Unsupported .qtts model architecture for stress test: {other}");
+            std::process::exit(2);
+        }
+    };
+
+    let overall_rtf = total_wall_ms / (total_audio_sec * 1000.0).max(1e-6);
+    let rss_end = read_vm_rss_mb();
+    let peak_rss = read_peak_rss_mb();
+    println!(
+        "\n=== STRESS SUMMARY ===\n  \
+         total_chars={} | total_audio={:.2}s ({:.2} min) | total_wall={:.2}s\n  \
+         overall_rtf={:.4} (min={:.4}, max={:.4}) | 1.5x_ready={} | 2.0x_ready={}\n  \
+         vm_rss: {:.1}MB -> {:.1}MB (peak={:.1}MB) | temp: {} -> peak {:.1}C",
+        total_chars,
+        total_audio_sec,
+        total_audio_sec / 60.0,
+        total_wall_ms / 1000.0,
+        overall_rtf,
+        min_rtf,
+        max_rtf,
+        overall_rtf <= 0.667,
+        overall_rtf <= 0.50,
+        rss_start,
+        rss_end,
+        peak_rss,
+        temp_start.map(|t| format!("{t:.1}C")).unwrap_or_else(|| "n/a".into()),
+        temp_peak,
+    );
+
+    if let Some(wav_path) = out_wav {
+        write_wav_pcm16_mono(&wav_path, out_sr, &all_pcm).expect("write stress WAV");
+        println!("  Saved full stress chapter WAV -> {}", wav_path.display());
+    }
+}

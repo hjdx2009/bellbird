@@ -1,0 +1,19 @@
+[package]
+name = "voice-service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "voice_engine"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[features]
+default = ["mock-backend"]
+mock-backend = []
+kleidiai-backend = []
+
+[dependencies]
+voice-contract = { path = "../voice-contract" }
+voice-hal = { path = "../voice-hal" }
+voice-models = { path = "../voice-models" }

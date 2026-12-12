@@ -1,0 +1,32 @@
+//! Layer 1: Voice Model Pipelines built on top of `voice-hal`.
+//!
+//! - `mock`: Day-1 zero-weight mock pipeline so Track B (Client/UI/Kotlin Shell) can test
+//!   end-to-end with Legado without waiting for quantized weights.
+//! - `qwen3_tts`: Flagship `Qwen3-TTS-12Hz-1.7B-CustomVoice` pipeline (Track A target).
+
+pub mod code2wav;
+pub mod mock;
+pub mod qtts_format;
+pub mod qwen3_ar;
+pub mod qwen3_tokenizer;
+pub mod qwen3_tts;
+pub mod voxcpm15;
+
+use voice_contract::{CancelToken, ChunkMeta, SynthesisRequest, ThermalLevel, TtsError, VoiceInfo};
+
+/// Pull-mode PCM stream returned by any Voice pipeline.
+pub trait PcmStream: Send {
+    fn read_pcm_into(&mut self, out_buf: &mut [u8]) -> Result<Option<ChunkMeta>, TtsError>;
+}
+
+/// Model-agnostic Voice synthesis pipeline trait.
+pub trait VoicePipeline: Send + Sync {
+    fn pipeline_name(&self) -> &'static str;
+    fn list_voices(&self) -> Vec<VoiceInfo>;
+    fn synthesize_stream(
+        &self,
+        req: SynthesisRequest,
+        cancel: CancelToken,
+        thermal: ThermalLevel,
+    ) -> Result<Box<dyn PcmStream>, TtsError>;
+}

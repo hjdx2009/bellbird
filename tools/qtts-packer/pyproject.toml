@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qtts-packer"
+version = "0.1.0"
+description = "Offline packer converting Qwen3-TTS-12Hz-1.7B-CustomVoice into device-independent canonical .qtts containers"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+qtts-packer = "qtts_packer.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["qtts_packer*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

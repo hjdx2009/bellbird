@@ -1,0 +1,472 @@
+//! Device-independent canonical quantization formats shared by `.qtts` and `voice-hal`.
+//!
+//! Key architectural invariant:
+//! On-disk `.qtts` ALWAYS stores hardware-agnostic canonical tensors:
+//! - `Q4_0_G32`: Symmetric 4-bit block quantization (block size = 32), stored in split
+//!   `[scales_bf16: N*(K/32)*2B | quants_qsu4_s1s0: N*(K/2)*1B]` layout.
+//!   This exact split layout feeds Arm KleidiAI `kai_run_rhs_pack_nxk_qsi4c32p_qsu4c32s1s0`
+//!   zero-copy during on-device online repack AND works directly on x86_64/Metal/Scalar!
+//! - `Q8_0_G32`: Symmetric 8-bit block quantization (block size = 32), stored as
+//!   `[scales_bf16: N*(K/32)*2B | quants_i8: N*K*1B]`.
+//! - `F16` / `BF16` / `F32`: IEEE 754 standard little-endian row-major storage.
+
+use crate::arena::align_up;
+
+pub const DEFAULT_GROUP_SIZE: usize = 32;
+
+/// Canonical tensor data types supported in `.qtts` containers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+pub enum QuantDType {
+    F32 = 0,
+    F16 = 1,
+    Bf16 = 2,
+    Q8_0G32 = 3,
+    Q4_0G32 = 4,
+}
+
+impl QuantDType {
+    pub fn from_u16(v: u16) -> Option<Self> {
+        match v {
+            0 => Some(Self::F32),
+            1 => Some(Self::F16),
+            2 => Some(Self::Bf16),
+            3 => Some(Self::Q8_0G32),
+            4 => Some(Self::Q4_0G32),
+            _ => None,
+        }
+    }
+}
+
+/// Convert IEEE-754 `f32` to `bf16` (round-to-nearest-even).
+#[inline]
+pub fn bf16_from_f32(v: f32) -> u16 {
+    let bits = v.to_bits();
+    if v.is_nan() {
+        return ((bits >> 16) as u16) | 0x0040;
+    }
+    let lsb = (bits >> 16) & 1;
+    let rounding_bias = 0x7FFFu32 + lsb;
+    ((bits.wrapping_add(rounding_bias)) >> 16) as u16
+}
+
+/// Convert `bf16` back to IEEE-754 `f32`.
+#[inline]
+pub fn bf16_to_f32(bits: u16) -> f32 {
+    f32::from_bits((bits as u32) << 16)
+}
+
+/// Convert IEEE-754 `f32` to IEEE-754 `f16` (binary16).
+#[inline]
+pub fn f16_from_f32(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let frac = bits & 0x007F_FFFF;
+
+    if exp == 255 {
+        return sign | 0x7C00 | if frac != 0 { 0x0200 } else { 0 };
+    }
+    let new_exp = exp - 127 + 15;
+    if new_exp >= 31 {
+        return sign | 0x7C00;
+    }
+    if new_exp <= 0 {
+        if new_exp < -10 {
+            return sign;
+        }
+        let mant = (frac | 0x0080_0000) >> (1 - new_exp + 13);
+        return sign | (mant as u16);
+    }
+    let rounded = frac + 0x1000;
+    if rounded >= 0x0080_0000 {
+        return sign | (((new_exp + 1) as u16) << 10);
+    }
+    sign | ((new_exp as u16) << 10) | ((rounded >> 13) as u16)
+}
+
+/// Convert IEEE-754 `f16` (binary16) back to `f32`.
+#[inline]
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits & 0x8000) as u32) << 16;
+    let exp = ((bits >> 10) & 0x1F) as u32;
+    let frac = (bits & 0x03FF) as u32;
+
+    let f32_bits = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            let mut m = frac;
+            let mut e = 127 - 14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03FF;
+            sign | ((e as u32) << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7F80_0000 | (frac << 13)
+    } else {
+        sign | ((exp + (127 - 15)) << 23) | (frac << 13)
+    };
+    f32::from_bits(f32_bits)
+}
+
+/// Canonical device-independent `Q4_0_G32` matrix in `N x K` row-major orientation.
+#[derive(Debug, Clone)]
+pub struct CanonicalQ4G32 {
+    pub n: usize,
+    pub k: usize,
+    pub group_size: usize,
+    /// `[N, K / group_size]` BF16 block scales.
+    pub scales_bf16: Vec<u16>,
+    /// `[N, K / 2]` unsigned nibbles (`q_s4 + 8`, low nibble = k+0, high nibble = k+1).
+    pub quants_qsu4: Vec<u8>,
+}
+
+impl CanonicalQ4G32 {
+    /// Byte layout inside a `.qtts` tensor payload:
+    /// `[scales_bf16 (aligned to 64B) | quants_qsu4]`.
+    pub fn serialized_offsets(n: usize, k: usize, group_size: usize) -> (usize, usize, usize) {
+        let scales_bytes = n * (k / group_size) * 2;
+        let quants_offset = align_up(scales_bytes, 64);
+        let quants_bytes = n * (k / 2);
+        (scales_bytes, quants_offset, quants_offset + quants_bytes)
+    }
+
+    /// Borrow split `(scales_bf16_bytes, quants_qsu4_bytes)` directly from a `.qtts` payload slice.
+    pub fn split_payload(
+        payload: &[u8],
+        n: usize,
+        k: usize,
+        group_size: usize,
+    ) -> Option<(&[u8], &[u8])> {
+        let (scales_bytes, quants_offset, total) = Self::serialized_offsets(n, k, group_size);
+        if payload.len() < total {
+            return None;
+        }
+        let scales = &payload[..scales_bytes];
+        let quants = &payload[quants_offset..total];
+        Some((scales, quants))
+    }
+
+    /// Quantize an `[N, K]` `f32` matrix into canonical `Q4_0_G32` (KleidiAI `qsu4c32s1s0` + `bf16` scales).
+    pub fn quantize_from_f32(data: &[f32], n: usize, k: usize, group_size: usize) -> Self {
+        assert_eq!(data.len(), n * k);
+        assert!(group_size >= 32 && group_size % 32 == 0);
+        assert_eq!(k % group_size, 0);
+
+        let blocks_per_row = k / group_size;
+        let mut scales_bf16 = vec![0u16; n * blocks_per_row];
+        let mut quants_qsu4 = vec![0u8; n * (k / 2)];
+
+        for row in 0..n {
+            let src_row = &data[row * k..(row + 1) * k];
+            let dst_q_row = &mut quants_qsu4[row * (k / 2)..(row + 1) * (k / 2)];
+            for b in 0..blocks_per_row {
+                let block = &src_row[b * group_size..(b + 1) * group_size];
+                let mut amax = 0.0f32;
+                let mut max_signed = 0.0f32;
+                for &v in block {
+                    let av = v.abs();
+                    if av > amax {
+                        amax = av;
+                        max_signed = v;
+                    }
+                }
+                // Match KleidiAI/GGML symmetric convention: scale = max_signed / -8.0
+                let scale = max_signed / -8.0;
+                let scale_bf16 = bf16_from_f32(scale);
+                let scale_eff = bf16_to_f32(scale_bf16);
+                let inv_scale = if scale_eff != 0.0 {
+                    1.0 / scale_eff
+                } else {
+                    0.0
+                };
+                scales_bf16[row * blocks_per_row + b] = scale_bf16;
+
+                let q_base = b * (group_size / 2);
+                for i in (0..group_size).step_by(2) {
+                    let q0 = (block[i] * inv_scale).round().clamp(-8.0, 7.0) as i32;
+                    let q1 = (block[i + 1] * inv_scale).round().clamp(-8.0, 7.0) as i32;
+                    let u0 = (q0 + 8) as u8;
+                    let u1 = (q1 + 8) as u8;
+                    dst_q_row[q_base + (i >> 1)] = u0 | (u1 << 4);
+                }
+            }
+        }
+
+        Self {
+            n,
+            k,
+            group_size,
+            scales_bf16,
+            quants_qsu4,
+        }
+    }
+
+    /// Serialize into canonical `.qtts` payload bytes (`[scales_bf16 | pad64 | quants_qsu4]`).
+    pub fn to_payload_bytes(&self) -> Vec<u8> {
+        let (_, quants_offset, total) = Self::serialized_offsets(self.n, self.k, self.group_size);
+        let mut out = vec![0u8; total];
+        for (idx, &sc) in self.scales_bf16.iter().enumerate() {
+            let le = sc.to_le_bytes();
+            out[idx * 2] = le[0];
+            out[idx * 2 + 1] = le[1];
+        }
+        out[quants_offset..total].copy_from_slice(&self.quants_qsu4);
+        out
+    }
+
+    /// Dequantize back to `[N, K]` `f32` (for numerical verification).
+    pub fn dequantize_to_f32(&self) -> Vec<f32> {
+        let blocks_per_row = self.k / self.group_size;
+        let mut out = vec![0.0f32; self.n * self.k];
+        for row in 0..self.n {
+            let q_row = &self.quants_qsu4[row * (self.k / 2)..(row + 1) * (self.k / 2)];
+            let dst_row = &mut out[row * self.k..(row + 1) * self.k];
+            for b in 0..blocks_per_row {
+                let scale = bf16_to_f32(self.scales_bf16[row * blocks_per_row + b]);
+                let q_base = b * (self.group_size / 2);
+                let d_base = b * self.group_size;
+                for i in (0..self.group_size).step_by(2) {
+                    let byte = q_row[q_base + (i >> 1)];
+                    let w0 = (byte & 0x0F) as i32 - 8;
+                    let w1 = (byte >> 4) as i32 - 8;
+                    dst_row[d_base + i] = w0 as f32 * scale;
+                    dst_row[d_base + i + 1] = w1 as f32 * scale;
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Canonical device-independent `Q8_0_G32` matrix in `N x K` row-major orientation
+/// (used for Code Predictor's 15 `lm_head`s and sensitive projections).
+#[derive(Debug, Clone)]
+pub struct CanonicalQ8G32 {
+    pub n: usize,
+    pub k: usize,
+    pub group_size: usize,
+    pub scales_bf16: Vec<u16>,
+    pub quants_i8: Vec<i8>,
+}
+
+/// Borrowed zero-copy view over a canonical `Q8_0_G32` matrix inside an `mmap`'d `.qtts` file
+/// or owned `CanonicalQ8G32`.
+#[derive(Debug, Clone, Copy)]
+pub struct CanonicalQ8G32View<'a> {
+    pub n: usize,
+    pub k: usize,
+    pub group_size: usize,
+    pub scales_bf16: &'a [u16],
+    pub quants_i8: &'a [i8],
+}
+
+impl<'a> CanonicalQ8G32View<'a> {
+    /// Zero-copy borrow from a 64-byte aligned `.qtts` `Q8_0_G32` payload slice
+    /// (`[scales_bf16 | pad64 | quants_i8]`).
+    pub fn from_payload(
+        payload: &'a [u8],
+        n: usize,
+        k: usize,
+        group_size: usize,
+    ) -> Option<Self> {
+        if group_size == 0 || k % group_size != 0 {
+            return None;
+        }
+        let (scales_bytes, quants_offset, total) =
+            CanonicalQ8G32::serialized_offsets(n, k, group_size);
+        if payload.len() < total {
+            return None;
+        }
+        // `.qtts` tensor payloads are 64-byte aligned; verify u16 alignment on little-endian hosts.
+        if (payload.as_ptr() as usize) % std::mem::align_of::<u16>() != 0 {
+            return None;
+        }
+        #[cfg(target_endian = "little")]
+        let scales_bf16 = unsafe {
+            std::slice::from_raw_parts(payload.as_ptr() as *const u16, scales_bytes / 2)
+        };
+        #[cfg(not(target_endian = "little"))]
+        {
+            return None;
+        }
+        let quants_i8 = unsafe {
+            std::slice::from_raw_parts(
+                payload.as_ptr().add(quants_offset) as *const i8,
+                n * k,
+            )
+        };
+        Some(Self {
+            n,
+            k,
+            group_size,
+            scales_bf16,
+            quants_i8,
+        })
+    }
+
+    /// Zero-copy dequantization of a single row `row in 0..n` into `dst[0..k]` (embedding lookup).
+    #[inline]
+    pub fn dequantize_row(&self, row: usize, dst: &mut [f32]) {
+        debug_assert!(row < self.n);
+        debug_assert_eq!(dst.len(), self.k);
+        let blocks_per_row = self.k / self.group_size;
+        let sc_row = &self.scales_bf16[row * blocks_per_row..(row + 1) * blocks_per_row];
+        let q_row = &self.quants_i8[row * self.k..(row + 1) * self.k];
+        for b in 0..blocks_per_row {
+            let scale = bf16_to_f32(sc_row[b]);
+            let base = b * self.group_size;
+            for i in 0..self.group_size {
+                dst[base + i] = q_row[base + i] as f32 * scale;
+            }
+        }
+    }
+
+    /// Zero-copy dequantization of a single row `row in 0..n`, adding directly into `dst[0..k]`.
+    #[inline]
+    pub fn add_dequantized_row(&self, row: usize, dst: &mut [f32]) {
+        debug_assert!(row < self.n);
+        debug_assert_eq!(dst.len(), self.k);
+        let blocks_per_row = self.k / self.group_size;
+        let sc_row = &self.scales_bf16[row * blocks_per_row..(row + 1) * blocks_per_row];
+        let q_row = &self.quants_i8[row * self.k..(row + 1) * self.k];
+        for b in 0..blocks_per_row {
+            let scale = bf16_to_f32(sc_row[b]);
+            let base = b * self.group_size;
+            for i in 0..self.group_size {
+                dst[base + i] += q_row[base + i] as f32 * scale;
+            }
+        }
+    }
+}
+
+impl CanonicalQ8G32 {
+    pub fn as_view(&self) -> CanonicalQ8G32View<'_> {
+        CanonicalQ8G32View {
+            n: self.n,
+            k: self.k,
+            group_size: self.group_size,
+            scales_bf16: &self.scales_bf16,
+            quants_i8: &self.quants_i8,
+        }
+    }
+
+    pub fn serialized_offsets(n: usize, k: usize, group_size: usize) -> (usize, usize, usize) {
+        let scales_bytes = n * (k / group_size) * 2;
+        let quants_offset = align_up(scales_bytes, 64);
+        let quants_bytes = n * k;
+        (scales_bytes, quants_offset, quants_offset + quants_bytes)
+    }
+
+    pub fn quantize_from_f32(data: &[f32], n: usize, k: usize, group_size: usize) -> Self {
+        assert_eq!(data.len(), n * k);
+        assert!(group_size >= 32 && group_size % 32 == 0);
+        assert_eq!(k % group_size, 0);
+
+        let blocks_per_row = k / group_size;
+        let mut scales_bf16 = vec![0u16; n * blocks_per_row];
+        let mut quants_i8 = vec![0i8; n * k];
+
+        for row in 0..n {
+            let src = &data[row * k..(row + 1) * k];
+            let dst = &mut quants_i8[row * k..(row + 1) * k];
+            for b in 0..blocks_per_row {
+                let block = &src[b * group_size..(b + 1) * group_size];
+                let amax = block.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
+                let scale = amax / 127.0;
+                let sc_bf16 = bf16_from_f32(scale);
+                let sc_eff = bf16_to_f32(sc_bf16);
+                let inv = if sc_eff != 0.0 { 1.0 / sc_eff } else { 0.0 };
+                scales_bf16[row * blocks_per_row + b] = sc_bf16;
+                for i in 0..group_size {
+                    dst[b * group_size + i] = (block[i] * inv).round().clamp(-127.0, 127.0) as i8;
+                }
+            }
+        }
+
+        Self {
+            n,
+            k,
+            group_size,
+            scales_bf16,
+            quants_i8,
+        }
+    }
+
+    pub fn to_payload_bytes(&self) -> Vec<u8> {
+        let (_, quants_offset, total) = Self::serialized_offsets(self.n, self.k, self.group_size);
+        let mut out = vec![0u8; total];
+        for (idx, &sc) in self.scales_bf16.iter().enumerate() {
+            let le = sc.to_le_bytes();
+            out[idx * 2] = le[0];
+            out[idx * 2 + 1] = le[1];
+        }
+        let q_bytes: &[u8] =
+            unsafe { std::slice::from_raw_parts(self.quants_i8.as_ptr() as *const u8, self.quants_i8.len()) };
+        out[quants_offset..total].copy_from_slice(q_bytes);
+        out
+    }
+
+    pub fn dequantize_to_f32(&self) -> Vec<f32> {
+        let blocks_per_row = self.k / self.group_size;
+        let mut out = vec![0.0f32; self.n * self.k];
+        for row in 0..self.n {
+            for b in 0..blocks_per_row {
+                let scale = bf16_to_f32(self.scales_bf16[row * blocks_per_row + b]);
+                let base = row * self.k + b * self.group_size;
+                for i in 0..self.group_size {
+                    out[base + i] = self.quants_i8[base + i] as f32 * scale;
+                }
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn q4_0_g32_roundtrip_accuracy_and_payload_split() {
+        let n = 16;
+        let k = 64;
+        let mut data = vec![0.0f32; n * k];
+        for (i, v) in data.iter_mut().enumerate() {
+            *v = ((i as f32 * 0.137).sin()) * 0.8;
+        }
+        let q4 = CanonicalQ4G32::quantize_from_f32(&data, n, k, 32);
+        let payload = q4.to_payload_bytes();
+        let (sc_bytes, q_bytes) = CanonicalQ4G32::split_payload(&payload, n, k, 32).unwrap();
+        assert_eq!(sc_bytes.len(), n * 2 * 2);
+        assert_eq!(q_bytes.len(), n * (k / 2));
+
+        let deq = q4.dequantize_to_f32();
+        let max_err = data
+            .iter()
+            .zip(deq.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        // Theoretical max error for 4-bit symmetric [-8, 7] with |x| <= 0.8 is ~0.8/8 = 0.10 (+ BF16 ULP)
+        assert!(max_err < 0.11, "Q4_0_G32 max_err too high: {max_err}");
+    }
+
+    #[test]
+    fn q8_0_g32_roundtrip_high_precision() {
+        let n = 8;
+        let k = 64;
+        let data: Vec<f32> = (0..n * k).map(|i| ((i as f32) * 0.21).cos()).collect();
+        let q8 = CanonicalQ8G32::quantize_from_f32(&data, n, k, 32);
+        let deq = q8.dequantize_to_f32();
+        let max_err = data
+            .iter()
+            .zip(deq.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 0.015, "Q8_0_G32 max_err too high: {max_err}");
+    }
+}

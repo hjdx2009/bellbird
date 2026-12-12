@@ -1,0 +1,535 @@
+//! Runtime CPU ISA & multi-cluster topology discovery.
+//!
+//! - On ARM64 Linux/Android: reads real `getauxval(AT_HWCAP / AT_HWCAP2)` to dispatch
+//!   `SME2 -> i8mm -> DotProd (sdot) -> Scalar` without relying on compile-time assumptions.
+//! - Dynamically discovers frequency clusters & L2 cache domains from `/sys/devices/system/cpu`
+//!   so little cores (e.g. Cortex-A520) are excluded from synchronous GEMV barriers and
+//!   Prime vs Perf clusters are separated cleanly (e.g. SM8750 2×Prime + 6×Perf).
+
+use std::collections::BTreeMap;
+use voice_contract::ThermalLevel;
+
+/// Detected SIMD / Matrix ISA acceleration tier (ordered highest to lowest).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum IsaTier {
+    ArmSme2 = 3,    // Snapdragon 8 Elite Gen 5 (SM8850), Apple M4+
+    ArmI8mm = 2,    // Snapdragon 8 Elite (SM8750 / Xiaomi 15), 8 Gen 3
+    ArmDotProd = 1, // Legacy ARMv8.2+ fallback (`sdot`)
+    X86Avx512 = 10, // Server / workstation x86_64
+    X86Avx2 = 11,   // Consumer x86_64
+    Scalar = 0,     // Portable fallback
+}
+
+impl IsaTier {
+    /// Short canonical tag used in `.repack` cache filenames and headers.
+    pub const fn cache_tag(self) -> &'static str {
+        match self {
+            Self::ArmSme2 => "arm_sme2",
+            Self::ArmI8mm => "arm_i8mm",
+            Self::ArmDotProd => "arm_sdot",
+            Self::X86Avx512 => "x86_avx512",
+            Self::X86Avx2 => "x86_avx2",
+            Self::Scalar => "scalar",
+        }
+    }
+
+    /// Map `IsaTier` to the C bridge `VoiceKaiIsaTag`.
+    pub const fn kleidiai_isa_tag(self) -> u32 {
+        match self {
+            Self::ArmSme2 => 3,
+            Self::ArmI8mm => 2,
+            Self::ArmDotProd => 1,
+            Self::X86Avx512 | Self::X86Avx2 | Self::Scalar => 0,
+        }
+    }
+}
+
+/// Detailed hardware ISA capability flags observed at runtime.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IsaFeatures {
+    pub arm_fp16: bool,
+    pub arm_dotprod: bool,
+    pub arm_i8mm: bool,
+    pub arm_bf16: bool,
+    pub arm_sve2: bool,
+    pub arm_sme: bool,
+    pub arm_sme2: bool,
+    pub x86_avx2: bool,
+    pub x86_avx512f: bool,
+    pub raw_hwcap: u64,
+    pub raw_hwcap2: u64,
+}
+
+impl IsaFeatures {
+    /// Decode Linux/Android AArch64 `AT_HWCAP` and `AT_HWCAP2` bitmasks.
+    /// Bit positions verified against Android NDK r29 `<asm/hwcap.h>`.
+    pub const fn from_arm64_hwcaps(hwcap: u64, hwcap2: u64) -> Self {
+        const HWCAP_ASIMDHP: u64 = 1 << 10;
+        const HWCAP_ASIMDDP: u64 = 1 << 20;
+        const HWCAP2_SVE2: u64 = 1 << 1;
+        const HWCAP2_I8MM: u64 = 1 << 13;
+        const HWCAP2_BF16: u64 = 1 << 14;
+        const HWCAP2_SME: u64 = 1 << 23;
+        const HWCAP2_SME2: u64 = 1 << 37;
+
+        Self {
+            arm_fp16: (hwcap & HWCAP_ASIMDHP) != 0,
+            arm_dotprod: (hwcap & HWCAP_ASIMDDP) != 0,
+            arm_i8mm: (hwcap2 & HWCAP2_I8MM) != 0,
+            arm_bf16: (hwcap2 & HWCAP2_BF16) != 0,
+            arm_sve2: (hwcap2 & HWCAP2_SVE2) != 0,
+            arm_sme: (hwcap2 & HWCAP2_SME) != 0,
+            arm_sme2: (hwcap2 & HWCAP2_SME2) != 0,
+            x86_avx2: false,
+            x86_avx512f: false,
+            raw_hwcap: hwcap,
+            raw_hwcap2: hwcap2,
+        }
+    }
+
+    /// Resolve highest supported `IsaTier` (`SME2 -> i8mm -> sdot -> x86 -> Scalar`).
+    pub const fn best_tier(&self) -> IsaTier {
+        if self.arm_sme2 {
+            IsaTier::ArmSme2
+        } else if self.arm_i8mm {
+            IsaTier::ArmI8mm
+        } else if self.arm_dotprod {
+            IsaTier::ArmDotProd
+        } else if self.x86_avx512f {
+            IsaTier::X86Avx512
+        } else if self.x86_avx2 {
+            IsaTier::X86Avx2
+        } else {
+            IsaTier::Scalar
+        }
+    }
+}
+
+/// Functional tier of a discovered CPU frequency/cache cluster.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClusterKind {
+    Prime,
+    Perf,
+    Little,
+    Uniform,
+}
+
+/// CPU frequency & L2 cache cluster discovered dynamically from `/sys/devices/system/cpu`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CpuCluster {
+    pub kind: ClusterKind,
+    pub max_freq_khz: u64,
+    pub l2_cache_kb: u64,
+    pub core_ids: Vec<usize>,
+}
+
+/// Runtime hardware profile discovered on startup.
+#[derive(Debug, Clone)]
+pub struct DeviceProfile {
+    pub arch: &'static str,
+    pub isa_tier: IsaTier,
+    pub isa_features: IsaFeatures,
+    pub logical_cores: usize,
+    /// Sorted from highest frequency (Prime) to lowest (Little/Efficiency).
+    pub clusters: Vec<CpuCluster>,
+    /// Recommended max steady-state batch size for intra-paragraph parallel decode.
+    pub recommended_batch_size: usize,
+}
+
+impl DeviceProfile {
+    /// Discover host hardware topology and select optimal execution defaults.
+    pub fn probe() -> Self {
+        let logical_cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let isa_features = probe_isa_features();
+        let clusters = probe_linux_cpu_clusters(logical_cores);
+        Self::from_discovered(std::env::consts::ARCH, isa_features, logical_cores, clusters)
+    }
+
+    /// Construct a `DeviceProfile` from already-discovered topology (useful for unit tests
+    /// simulating Snapdragon 8 Elite SM8750, 8 Gen 3 SM8650, or mid-range SoCs).
+    pub fn from_discovered(
+        arch: &'static str,
+        isa_features: IsaFeatures,
+        logical_cores: usize,
+        raw_clusters: Vec<CpuCluster>,
+    ) -> Self {
+        let isa_tier = isa_features.best_tier();
+        let clusters = classify_clusters(raw_clusters);
+        let non_little_cores: usize = clusters
+            .iter()
+            .filter(|c| c.kind != ClusterKind::Little)
+            .map(|c| c.core_ids.len())
+            .sum();
+        let high_perf = if non_little_cores > 0 {
+            non_little_cores
+        } else {
+            logical_cores
+        };
+
+        let recommended_batch_size = if high_perf >= 6
+            && matches!(
+                isa_tier,
+                IsaTier::ArmSme2 | IsaTier::ArmI8mm | IsaTier::X86Avx512 | IsaTier::X86Avx2
+            ) {
+            4
+        } else if high_perf >= 4 {
+            2
+        } else {
+            1
+        };
+
+        Self {
+            arch,
+            isa_tier,
+            isa_features,
+            logical_cores,
+            clusters,
+            recommended_batch_size,
+        }
+    }
+
+    /// Compute active batch size adapted to current OS thermal status.
+    pub fn effective_batch_size(&self, thermal: ThermalLevel) -> usize {
+        match thermal {
+            ThermalLevel::None | ThermalLevel::Light => self.recommended_batch_size,
+            ThermalLevel::Moderate => self.recommended_batch_size.min(2),
+            ThermalLevel::Severe | ThermalLevel::Critical => 1,
+        }
+    }
+
+    /// Return Prime cluster core IDs (for cold-start Prefill & S1 TTFA burst).
+    pub fn prime_cores(&self) -> Vec<usize> {
+        let primes: Vec<usize> = self
+            .clusters
+            .iter()
+            .filter(|c| c.kind == ClusterKind::Prime)
+            .flat_map(|c| c.core_ids.iter().copied())
+            .collect();
+        if !primes.is_empty() {
+            return primes;
+        }
+        self.all_non_little_cores().into_iter().take(2).collect()
+    }
+
+    /// Return all non-little cores (automatically excludes efficiency A520-class cores
+    /// to prevent straggler effects in synchronous GEMV barriers).
+    pub fn all_non_little_cores(&self) -> Vec<usize> {
+        let cores: Vec<usize> = self
+            .clusters
+            .iter()
+            .filter(|c| c.kind != ClusterKind::Little)
+            .flat_map(|c| c.core_ids.iter().copied())
+            .collect();
+        if !cores.is_empty() {
+            return cores;
+        }
+        (0..self.logical_cores).collect()
+    }
+
+    /// Return core IDs for steady-state Perf cluster (excluding small efficiency cores and
+    /// avoiding high-watt Prime cores on all-big dual-cluster chips like SM8750).
+    pub fn steady_perf_cores(&self) -> Vec<usize> {
+        let perf: Vec<usize> = self
+            .clusters
+            .iter()
+            .filter(|c| c.kind == ClusterKind::Perf)
+            .flat_map(|c| c.core_ids.iter().copied())
+            .collect();
+        if perf.len() >= 4 {
+            return perf;
+        }
+        let non_little = self.all_non_little_cores();
+        if non_little.len() > 6 {
+            return non_little.into_iter().take(6).collect();
+        }
+        non_little
+    }
+
+    /// Recommended core assignment for Stage 1 (AR Talker + Code Predictor) workers.
+    /// On SM8750 (2 Prime + 6 Perf), returns the 6 Perf cores (fastest for `Batch = 1` GEMV).
+    pub fn ar_worker_cores(&self) -> Vec<usize> {
+        self.steady_perf_cores()
+    }
+
+    /// Batch-aware core assignment for Stage 1 (AR Talker + Code Predictor) workers.
+    ///
+    /// Empirically verified on Xiaomi 15 (SM8750, 2×Prime + 6×Perf):
+    /// - `batch == 1`: 6 Perf cores is fastest for memory-bound GEMV (`16.38 ms/frame` CP).
+    /// - `batch >= 2`: **4 Perf cores** is the golden L2 sweet spot for KleidiAI `i8mm` TinyGEMM
+    ///   (`9.51 ms/effective frame` CP, avoiding L2 bandwidth thrashing observed at 6 Perf cores).
+    pub fn ar_worker_cores_for_batch(&self, batch_size: usize) -> Vec<usize> {
+        let mut cores = self.ar_worker_cores();
+        if batch_size >= 2 && cores.len() > 4 {
+            cores.truncate(4);
+        }
+        cores
+    }
+
+    /// Recommended core assignment for Stage 2 (Async Code2Wav Vocoder) workers.
+    /// On SM8750 (2 Prime + 6 Perf), isolates Vocoder onto the 2 Prime cores so AR and
+    /// Vocoder overlap with zero L2 thrashing!
+    pub fn vocoder_worker_cores(&self) -> Vec<usize> {
+        if self.clusters.len() == 2
+            && self.clusters[0].kind == ClusterKind::Prime
+            && self.clusters[1].kind == ClusterKind::Perf
+        {
+            return self.clusters[0].core_ids.clone();
+        }
+        let non_little = self.all_non_little_cores();
+        if non_little.len() >= 4 {
+            non_little[..2].to_vec()
+        } else {
+            non_little
+        }
+    }
+
+    /// Total L2 cache size (KB) across all unique clusters (best-effort from sysfs).
+    pub fn total_cluster_l2_kb(&self) -> u64 {
+        self.clusters.iter().map(|c| c.l2_cache_kb).sum()
+    }
+}
+
+/// Classify sorted (descending max_freq_khz) clusters into Prime / Perf / Little / Uniform.
+pub fn classify_clusters(mut clusters: Vec<CpuCluster>) -> Vec<CpuCluster> {
+    if clusters.is_empty() {
+        return clusters;
+    }
+    clusters.sort_by(|a, b| b.max_freq_khz.cmp(&a.max_freq_khz));
+    for c in &mut clusters {
+        c.core_ids.sort_unstable();
+        c.core_ids.dedup();
+    }
+
+    match clusters.len() {
+        1 => {
+            clusters[0].kind = ClusterKind::Uniform;
+        }
+        2 => {
+            let hi = clusters[0].max_freq_khz;
+            let lo = clusters[1].max_freq_khz;
+            // Distinguish all-big dual-cluster (SM8750: 4.32GHz + 3.53GHz, ratio >= 0.72)
+            // vs big.LITTLE dual-cluster (e.g. 2.8GHz + 1.8GHz, ratio < 0.72).
+            let is_all_big = hi == 0 || (lo * 100 >= hi * 72);
+            if is_all_big {
+                clusters[0].kind = ClusterKind::Prime;
+                clusters[1].kind = ClusterKind::Perf;
+            } else {
+                clusters[0].kind = ClusterKind::Perf;
+                clusters[1].kind = ClusterKind::Little;
+            }
+        }
+        _ => {
+            // 3+ frequency domains (e.g., SM8650 1×X4 + 5×A720 + 2×A520):
+            // highest = Prime, middle = Perf, lowest = Little (excluded from sync GEMV).
+            let last = clusters.len() - 1;
+            clusters[0].kind = ClusterKind::Prime;
+            for c in &mut clusters[1..last] {
+                c.kind = ClusterKind::Perf;
+            }
+            clusters[last].kind = ClusterKind::Little;
+        }
+    }
+    clusters
+}
+
+fn parse_sysfs_cache_kb(raw: &str) -> u64 {
+    let s = raw.trim();
+    if let Some(v) = s.strip_suffix('K') {
+        v.parse::<u64>().unwrap_or(0)
+    } else if let Some(v) = s.strip_suffix('M') {
+        v.parse::<u64>().unwrap_or(0) * 1024
+    } else {
+        s.parse::<u64>().unwrap_or(0) / 1024
+    }
+}
+
+fn probe_linux_cpu_clusters(logical_cores: usize) -> Vec<CpuCluster> {
+    let mut by_freq: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+    let mut l2_by_core: BTreeMap<usize, u64> = BTreeMap::new();
+
+    for id in 0..logical_cores {
+        let freq = std::fs::read_to_string(format!(
+            "/sys/devices/system/cpu/cpu{id}/cpufreq/cpuinfo_max_freq"
+        ))
+        .or_else(|_| {
+            std::fs::read_to_string(format!(
+                "/sys/devices/system/cpu/cpu{id}/cpufreq/scaling_max_freq"
+            ))
+        })
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+
+        let l2_kb = std::fs::read_to_string(format!(
+            "/sys/devices/system/cpu/cpu{id}/cache/index2/size"
+        ))
+        .ok()
+        .map(|s| parse_sysfs_cache_kb(&s))
+        .unwrap_or(0);
+
+        if freq > 0 {
+            by_freq.entry(freq).or_default().push(id);
+        }
+        if l2_kb > 0 {
+            l2_by_core.insert(id, l2_kb);
+        }
+    }
+
+    if by_freq.is_empty() {
+        let l2_kb = l2_by_core.values().copied().max().unwrap_or(0);
+        return vec![CpuCluster {
+            kind: ClusterKind::Uniform,
+            max_freq_khz: 0,
+            l2_cache_kb: l2_kb,
+            core_ids: (0..logical_cores).collect(),
+        }];
+    }
+
+    by_freq
+        .into_iter()
+        .map(|(max_freq_khz, core_ids)| {
+            let l2_cache_kb = core_ids
+                .iter()
+                .filter_map(|id| l2_by_core.get(id).copied())
+                .max()
+                .unwrap_or(0);
+            CpuCluster {
+                kind: ClusterKind::Uniform,
+                max_freq_khz,
+                l2_cache_kb,
+                core_ids,
+            }
+        })
+        .collect()
+}
+
+/// Probe runtime CPU ISA features.
+/// On AArch64 Linux/Android, calls `libc::getauxval(AT_HWCAP)` and `libc::getauxval(AT_HWCAP2)`.
+pub fn probe_isa_features() -> IsaFeatures {
+    #[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android")))]
+    {
+        // Safety: `getauxval` is async-signal-safe and standard on Linux glibc & Android Bionic.
+        let hwcap = unsafe { libc::getauxval(libc::AT_HWCAP) as u64 };
+        let hwcap2 = unsafe { libc::getauxval(libc::AT_HWCAP2) as u64 };
+        return IsaFeatures::from_arm64_hwcaps(hwcap, hwcap2);
+    }
+
+    #[cfg(all(target_arch = "aarch64", not(any(target_os = "linux", target_os = "android"))))]
+    {
+        return IsaFeatures {
+            arm_fp16: cfg!(target_feature = "fp16"),
+            arm_dotprod: cfg!(target_feature = "dotprod"),
+            arm_i8mm: cfg!(target_feature = "i8mm"),
+            ..Default::default()
+        };
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        return IsaFeatures {
+            x86_avx2: std::is_x86_feature_detected!("avx2"),
+            x86_avx512f: std::is_x86_feature_detected!("avx512f"),
+            ..Default::default()
+        };
+    }
+
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        IsaFeatures::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_arm64_hwcap_hierarchy_sme2_i8mm_sdot() {
+        // SM8750 (Snapdragon 8 Elite): dotprod + fp16 + i8mm, NO sve2/sme2
+        let sm8750 = IsaFeatures::from_arm64_hwcaps((1 << 10) | (1 << 20), 1 << 13);
+        assert!(sm8750.arm_fp16);
+        assert!(sm8750.arm_dotprod);
+        assert!(sm8750.arm_i8mm);
+        assert!(!sm8750.arm_sme2);
+        assert_eq!(sm8750.best_tier(), IsaTier::ArmI8mm);
+
+        // SM8850 (Snapdragon 8 Elite Gen 5): dotprod + i8mm + sve2 + sme + sme2
+        let sm8850 = IsaFeatures::from_arm64_hwcaps(
+            (1 << 10) | (1 << 20),
+            (1 << 1) | (1 << 13) | (1 << 23) | (1 << 37),
+        );
+        assert!(sm8850.arm_sme2);
+        assert_eq!(sm8850.best_tier(), IsaTier::ArmSme2);
+
+        // Legacy ARMv8.2+ (sdot only)
+        let legacy = IsaFeatures::from_arm64_hwcaps(1 << 20, 0);
+        assert_eq!(legacy.best_tier(), IsaTier::ArmDotProd);
+    }
+
+    #[test]
+    fn classifies_snapdragon_8_elite_sm8750_dual_all_big_clusters() {
+        let sm8750_isa = IsaFeatures::from_arm64_hwcaps((1 << 10) | (1 << 20), 1 << 13);
+        let raw = vec![
+            CpuCluster {
+                kind: ClusterKind::Uniform,
+                max_freq_khz: 3_532_800,
+                l2_cache_kb: 12_288,
+                core_ids: vec![0, 1, 2, 3, 4, 5],
+            },
+            CpuCluster {
+                kind: ClusterKind::Uniform,
+                max_freq_khz: 4_320_000,
+                l2_cache_kb: 12_288,
+                core_ids: vec![6, 7],
+            },
+        ];
+        let profile = DeviceProfile::from_discovered("aarch64", sm8750_isa, 8, raw);
+        assert_eq!(profile.isa_tier, IsaTier::ArmI8mm);
+        assert_eq!(profile.clusters[0].kind, ClusterKind::Prime);
+        assert_eq!(profile.clusters[1].kind, ClusterKind::Perf);
+        assert_eq!(profile.prime_cores(), vec![6, 7]);
+        assert_eq!(profile.steady_perf_cores(), vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(profile.ar_worker_cores_for_batch(1), vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(profile.ar_worker_cores_for_batch(2), vec![0, 1, 2, 3]);
+        assert_eq!(profile.ar_worker_cores_for_batch(4), vec![0, 1, 2, 3]);
+        assert_eq!(profile.vocoder_worker_cores(), vec![6, 7]);
+        assert_eq!(profile.recommended_batch_size, 4);
+        assert_eq!(profile.effective_batch_size(ThermalLevel::Moderate), 2);
+        assert_eq!(profile.effective_batch_size(ThermalLevel::Severe), 1);
+    }
+
+    #[test]
+    fn excludes_little_a520_cores_on_tri_cluster_sm8650() {
+        let sm8650_isa = IsaFeatures::from_arm64_hwcaps((1 << 10) | (1 << 20), (1 << 1) | (1 << 13));
+        let raw = vec![
+            CpuCluster {
+                kind: ClusterKind::Uniform,
+                max_freq_khz: 2_265_600,
+                l2_cache_kb: 512,
+                core_ids: vec![0, 1],
+            },
+            CpuCluster {
+                kind: ClusterKind::Uniform,
+                max_freq_khz: 3_148_800,
+                l2_cache_kb: 2_560,
+                core_ids: vec![2, 3, 4, 5, 6],
+            },
+            CpuCluster {
+                kind: ClusterKind::Uniform,
+                max_freq_khz: 3_302_400,
+                l2_cache_kb: 2_048,
+                core_ids: vec![7],
+            },
+        ];
+        let profile = DeviceProfile::from_discovered("aarch64", sm8650_isa, 8, raw);
+        assert_eq!(profile.clusters[2].kind, ClusterKind::Little);
+        assert_eq!(profile.all_non_little_cores(), vec![7, 2, 3, 4, 5, 6]);
+        assert_eq!(profile.steady_perf_cores(), vec![2, 3, 4, 5, 6]);
+        assert_eq!(profile.ar_worker_cores_for_batch(1), vec![2, 3, 4, 5, 6]);
+        assert_eq!(profile.ar_worker_cores_for_batch(4), vec![2, 3, 4, 5]);
+        assert_eq!(profile.recommended_batch_size, 4);
+    }
+}

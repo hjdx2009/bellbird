@@ -1,0 +1,12 @@
+/target
+**/*.rs.bk
+*.qtts
+*.repack
+*.safetensors
+*.wav
+*.pcm
+.DS_Store
+__pycache__/
+.venv/
+app/build/
+app/.dart_tool/

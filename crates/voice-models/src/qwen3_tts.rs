@@ -1,0 +1,1703 @@
+//! End-to-end `Qwen3-TTS-12Hz-1.7B-CustomVoice` Pipeline (`VoicePipeline` + `PcmStream`).
+//!
+//! Architecture:
+//! - Talker: 28L Qwen3 GQA (`H=2048, I=6144, heads=16, kv=8, head_dim=128`), 1 step/frame @ 12.5Hz
+//! - Code Predictor: 5L (`H=1024, I=3072`), 15 sequential steps/frame (`L <= 16` L1-resident KV)
+//! - Speech Decoder (`Code2Wav`): 8L causal Transformer + SnakeBeta ConvNet upsampling 1920× -> 24kHz
+//! - Exit Time-Scaler: `SonicTimeScaler` (`0.5× .. 2.5×` pitch-preserving WSOLA)
+//! - Cancellation: atomic `CancelToken` checked per Talker layer, per AR frame, per Code2Wav stage,
+//!   and every 5 ms while awaiting stream chunks (`< 20ms` cancellation SLA).
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use voice_contract::{
+    CancelToken, ChunkMeta, ModelSource, SynthesisRequest, ThermalLevel, TtsError, VoiceInfo,
+    AUDIO_BYTES_PER_SAMPLE, AUDIO_SAMPLE_RATE,
+};
+use voice_hal::dsp::{f32_to_pcm16_le, SonicTimeScaler};
+use voice_hal::thread_pool::pin_current_thread_to_core;
+use voice_hal::{ClusterRole, ClusterThreadPool, DeviceProfile, RepackCache};
+
+use crate::code2wav::{Code2WavDecoder, Code2WavDims};
+use crate::qtts_format::QttsContainer;
+use crate::qwen3_ar::{
+    ArGenerateConfig, Qwen3ArDims, Qwen3ArEngine, MAX_AR_BATCH_SIZE, NUM_CODEBOOKS,
+};
+use crate::{PcmStream, VoicePipeline};
+
+/// Canonical `.qtts` container magic header (`QTTS0001`).
+pub const QTTS_MAGIC: &[u8; 8] = b"QTTS0001";
+
+/// Streaming chunking constants for low-TTFA causal dual-cluster synthesis.
+/// - `FIRST_CHUNK_FRAMES = 4` (320 ms audio @ 12.5 Hz) minimizes TTFA (< 400 ms on SM8750).
+/// - `STREAM_CHUNK_FRAMES = 20` (1.60 s) balances steady-state streaming latency & overlap overhead.
+/// - `LEFT_CONTEXT_FRAMES = 16` (1.28 s) exceeds the full causal ConvNet receptive field (~9.5 frames)
+///   for click-free overlap-discard seams.
+pub const FIRST_CHUNK_FRAMES: usize = 4;
+pub const STREAM_CHUNK_FRAMES: usize = 20;
+pub const LEFT_CONTEXT_FRAMES: usize = 16;
+/// Natural inter-sentence silence pause inserted between sentences in an audiobook paragraph (~180 ms).
+pub const INTER_SENTENCE_PAUSE_MS: usize = 180;
+const STREAM_CHANNEL_CAPACITY: usize = 8;
+const VOCODER_JOB_QUEUE_CAPACITY: usize = 8;
+
+/// Select intra-paragraph batch size for Qwen3-TTS based on discovered hardware and thermal state.
+pub fn select_batch_size(profile: &DeviceProfile, thermal: ThermalLevel, sentence_count: usize) -> usize {
+    if sentence_count <= 1 {
+        return 1;
+    }
+    profile
+        .effective_batch_size(thermal)
+        .min(MAX_AR_BATCH_SIZE)
+        .min(sentence_count)
+}
+
+/// Select thermal-adaptive thread counts `(ar_threads, vocoder_threads)` for the current device.
+pub fn select_thermal_threads(profile: &DeviceProfile, thermal: ThermalLevel) -> (usize, usize) {
+    let ar_avail = profile.ar_worker_cores().len().max(1);
+    let voc_avail = profile.vocoder_worker_cores().len().max(1);
+    match thermal {
+        ThermalLevel::None | ThermalLevel::Light => (ar_avail.clamp(1, 6), voc_avail.clamp(1, 4)),
+        ThermalLevel::Moderate => (ar_avail.clamp(1, 4), voc_avail.clamp(1, 2)),
+        ThermalLevel::Severe | ThermalLevel::Critical => (ar_avail.clamp(1, 2), 1),
+    }
+}
+
+/// Select thermal-adaptive AR thread count for a specific batch size.
+///
+/// On SM8750 (2×Prime + 6×Perf):
+/// - `batch_size == 1`: up to 6 Perf cores (fastest GEMV for S1 low-TTFA streaming).
+/// - `batch_size >= 2`: capped at **4 Perf cores** (empirical M2 L2 sweet spot for `i8mm` TinyGEMM).
+pub fn select_ar_threads_for_batch(
+    profile: &DeviceProfile,
+    thermal: ThermalLevel,
+    batch_size: usize,
+) -> usize {
+    let avail = profile.ar_worker_cores_for_batch(batch_size).len().max(1);
+    match thermal {
+        ThermalLevel::None | ThermalLevel::Light => {
+            if batch_size >= 2 {
+                avail.clamp(1, 4)
+            } else {
+                avail.clamp(1, 6)
+            }
+        }
+        ThermalLevel::Moderate => avail.clamp(1, 4),
+        ThermalLevel::Severe | ThermalLevel::Critical => avail.clamp(1, 2),
+    }
+}
+
+fn make_ar_pool(profile: &DeviceProfile, batch_size: usize, threads: usize) -> ClusterThreadPool {
+    let mut cores = profile.ar_worker_cores_for_batch(batch_size);
+    cores.truncate(threads.max(1));
+    if cores.is_empty() {
+        cores.push(0);
+    }
+    ClusterThreadPool::with_cores(ClusterRole::PerfSteady, cores)
+}
+
+/// Map a curated audiobook voice ID or official speaker name to `(canonical_speaker, default_lang)`.
+pub fn resolve_voice_and_language(voice_id: &str, text: &str) -> (&'static str, &'static str) {
+    let low = voice_id.trim().to_ascii_lowercase();
+    let has_cjk = text.chars().any(|c| {
+        ('\u{4E00}'..='\u{9FFF}').contains(&c)
+            || ('\u{3400}'..='\u{4DBF}').contains(&c)
+            || ('\u{3000}'..='\u{303F}').contains(&c)
+    });
+    let has_kana = text
+        .chars()
+        .any(|c| ('\u{3040}'..='\u{30FF}').contains(&c));
+    let has_hangul = text
+        .chars()
+        .any(|c| ('\u{AC00}'..='\u{D7AF}').contains(&c));
+
+    let auto_lang = if has_hangul {
+        "korean"
+    } else if has_kana {
+        "japanese"
+    } else if has_cjk {
+        "chinese"
+    } else {
+        "english"
+    };
+
+    match low.as_str() {
+        "zh_narrator_calm" | "uncle_fu" => ("uncle_fu", if has_cjk { "chinese" } else { auto_lang }),
+        "zh_story_warm" | "serena" => ("serena", if has_cjk { "chinese" } else { auto_lang }),
+        "zh_youth_clear" | "vivian" => ("vivian", if has_cjk { "chinese" } else { auto_lang }),
+        "en_narrator_studio" | "ryan" => ("ryan", if !has_cjk { "english" } else { auto_lang }),
+        "aiden" => ("aiden", if !has_cjk { "english" } else { auto_lang }),
+        "ono_anna" => ("ono_anna", if has_kana { "japanese" } else { auto_lang }),
+        "sohee" => ("sohee", if has_hangul { "korean" } else { auto_lang }),
+        "eric" => ("eric", "chinese"),
+        "dylan" => ("dylan", "chinese"),
+        _ => ("", auto_lang),
+    }
+}
+
+/// Curated audiobook voices presented via `list_voices()` (Single Source of Truth).
+pub fn curated_voices() -> Vec<VoiceInfo> {
+    vec![
+        VoiceInfo {
+            voice_id: "zh_narrator_calm".into(),
+            display_name: "沉稳男旁白（悬疑 / 历史）".into(),
+            language_tag: "zh-CN".into(),
+            preview_text: "夜色如墨，风穿过青石长街，远处的灯笼在雨雾里轻轻摇晃。".into(),
+        },
+        VoiceInfo {
+            voice_id: "zh_story_warm".into(),
+            display_name: "温润女播音（文学 / 都市）".into(),
+            language_tag: "zh-CN".into(),
+            preview_text: "那年秋天的风总是来得很轻，像一封迟迟没有寄出的旧信。".into(),
+        },
+        VoiceInfo {
+            voice_id: "zh_youth_clear".into(),
+            display_name: "清朗青年音（玄幻 / 轻小说）".into(),
+            language_tag: "zh-CN".into(),
+            preview_text: "少年抬起头望向云海深处，剑鸣声在山谷间久久回荡。".into(),
+        },
+        VoiceInfo {
+            voice_id: "en_narrator_studio".into(),
+            display_name: "Studio English Narrator".into(),
+            language_tag: "en-US".into(),
+            preview_text: "Across the quiet harbor, the first morning light touched the sails.".into(),
+        },
+    ]
+}
+
+#[derive(Debug, Clone)]
+pub struct Qwen3TtsConfig {
+    pub talker_layers: usize,
+    pub talker_hidden: usize,
+    pub talker_intermediate: usize,
+    pub cp_layers: usize,
+    pub cp_hidden: usize,
+    pub cp_steps_per_frame: usize,
+    pub num_codebooks: usize,
+}
+
+impl Qwen3TtsConfig {
+    pub const fn preset_1_7b_12hz() -> Self {
+        Self {
+            talker_layers: 28,
+            talker_hidden: 2048,
+            talker_intermediate: 6144,
+            cp_layers: 5,
+            cp_hidden: 1024,
+            cp_steps_per_frame: 15,
+            num_codebooks: 16,
+        }
+    }
+
+    pub const fn preset_0_6b_12hz() -> Self {
+        Self {
+            talker_layers: 28,
+            talker_hidden: 1024,
+            talker_intermediate: 3072,
+            cp_layers: 5,
+            cp_hidden: 1024,
+            cp_steps_per_frame: 15,
+            num_codebooks: 16,
+        }
+    }
+}
+
+/// Load-time profiling telemetry captured when initializing `Qwen3TtsPipeline`.
+#[derive(Debug, Clone)]
+pub struct Qwen3LoadStats {
+    pub open_ms: f64,
+    pub repack_ms: f64,
+    pub repack_cache_hit: bool,
+    pub ar_dims: Qwen3ArDims,
+    pub code2wav_dims: Code2WavDims,
+}
+
+/// Production `Qwen3-TTS-12Hz` end-to-end synthesis pipeline backed by zero-copy `.qtts` + `.repack`.
+pub struct Qwen3TtsPipeline {
+    container: Arc<QttsContainer>,
+    repack: Arc<RepackCache>,
+    profile: DeviceProfile,
+    voices: Vec<VoiceInfo>,
+    pub load_stats: Qwen3LoadStats,
+}
+
+impl Qwen3TtsPipeline {
+    /// Open `.qtts` container, build/open ISA `.repack` cache, and validate AR + Code2Wav weights.
+    pub fn load(
+        source: &ModelSource,
+        cache_dir: &Path,
+        profile: DeviceProfile,
+    ) -> Result<Self, TtsError> {
+        let t_open = Instant::now();
+        let container = Arc::new(QttsContainer::open(source)?);
+        let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
+        Self::from_container_with_open_ms(container, open_ms, cache_dir, profile)
+    }
+
+    /// Initialize `Qwen3TtsPipeline` from an already-opened `QttsContainer` (used by dynamic arch dispatch).
+    pub fn from_container(
+        container: Arc<QttsContainer>,
+        cache_dir: &Path,
+        profile: DeviceProfile,
+    ) -> Result<Self, TtsError> {
+        Self::from_container_with_open_ms(container, 0.0, cache_dir, profile)
+    }
+
+    fn from_container_with_open_ms(
+        container: Arc<QttsContainer>,
+        open_ms: f64,
+        cache_dir: &Path,
+        profile: DeviceProfile,
+    ) -> Result<Self, TtsError> {
+        let t_repack = Instant::now();
+        let repack = Arc::new(container.open_or_build_repack_cache(cache_dir, profile.isa_tier)?);
+        let repack_ms = t_repack.elapsed().as_secs_f64() * 1000.0;
+        let repack_cache_hit = repack.was_cache_hit();
+
+        // Eagerly validate both engines so corrupt/incomplete models fail fast at init_engine.
+        let ar = Qwen3ArEngine::load(&container, &repack, profile.isa_tier)?;
+        let c2w = Code2WavDecoder::load(&container)?;
+
+        let load_stats = Qwen3LoadStats {
+            open_ms,
+            repack_ms,
+            repack_cache_hit,
+            ar_dims: ar.dims,
+            code2wav_dims: c2w.dims,
+        };
+
+        let voices = curated_voices();
+
+        Ok(Self {
+            container,
+            repack,
+            profile,
+            voices,
+            load_stats,
+        })
+    }
+
+    pub fn container(&self) -> &QttsContainer {
+        &self.container
+    }
+
+    pub fn repack_cache(&self) -> &RepackCache {
+        &self.repack
+    }
+
+    pub fn profile(&self) -> &DeviceProfile {
+        &self.profile
+    }
+
+    /// Resolve a requested `voice_id` (curated alias or official speaker name) and validate it.
+    fn resolve_validated_voice(&self, voice_id: &str, text: &str) -> Result<(String, String), TtsError> {
+        let (canonical, lang) = resolve_voice_and_language(voice_id, text);
+        if !canonical.is_empty() {
+            return Ok((canonical.to_string(), lang.to_string()));
+        }
+        // Check if container metadata declares additional custom speaker IDs
+        let low = voice_id.trim().to_ascii_lowercase();
+        if self.container.metadata.speaker_ids.contains_key(&low) {
+            return Ok((low, lang.to_string()));
+        }
+        Err(TtsError::UnknownVoice(voice_id.to_string()))
+    }
+}
+
+enum StreamItem {
+    PcmBytes(Vec<u8>),
+    Error(TtsError),
+    Done,
+}
+
+struct Qwen3PcmStream {
+    rx: Receiver<StreamItem>,
+    cancel: CancelToken,
+    pending: Vec<u8>,
+    pending_pos: usize,
+    finished: bool,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Drop for Qwen3PcmStream {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl PcmStream for Qwen3PcmStream {
+    fn read_pcm_into(&mut self, out_buf: &mut [u8]) -> Result<Option<ChunkMeta>, TtsError> {
+        if self.cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        let max_bytes = (out_buf.len() / AUDIO_BYTES_PER_SAMPLE) * AUDIO_BYTES_PER_SAMPLE;
+        if max_bytes == 0 {
+            return Err(TtsError::InvalidArgument(
+                "output buffer must hold at least 1 PCM16 sample (2 bytes)".into(),
+            ));
+        }
+
+        // Refill local byte buffer from background synthesis worker if empty.
+        while self.pending_pos >= self.pending.len() {
+            if self.finished {
+                return Ok(None);
+            }
+            if self.cancel.is_cancelled() {
+                return Err(TtsError::Cancelled);
+            }
+            match self.rx.recv_timeout(Duration::from_millis(5)) {
+                Ok(StreamItem::PcmBytes(bytes)) => {
+                    if !bytes.is_empty() {
+                        self.pending = bytes;
+                        self.pending_pos = 0;
+                    }
+                }
+                Ok(StreamItem::Error(err)) => {
+                    self.finished = true;
+                    return Err(err);
+                }
+                Ok(StreamItem::Done) => {
+                    self.finished = true;
+                    return Ok(None);
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    // Loop back immediately to re-check `self.cancel.is_cancelled()` (<= 5ms SLA)
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.finished = true;
+                    if self.cancel.is_cancelled() {
+                        return Err(TtsError::Cancelled);
+                    }
+                    return Ok(None);
+                }
+            }
+        }
+
+        let avail = self.pending.len() - self.pending_pos;
+        let to_copy = avail.min(max_bytes);
+        out_buf[..to_copy].copy_from_slice(&self.pending[self.pending_pos..self.pending_pos + to_copy]);
+        self.pending_pos += to_copy;
+
+        // Peek non-blockingly if we just drained the final buffer and worker already signaled Done.
+        let mut is_final = false;
+        if self.pending_pos >= self.pending.len() {
+            if self.finished {
+                is_final = true;
+            } else if let Ok(next) = self.rx.try_recv() {
+                match next {
+                    StreamItem::PcmBytes(bytes) => {
+                        if !bytes.is_empty() {
+                            self.pending = bytes;
+                            self.pending_pos = 0;
+                        }
+                    }
+                    StreamItem::Done => {
+                        self.finished = true;
+                        is_final = true;
+                    }
+                    StreamItem::Error(err) => {
+                        self.finished = true;
+                        // Still deliver already-copied bytes on this call; next call returns None/Err.
+                        let _ = err;
+                        is_final = true;
+                    }
+                }
+            }
+        }
+
+        Ok(Some(ChunkMeta {
+            bytes_written: to_copy as u32,
+            is_final,
+        }))
+    }
+}
+
+impl VoicePipeline for Qwen3TtsPipeline {
+    fn pipeline_name(&self) -> &'static str {
+        "qwen3-tts-12hz-kleidiai-v1"
+    }
+
+    fn list_voices(&self) -> Vec<VoiceInfo> {
+        self.voices.clone()
+    }
+
+    fn synthesize_stream(
+        &self,
+        req: SynthesisRequest,
+        cancel: CancelToken,
+        thermal: ThermalLevel,
+    ) -> Result<Box<dyn PcmStream>, TtsError> {
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        if req.text.trim().is_empty() {
+            return Err(TtsError::InvalidArgument("synthesis text is empty".into()));
+        }
+        let (speaker, language) = self.resolve_validated_voice(&req.voice_id, &req.text)?;
+        let rate = req.clamped_rate();
+
+        let (tx, rx) = mpsc::sync_channel::<StreamItem>(STREAM_CHANNEL_CAPACITY);
+        let container = Arc::clone(&self.container);
+        let repack = Arc::clone(&self.repack);
+        let profile = self.profile.clone();
+        let worker_cancel = cancel.clone();
+        let text = req.text;
+
+        let worker = std::thread::Builder::new()
+            .name("qwen3-tts-stream".into())
+            .spawn(move || {
+                run_stream_worker(
+                    &container,
+                    &repack,
+                    &profile,
+                    thermal,
+                    &text,
+                    &speaker,
+                    &language,
+                    rate,
+                    &worker_cancel,
+                    &tx,
+                );
+            })
+            .map_err(|e| TtsError::Internal(format!("failed to spawn synthesis worker: {e}")))?;
+
+        Ok(Box::new(Qwen3PcmStream {
+            rx,
+            cancel,
+            pending: Vec::new(),
+            pending_pos: 0,
+            finished: false,
+            worker: Some(worker),
+        }))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_stream_worker(
+    container: &QttsContainer,
+    repack: &RepackCache,
+    profile: &DeviceProfile,
+    thermal: ThermalLevel,
+    text: &str,
+    speaker: &str,
+    language: &str,
+    rate: f32,
+    cancel: &CancelToken,
+    tx: &SyncSender<StreamItem>,
+) {
+    let res = synthesize_streaming_inner(
+        container, repack, profile, thermal, text, speaker, language, rate, cancel, tx,
+    );
+    match res {
+        Ok(()) => {
+            let _ = tx.send(StreamItem::Done);
+        }
+        Err(err) => {
+            let _ = tx.send(StreamItem::Error(err));
+        }
+    }
+}
+
+/// Configuration options for dual-cluster audiobook paragraph synthesis.
+#[derive(Debug, Clone)]
+pub struct ParagraphSynthOptions {
+    pub text: String,
+    pub speaker: String,
+    pub language: String,
+    pub speech_rate: f32,
+    pub thermal: ThermalLevel,
+    /// Optional explicit per-sentence frame cap (`None` = heuristic `(chars * 6 + 48).clamp(32, 320)`).
+    pub max_frames_per_sentence: Option<usize>,
+    /// Optional explicit batch size override for `S2..Sn` (`None` = hardware & thermal auto).
+    pub batch_size_override: Option<usize>,
+    /// Optional override for `B=1` AR Perf thread count.
+    pub ar_b1_threads_override: Option<usize>,
+    /// Optional override for `B>=2` AR Perf thread count (defaults to 4 on SM8750).
+    pub ar_batch_threads_override: Option<usize>,
+    /// Optional override for Prime-core Code2Wav Vocoder thread count.
+    pub vocoder_threads_override: Option<usize>,
+    /// Low-power / cool-thermal audiobook mode (default: `true` for multi-sentence paragraphs):
+    /// after AR frees the Perf cluster, tail `Code2Wav` takes over **Perf cores only** (6×Perf
+    /// on SM8750, keeping the power-hungry 4.32 GHz Prime cluster asleep to avoid thermal cliffs
+    /// and cut Joules/minute by ~40% during multi-hour listening).
+    pub eco_cool_mode: bool,
+    /// When `true`, skips `split_balanced_sentences` and synthesizes the full text as one `B=1` stream.
+    pub force_single_sentence: bool,
+    pub do_sample: bool,
+    pub subtalker_do_sample: bool,
+    pub temperature: f32,
+    pub seed: u64,
+    /// Natural silence pause inserted before each sentence after `S1` (default `180 ms`).
+    pub inter_sentence_pause_ms: usize,
+}
+
+impl Default for ParagraphSynthOptions {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            speaker: "uncle_fu".to_string(),
+            language: "chinese".to_string(),
+            speech_rate: 1.0,
+            thermal: ThermalLevel::None,
+            max_frames_per_sentence: None,
+            batch_size_override: None,
+            ar_b1_threads_override: None,
+            ar_batch_threads_override: None,
+            vocoder_threads_override: None,
+            eco_cool_mode: true,
+            force_single_sentence: false,
+            do_sample: true,
+            subtalker_do_sample: true,
+            temperature: 0.9,
+            seed: 42,
+            inter_sentence_pause_ms: INTER_SENTENCE_PAUSE_MS,
+        }
+    }
+}
+
+/// Detailed end-to-end telemetry from dual-cluster audiobook paragraph synthesis.
+#[derive(Debug, Clone, Default)]
+pub struct ParagraphSynthStats {
+    pub sentences: usize,
+    pub sentence_texts: Vec<String>,
+    /// Effective batch size used for `S2..Sn` (`1` if single sentence or sequential fallback).
+    pub batch_size: usize,
+    pub ar_b1_threads: usize,
+    pub ar_batch_threads: usize,
+    pub vocoder_threads: usize,
+    pub s1_frames: usize,
+    pub batch_frames: usize,
+    pub total_frames: usize,
+    pub per_sentence_frames: Vec<usize>,
+    pub per_sentence_eos: Vec<bool>,
+    pub ttfa_ms: f64,
+    pub s1_ms: f64,
+    pub batch_ar_ms: f64,
+    pub code2wav_ms: f64,
+    pub wall_ms: f64,
+    pub audio_sec: f64,
+    pub rtf: f64,
+}
+
+/// Execute the full dual-cluster audiobook paragraph pipeline (`S1 @ B=1` low-TTFA streaming on Perf
+/// + `S2..Sn @ Batch=2..4` on 4 Perf cores + sentence-level zero-seam NEON `Code2Wav` on 2 Prime cores)
+/// and return the stitched 24 kHz `f32` waveform alongside complete timing telemetry.
+pub fn synthesize_paragraph_f32(
+    ar: &Qwen3ArEngine<'_>,
+    c2w: &Code2WavDecoder<'_>,
+    profile: &DeviceProfile,
+    opts: &ParagraphSynthOptions,
+    cancel: &CancelToken,
+) -> Result<(Vec<f32>, ParagraphSynthStats), TtsError> {
+    let mut pcm_out: Vec<f32> = Vec::new();
+    let stats = execute_dual_cluster_audiobook(ar, c2w, profile, opts, cancel, |chunk| {
+        pcm_out.extend_from_slice(chunk);
+        Ok(())
+    })?;
+    Ok((pcm_out, stats))
+}
+
+struct VocoderChunkJob {
+    frames: Vec<[u16; NUM_CODEBOOKS]>,
+    skip_frames: usize,
+    prepend_silence_samples: usize,
+}
+
+fn send_vocoder_job_cancellable(
+    tx: &SyncSender<VocoderChunkJob>,
+    mut job: VocoderChunkJob,
+    cancel: &CancelToken,
+    abort_flag: &AtomicBool,
+) -> Result<(), TtsError> {
+    loop {
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        if abort_flag.load(Ordering::Acquire) {
+            return Err(TtsError::Cancelled);
+        }
+        match tx.try_send(job) {
+            Ok(()) => return Ok(()),
+            Err(TrySendError::Full(returned)) => {
+                job = returned;
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                return Err(TtsError::Cancelled);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn synthesize_streaming_inner(
+    container: &QttsContainer,
+    repack: &RepackCache,
+    profile: &DeviceProfile,
+    thermal: ThermalLevel,
+    text: &str,
+    speaker: &str,
+    language: &str,
+    rate: f32,
+    cancel: &CancelToken,
+    tx: &SyncSender<StreamItem>,
+) -> Result<(), TtsError> {
+    if cancel.is_cancelled() {
+        return Err(TtsError::Cancelled);
+    }
+
+    let ar = Qwen3ArEngine::load(container, repack, profile.isa_tier)?;
+    let c2w = Code2WavDecoder::load(container)?;
+
+    let opts = ParagraphSynthOptions {
+        text: text.to_string(),
+        speaker: speaker.to_string(),
+        language: language.to_string(),
+        speech_rate: rate,
+        thermal,
+        ..Default::default()
+    };
+
+    execute_dual_cluster_audiobook(&ar, &c2w, profile, &opts, cancel, |pcm_chunk| {
+        if pcm_chunk.is_empty() {
+            return Ok(());
+        }
+        let mut pcm_bytes = vec![0u8; pcm_chunk.len() * AUDIO_BYTES_PER_SAMPLE];
+        let nbytes = f32_to_pcm16_le(pcm_chunk, &mut pcm_bytes);
+        pcm_bytes.truncate(nbytes);
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        tx.send(StreamItem::PcmBytes(pcm_bytes))
+            .map_err(|_| TtsError::Cancelled)
+    })?;
+    Ok(())
+}
+
+/// Shared dual-cluster audiobook scheduler backing both `Qwen3TtsPipeline::synthesize_stream`
+/// and `voice-cli synth` / `voice-cli bench-paragraph`.
+///
+/// Schedule:
+/// 1. Split paragraph via `split_balanced_sentences`.
+/// 2. Immediately synthesize & stream `S1` at `B = 1` (low TTFA `< 400 ms`) with `FIRST_CHUNK_FRAMES=4`
+///    -> `STREAM_CHUNK_FRAMES=20` overlapped onto Prime-core NEON `Code2Wav`.
+/// 3. As soon as `S1` AR completes (while `S1` audio drains/plays on Prime cores), switch to the
+///    **4 Perf core** golden L2 pool and decode `S2..S5` in parallel `Batch = 2..=4` via
+///    `Qwen3ArEngine::generate_codes_batch_cancellable`.
+/// 4. As sentences complete (in strict sentence order `S2, S3, S4, S5`), dispatch each completed
+///    sentence whole (zero-seam!) to the 2 Prime cores for NEON `Code2Wav` decoding with a natural
+///    `~180 ms` inter-sentence pause.
+fn execute_dual_cluster_audiobook<E>(
+    ar: &Qwen3ArEngine<'_>,
+    c2w: &Code2WavDecoder<'_>,
+    profile: &DeviceProfile,
+    opts: &ParagraphSynthOptions,
+    cancel: &CancelToken,
+    mut on_pcm_chunk: E,
+) -> Result<ParagraphSynthStats, TtsError>
+where
+    E: FnMut(&[f32]) -> Result<(), TtsError> + Send,
+{
+    if cancel.is_cancelled() {
+        return Err(TtsError::Cancelled);
+    }
+
+    let sentences = if opts.force_single_sentence {
+        let trimmed = opts.text.trim();
+        if trimmed.is_empty() {
+            Vec::new()
+        } else {
+            vec![trimmed.to_string()]
+        }
+    } else {
+        split_balanced_sentences(&opts.text)
+    };
+    if sentences.is_empty() {
+        return Ok(ParagraphSynthStats::default());
+    }
+
+    let remaining = sentences.len().saturating_sub(1);
+    let batch_size = if remaining >= 2 {
+        match opts.batch_size_override {
+            Some(b) => b.clamp(1, MAX_AR_BATCH_SIZE).min(remaining),
+            None => select_batch_size(profile, opts.thermal, remaining),
+        }
+    } else {
+        1
+    };
+
+    let ar_b1_threads = opts
+        .ar_b1_threads_override
+        .unwrap_or_else(|| select_ar_threads_for_batch(profile, opts.thermal, 1))
+        .max(1);
+    let ar_batch_threads = opts
+        .ar_batch_threads_override
+        .unwrap_or_else(|| select_ar_threads_for_batch(profile, opts.thermal, batch_size.max(2)))
+        .max(1);
+    let (_, default_voc_threads) = select_thermal_threads(profile, opts.thermal);
+    let voc_threads = opts.vocoder_threads_override.unwrap_or(default_voc_threads).max(1);
+
+    let voc_pool =
+        ClusterThreadPool::for_role(profile, ClusterRole::VocoderAsync, Some(voc_threads));
+    let scaler = SonicTimeScaler::new(AUDIO_SAMPLE_RATE as usize);
+    let rate = opts.speech_rate.clamp(0.5, 2.5);
+    let apply_sonic = (rate - 1.0).abs() >= 1e-3;
+    let up = c2w.dims.total_upsample_rate;
+    let pause_samples = (AUDIO_SAMPLE_RATE as usize * opts.inter_sentence_pause_ms) / 1000;
+
+    let make_ar_cfg = |s_idx: usize, sentence: &str| -> ArGenerateConfig {
+        let char_count = sentence.chars().count().max(1);
+        let max_frames = opts
+            .max_frames_per_sentence
+            .unwrap_or_else(|| (char_count * 6 + 48).clamp(32, 320));
+        ArGenerateConfig {
+            text: sentence.to_string(),
+            speaker: opts.speaker.clone(),
+            language: opts.language.clone(),
+            max_frames,
+            do_sample: opts.do_sample,
+            subtalker_do_sample: opts.subtalker_do_sample,
+            temperature: opts.temperature,
+            subtalker_temperature: opts.temperature,
+            seed: opts.seed.wrapping_add(s_idx as u64),
+            ..Default::default()
+        }
+    };
+
+    let t_wall = Instant::now();
+    let num_sentences = sentences.len();
+    let (job_tx, job_rx) = mpsc::sync_channel::<VocoderChunkJob>(VOCODER_JOB_QUEUE_CAPACITY);
+    let abort_flag = AtomicBool::new(false);
+    let ar_done_flag = AtomicBool::new(false);
+
+    let (ar_stats, voc_stats) = std::thread::scope(|scope| -> Result<_, TtsError> {
+        let abort_ref = &abort_flag;
+        let ar_done_ref = &ar_done_flag;
+        let voc_pool_ref = &voc_pool;
+        let scaler_ref = &scaler;
+
+        let voc_handle = scope.spawn(move || -> Result<(f64, Option<f64>, usize), TtsError> {
+            // Pin vocoder driver thread to the first Prime/Vocoder core while AR runs on Perf cores.
+            if let Some(&core0) = voc_pool_ref.core_ids().first() {
+                let _ = pin_current_thread_to_core(core0);
+            }
+            let silence_buf = if pause_samples > 0 {
+                vec![0.0f32; pause_samples]
+            } else {
+                Vec::new()
+            };
+            let mut code2wav_ms = 0.0f64;
+            let mut ttfa_ms: Option<f64> = None;
+            let mut total_samples = 0usize;
+            let mut tail_pool: Option<ClusterThreadPool> = None;
+            let perf_cores_count = profile.ar_worker_cores().len();
+            let all_cores_count = profile.all_non_little_cores().len();
+            // Eco/Cool audiobook policy (default for multi-sentence & elevated thermal):
+            // Take over the high-efficiency Perf cluster (6xPerf on SM8750) instead of waking
+            // the power-hungry 4.32 GHz Prime cluster at 100% — avoiding the 66°C thermal cliff
+            // while keeping tail Code2Wav fast enough for sustained 1.5x playback!
+            let use_perf_only_tail = opts.eco_cool_mode
+                || opts.thermal >= ThermalLevel::Light
+                || num_sentences >= 2;
+            let tail_role = if use_perf_only_tail && perf_cores_count > voc_pool_ref.num_threads() {
+                ClusterRole::PerfSteady
+            } else {
+                ClusterRole::AllNonLittle
+            };
+            let tail_target_cores = match tail_role {
+                ClusterRole::PerfSteady => perf_cores_count,
+                _ => all_cores_count,
+            };
+            let can_takeover = opts.vocoder_threads_override.is_none()
+                && tail_target_cores > voc_pool_ref.num_threads();
+
+            loop {
+                if cancel.is_cancelled() {
+                    abort_ref.store(true, Ordering::Release);
+                    return Err(TtsError::Cancelled);
+                }
+                if abort_ref.load(Ordering::Acquire) {
+                    return Ok((code2wav_ms, ttfa_ms, total_samples));
+                }
+                let job = match job_rx.recv_timeout(Duration::from_millis(12)) {
+                    Ok(j) => j,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                };
+
+                // Dynamic Tail Takeover: once AR finishes and frees the Perf cluster,
+                // migrate Code2Wav onto the cool 6-Perf cluster (eco) or all non-Little cores.
+                if can_takeover
+                    && tail_pool.is_none()
+                    && ar_done_ref.load(Ordering::Acquire)
+                {
+                    let pool_new = ClusterThreadPool::for_role(profile, tail_role, None);
+                    if let Some(&c0) = pool_new.core_ids().first() {
+                        let _ = pin_current_thread_to_core(c0);
+                    }
+                    tail_pool = Some(pool_new);
+                }
+                let active_pool = tail_pool.as_ref().unwrap_or(voc_pool_ref);
+
+                let t_c2w = Instant::now();
+                let wav_full = match c2w.decode_codes_cancellable(
+                    active_pool,
+                    &job.frames,
+                    Some(cancel),
+                ) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        abort_ref.store(true, Ordering::Release);
+                        return Err(e);
+                    }
+                };
+                code2wav_ms += t_c2w.elapsed().as_secs_f64() * 1000.0;
+
+                let skip_samples = job.skip_frames * up;
+                let raw_pcm = &wav_full[skip_samples..];
+                let scaled_owned;
+                let final_pcm: &[f32] = if apply_sonic {
+                    scaled_owned = scaler_ref.process(raw_pcm, rate);
+                    &scaled_owned
+                } else {
+                    raw_pcm
+                };
+
+                if cancel.is_cancelled() {
+                    abort_ref.store(true, Ordering::Release);
+                    return Err(TtsError::Cancelled);
+                }
+
+                if job.prepend_silence_samples > 0 {
+                    let s_len = job.prepend_silence_samples.min(silence_buf.len());
+                    if s_len > 0 {
+                        if let Err(e) = on_pcm_chunk(&silence_buf[..s_len]) {
+                            abort_ref.store(true, Ordering::Release);
+                            return Err(e);
+                        }
+                        total_samples += s_len;
+                    }
+                }
+
+                if !final_pcm.is_empty() {
+                    if let Err(e) = on_pcm_chunk(final_pcm) {
+                        abort_ref.store(true, Ordering::Release);
+                        return Err(e);
+                    }
+                    total_samples += final_pcm.len();
+                    if ttfa_ms.is_none() {
+                        ttfa_ms = Some(t_wall.elapsed().as_secs_f64() * 1000.0);
+                    }
+                }
+            }
+            Ok((code2wav_ms, ttfa_ms, total_samples))
+        });
+
+        struct ArPhaseResult {
+            s1_ms: f64,
+            batch_ar_ms: f64,
+            s1_frames: usize,
+            batch_frames: usize,
+            per_sentence_frames: Vec<usize>,
+            per_sentence_eos: Vec<bool>,
+        }
+
+        let ar_res: Result<ArPhaseResult, TtsError> = (|| {
+            let mut per_sentence_frames = Vec::with_capacity(sentences.len());
+            let mut per_sentence_eos = Vec::with_capacity(sentences.len());
+
+            // --- Phase 1: Immediately stream S1 at B = 1 for ultra-low TTFA ---
+            let mut ar_pool = Some(make_ar_pool(profile, 1, ar_b1_threads));
+            if let Some(pool_ref) = ar_pool.as_ref() {
+                if let Some(&ar_core0) = pool_ref.core_ids().first() {
+                    let _ = pin_current_thread_to_core(ar_core0);
+                }
+            }
+
+            let t_s1 = Instant::now();
+            let s1_cfg = make_ar_cfg(0, &sentences[0]);
+            let mut s1_all_frames: Vec<[u16; NUM_CODEBOOKS]> =
+                Vec::with_capacity(s1_cfg.max_frames);
+            let mut s1_emitted = 0usize;
+
+            let dispatch_stream_chunk = |frames: &[[u16; NUM_CODEBOOKS]],
+                                         emitted: &mut usize,
+                                         prepend_silence: usize|
+             -> Result<(), TtsError> {
+                let total = frames.len();
+                if total <= *emitted {
+                    return Ok(());
+                }
+                let ctx_start = emitted.saturating_sub(LEFT_CONTEXT_FRAMES);
+                let job = VocoderChunkJob {
+                    frames: frames[ctx_start..total].to_vec(),
+                    skip_frames: *emitted - ctx_start,
+                    prepend_silence_samples: prepend_silence,
+                };
+                *emitted = total;
+                send_vocoder_job_cancellable(&job_tx, job, cancel, abort_ref)
+            };
+
+            let s1_out = ar.generate_codes_cancellable(
+                ar_pool.as_ref().expect("ar_pool"),
+                &s1_cfg,
+                Some(cancel),
+                |frame| {
+                    s1_all_frames.push(frame);
+                    let pending = s1_all_frames.len() - s1_emitted;
+                    let threshold = if s1_emitted == 0 {
+                        FIRST_CHUNK_FRAMES
+                    } else {
+                        STREAM_CHUNK_FRAMES
+                    };
+                    if pending >= threshold {
+                        dispatch_stream_chunk(&s1_all_frames, &mut s1_emitted, 0)?;
+                    }
+                    Ok(())
+                },
+            )?;
+            dispatch_stream_chunk(&s1_all_frames, &mut s1_emitted, 0)?;
+            let s1_ms = t_s1.elapsed().as_secs_f64() * 1000.0;
+            let s1_frames = s1_out.frames.len();
+            per_sentence_frames.push(s1_frames);
+            per_sentence_eos.push(s1_out.stopped_by_eos);
+
+            // --- Phase 2: Intra-paragraph Batch = 2..4 for S2..Sn on 4 Perf cores ---
+            let mut batch_ar_ms = 0.0f64;
+            let mut batch_frames = 0usize;
+
+            if sentences.len() > 1 {
+                if batch_size >= 2 {
+                    // Transition cleanly from B=1 6-Perf pool to B>=2 4-Perf golden L2 pool
+                    // (dropping old pool first guarantees zero competing spin threads!).
+                    let desired_batch_cores: Vec<usize> = profile
+                        .ar_worker_cores_for_batch(batch_size)
+                        .into_iter()
+                        .take(ar_batch_threads)
+                        .collect();
+                    let need_switch = ar_pool
+                        .as_ref()
+                        .map_or(true, |p| p.core_ids() != desired_batch_cores.as_slice());
+                    if need_switch {
+                        drop(ar_pool.take());
+                        let new_pool = make_ar_pool(profile, batch_size, ar_batch_threads);
+                        if let Some(&c0) = new_pool.core_ids().first() {
+                            let _ = pin_current_thread_to_core(c0);
+                        }
+                        ar_pool = Some(new_pool);
+                    }
+                    let batch_pool = ar_pool.as_ref().expect("ar_pool_batch");
+
+                    let t_batch = Instant::now();
+                    let mut sent_offset = 1usize;
+                    for chunk in sentences[1..].chunks(batch_size) {
+                        if cancel.is_cancelled() {
+                            return Err(TtsError::Cancelled);
+                        }
+                        let batch_cfgs: Vec<ArGenerateConfig> = chunk
+                            .iter()
+                            .enumerate()
+                            .map(|(i, s)| make_ar_cfg(sent_offset + i, s))
+                            .collect();
+                        sent_offset += chunk.len();
+
+                        if batch_cfgs.len() == 1 {
+                            let out = ar.generate_codes_cancellable(
+                                batch_pool,
+                                &batch_cfgs[0],
+                                Some(cancel),
+                                |_| Ok(()),
+                            )?;
+                            batch_frames += out.frames.len();
+                            per_sentence_frames.push(out.frames.len());
+                            per_sentence_eos.push(out.stopped_by_eos);
+                            if !out.frames.is_empty() {
+                                send_vocoder_job_cancellable(
+                                    &job_tx,
+                                    VocoderChunkJob {
+                                        frames: out.frames,
+                                        skip_frames: 0,
+                                        prepend_silence_samples: pause_samples,
+                                    },
+                                    cancel,
+                                    abort_ref,
+                                )?;
+                            }
+                        } else {
+                            // Dispatch each completed sentence in strict order `S2, S3, S4, S5`
+                            // as soon as it finishes so Prime-core NEON Code2Wav overlaps AR!
+                            let mut ready_buf: Vec<Option<Vec<[u16; NUM_CODEBOOKS]>>> =
+                                vec![None; batch_cfgs.len()];
+                            let mut next_emit = 0usize;
+
+                            let outs = ar.generate_codes_batch_cancellable(
+                                batch_pool,
+                                &batch_cfgs,
+                                Some(cancel),
+                                |lane_idx, lane_frames| {
+                                    ready_buf[lane_idx] = Some(lane_frames.to_vec());
+                                    while next_emit < ready_buf.len()
+                                        && ready_buf[next_emit].is_some()
+                                    {
+                                        let frames = ready_buf[next_emit].take().unwrap();
+                                        next_emit += 1;
+                                        if !frames.is_empty() {
+                                            send_vocoder_job_cancellable(
+                                                &job_tx,
+                                                VocoderChunkJob {
+                                                    frames,
+                                                    skip_frames: 0,
+                                                    prepend_silence_samples: pause_samples,
+                                                },
+                                                cancel,
+                                                abort_ref,
+                                            )?;
+                                        }
+                                    }
+                                    Ok(())
+                                },
+                            )?;
+
+                            for out in outs {
+                                batch_frames += out.frames.len();
+                                per_sentence_frames.push(out.frames.len());
+                                per_sentence_eos.push(out.stopped_by_eos);
+                            }
+                        }
+                    }
+                    batch_ar_ms = t_batch.elapsed().as_secs_f64() * 1000.0;
+                } else {
+                    // Sequential B=1 fallback (single remaining sentence, or ThermalLevel::Severe)
+                    let seq_pool = ar_pool.as_ref().expect("ar_pool");
+                    let t_rest = Instant::now();
+                    for (idx_off, sentence) in sentences[1..].iter().enumerate() {
+                        if cancel.is_cancelled() {
+                            return Err(TtsError::Cancelled);
+                        }
+                        let cfg = make_ar_cfg(idx_off + 1, sentence);
+                        let out = ar.generate_codes_cancellable(
+                            seq_pool,
+                            &cfg,
+                            Some(cancel),
+                            |_| Ok(()),
+                        )?;
+                        batch_frames += out.frames.len();
+                        per_sentence_frames.push(out.frames.len());
+                        per_sentence_eos.push(out.stopped_by_eos);
+                        if !out.frames.is_empty() {
+                            send_vocoder_job_cancellable(
+                                &job_tx,
+                                VocoderChunkJob {
+                                    frames: out.frames,
+                                    skip_frames: 0,
+                                    prepend_silence_samples: pause_samples,
+                                },
+                                cancel,
+                                abort_ref,
+                            )?;
+                        }
+                    }
+                    batch_ar_ms = t_rest.elapsed().as_secs_f64() * 1000.0;
+                }
+            }
+
+            // Drop AR thread pool FIRST so Perf cores stop spinning cleanly before
+            // signaling Vocoder to take over all non-Little cores!
+            drop(ar_pool.take());
+            ar_done_ref.store(true, Ordering::Release);
+
+            Ok(ArPhaseResult {
+                s1_ms,
+                batch_ar_ms,
+                s1_frames,
+                batch_frames,
+                per_sentence_frames,
+                per_sentence_eos,
+            })
+        })();
+
+        if ar_res.is_err() {
+            abort_flag.store(true, Ordering::Release);
+        }
+        // Close job queue so the Vocoder thread drains remaining queued sentences and exits cleanly.
+        drop(job_tx);
+
+        let voc_res = match voc_handle.join() {
+            Ok(r) => r,
+            Err(_) => Err(TtsError::Internal("vocoder worker thread panicked".into())),
+        };
+
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        Ok((ar_res?, voc_res?))
+    })?;
+
+    let wall_ms = t_wall.elapsed().as_secs_f64() * 1000.0;
+    let (code2wav_ms, ttfa_ms, total_samples) = voc_stats;
+    let audio_sec = (total_samples as f64) / (AUDIO_SAMPLE_RATE as f64);
+    let rtf = if audio_sec > 1e-6 {
+        wall_ms / (audio_sec * 1000.0)
+    } else {
+        0.0
+    };
+
+    Ok(ParagraphSynthStats {
+        sentences: sentences.len(),
+        sentence_texts: sentences,
+        batch_size,
+        ar_b1_threads,
+        ar_batch_threads,
+        vocoder_threads: voc_threads,
+        s1_frames: ar_stats.s1_frames,
+        batch_frames: ar_stats.batch_frames,
+        total_frames: ar_stats.s1_frames + ar_stats.batch_frames,
+        per_sentence_frames: ar_stats.per_sentence_frames,
+        per_sentence_eos: ar_stats.per_sentence_eos,
+        ttfa_ms: ttfa_ms.unwrap_or(wall_ms),
+        s1_ms: ar_stats.s1_ms,
+        batch_ar_ms: ar_stats.batch_ar_ms,
+        code2wav_ms,
+        wall_ms,
+        audio_sec,
+        rtf,
+    })
+}
+
+/// Split an incoming paragraph (e.g. 150~500 chars from Legado) into balanced clauses
+/// suitable for S1 streaming + S2..S5 intra-paragraph Batch=4 decoding.
+pub fn split_balanced_sentences(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for ch in text.chars() {
+        cur.push(ch);
+        let is_hard_punct = matches!(ch, '。' | '！' | '？' | '；' | '.' | '!' | '?' | '\n');
+        let is_soft_punct = matches!(ch, '，' | ',' | '：' | ':');
+        let len = cur.chars().count();
+        if (is_hard_punct && len >= 10) || (is_soft_punct && len >= 42) || len >= 64 {
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+            cur.clear();
+        }
+    }
+    let tail = cur.trim();
+    if !tail.is_empty() {
+        out.push(tail.to_string());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_audiobook_paragraph_cleanly() {
+        let p = "夜色如墨，风穿过青石长街。远处的灯笼在雨雾里轻轻摇晃！他停下脚步，抬头望向黑沉沉的屋檐？片刻后，一阵急促的马蹄声从巷口传来。";
+        let s = split_balanced_sentences(p);
+        assert_eq!(s.len(), 4);
+    }
+
+    #[test]
+    fn curated_voice_mapping_resolves_official_speakers() {
+        assert_eq!(
+            resolve_voice_and_language("zh_narrator_calm", "夜色如墨"),
+            ("uncle_fu", "chinese")
+        );
+        assert_eq!(
+            resolve_voice_and_language("zh_story_warm", "那年秋天的风"),
+            ("serena", "chinese")
+        );
+        assert_eq!(
+            resolve_voice_and_language("zh_youth_clear", "少年抬起头"),
+            ("vivian", "chinese")
+        );
+        assert_eq!(
+            resolve_voice_and_language("en_narrator_studio", "Across the quiet harbor"),
+            ("ryan", "english")
+        );
+        assert_eq!(
+            resolve_voice_and_language("uncle_fu", "你好"),
+            ("uncle_fu", "chinese")
+        );
+        assert_eq!(
+            resolve_voice_and_language("ono_anna", "こんにちは"),
+            ("ono_anna", "japanese")
+        );
+        assert_eq!(resolve_voice_and_language("nonexistent_voice", "hi").0, "");
+    }
+
+    #[test]
+    fn thermal_thread_selection_scales_down_under_pressure() {
+        let profile = DeviceProfile::probe();
+        let (ar_none, voc_none) = select_thermal_threads(&profile, ThermalLevel::None);
+        let (ar_crit, voc_crit) = select_thermal_threads(&profile, ThermalLevel::Critical);
+        assert!(ar_none >= ar_crit);
+        assert!(voc_none >= voc_crit);
+        assert_eq!(voc_crit, 1);
+
+        // Verify SM8750 dual-cluster golden rule: B=1 uses 6 Perf cores, B=4 caps at 4 Perf cores!
+        use voice_hal::{ClusterKind, CpuCluster, IsaFeatures};
+        let sm8750_isa = IsaFeatures::from_arm64_hwcaps((1 << 10) | (1 << 20), 1 << 13);
+        let sm8750 = DeviceProfile::from_discovered(
+            "aarch64",
+            sm8750_isa,
+            8,
+            vec![
+                CpuCluster {
+                    kind: ClusterKind::Uniform,
+                    max_freq_khz: 3_532_800,
+                    l2_cache_kb: 12_288,
+                    core_ids: vec![0, 1, 2, 3, 4, 5],
+                },
+                CpuCluster {
+                    kind: ClusterKind::Uniform,
+                    max_freq_khz: 4_320_000,
+                    l2_cache_kb: 12_288,
+                    core_ids: vec![6, 7],
+                },
+            ],
+        );
+        assert_eq!(select_ar_threads_for_batch(&sm8750, ThermalLevel::None, 1), 6);
+        assert_eq!(select_ar_threads_for_batch(&sm8750, ThermalLevel::None, 4), 4);
+        assert_eq!(select_ar_threads_for_batch(&sm8750, ThermalLevel::Severe, 4), 2);
+        assert_eq!(select_batch_size(&sm8750, ThermalLevel::None, 4), 4);
+        assert_eq!(select_batch_size(&sm8750, ThermalLevel::Moderate, 4), 2);
+        assert_eq!(select_batch_size(&sm8750, ThermalLevel::Severe, 4), 1);
+    }
+
+    #[test]
+    fn qwen3_pipeline_streams_pcm_with_sonic_and_fast_cancel() {
+        use crate::qtts_format::{crc32_ieee, QTTS_HEADER_LEN, QTTS_MAGIC, QTTS_VERSION};
+        use crate::qwen3_tokenizer::{
+            build_gpt2_byte_tables, ORIG_ASSISTANT_ID, ORIG_IM_END_ID, ORIG_IM_START_ID,
+            ORIG_NEWLINE_ID, ORIG_TTS_BOS_ID, ORIG_TTS_EOS_ID, ORIG_TTS_PAD_ID,
+        };
+        use std::io::Write;
+        use voice_hal::arena::align_up;
+        use voice_hal::quant::{f16_from_f32, CanonicalQ4G32, CanonicalQ8G32, QuantDType};
+
+        let dir = std::env::temp_dir().join(format!(
+            "voice_qwen3_pipeline_e2e_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let qtts_path = dir.join("tiny_full.qtts");
+        let cache_dir = dir.join("repack");
+
+        // Build minimal combined AR (Talker 1L + CP 1L) + Code2Wav synthetic .qtts
+        let th = 64usize;
+        let ti = 128usize;
+        let cph = 32usize;
+        let cpi = 64usize;
+        let hd = 16usize;
+        let heads = 4usize;
+        let kv_heads = 2usize;
+        let qd = heads * hd;
+        let kvd = kv_heads * hd;
+        let codec_vocab = 2200usize;
+        let cp_vocab = 32usize;
+
+        let (b2c, _) = build_gpt2_byte_tables();
+        let mut vocab_map = serde_json::Map::new();
+        let mut remap: Vec<u32> = Vec::new();
+        let mut next_orig = 0u32;
+        for b in 0..256usize {
+            let oid = if b == 0x0A {
+                ORIG_NEWLINE_ID
+            } else {
+                if next_orig == ORIG_NEWLINE_ID {
+                    next_orig += 1;
+                }
+                let v = next_orig;
+                next_orig += 1;
+                v
+            };
+            let pid = remap.len() as u32;
+            remap.push(oid);
+            vocab_map.insert(b2c[b].to_string(), serde_json::Value::from(pid));
+        }
+        for &(lbl, oid) in &[
+            ("<assistant_token_id>", ORIG_ASSISTANT_ID),
+            ("<|im_start|>", ORIG_IM_START_ID),
+            ("<|im_end|>", ORIG_IM_END_ID),
+            ("<tts_pad>", ORIG_TTS_PAD_ID),
+            ("<tts_text_bos>", ORIG_TTS_BOS_ID),
+            ("<tts_text_eod>", ORIG_TTS_EOS_ID),
+        ] {
+            let pid = remap.len() as u32;
+            remap.push(oid);
+            vocab_map.insert(lbl.to_string(), serde_json::Value::from(pid));
+        }
+        let text_vocab = remap.len();
+        let tok_json = serde_json::json!({
+            "version": "1.0",
+            "model": { "type": "BPE", "vocab": vocab_map }
+        })
+        .to_string()
+        .into_bytes();
+
+        let mut seed = 0xCAFE_BABEu64;
+        let mut next_f = || -> f32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (((seed >> 33) as f32) / ((1u64 << 31) as f32)) * 2.0 - 1.0
+        };
+        let mut rand_vec = |n: usize, scale: f32| -> Vec<f32> {
+            (0..n).map(|_| next_f() * scale).collect()
+        };
+
+        struct Blob {
+            name: String,
+            module: u16,
+            dtype: QuantDType,
+            gs: u16,
+            shape: Vec<u64>,
+            data: Vec<u8>,
+        }
+        let mut blobs: Vec<Blob> = Vec::new();
+        let push_f32 = |blobs: &mut Vec<Blob>, name: String, module: u16, shape: Vec<u64>, v: &[f32]| {
+            let mut data = Vec::with_capacity(v.len() * 4);
+            for &x in v {
+                data.extend_from_slice(&x.to_le_bytes());
+            }
+            blobs.push(Blob { name, module, dtype: QuantDType::F32, gs: 0, shape, data });
+        };
+        let push_f16 = |blobs: &mut Vec<Blob>, name: String, module: u16, shape: Vec<u64>, v: &[f32]| {
+            let mut data = Vec::with_capacity(v.len() * 2);
+            for &x in v {
+                data.extend_from_slice(&f16_from_f32(x).to_le_bytes());
+            }
+            blobs.push(Blob { name, module, dtype: QuantDType::F16, gs: 0, shape, data });
+        };
+        let push_q4 = |blobs: &mut Vec<Blob>, name: String, module: u16, w: &[f32], n: usize, k: usize| {
+            let q4 = CanonicalQ4G32::quantize_from_f32(w, n, k, 32);
+            blobs.push(Blob {
+                name,
+                module,
+                dtype: QuantDType::Q4_0G32,
+                gs: 32,
+                shape: vec![n as u64, k as u64],
+                data: q4.to_payload_bytes(),
+            });
+        };
+        let push_q8 = |blobs: &mut Vec<Blob>, name: String, module: u16, w: &[f32], n: usize, k: usize| {
+            let q8 = CanonicalQ8G32::quantize_from_f32(w, n, k, 32);
+            blobs.push(Blob {
+                name,
+                module,
+                dtype: QuantDType::Q8_0G32,
+                gs: 32,
+                shape: vec![n as u64, k as u64],
+                data: q8.to_payload_bytes(),
+            });
+        };
+
+        // --- AR weights ---
+        let te = rand_vec(text_vocab * th, 0.1);
+        push_f16(&mut blobs, "talker.model.text_embedding.weight".into(), 0, vec![text_vocab as u64, th as u64], &te);
+        let ce = rand_vec(codec_vocab * th, 0.1);
+        push_q8(&mut blobs, "talker.model.codec_embedding.weight".into(), 1, &ce, codec_vocab, th);
+        let ch = rand_vec(codec_vocab * th, 0.05);
+        push_q8(&mut blobs, "talker.codec_head.weight".into(), 1, &ch, codec_vocab, th);
+        push_f32(&mut blobs, "talker.model.norm.weight".into(), 1, vec![th as u64], &vec![1.0; th]);
+        let fc1 = rand_vec(th * th, 0.08);
+        push_q8(&mut blobs, "talker.text_projection.linear_fc1.weight".into(), 1, &fc1, th, th);
+        push_f32(&mut blobs, "talker.text_projection.linear_fc1.bias".into(), 1, vec![th as u64], &vec![0.0; th]);
+        let fc2 = rand_vec(th * th, 0.08);
+        push_q8(&mut blobs, "talker.text_projection.linear_fc2.weight".into(), 1, &fc2, th, th);
+        push_f32(&mut blobs, "talker.text_projection.linear_fc2.bias".into(), 1, vec![th as u64], &vec![0.0; th]);
+
+        // 1 Talker layer
+        let p = "talker.model.layers.0";
+        push_f32(&mut blobs, format!("{p}.input_layernorm.weight"), 1, vec![th as u64], &vec![1.0; th]);
+        push_f32(&mut blobs, format!("{p}.post_attention_layernorm.weight"), 1, vec![th as u64], &vec![1.0; th]);
+        push_f32(&mut blobs, format!("{p}.self_attn.q_norm.weight"), 1, vec![hd as u64], &vec![1.0; hd]);
+        push_f32(&mut blobs, format!("{p}.self_attn.k_norm.weight"), 1, vec![hd as u64], &vec![1.0; hd]);
+        push_q4(&mut blobs, format!("{p}.self_attn.q_proj.weight"), 1, &rand_vec(qd * th, 0.08), qd, th);
+        push_q4(&mut blobs, format!("{p}.self_attn.k_proj.weight"), 1, &rand_vec(kvd * th, 0.08), kvd, th);
+        push_q8(&mut blobs, format!("{p}.self_attn.v_proj.weight"), 1, &rand_vec(kvd * th, 0.08), kvd, th);
+        push_q4(&mut blobs, format!("{p}.self_attn.o_proj.weight"), 1, &rand_vec(th * qd, 0.08), th, qd);
+        push_q4(&mut blobs, format!("{p}.mlp.gate_proj.weight"), 1, &rand_vec(ti * th, 0.08), ti, th);
+        push_q4(&mut blobs, format!("{p}.mlp.up_proj.weight"), 1, &rand_vec(ti * th, 0.08), ti, th);
+        push_q8(&mut blobs, format!("{p}.mlp.down_proj.weight"), 1, &rand_vec(th * ti, 0.08), th, ti);
+
+        // 1 Code Predictor layer + 15 heads
+        push_q8(&mut blobs, "talker.code_predictor.small_to_mtp_projection.weight".into(), 2, &rand_vec(cph * th, 0.08), cph, th);
+        push_f32(&mut blobs, "talker.code_predictor.small_to_mtp_projection.bias".into(), 2, vec![cph as u64], &vec![0.0; cph]);
+        let cp = "talker.code_predictor.model.layers.0";
+        let cp_hd = 8usize;
+        let cp_qd = 4 * cp_hd;
+        let cp_kvd = 2 * cp_hd;
+        push_f32(&mut blobs, format!("{cp}.input_layernorm.weight"), 2, vec![cph as u64], &vec![1.0; cph]);
+        push_f32(&mut blobs, format!("{cp}.post_attention_layernorm.weight"), 2, vec![cph as u64], &vec![1.0; cph]);
+        push_f32(&mut blobs, format!("{cp}.self_attn.q_norm.weight"), 2, vec![cp_hd as u64], &vec![1.0; cp_hd]);
+        push_f32(&mut blobs, format!("{cp}.self_attn.k_norm.weight"), 2, vec![cp_hd as u64], &vec![1.0; cp_hd]);
+        push_q4(&mut blobs, format!("{cp}.self_attn.q_proj.weight"), 2, &rand_vec(cp_qd * cph, 0.08), cp_qd, cph);
+        push_q4(&mut blobs, format!("{cp}.self_attn.k_proj.weight"), 2, &rand_vec(cp_kvd * cph, 0.08), cp_kvd, cph);
+        push_q8(&mut blobs, format!("{cp}.self_attn.v_proj.weight"), 2, &rand_vec(cp_kvd * cph, 0.08), cp_kvd, cph);
+        push_q4(&mut blobs, format!("{cp}.self_attn.o_proj.weight"), 2, &rand_vec(cph * cp_qd, 0.08), cph, cp_qd);
+        push_q4(&mut blobs, format!("{cp}.mlp.gate_proj.weight"), 2, &rand_vec(cpi * cph, 0.08), cpi, cph);
+        push_q4(&mut blobs, format!("{cp}.mlp.up_proj.weight"), 2, &rand_vec(cpi * cph, 0.08), cpi, cph);
+        push_q8(&mut blobs, format!("{cp}.mlp.down_proj.weight"), 2, &rand_vec(cph * cpi, 0.08), cph, cpi);
+        push_f32(&mut blobs, "talker.code_predictor.model.norm.weight".into(), 2, vec![cph as u64], &vec![1.0; cph]);
+        for i in 0..15 {
+            push_q8(&mut blobs, format!("talker.code_predictor.lm_head.{i}.weight"), 2, &rand_vec(cp_vocab * cph, 0.08), cp_vocab, cph);
+            push_q8(&mut blobs, format!("talker.code_predictor.model.codec_embedding.{i}.weight"), 2, &rand_vec(cp_vocab * th, 0.08), cp_vocab, th);
+        }
+
+        // --- Code2Wav weights ---
+        let r = "speech_tokenizer.decoder";
+        let cb_size = 32usize;
+        let cb_dim = 8usize;
+        let vq_out = 16usize;
+        let lat = 32usize;
+        let pt_h = 16usize;
+        let pt_q = 32usize;
+        let pt_i = 32usize;
+        let usage = vec![1.0f32; cb_size];
+        push_f32(&mut blobs, format!("{r}.quantizer.rvq_first.vq.layers.0._codebook.cluster_usage"), 3, vec![cb_size as u64], &usage);
+        push_f16(&mut blobs, format!("{r}.quantizer.rvq_first.vq.layers.0._codebook.embedding_sum"), 3, vec![cb_size as u64, cb_dim as u64], &rand_vec(cb_size * cb_dim, 0.2));
+        push_f16(&mut blobs, format!("{r}.quantizer.rvq_first.output_proj.weight"), 3, vec![vq_out as u64, cb_dim as u64, 1], &rand_vec(vq_out * cb_dim, 0.2));
+        push_f16(&mut blobs, format!("{r}.quantizer.rvq_rest.output_proj.weight"), 3, vec![vq_out as u64, cb_dim as u64, 1], &rand_vec(vq_out * cb_dim, 0.2));
+        for i in 0..15 {
+            push_f32(&mut blobs, format!("{r}.quantizer.rvq_rest.vq.layers.{i}._codebook.cluster_usage"), 3, vec![cb_size as u64], &usage);
+            push_f16(&mut blobs, format!("{r}.quantizer.rvq_rest.vq.layers.{i}._codebook.embedding_sum"), 3, vec![cb_size as u64, cb_dim as u64], &rand_vec(cb_size * cb_dim, 0.1));
+        }
+        push_f16(&mut blobs, format!("{r}.pre_conv.conv.weight"), 3, vec![lat as u64, vq_out as u64, 3], &rand_vec(lat * vq_out * 3, 0.1));
+        push_f32(&mut blobs, format!("{r}.pre_conv.conv.bias"), 3, vec![lat as u64], &vec![0.0; lat]);
+        push_f16(&mut blobs, format!("{r}.pre_transformer.input_proj.weight"), 3, vec![pt_h as u64, lat as u64], &rand_vec(pt_h * lat, 0.1));
+        push_f32(&mut blobs, format!("{r}.pre_transformer.input_proj.bias"), 3, vec![pt_h as u64], &vec![0.0; pt_h]);
+        let lp = format!("{r}.pre_transformer.layers.0");
+        push_f32(&mut blobs, format!("{lp}.input_layernorm.weight"), 3, vec![pt_h as u64], &vec![1.0; pt_h]);
+        push_f32(&mut blobs, format!("{lp}.post_attention_layernorm.weight"), 3, vec![pt_h as u64], &vec![1.0; pt_h]);
+        push_f32(&mut blobs, format!("{lp}.self_attn_layer_scale.scale"), 3, vec![pt_h as u64], &vec![0.1; pt_h]);
+        push_f32(&mut blobs, format!("{lp}.mlp_layer_scale.scale"), 3, vec![pt_h as u64], &vec![0.1; pt_h]);
+        for nm in ["q_proj", "k_proj", "v_proj"] {
+            push_f16(&mut blobs, format!("{lp}.self_attn.{nm}.weight"), 3, vec![pt_q as u64, pt_h as u64], &rand_vec(pt_q * pt_h, 0.1));
+        }
+        push_f16(&mut blobs, format!("{lp}.self_attn.o_proj.weight"), 3, vec![pt_h as u64, pt_q as u64], &rand_vec(pt_h * pt_q, 0.1));
+        for nm in ["gate_proj", "up_proj"] {
+            push_f16(&mut blobs, format!("{lp}.mlp.{nm}.weight"), 3, vec![pt_i as u64, pt_h as u64], &rand_vec(pt_i * pt_h, 0.1));
+        }
+        push_f16(&mut blobs, format!("{lp}.mlp.down_proj.weight"), 3, vec![pt_h as u64, pt_i as u64], &rand_vec(pt_h * pt_i, 0.1));
+        push_f32(&mut blobs, format!("{r}.pre_transformer.norm.weight"), 3, vec![pt_h as u64], &vec![1.0; pt_h]);
+        push_f16(&mut blobs, format!("{r}.pre_transformer.output_proj.weight"), 3, vec![lat as u64, pt_h as u64], &rand_vec(lat * pt_h, 0.1));
+        push_f32(&mut blobs, format!("{r}.pre_transformer.output_proj.bias"), 3, vec![lat as u64], &vec![0.0; lat]);
+        push_f16(&mut blobs, format!("{r}.upsample.0.0.conv.weight"), 3, vec![lat as u64, lat as u64, 2], &rand_vec(lat * lat * 2, 0.1));
+        push_f32(&mut blobs, format!("{r}.upsample.0.0.conv.bias"), 3, vec![lat as u64], &vec![0.0; lat]);
+        push_f16(&mut blobs, format!("{r}.upsample.0.1.dwconv.conv.weight"), 3, vec![lat as u64, 1, 7], &rand_vec(lat * 7, 0.1));
+        push_f32(&mut blobs, format!("{r}.upsample.0.1.dwconv.conv.bias"), 3, vec![lat as u64], &vec![0.0; lat]);
+        push_f32(&mut blobs, format!("{r}.upsample.0.1.norm.weight"), 3, vec![lat as u64], &vec![1.0; lat]);
+        push_f32(&mut blobs, format!("{r}.upsample.0.1.norm.bias"), 3, vec![lat as u64], &vec![0.0; lat]);
+        push_f16(&mut blobs, format!("{r}.upsample.0.1.pwconv1.weight"), 3, vec![(4 * lat) as u64, lat as u64], &rand_vec(4 * lat * lat, 0.05));
+        push_f32(&mut blobs, format!("{r}.upsample.0.1.pwconv1.bias"), 3, vec![(4 * lat) as u64], &vec![0.0; 4 * lat]);
+        push_f16(&mut blobs, format!("{r}.upsample.0.1.pwconv2.weight"), 3, vec![lat as u64, (4 * lat) as u64], &rand_vec(4 * lat * lat, 0.05));
+        push_f32(&mut blobs, format!("{r}.upsample.0.1.pwconv2.bias"), 3, vec![lat as u64], &vec![0.0; lat]);
+        push_f32(&mut blobs, format!("{r}.upsample.0.1.gamma"), 3, vec![lat as u64], &vec![0.1; lat]);
+        push_f16(&mut blobs, format!("{r}.decoder.0.conv.weight"), 3, vec![lat as u64, lat as u64, 7], &rand_vec(lat * lat * 7, 0.05));
+        push_f32(&mut blobs, format!("{r}.decoder.0.conv.bias"), 3, vec![lat as u64], &vec![0.0; lat]);
+        let bp = format!("{r}.decoder.1.block");
+        push_f32(&mut blobs, format!("{bp}.0.alpha"), 3, vec![lat as u64], &vec![-0.2; lat]);
+        push_f32(&mut blobs, format!("{bp}.0.beta"), 3, vec![lat as u64], &vec![0.2; lat]);
+        push_f16(&mut blobs, format!("{bp}.1.conv.weight"), 3, vec![lat as u64, 8, 8], &rand_vec(lat * 8 * 8, 0.08));
+        push_f32(&mut blobs, format!("{bp}.1.conv.bias"), 3, vec![8], &vec![0.0; 8]);
+        for ru in 0..3 {
+            let rp = format!("{bp}.{}", 2 + ru);
+            push_f32(&mut blobs, format!("{rp}.act1.alpha"), 3, vec![8], &vec![-0.1; 8]);
+            push_f32(&mut blobs, format!("{rp}.act1.beta"), 3, vec![8], &vec![0.1; 8]);
+            push_f16(&mut blobs, format!("{rp}.conv1.conv.weight"), 3, vec![8, 8, 7], &rand_vec(8 * 8 * 7, 0.05));
+            push_f32(&mut blobs, format!("{rp}.conv1.conv.bias"), 3, vec![8], &vec![0.0; 8]);
+            push_f32(&mut blobs, format!("{rp}.act2.alpha"), 3, vec![8], &vec![-0.1; 8]);
+            push_f32(&mut blobs, format!("{rp}.act2.beta"), 3, vec![8], &vec![0.1; 8]);
+            push_f16(&mut blobs, format!("{rp}.conv2.conv.weight"), 3, vec![8, 8, 1], &rand_vec(8 * 8, 0.05));
+            push_f32(&mut blobs, format!("{rp}.conv2.conv.bias"), 3, vec![8], &vec![0.0; 8]);
+        }
+        push_f32(&mut blobs, format!("{r}.decoder.2.alpha"), 3, vec![8], &vec![-0.2; 8]);
+        push_f32(&mut blobs, format!("{r}.decoder.2.beta"), 3, vec![8], &vec![0.2; 8]);
+        push_f16(&mut blobs, format!("{r}.decoder.3.conv.weight"), 3, vec![1, 8, 7], &rand_vec(8 * 7, 0.1));
+        push_f32(&mut blobs, format!("{r}.decoder.3.conv.bias"), 3, vec![1], &[0.0]);
+
+        // Serialize QTTS0001 with vocab section
+        let meta = br#"{"model_id":"tiny-full","preset":"test","sample_rate":24000,"frame_rate_hz":12.5,"num_codebooks":16}"#;
+        let meta_off = align_up(QTTS_HEADER_LEN, 64);
+        let vocab_off = align_up(meta_off + meta.len(), 64);
+        let vocab_len = 16 + remap.len() * 4 + tok_json.len();
+        let idx_off = align_up(vocab_off + vocab_len, 64);
+        let mut idx_size = 0usize;
+        for b in &blobs {
+            idx_size += 4 + b.name.len() + 56;
+        }
+        let mut cur = align_up(idx_off + idx_size, 64);
+        let mut offsets = Vec::with_capacity(blobs.len());
+        for b in &blobs {
+            offsets.push(cur);
+            cur = align_up(cur + b.data.len(), 64);
+        }
+
+        let mut file_buf = vec![0u8; cur];
+        file_buf[0..8].copy_from_slice(QTTS_MAGIC);
+        file_buf[8..12].copy_from_slice(&QTTS_VERSION.to_le_bytes());
+        file_buf[16..32].copy_from_slice(&[7u8; 16]);
+        file_buf[32..40].copy_from_slice(&(meta_off as u64).to_le_bytes());
+        file_buf[40..48].copy_from_slice(&(meta.len() as u64).to_le_bytes());
+        file_buf[48..56].copy_from_slice(&(vocab_off as u64).to_le_bytes());
+        file_buf[56..64].copy_from_slice(&(vocab_len as u64).to_le_bytes());
+        file_buf[80..88].copy_from_slice(&(idx_off as u64).to_le_bytes());
+        file_buf[88..96].copy_from_slice(&(idx_size as u64).to_le_bytes());
+        file_buf[96..100].copy_from_slice(&(blobs.len() as u32).to_le_bytes());
+        let crc = crc32_ieee(&file_buf[0..100]);
+        file_buf[100..104].copy_from_slice(&crc.to_le_bytes());
+        file_buf[meta_off..meta_off + meta.len()].copy_from_slice(meta);
+
+        // Vocab section
+        file_buf[vocab_off..vocab_off + 4].copy_from_slice(&(remap.len() as u32).to_le_bytes());
+        file_buf[vocab_off + 4..vocab_off + 8].copy_from_slice(&151936u32.to_le_bytes());
+        file_buf[vocab_off + 8..vocab_off + 12].copy_from_slice(&(tok_json.len() as u32).to_le_bytes());
+        let mut vp = vocab_off + 16;
+        for &id in &remap {
+            file_buf[vp..vp + 4].copy_from_slice(&id.to_le_bytes());
+            vp += 4;
+        }
+        file_buf[vp..vp + tok_json.len()].copy_from_slice(&tok_json);
+
+        let mut idx_p = idx_off;
+        for (b, &doff) in blobs.iter().zip(offsets.iter()) {
+            let nb = b.name.as_bytes();
+            file_buf[idx_p..idx_p + 4].copy_from_slice(&(nb.len() as u32).to_le_bytes());
+            idx_p += 4;
+            file_buf[idx_p..idx_p + nb.len()].copy_from_slice(nb);
+            idx_p += nb.len();
+            file_buf[idx_p..idx_p + 2].copy_from_slice(&b.module.to_le_bytes());
+            file_buf[idx_p + 2..idx_p + 4].copy_from_slice(&(b.dtype as u16).to_le_bytes());
+            file_buf[idx_p + 4..idx_p + 6].copy_from_slice(&b.gs.to_le_bytes());
+            file_buf[idx_p + 6..idx_p + 8].copy_from_slice(&(b.shape.len() as u16).to_le_bytes());
+            for (d, &dim) in b.shape.iter().enumerate() {
+                file_buf[idx_p + 8 + d * 8..idx_p + 16 + d * 8].copy_from_slice(&dim.to_le_bytes());
+            }
+            file_buf[idx_p + 40..idx_p + 48].copy_from_slice(&(doff as u64).to_le_bytes());
+            file_buf[idx_p + 48..idx_p + 56].copy_from_slice(&(b.data.len() as u64).to_le_bytes());
+            idx_p += 56;
+            file_buf[doff..doff + b.data.len()].copy_from_slice(&b.data);
+        }
+        std::fs::File::create(&qtts_path).unwrap().write_all(&file_buf).unwrap();
+
+        let profile = DeviceProfile::probe();
+        let pipeline = Qwen3TtsPipeline::load(
+            &ModelSource::FilePath(qtts_path.to_string_lossy().into_owned()),
+            &cache_dir,
+            profile,
+        )
+        .expect("load Qwen3TtsPipeline");
+        assert_eq!(pipeline.list_voices().len(), 4);
+
+        // Stream with Sonic time-scaler (1.25x)
+        let mut stream = pipeline
+            .synthesize_stream(
+                SynthesisRequest {
+                    text: "你好".into(),
+                    voice_id: "zh_narrator_calm".into(),
+                    speech_rate: 1.25,
+                },
+                CancelToken::new(),
+                ThermalLevel::None,
+            )
+            .expect("open stream");
+
+        let mut buf = vec![0u8; 4096];
+        let mut total_bytes = 0usize;
+        while let Some(meta) = stream.read_pcm_into(&mut buf).expect("read ok") {
+            total_bytes += meta.bytes_written as usize;
+            if meta.is_final {
+                break;
+            }
+        }
+        assert!(total_bytes > 0, "expected non-zero PCM output");
+
+        // Verify <20ms cancellation latency
+        let cancel_tok = CancelToken::new();
+        let mut stream2 = pipeline
+            .synthesize_stream(
+                SynthesisRequest {
+                    text: "这是一段用于测试取消响应延迟的文本。".into(),
+                    voice_id: "uncle_fu".into(),
+                    speech_rate: 1.0,
+                },
+                cancel_tok.clone(),
+                ThermalLevel::Moderate,
+            )
+            .expect("open stream 2");
+        let t_cancel = Instant::now();
+        cancel_tok.cancel();
+        let err = stream2.read_pcm_into(&mut buf).unwrap_err();
+        let cancel_ms = t_cancel.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(err, TtsError::Cancelled);
+        assert!(
+            cancel_ms < 20.0,
+            "cancel latency exceeded 20ms SLA: {cancel_ms:.2}ms"
+        );
+
+        // Verify multi-sentence audiobook paragraph scheduler (S1 @ B=1 + S2..S5 @ Batch=4)
+        let para_text = "夜色如墨，风穿过青石长街。远处的灯笼在雨雾里轻轻摇晃！他停下脚步，抬头望向黑沉沉的屋檐？片刻后，一阵急促的马蹄声从巷口传来。门扉吱呀一声被推开了。";
+        let ar = Qwen3ArEngine::load(pipeline.container(), pipeline.repack_cache(), pipeline.profile().isa_tier)
+            .expect("load AR");
+        let c2w = Code2WavDecoder::load(pipeline.container()).expect("load C2W");
+        let (para_pcm, stats) = synthesize_paragraph_f32(
+            &ar,
+            &c2w,
+            pipeline.profile(),
+            &ParagraphSynthOptions {
+                text: para_text.into(),
+                speaker: "uncle_fu".into(),
+                language: "chinese".into(),
+                max_frames_per_sentence: Some(5),
+                batch_size_override: Some(4),
+                do_sample: false,
+                subtalker_do_sample: false,
+                ..Default::default()
+            },
+            &CancelToken::new(),
+        )
+        .expect("paragraph synth ok");
+        assert_eq!(stats.sentences, 5);
+        assert_eq!(stats.batch_size, 4);
+        assert!(stats.s1_frames > 0 && stats.s1_frames <= 5);
+        assert!(stats.batch_frames > 0 && stats.batch_frames <= 20);
+        assert_eq!(stats.per_sentence_frames.len(), 5);
+        assert!(!para_pcm.is_empty());
+        assert!(para_pcm.iter().all(|v| v.is_finite()));
+
+        // Also stream the 5-sentence paragraph through VoicePipeline::synthesize_stream
+        let mut para_stream = pipeline
+            .synthesize_stream(
+                SynthesisRequest {
+                    text: para_text.into(),
+                    voice_id: "zh_narrator_calm".into(),
+                    speech_rate: 1.0,
+                },
+                CancelToken::new(),
+                ThermalLevel::None,
+            )
+            .expect("open paragraph stream");
+        let mut para_bytes = 0usize;
+        while let Some(meta) = para_stream.read_pcm_into(&mut buf).expect("read para ok") {
+            para_bytes += meta.bytes_written as usize;
+            if meta.is_final {
+                break;
+            }
+        }
+        assert!(para_bytes > 0, "expected non-zero paragraph stream PCM");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,171 @@
+package com.qwen.voice
+
+import android.content.ComponentName
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
+import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
+import io.flutter.plugin.common.MethodChannel
+
+class MainActivity : FlutterActivity() {
+    companion object {
+        private const val METHOD_CHANNEL = "com.qwen.voice/tts"
+        private const val EVENT_CHANNEL = "com.qwen.voice/preview_events"
+    }
+
+    private var eventSink: EventChannel.EventSink? = null
+    private lateinit var previewPlayer: PreviewPlayer
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+        // Warm up native .qtts mmap + first-launch KleidiAI repack off the Android UI thread.
+        Thread({ EngineBridge.ensureInitialized(applicationContext) }, "BellbirdInit").start()
+
+        previewPlayer = PreviewPlayer(applicationContext) { payload ->
+            eventSink?.success(payload)
+        }
+
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, EVENT_CHANNEL)
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    eventSink = events
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    eventSink = null
+                }
+            })
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, METHOD_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "listVoicesJson" -> {
+                        Thread({
+                            val json = EngineBridge.listVoicesJson(applicationContext)
+                            runOnUiThread { result.success(json) }
+                        }, "BellbirdListVoices").start()
+                    }
+                    "isDefaultTtsEngine" -> {
+                        result.success(VoicePreferences.isDefaultSystemTts(applicationContext))
+                    }
+                    "getDefaultVoiceId" -> {
+                        result.success(VoicePreferences.getDefaultVoiceId(applicationContext))
+                    }
+                    "setDefaultVoiceId" -> {
+                        val voiceId = call.argument<String>("voiceId")
+                        if (!voiceId.isNullOrBlank()) {
+                            VoicePreferences.setDefaultVoiceId(applicationContext, voiceId)
+                        }
+                        result.success(null)
+                    }
+                    "getSpeechRate" -> {
+                        result.success(VoicePreferences.getSpeechRate(applicationContext).toDouble())
+                    }
+                    "setSpeechRate" -> {
+                        val rate = call.argument<Double>("rate")?.toFloat() ?: 1.25f
+                        VoicePreferences.setSpeechRate(applicationContext, rate)
+                        result.success(null)
+                    }
+                    "openTtsSettings" -> {
+                        openTtsSettings()
+                        result.success(null)
+                    }
+                    "openHyperOsBatterySettings" -> {
+                        openHyperOsBatterySettings()
+                        result.success(null)
+                    }
+                    "openHyperOsAutoStartSettings" -> {
+                        openHyperOsAutoStartSettings()
+                        result.success(null)
+                    }
+                    "startPreview" -> {
+                        val voiceId = call.argument<String>("voiceId")
+                            ?: VoicePreferences.getDefaultVoiceId(applicationContext)
+                        val text = call.argument<String>("text") ?: ""
+                        val rate = call.argument<Double>("speechRate")?.toFloat() ?: 1.25f
+                        val startProgress = call.argument<Double>("startProgress") ?: 0.0
+                        previewPlayer.start(voiceId, text, rate, startProgress)
+                        result.success(null)
+                    }
+                    "stopPreview" -> {
+                        previewPlayer.stop(emitIdle = true)
+                        result.success(null)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        if (::previewPlayer.isInitialized) {
+            previewPlayer.stop(emitIdle = true)
+        }
+    }
+
+    override fun onDestroy() {
+        if (::previewPlayer.isInitialized) {
+            previewPlayer.stop(emitIdle = false)
+        }
+        super.onDestroy()
+    }
+
+    private fun openTtsSettings() {
+        val candidates = listOf(
+            Intent("com.android.settings.TTS_SETTINGS"),
+            Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS),
+            Intent(Settings.ACTION_SETTINGS),
+        )
+        launchFirstResolvable(candidates)
+    }
+
+    private fun openHyperOsBatterySettings() {
+        val candidates = listOf(
+            Intent().apply {
+                component = ComponentName(
+                    "com.miui.powerkeeper",
+                    "com.miui.powerkeeper.ui.HiddenAppsConfigActivity",
+                )
+                putExtra("package_name", packageName)
+                putExtra("package_label", "Bellbird")
+            },
+            Intent("miui.intent.action.POWER_HIDE_MODE_APP_LIST"),
+            Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+            appDetailsIntent(),
+        )
+        launchFirstResolvable(candidates)
+    }
+
+    private fun openHyperOsAutoStartSettings() {
+        val candidates = listOf(
+            Intent().apply {
+                component = ComponentName(
+                    "com.miui.securitycenter",
+                    "com.miui.permcenter.autostart.AutoStartManagementActivity",
+                )
+            },
+            Intent("miui.intent.action.OP_AUTO_START"),
+            appDetailsIntent(),
+        )
+        launchFirstResolvable(candidates)
+    }
+
+    private fun appDetailsIntent(): Intent =
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.fromParts("package", packageName, null)
+        }
+
+    private fun launchFirstResolvable(intents: List<Intent>) {
+        for (intent in intents) {
+            try {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                startActivity(intent)
+                return
+            } catch (_: Exception) {
+                // Try next fallback intent
+            }
+        }
+    }
+}

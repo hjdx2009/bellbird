@@ -1,0 +1,915 @@
+//! Core model-agnostic Voice operator primitives (`voice-hal`).
+//!
+//! Covers all 6 Voice primitive families:
+//! - Normalization & RoPE (`rmsnorm`, `rope_apply_inplace`)
+//! - Gated MLP activations (`silu_mul` SwiGLU)
+//! - Ultra-short-sequence L1-resident GQA Attention (`gqa_short_seq_attn`, specialized for `L <= 16`)
+//! - Quantized `Q8_0_G32` head projection (`matmul_q8_g32`, used for Code Predictor 15 `lm_head`s)
+//! - Speech Decoder primitives (`causal_conv1d`, `snake_activation`)
+
+use std::mem::MaybeUninit;
+use std::sync::OnceLock;
+
+use crate::kleidiai::{
+    voice_kai_matmul_q8_g32_i8mm_slice, voice_kai_matmul_q8_g32_slice,
+    voice_kai_quantize_lhs_q8_g32, voice_kai_sgemm_nt_f32_f16_bias_slice,
+    voice_kai_sgemm_nt_f32_f16_slice, voice_kai_sgemm_nt_f32_f32_bias_slice,
+    voice_kai_sgemm_nt_f32_f32_slice, voice_kai_snake_beta_f32,
+};
+use crate::quant::{CanonicalQ8G32, CanonicalQ8G32View};
+use crate::thread_pool::ClusterThreadPool;
+use crate::topology::{DeviceProfile, IsaTier};
+
+#[inline]
+fn has_arm_i8mm() -> bool {
+    static HAS_I8MM: OnceLock<bool> = OnceLock::new();
+    *HAS_I8MM.get_or_init(|| {
+        matches!(
+            DeviceProfile::probe().isa_tier,
+            IsaTier::ArmI8mm | IsaTier::ArmSme2
+        )
+    })
+}
+
+/// RMSNorm: `out[i] = x[i] / sqrt(mean(x^2) + eps) * weight[i]`.
+#[inline]
+pub fn rmsnorm(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
+    let n = x.len();
+    debug_assert_eq!(weight.len(), n);
+    debug_assert_eq!(out.len(), n);
+
+    let mut sum_sq = 0.0f32;
+    for &v in x {
+        sum_sq += v * v;
+    }
+    let inv_rms = 1.0f32 / (sum_sq / (n as f32) + eps).sqrt();
+    for i in 0..n {
+        out[i] = x[i] * inv_rms * weight[i];
+    }
+}
+
+/// In-place RMSNorm: `x[i] = x[i] / sqrt(mean(x^2) + eps) * weight[i]` (used for QK-Norm per head).
+#[inline]
+pub fn rmsnorm_inplace(x: &mut [f32], weight: &[f32], eps: f32) {
+    let n = x.len();
+    debug_assert_eq!(weight.len(), n);
+    let mut sum_sq = 0.0f32;
+    for &v in x.iter() {
+        sum_sq += v * v;
+    }
+    let inv_rms = 1.0f32 / (sum_sq / (n as f32) + eps).sqrt();
+    for i in 0..n {
+        x[i] = x[i] * inv_rms * weight[i];
+    }
+}
+
+/// Batched RMSNorm over `batch` contiguous rows of length `hidden`.
+pub fn rmsnorm_batch(x: &[f32], weight: &[f32], hidden: usize, eps: f32, out: &mut [f32]) {
+    let batch = x.len() / hidden;
+    for b in 0..batch {
+        rmsnorm(
+            &x[b * hidden..(b + 1) * hidden],
+            weight,
+            eps,
+            &mut out[b * hidden..(b + 1) * hidden],
+        );
+    }
+}
+
+/// Fused SwiGLU: `out[i] = silu(gate[i]) * up[i]`.
+#[inline]
+pub fn silu_mul(gate: &[f32], up: &[f32], out: &mut [f32]) {
+    let n = gate.len();
+    debug_assert_eq!(up.len(), n);
+    debug_assert_eq!(out.len(), n);
+    for i in 0..n {
+        let g = gate[i];
+        let sig = 1.0f32 / (1.0f32 + (-g).exp());
+        out[i] = (g * sig) * up[i];
+    }
+}
+
+/// Precomputed Rotary Positional Embedding (RoPE) cos/sin table for positions `[0, max_seq)`.
+#[derive(Debug, Clone)]
+pub struct RopeTable {
+    pub head_dim: usize,
+    pub max_seq: usize,
+    pub cos: Vec<f32>, // [max_seq, head_dim / 2]
+    pub sin: Vec<f32>, // [max_seq, head_dim / 2]
+}
+
+impl RopeTable {
+    pub fn new(head_dim: usize, max_seq: usize, theta: f32) -> Self {
+        let half = head_dim / 2;
+        let mut cos = vec![0.0f32; max_seq * half];
+        let mut sin = vec![0.0f32; max_seq * half];
+        for pos in 0..max_seq {
+            for i in 0..half {
+                let freq = 1.0f32 / theta.powf((2 * i) as f32 / head_dim as f32);
+                let angle = (pos as f32) * freq;
+                cos[pos * half + i] = angle.cos();
+                sin[pos * half + i] = angle.sin();
+            }
+        }
+        Self {
+            head_dim,
+            max_seq,
+            cos,
+            sin,
+        }
+    }
+
+    /// Apply NeoX-style half-split RoPE in-place to `num_heads` contiguous heads at `pos`.
+    #[inline]
+    pub fn apply_inplace(&self, vec: &mut [f32], num_heads: usize, pos: usize) {
+        let half = self.head_dim / 2;
+        debug_assert!(pos < self.max_seq);
+        debug_assert_eq!(vec.len(), num_heads * self.head_dim);
+        let c = &self.cos[pos * half..(pos + 1) * half];
+        let s = &self.sin[pos * half..(pos + 1) * half];
+        for h in 0..num_heads {
+            let head = &mut vec[h * self.head_dim..(h + 1) * self.head_dim];
+            for i in 0..half {
+                let x0 = head[i];
+                let x1 = head[i + half];
+                head[i] = x0 * c[i] - x1 * s[i];
+                head[i + half] = x1 * c[i] + x0 * s[i];
+            }
+        }
+    }
+}
+
+/// Branchless stack-allocated GQA Attention specialized for ultra-short sequences (`L <= 16`)
+/// in Qwen3-TTS 5-layer Code Predictor!
+///
+/// Zero heap allocations, zero thread synchronization overhead: the entire KV cache for a
+/// single Code Predictor step (`L <= 16`, `kv_heads=8`, `head_dim=128`) is only `<= 64 KB`,
+/// staying 100% resident in Oryon L1/L2 cache.
+///
+/// Layout:
+/// - `q`: `[num_heads, head_dim]`
+/// - `k_cache`: `[max_seq, num_kv_heads, head_dim]`
+/// - `v_cache`: `[max_seq, num_kv_heads, head_dim]`
+/// - `out`: `[num_heads, head_dim]`
+#[inline]
+pub fn gqa_short_seq_attn(
+    q: &[f32],
+    k_cache: &[f32],
+    v_cache: &[f32],
+    seq_len: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    out: &mut [f32],
+) {
+    debug_assert!(seq_len >= 1 && seq_len <= 16);
+    debug_assert_eq!(num_heads % num_kv_heads, 0);
+    let group_size = num_heads / num_kv_heads;
+    let inv_sqrt_d = 1.0f32 / (head_dim as f32).sqrt();
+    let kv_step_stride = num_kv_heads * head_dim;
+
+    let mut scores = [0.0f32; 16];
+
+    for h in 0..num_heads {
+        let kv_h = h / group_size;
+        let q_head = &q[h * head_dim..(h + 1) * head_dim];
+        let out_head = &mut out[h * head_dim..(h + 1) * head_dim];
+
+        // 1. Dot products Q · K[t] for t in 0..seq_len
+        let mut max_score = f32::NEG_INFINITY;
+        for t in 0..seq_len {
+            let k_head = &k_cache[t * kv_step_stride + kv_h * head_dim..][..head_dim];
+            let mut dot = 0.0f32;
+            for d in 0..head_dim {
+                dot += q_head[d] * k_head[d];
+            }
+            let sc = dot * inv_sqrt_d;
+            scores[t] = sc;
+            if sc > max_score {
+                max_score = sc;
+            }
+        }
+
+        // 2. Numerically stable inline Softmax over `seq_len <= 16`
+        let mut sum_exp = 0.0f32;
+        for t in 0..seq_len {
+            let e = (scores[t] - max_score).exp();
+            scores[t] = e;
+            sum_exp += e;
+        }
+        let inv_sum = 1.0f32 / sum_exp;
+        for t in 0..seq_len {
+            scores[t] *= inv_sum;
+        }
+
+        // 3. Weighted sum over V[t]
+        out_head.fill(0.0);
+        for t in 0..seq_len {
+            let w = scores[t];
+            let v_head = &v_cache[t * kv_step_stride + kv_h * head_dim..][..head_dim];
+            for d in 0..head_dim {
+                out_head[d] += w * v_head[d];
+            }
+        }
+    }
+}
+
+/// Parallel `Q8_0_G32` MatMul (`dst[M, N] = lhs[M, K] * W_q8[N, K]^T`) for Code Predictor
+/// 15 `lm_head` projections and sensitive `v_proj`/`down_proj` layers.
+pub fn matmul_q8_g32(
+    pool: &ClusterThreadPool,
+    m: usize,
+    lhs_f32: &[f32],
+    weight: &CanonicalQ8G32,
+    dst_f32: &mut [f32],
+) {
+    matmul_q8_g32_view(pool, m, lhs_f32, weight.as_view(), dst_f32);
+}
+
+/// Zero-copy borrowed-weight variant of `matmul_q8_g32` operating directly on `mmap`'d `.qtts` slices.
+///
+/// Packs LHS once per call into symmetric per-block INT8 (`bl=32`, zero-point = 0) using a
+/// zero-allocation stack fast path for typical decode batches (`m * k <= 32 KiB`), then dispatches
+/// N-column slices across `pool` into the ARM64 NEON `vdotq_s32` C microkernel (or exact portable C).
+pub fn matmul_q8_g32_view(
+    pool: &ClusterThreadPool,
+    m: usize,
+    lhs_f32: &[f32],
+    weight: CanonicalQ8G32View<'_>,
+    dst_f32: &mut [f32],
+) {
+    let n = weight.n;
+    let k = weight.k;
+    let bl = weight.group_size;
+    let blocks_per_row = k / bl;
+    debug_assert_eq!(lhs_f32.len(), m * k);
+    debug_assert_eq!(dst_f32.len(), m * n);
+    if m == 0 || n == 0 {
+        return;
+    }
+
+    const STACK_Q8_CAP: usize = 32 * 1024;
+    const STACK_SC_CAP: usize = 1024;
+    let need_q8 = m * k;
+    let need_sc = m * blocks_per_row;
+
+    let mut stack_q8 = MaybeUninit::<[i8; STACK_Q8_CAP]>::uninit();
+    let mut stack_sc = MaybeUninit::<[f32; STACK_SC_CAP]>::uninit();
+    let mut heap_q8: Vec<i8> = Vec::new();
+    let mut heap_sc: Vec<f32> = Vec::new();
+
+    let (lhs_q8_ptr, lhs_sc_ptr): (*mut i8, *mut f32) =
+        if need_q8 <= STACK_Q8_CAP && need_sc <= STACK_SC_CAP {
+            (
+                stack_q8.as_mut_ptr() as *mut i8,
+                stack_sc.as_mut_ptr() as *mut f32,
+            )
+        } else {
+            heap_q8.resize(need_q8, 0);
+            heap_sc.resize(need_sc, 0.0);
+            (heap_q8.as_mut_ptr(), heap_sc.as_mut_ptr())
+        };
+
+    // Pack LHS once prior to parallel N-column slicing.
+    let rc_pack = unsafe {
+        voice_kai_quantize_lhs_q8_g32(m, k, bl, lhs_f32.as_ptr(), lhs_q8_ptr, lhs_sc_ptr)
+    };
+    debug_assert_eq!(rc_pack, 0, "voice_kai_quantize_lhs_q8_g32 failed");
+
+    let lhs_q8_addr = lhs_q8_ptr as usize;
+    let lhs_sc_addr = lhs_sc_ptr as usize;
+    let rhs_q8_addr = weight.quants_i8.as_ptr() as usize;
+    let rhs_sc_addr = weight.scales_bf16.as_ptr() as usize;
+    let dst_addr = dst_f32.as_mut_ptr() as usize;
+    let grain = if n >= 64 { 16 } else { 4 };
+    let use_i8mm = m >= 2 && has_arm_i8mm();
+
+    pool.parallel_for(n, grain, |n_start, n_end| {
+        let n_count = n_end - n_start;
+        // Safety: each worker writes disjoint columns `[n_start, n_end)` of every row in `dst_f32`.
+        let rc = unsafe {
+            if use_i8mm {
+                voice_kai_matmul_q8_g32_i8mm_slice(
+                    m,
+                    n_start,
+                    n_count,
+                    k,
+                    bl,
+                    lhs_q8_addr as *const i8,
+                    lhs_sc_addr as *const f32,
+                    rhs_q8_addr as *const i8,
+                    rhs_sc_addr as *const u16,
+                    dst_addr as *mut f32,
+                    n,
+                )
+            } else {
+                voice_kai_matmul_q8_g32_slice(
+                    m,
+                    n_start,
+                    n_count,
+                    k,
+                    bl,
+                    lhs_q8_addr as *const i8,
+                    lhs_sc_addr as *const f32,
+                    rhs_q8_addr as *const i8,
+                    rhs_sc_addr as *const u16,
+                    dst_addr as *mut f32,
+                    n,
+                )
+            }
+        };
+        debug_assert_eq!(rc, 0, "voice_kai_matmul_q8_g32_slice failed");
+    });
+}
+
+/// Fused Snake activation used in Qwen3-TTS `Code2Wav` (BigVGAN/Mimi-derived Vocoder):
+/// `y[c, t] = x[c, t] + (1 / alpha[c]) * sin^2(alpha[c] * x[c, t])`.
+/// Always kept in FP32 accumulation to prevent metallic high-frequency artifacts.
+pub fn snake_activation_inplace(data: &mut [f32], channels: usize, frames: usize, alpha: &[f32]) {
+    debug_assert_eq!(data.len(), channels * frames);
+    debug_assert_eq!(alpha.len(), channels);
+    for c in 0..channels {
+        let a = alpha[c];
+        let inv_a = if a.abs() > 1e-8 { 1.0 / a } else { 0.0 };
+        let row = &mut data[c * frames..(c + 1) * frames];
+        for v in row.iter_mut() {
+            let s = (a * *v).sin();
+            *v += inv_a * s * s;
+        }
+    }
+}
+
+/// Streaming Causal 1D Convolution (`[C_in, T] -> [C_out, T]`) with left-only causal padding.
+/// `weight`: `[C_out, C_in, kernel_size]`, `bias`: optional `[C_out]`.
+pub fn causal_conv1d(
+    input: &[f32],
+    c_in: usize,
+    frames: usize,
+    weight: &[f32],
+    bias: Option<&[f32]>,
+    c_out: usize,
+    kernel_size: usize,
+    dilation: usize,
+    output: &mut [f32],
+) {
+    debug_assert_eq!(input.len(), c_in * frames);
+    debug_assert_eq!(weight.len(), c_out * c_in * kernel_size);
+    debug_assert_eq!(output.len(), c_out * frames);
+
+    for oc in 0..c_out {
+        let b_val = bias.map_or(0.0, |b| b[oc]);
+        let out_row = &mut output[oc * frames..(oc + 1) * frames];
+        for t in 0..frames {
+            let mut acc = b_val;
+            for ic in 0..c_in {
+                let in_row = &input[ic * frames..(ic + 1) * frames];
+                let w_row = &weight[(oc * c_in + ic) * kernel_size..][..kernel_size];
+                for k in 0..kernel_size {
+                    let tap = (kernel_size - 1 - k) * dilation;
+                    if t >= tap {
+                        acc += in_row[t - tap] * w_row[k];
+                    }
+                }
+            }
+            out_row[t] = acc;
+        }
+    }
+}
+
+/// Multi-threaded, NEON-accelerated strided NT SGEMM (`FP32` activations × `FP32` weights):
+/// `C[r * c_stride + col] = beta * C[...] + dot(A[r, ..k], B[col, ..k]) + bias[col]`.
+#[allow(clippy::too_many_arguments)]
+pub fn sgemm_nt_f32_f32(
+    pool: &ClusterThreadPool,
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[f32],
+    a_stride: usize,
+    b: &[f32],
+    b_stride: usize,
+    bias: Option<&[f32]>,
+    c: &mut [f32],
+    c_stride: usize,
+    beta: f32,
+) {
+    if m == 0 || n == 0 {
+        return;
+    }
+    debug_assert!(a_stride >= k);
+    debug_assert!(b_stride >= k);
+    debug_assert!(c_stride >= n);
+    debug_assert!(a.len() >= (m - 1) * a_stride + k);
+    debug_assert!(b.len() >= (n - 1) * b_stride + k);
+    debug_assert!(c.len() >= (m - 1) * c_stride + n);
+    if let Some(bv) = bias {
+        debug_assert!(bv.len() >= n);
+    }
+
+    let a_addr = a.as_ptr() as usize;
+    let b_addr = b.as_ptr() as usize;
+    let c_addr = c.as_mut_ptr() as usize;
+    let bias_addr = bias.map_or(0usize, |s| s.as_ptr() as usize);
+    let threads = pool.num_threads();
+
+    let call_slice = |m_start: usize, m_count: usize, n_start: usize, n_count: usize| {
+        let a_ptr = unsafe { (a_addr as *const f32).add(m_start * a_stride) };
+        let b_ptr = b_addr as *const f32;
+        let c_ptr = unsafe { (c_addr as *mut f32).add(m_start * c_stride) };
+        let rc = unsafe {
+            if bias_addr == 0 {
+                voice_kai_sgemm_nt_f32_f32_slice(
+                    m_count, n_start, n_count, k, a_ptr, a_stride, b_ptr, b_stride, c_ptr,
+                    c_stride, beta,
+                )
+            } else {
+                voice_kai_sgemm_nt_f32_f32_bias_slice(
+                    m_count,
+                    n_start,
+                    n_count,
+                    k,
+                    a_ptr,
+                    a_stride,
+                    b_ptr,
+                    b_stride,
+                    bias_addr as *const f32,
+                    c_ptr,
+                    c_stride,
+                    beta,
+                )
+            }
+        };
+        debug_assert_eq!(rc, 0, "voice_kai_sgemm_nt_f32_f32 failed");
+    };
+
+    if threads <= 1 || (m < 8 && n < 8) {
+        call_slice(0, m, 0, n);
+        return;
+    }
+
+    let split_m = m >= threads * 8 || n < threads * 16;
+    if split_m {
+        let raw_grain = (m / threads).clamp(8, 256);
+        let grain = (raw_grain / 8 * 8).max(8);
+        pool.parallel_for(m, grain, |m_start, m_end| {
+            call_slice(m_start, m_end - m_start, 0, n);
+        });
+    } else {
+        let grain = ((n / (threads * 2)) / 16 * 16).clamp(16, 64);
+        pool.parallel_for(n, grain, |n_start, n_end| {
+            call_slice(0, m, n_start, n_end - n_start);
+        });
+    }
+}
+
+/// Multi-threaded, ARMv8.2-FP16 NEON-accelerated strided NT SGEMM (`FP32` activations × `FP16` weights):
+/// `C[r * c_stride + col] = beta * C[...] + dot(A[r, ..k], f16_to_f32(B_f16[col, ..k])) + bias[col]`.
+///
+/// Directly reads IEEE-754 `u16` FP16 weights with native ARM64 `vcvt_f32_f16`, cutting weight
+/// memory bandwidth in half and eliminating scalar FP16 decoding overhead in `Code2Wav`.
+#[allow(clippy::too_many_arguments)]
+pub fn sgemm_nt_f32_f16(
+    pool: &ClusterThreadPool,
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[f32],
+    a_stride: usize,
+    b_f16: &[u16],
+    b_stride: usize,
+    bias: Option<&[f32]>,
+    c: &mut [f32],
+    c_stride: usize,
+    beta: f32,
+) {
+    if m == 0 || n == 0 {
+        return;
+    }
+    debug_assert!(a_stride >= k);
+    debug_assert!(b_stride >= k);
+    debug_assert!(c_stride >= n);
+    debug_assert!(a.len() >= (m - 1) * a_stride + k);
+    debug_assert!(b_f16.len() >= (n - 1) * b_stride + k);
+    debug_assert!(c.len() >= (m - 1) * c_stride + n);
+    if let Some(bv) = bias {
+        debug_assert!(bv.len() >= n);
+    }
+
+    let a_addr = a.as_ptr() as usize;
+    let b_addr = b_f16.as_ptr() as usize;
+    let c_addr = c.as_mut_ptr() as usize;
+    let bias_addr = bias.map_or(0usize, |s| s.as_ptr() as usize);
+    let threads = pool.num_threads();
+
+    let call_slice = |m_start: usize, m_count: usize, n_start: usize, n_count: usize| {
+        let a_ptr = unsafe { (a_addr as *const f32).add(m_start * a_stride) };
+        let b_ptr = b_addr as *const u16;
+        let c_ptr = unsafe { (c_addr as *mut f32).add(m_start * c_stride) };
+        let rc = unsafe {
+            if bias_addr == 0 {
+                voice_kai_sgemm_nt_f32_f16_slice(
+                    m_count, n_start, n_count, k, a_ptr, a_stride, b_ptr, b_stride, c_ptr,
+                    c_stride, beta,
+                )
+            } else {
+                voice_kai_sgemm_nt_f32_f16_bias_slice(
+                    m_count,
+                    n_start,
+                    n_count,
+                    k,
+                    a_ptr,
+                    a_stride,
+                    b_ptr,
+                    b_stride,
+                    bias_addr as *const f32,
+                    c_ptr,
+                    c_stride,
+                    beta,
+                )
+            }
+        };
+        debug_assert_eq!(rc, 0, "voice_kai_sgemm_nt_f32_f16 failed");
+    };
+
+    if threads <= 1 || (m < 8 && n < 8) {
+        call_slice(0, m, 0, n);
+        return;
+    }
+
+    let split_m = m >= threads * 8 || n < threads * 16;
+    if split_m {
+        let raw_grain = (m / threads).clamp(8, 256);
+        let grain = (raw_grain / 8 * 8).max(8);
+        pool.parallel_for(m, grain, |m_start, m_end| {
+            call_slice(m_start, m_end - m_start, 0, n);
+        });
+    } else {
+        let grain = ((n / (threads * 2)) / 16 * 16).clamp(16, 64);
+        pool.parallel_for(n, grain, |n_start, n_end| {
+            call_slice(0, m, n_start, n_end - n_start);
+        });
+    }
+}
+
+/// Multi-threaded, NEON-vectorized time-major `SnakeBeta` activation (out-of-place):
+/// `dst[t, ch] = src[t, ch] + inv_beta[ch] * sin^2(src[t, ch] * alpha_exp[ch])`.
+pub fn snake_beta_time_major(
+    pool: &ClusterThreadPool,
+    src: &[f32],
+    dst: &mut [f32],
+    frames: usize,
+    alpha_exp: &[f32],
+    inv_beta: &[f32],
+) {
+    let channels = alpha_exp.len();
+    debug_assert_eq!(inv_beta.len(), channels);
+    debug_assert_eq!(src.len(), frames * channels);
+    debug_assert_eq!(dst.len(), frames * channels);
+    if frames == 0 || channels == 0 {
+        return;
+    }
+    let src_addr = src.as_ptr() as usize;
+    let dst_addr = dst.as_mut_ptr() as usize;
+    let a_addr = alpha_exp.as_ptr() as usize;
+    let b_addr = inv_beta.as_ptr() as usize;
+    let grain = (4096 / channels).max(1);
+
+    pool.parallel_for(frames, grain, |t_start, t_end| {
+        let rc = unsafe {
+            voice_kai_snake_beta_f32(
+                (src_addr as *const f32).add(t_start * channels),
+                (dst_addr as *mut f32).add(t_start * channels),
+                t_end - t_start,
+                channels,
+                a_addr as *const f32,
+                b_addr as *const f32,
+            )
+        };
+        debug_assert_eq!(rc, 0, "voice_kai_snake_beta_f32 failed");
+    });
+}
+
+/// Multi-threaded, NEON-vectorized time-major `SnakeBeta` activation (in-place).
+pub fn snake_beta_inplace_time_major(
+    pool: &ClusterThreadPool,
+    data: &mut [f32],
+    frames: usize,
+    alpha_exp: &[f32],
+    inv_beta: &[f32],
+) {
+    let channels = alpha_exp.len();
+    debug_assert_eq!(inv_beta.len(), channels);
+    debug_assert_eq!(data.len(), frames * channels);
+    if frames == 0 || channels == 0 {
+        return;
+    }
+    let data_addr = data.as_mut_ptr() as usize;
+    let a_addr = alpha_exp.as_ptr() as usize;
+    let b_addr = inv_beta.as_ptr() as usize;
+    let grain = (4096 / channels).max(1);
+
+    pool.parallel_for(frames, grain, |t_start, t_end| {
+        let ptr = unsafe { (data_addr as *mut f32).add(t_start * channels) };
+        let rc = unsafe {
+            voice_kai_snake_beta_f32(
+                ptr as *const f32,
+                ptr,
+                t_end - t_start,
+                channels,
+                a_addr as *const f32,
+                b_addr as *const f32,
+            )
+        };
+        debug_assert_eq!(rc, 0, "voice_kai_snake_beta_f32 failed");
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_seq_gqa_attention_is_normalized_and_exact() {
+        let num_heads = 4;
+        let num_kv_heads = 2;
+        let head_dim = 8;
+        let seq_len = 5;
+        let q = vec![0.5f32; num_heads * head_dim];
+        let mut k = vec![0.0f32; seq_len * num_kv_heads * head_dim];
+        let mut v = vec![0.0f32; seq_len * num_kv_heads * head_dim];
+        for t in 0..seq_len {
+            for i in 0..(num_kv_heads * head_dim) {
+                k[t * num_kv_heads * head_dim + i] = (t as f32 + 1.0) * 0.1;
+                v[t * num_kv_heads * head_dim + i] = (t as f32) * 2.0;
+            }
+        }
+        let mut out = vec![0.0f32; num_heads * head_dim];
+        gqa_short_seq_attn(&q, &k, &v, seq_len, num_heads, num_kv_heads, head_dim, &mut out);
+        // Since keys increase monotonically with t and q > 0, attention weights skew toward larger v.
+        assert!(out[0] > 4.0 && out[0] < 8.0);
+        // Heads sharing the same kv group with identical q must match identically.
+        assert!((out[0] - out[head_dim]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn snake_and_causal_conv1d_behave_causally() {
+        let mut x = vec![0.5f32, -0.5, 1.0, 0.0];
+        snake_activation_inplace(&mut x, 2, 2, &[1.0, 2.0]);
+        assert!(x[0] > 0.5);
+        assert!((x[3] - 0.0).abs() < 1e-6);
+
+        let inp = vec![1.0f32, 2.0, 3.0, 4.0]; // C_in=1, T=4
+        let w = vec![0.5f32, 1.0]; // kernel=2: w[0]*x[t-1] + w[1]*x[t]
+        let mut out = vec![0.0f32; 4];
+        causal_conv1d(&inp, 1, 4, &w, None, 1, 2, 1, &mut out);
+        assert_eq!(out, vec![1.0, 2.5, 4.0, 5.5]);
+    }
+
+    #[test]
+    fn matmul_q8_g32_matches_fp32_reference_for_m1_and_m4() {
+        use crate::thread_pool::ClusterRole;
+        use crate::topology::DeviceProfile;
+
+        let profile = DeviceProfile::probe();
+        let pool = ClusterThreadPool::for_role(&profile, ClusterRole::PerfSteady, Some(4));
+
+        // Test both aligned N=128 and tail-column N=67 (exercises 4-col vector + 1-col tail paths)
+        for &(n, k) in &[(128usize, 256usize), (67usize, 128usize)] {
+            let weights: Vec<f32> = (0..n * k)
+                .map(|i| (((i * 37 + 11) % 103) as f32 / 51.0) - 1.0)
+                .collect();
+            let q8 = CanonicalQ8G32::quantize_from_f32(&weights, n, k, 32);
+
+            for m in [1usize, 2usize, 3usize, 4usize] {
+                let lhs: Vec<f32> = (0..m * k)
+                    .map(|i| (((i * 23 + 5) % 89) as f32 / 44.0) - 1.0)
+                    .collect();
+                let mut out = vec![0.0f32; m * n];
+                matmul_q8_g32(&pool, m, &lhs, &q8, &mut out);
+
+                let mut ref_fp32 = vec![0.0f32; m * n];
+                for row in 0..m {
+                    for col in 0..n {
+                        let mut acc = 0.0f32;
+                        for kk in 0..k {
+                            acc += lhs[row * k + kk] * weights[col * k + kk];
+                        }
+                        ref_fp32[row * n + col] = acc;
+                    }
+                }
+
+                let mut dot = 0.0f64;
+                let mut na = 0.0f64;
+                let mut nb = 0.0f64;
+                for (&a, &b) in ref_fp32.iter().zip(out.iter()) {
+                    dot += (a as f64) * (b as f64);
+                    na += (a as f64) * (a as f64);
+                    nb += (b as f64) * (b as f64);
+                }
+                let cos = dot / (na.sqrt() * nb.sqrt());
+                assert!(
+                    cos > 0.999,
+                    "Q8_0_G32 matmul (n={n}, k={k}, m={m}) cosine_sim too low: {cos}"
+                );
+            }
+
+            // Replicated M=4 input must match M=1 per lane within 1e-5
+            let lhs1: Vec<f32> = (0..k).map(|i| ((i as f32) * 0.13).sin()).collect();
+            let mut out1 = vec![0.0f32; n];
+            matmul_q8_g32(&pool, 1, &lhs1, &q8, &mut out1);
+
+            let mut lhs4 = Vec::with_capacity(4 * k);
+            for _ in 0..4 {
+                lhs4.extend_from_slice(&lhs1);
+            }
+            let mut out4 = vec![0.0f32; 4 * n];
+            matmul_q8_g32(&pool, 4, &lhs4, &q8, &mut out4);
+            for b in 0..4 {
+                for col in 0..n {
+                    let diff = (out4[b * n + col] - out1[col]).abs();
+                    assert!(
+                        diff < 1e-5,
+                        "M=4 lane {b} col {col} diverged from M=1: diff={diff}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sgemm_nt_f32_f32_and_f16_match_scalar_reference_within_1e4() {
+        use crate::quant::{f16_from_f32, f16_to_f32};
+        use crate::thread_pool::ClusterRole;
+        use crate::topology::DeviceProfile;
+
+        let profile = DeviceProfile::probe();
+        let pool = ClusterThreadPool::for_role(&profile, ClusterRole::PerfSteady, Some(4));
+
+        // Cover large blocked 8x8 path (M>=8, N>=8, K>256), unaligned tails, small M<8, and N=1.
+        let cases = [
+            (32usize, 24usize, 300usize, 304usize, 28usize, 48usize),
+            (13usize, 19usize, 37usize, 37usize, 19usize, 38usize),
+            (3usize, 17usize, 65usize, 65usize, 17usize, 17usize),
+            (19usize, 1usize, 96usize, 96usize, 1usize, 3usize),
+        ];
+
+        for &(m, n, k, a_stride, c_stride_tight, c_stride_wide) in &cases {
+            let a: Vec<f32> = (0..m * a_stride)
+                .map(|i| (((i * 29 + 7) % 101) as f32 / 50.0) - 1.0)
+                .collect();
+            let b_raw: Vec<f32> = (0..n * k)
+                .map(|i| (((i * 31 + 13) % 97) as f32 / 48.0) - 1.0)
+                .collect();
+            let b_f16: Vec<u16> = b_raw.iter().map(|&v| f16_from_f32(v)).collect();
+            let b_f16_deq: Vec<f32> = b_f16.iter().map(|&h| f16_to_f32(h)).collect();
+            let bias: Vec<f32> = (0..n).map(|i| (i as f32) * 0.03 - 0.25).collect();
+
+            for &(c_stride, beta, use_bias) in &[
+                (c_stride_tight, 0.0f32, false),
+                (c_stride_wide, 0.0f32, true),
+                (c_stride_wide, 1.0f32, false),
+                (c_stride_wide, 1.0f32, true),
+                (c_stride_tight, 0.5f32, true),
+            ] {
+                let c_init: Vec<f32> = (0..m * c_stride)
+                    .map(|i| ((i as f32) * 0.11).sin() * 0.5)
+                    .collect();
+
+                // 1. Test sgemm_nt_f32_f32 vs scalar FP32 reference
+                let mut c_f32 = c_init.clone();
+                sgemm_nt_f32_f32(
+                    &pool,
+                    m,
+                    n,
+                    k,
+                    &a,
+                    a_stride,
+                    &b_raw,
+                    k,
+                    use_bias.then_some(bias.as_slice()),
+                    &mut c_f32,
+                    c_stride,
+                    beta,
+                );
+
+                let mut max_err_f32 = 0.0f32;
+                for row in 0..m {
+                    for col in 0..n {
+                        let mut acc = 0.0f64;
+                        for p in 0..k {
+                            acc += (a[row * a_stride + p] as f64) * (b_raw[col * k + p] as f64);
+                        }
+                        if use_bias {
+                            acc += bias[col] as f64;
+                        }
+                        let expected = if beta == 0.0 {
+                            acc as f32
+                        } else {
+                            (beta as f64 * c_init[row * c_stride + col] as f64 + acc) as f32
+                        };
+                        let err = (c_f32[row * c_stride + col] - expected).abs();
+                        if err > max_err_f32 {
+                            max_err_f32 = err;
+                        }
+                    }
+                    // Verify strided gap columns were not clobbered
+                    for gap in n..c_stride {
+                        assert_eq!(c_f32[row * c_stride + gap], c_init[row * c_stride + gap]);
+                    }
+                }
+                assert!(
+                    max_err_f32 < 1e-4,
+                    "sgemm_nt_f32_f32 err={max_err_f32} (m={m}, n={n}, k={k}, beta={beta}, bias={use_bias})"
+                );
+
+                // 2. Test sgemm_nt_f32_f16 vs scalar FP32 reference on the same F16 weights
+                let mut c_f16 = c_init.clone();
+                sgemm_nt_f32_f16(
+                    &pool,
+                    m,
+                    n,
+                    k,
+                    &a,
+                    a_stride,
+                    &b_f16,
+                    k,
+                    use_bias.then_some(bias.as_slice()),
+                    &mut c_f16,
+                    c_stride,
+                    beta,
+                );
+
+                let mut max_err_f16 = 0.0f32;
+                for row in 0..m {
+                    for col in 0..n {
+                        let mut acc = 0.0f64;
+                        for p in 0..k {
+                            acc +=
+                                (a[row * a_stride + p] as f64) * (b_f16_deq[col * k + p] as f64);
+                        }
+                        if use_bias {
+                            acc += bias[col] as f64;
+                        }
+                        let expected = if beta == 0.0 {
+                            acc as f32
+                        } else {
+                            (beta as f64 * c_init[row * c_stride + col] as f64 + acc) as f32
+                        };
+                        let err = (c_f16[row * c_stride + col] - expected).abs();
+                        if err > max_err_f16 {
+                            max_err_f16 = err;
+                        }
+                    }
+                    for gap in n..c_stride {
+                        assert_eq!(c_f16[row * c_stride + gap], c_init[row * c_stride + gap]);
+                    }
+                }
+                assert!(
+                    max_err_f16 < 1e-4,
+                    "sgemm_nt_f32_f16 err={max_err_f16} (m={m}, n={n}, k={k}, beta={beta}, bias={use_bias})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn snake_beta_time_major_matches_scalar_reference_within_1e5() {
+        use crate::thread_pool::ClusterRole;
+        use crate::topology::DeviceProfile;
+
+        let profile = DeviceProfile::probe();
+        let pool = ClusterThreadPool::for_role(&profile, ClusterRole::PerfSteady, Some(2));
+        let frames = 17usize;
+        let channels = 19usize; // non-multiple of 4 to test vector + scalar tail
+        let alpha_exp: Vec<f32> = (0..channels).map(|c| (0.2 * c as f32 - 1.5).exp()).collect();
+        let inv_beta: Vec<f32> = (0..channels).map(|c| 1.0 / ((0.15 * c as f32 - 0.8).exp() + 1e-9)).collect();
+        let src: Vec<f32> = (0..frames * channels)
+            .map(|i| ((i as f32) * 0.37).sin() * 12.0)
+            .collect();
+
+        let mut dst = vec![0.0f32; frames * channels];
+        snake_beta_time_major(&pool, &src, &mut dst, frames, &alpha_exp, &inv_beta);
+
+        let mut inplace = src.clone();
+        snake_beta_inplace_time_major(&pool, &mut inplace, frames, &alpha_exp, &inv_beta);
+
+        for t in 0..frames {
+            for ch in 0..channels {
+                let idx = t * channels + ch;
+                let x = src[idx];
+                let s = (x * alpha_exp[ch]).sin();
+                let expected = x + inv_beta[ch] * s * s;
+                assert!(
+                    (dst[idx] - expected).abs() < 1e-5,
+                    "out-of-place SnakeBeta mismatch at ({t},{ch}): got={} exp={expected}",
+                    dst[idx]
+                );
+                assert!(
+                    (inplace[idx] - expected).abs() < 1e-5,
+                    "in-place SnakeBeta mismatch at ({t},{ch}): got={} exp={expected}",
+                    inplace[idx]
+                );
+            }
+        }
+    }
+}

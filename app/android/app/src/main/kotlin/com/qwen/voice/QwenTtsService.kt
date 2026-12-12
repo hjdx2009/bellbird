@@ -1,0 +1,216 @@
+package com.qwen.voice
+
+import android.media.AudioFormat
+import android.speech.tts.SynthesisCallback
+import android.speech.tts.SynthesisRequest
+import android.speech.tts.TextToSpeech
+import android.speech.tts.TextToSpeechService
+import android.speech.tts.Voice
+import android.util.Log
+import java.nio.ByteBuffer
+import java.util.Locale
+
+/**
+ * Pure-native Android System TTS Service (~160 lines).
+ *
+ * IRON RULE: Never starts FlutterEngine during background audiobook playback.
+ * Streams 24kHz PCM16 Mono directly from Rust `libvoice_engine.so` via a reusable
+ * 9.6KB DirectByteBuffer (200ms/chunk) with <20ms atomic `onStop()` cancellation.
+ */
+class QwenTtsService : TextToSpeechService() {
+    companion object {
+        private const val TAG = "QwenTtsService"
+    }
+
+    private val cancelLock = Any()
+
+    @Volatile
+    private var activeCancelToken: Long = 0L
+
+    // Single reusable zero-copy DirectByteBuffer (9.6KB = 200ms @ 24kHz PCM16 Mono)
+    private val directPcmBuffer: ByteBuffer = ByteBuffer.allocateDirect(EngineBridge.CHUNK_BYTES)
+    private val transferBytes = ByteArray(EngineBridge.CHUNK_BYTES)
+    private val metaBuf = IntArray(2)
+    private val statusBuf = IntArray(1)
+
+    override fun onCreate() {
+        super.onCreate()
+        EngineBridge.ensureInitialized(applicationContext)
+    }
+
+    override fun onIsLanguageAvailable(lang: String?, country: String?, variant: String?): Int {
+        val code = lang?.lowercase(Locale.ROOT) ?: return TextToSpeech.LANG_NOT_SUPPORTED
+        return when {
+            code == "zho" || code == "zh" || code == "cmn" -> TextToSpeech.LANG_COUNTRY_AVAILABLE
+            code == "eng" || code == "en" -> TextToSpeech.LANG_COUNTRY_AVAILABLE
+            else -> TextToSpeech.LANG_NOT_SUPPORTED
+        }
+    }
+
+    override fun onLoadLanguage(lang: String?, country: String?, variant: String?): Int {
+        return onIsLanguageAvailable(lang, country, variant)
+    }
+
+    override fun onGetLanguage(): Array<String> = arrayOf("zho", "CHN", "")
+
+    override fun onGetVoices(): MutableList<Voice> {
+        val entries = EngineBridge.listVoices(applicationContext)
+        return entries.map { entry ->
+            Voice(
+                entry.voiceId,
+                Locale.forLanguageTag(entry.languageTag),
+                Voice.QUALITY_VERY_HIGH,
+                Voice.LATENCY_VERY_LOW,
+                false,
+                emptySet(),
+            )
+        }.toMutableList()
+    }
+
+    override fun onIsValidVoiceName(voiceName: String?): Int {
+        if (voiceName.isNullOrBlank()) return TextToSpeech.ERROR
+        val found = EngineBridge.listVoices(applicationContext).any { it.voiceId == voiceName }
+        return if (found) TextToSpeech.SUCCESS else TextToSpeech.ERROR
+    }
+
+    override fun onLoadVoice(voiceName: String?): Int = onIsValidVoiceName(voiceName)
+
+    override fun onGetDefaultVoiceNameFor(lang: String?, country: String?, variant: String?): String {
+        val voices = EngineBridge.listVoices(applicationContext)
+        if (voices.isEmpty()) return VoicePreferences.getDefaultVoiceId(applicationContext)
+
+        val preferredId = VoicePreferences.getDefaultVoiceId(applicationContext)
+        val code = lang?.lowercase(Locale.ROOT) ?: "zho"
+        val isEnglish = code == "eng" || code == "en"
+
+        val preferredVoice = voices.firstOrNull { it.voiceId == preferredId }
+        if (preferredVoice != null) {
+            val prefIsEn = preferredVoice.languageTag.startsWith("en", ignoreCase = true)
+            if (prefIsEn == isEnglish) return preferredVoice.voiceId
+        }
+
+        val langMatch = voices.firstOrNull {
+            it.languageTag.startsWith(if (isEnglish) "en" else "zh", ignoreCase = true)
+        }
+        return langMatch?.voiceId ?: voices.first().voiceId
+    }
+
+    override fun onSynthesizeText(request: SynthesisRequest?, callback: SynthesisCallback?) {
+        if (request == null || callback == null) return
+        if (!EngineBridge.ensureInitialized(applicationContext)) {
+            callback.error()
+            return
+        }
+
+        val text = request.charSequenceText?.toString()?.trim().orEmpty()
+        if (text.isEmpty()) {
+            callback.start(EngineBridge.SAMPLE_RATE, AudioFormat.ENCODING_PCM_16BIT, EngineBridge.CHANNELS)
+            callback.done()
+            return
+        }
+
+        val voiceId = resolveVoiceId(request)
+        val speechRate = (request.speechRate / 100f).coerceIn(0.5f, 2.5f)
+        val cancelToken = EngineBridge.nativeCancelTokenNew()
+
+        synchronized(cancelLock) {
+            activeCancelToken = cancelToken
+        }
+
+        var streamHandle = 0L
+        try {
+            streamHandle = EngineBridge.nativeSynthesizeStream(
+                text,
+                voiceId,
+                speechRate,
+                cancelToken,
+                statusBuf,
+            )
+            if (streamHandle == 0L || statusBuf[0] != EngineBridge.STATUS_OK) {
+                Log.w(TAG, "synthesize_stream failed: status=${statusBuf[0]} voice=$voiceId")
+                callback.error()
+                return
+            }
+
+            if (callback.start(
+                    EngineBridge.SAMPLE_RATE,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    EngineBridge.CHANNELS,
+                ) != TextToSpeech.SUCCESS
+            ) {
+                return
+            }
+
+            val maxChunk = callback.maxBufferSize.coerceAtLeast(1024)
+            while (true) {
+                val readStatus = EngineBridge.nativeReadPcmInto(streamHandle, directPcmBuffer, metaBuf)
+                if (readStatus == EngineBridge.STATUS_ERR_CANCELLED) {
+                    callback.done()
+                    return
+                }
+                if (readStatus != EngineBridge.STATUS_OK) {
+                    callback.error()
+                    return
+                }
+
+                val bytesWritten = metaBuf[0]
+                val isFinal = metaBuf[1] != 0
+
+                if (bytesWritten > 0) {
+                    directPcmBuffer.position(0)
+                    directPcmBuffer.get(transferBytes, 0, bytesWritten)
+
+                    var offset = 0
+                    while (offset < bytesWritten) {
+                        val step = minOf(maxChunk, bytesWritten - offset)
+                        if (callback.audioAvailable(transferBytes, offset, step) != TextToSpeech.SUCCESS) {
+                            return
+                        }
+                        offset += step
+                    }
+                }
+
+                if (isFinal) {
+                    callback.done()
+                    return
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Synthesis error: ${e.message}")
+            callback.error()
+        } finally {
+            synchronized(cancelLock) {
+                if (activeCancelToken == cancelToken) {
+                    activeCancelToken = 0L
+                }
+            }
+            if (streamHandle != 0L) {
+                EngineBridge.nativeStreamFree(streamHandle)
+            }
+            if (cancelToken != 0L) {
+                EngineBridge.nativeCancelTokenFree(cancelToken)
+            }
+        }
+    }
+
+    override fun onStop() {
+        val token = synchronized(cancelLock) { activeCancelToken }
+        if (token != 0L) {
+            EngineBridge.nativeCancel(token)
+        }
+    }
+
+    override fun onDestroy() {
+        onStop()
+        super.onDestroy()
+    }
+
+    private fun resolveVoiceId(request: SynthesisRequest): String {
+        val voices = EngineBridge.listVoices(applicationContext)
+        val requested = request.voiceName
+        if (!requested.isNullOrBlank() && voices.any { it.voiceId == requested }) {
+            return requested
+        }
+        return onGetDefaultVoiceNameFor(request.language, request.country, request.variant)
+    }
+}
