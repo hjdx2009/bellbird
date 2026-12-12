@@ -1,0 +1,170 @@
+[
+  {
+    "id": "autumn_letter",
+    "title": "秋风旧信",
+    "voice": "zh_story_warm",
+    "category": "curated_app",
+    "text": "窗外的银杏叶又落了一层\n十月的风吹过老屋的窗台\n像一封迟迟没有寄出的旧信\n纸页边角早已微微泛黄\n字里行间还留着夏末的余温\n我们总以为来日方长\n却在转身时走散在人海里"
+  },
+  {
+    "id": "rainy_alley",
+    "title": "夜色青石街",
+    "voice": "zh_narrator_calm",
+    "category": "curated_app",
+    "text": "子夜的细雨敲打着旧屋檐\n巷口传来一阵沉缓的脚步声\n青石板倒映着微弱的微光\n远处的灯笼在雨雾里轻轻摇晃\n那扇半掩的木门后似乎有人\n旧档案里记录着二十年前的夜\n所有的线索都指向同一个名字"
+  },
+  {
+    "id": "cloud_sword",
+    "title": "云海剑鸣",
+    "voice": "zh_youth_clear",
+    "category": "curated_app",
+    "text": "清晨的雾气漫过石阶尽头\n少年抬起头望向云海深处\n风起时松涛在绝壁间回荡\n腰间长剑发出一声清越长鸣\n山门之外是未曾踏足的江湖\n这一程纵使前路千山万水\n也要乘风去看一看天涯尽处"
+  },
+  {
+    "id": "harbor_dawn",
+    "title": "Harbor Dawn",
+    "voice": "en_narrator_studio",
+    "category": "curated_app",
+    "text": "Across the quiet harbor at dawn,\nthe first morning light touched the sails.\nA cool salt breeze drifted from the pier,\ncarrying the distant chime of a bell.\nAlong the timber deck, old charts lay open,\nwaiting for a calm tide to turn,\nand a new chapter to begin at sea."
+  },
+  {
+    "id": "short_first_sentence_1",
+    "category": "short_first_sentence",
+    "text": "灯又灭了。"
+  },
+  {
+    "id": "short_first_sentence_2",
+    "category": "short_first_sentence",
+    "text": "门外有人吗？"
+  },
+  {
+    "id": "short_first_sentence_3",
+    "category": "short_first_sentence",
+    "text": "别碰那只旧箱子！"
+  },
+  {
+    "id": "short_first_sentence_4",
+    "category": "short_first_sentence",
+    "text": "今天早班的船已经开走了。"
+  },
+  {
+    "id": "novel_dialogue_1",
+    "category": "novel_dialogue",
+    "text": "“你听，楼上又响了。”我按住快要弹开的抽屉，示意阿遥关掉手电。隔着天花板，传来三声很轻的敲击。“可这间旅馆只有一层啊。”她说完，把钥匙缓缓塞进我手里。"
+  },
+  {
+    "id": "novel_dialogue_2",
+    "category": "novel_dialogue",
+    "text": "“老板，最后一班车几点开？”少年拖着箱子跑进小卖部。收银台后面的老人没抬头，只把挂钟拨慢了五分钟。“这会儿赶过去，还有机会。”说着，他朝废弃的站台指了指。"
+  },
+  {
+    "id": "novel_dialogue_3",
+    "category": "novel_dialogue",
+    "text": "雨刚停，秦念就把那张湿透的照片摊在桌上。“看见桥头卖伞的人了吗？”她递来一枚放大镜。我凑近一瞧，差点碰翻茶杯。“怎么可能，那天我明明还在外地出差！”"
+  },
+  {
+    "id": "novel_dialogue_4",
+    "category": "novel_dialogue",
+    "text": "“先别急着签字。”林叔从人群后面挤进来，衣服上还沾着码头的煤灰。他把账本往柜台上一放，指着最底下那笔开销问道：“这条船去年就沉了，谁在领今年的工钱？”"
+  },
+  {
+    "id": "light_tone_plosive_1",
+    "category": "light_tone_plosive",
+    "text": "爸爸拍拍他的胳膊，把薄薄的票递给他。"
+  },
+  {
+    "id": "light_tone_plosive_2",
+    "category": "light_tone_plosive",
+    "text": "她的扣子掉了，扑通一声滚到铺子底下。"
+  },
+  {
+    "id": "light_tone_plosive_3",
+    "category": "light_tone_plosive",
+    "text": "别把葡萄皮吐到盘子里，快把它包起来吧。"
+  },
+  {
+    "id": "light_tone_plosive_4",
+    "category": "light_tone_plosive",
+    "text": "弟弟踢了踢破皮球，嘀咕着跑到了堤坝旁。"
+  },
+  {
+    "id": "numbers_mixed_1",
+    "category": "numbers_mixed",
+    "text": "今天是2026年12月12日，上午8点05分。"
+  },
+  {
+    "id": "numbers_mixed_2",
+    "category": "numbers_mixed",
+    "text": "切到1.5倍速，再听第12章的第3段。"
+  },
+  {
+    "id": "numbers_mixed_3",
+    "category": "numbers_mixed",
+    "text": "骁龙8 Elite的CPU刚跑完第7轮测试。"
+  },
+  {
+    "id": "numbers_mixed_4",
+    "category": "numbers_mixed",
+    "text": "请在B2层的A区等我，车牌尾号是007。"
+  },
+  {
+    "id": "rare_literary_1",
+    "category": "rare_literary",
+    "text": "饕餮纹的铜盏旁搁着一支玉簪。"
+  },
+  {
+    "id": "rare_literary_2",
+    "category": "rare_literary",
+    "text": "澹台澈策马穿过盱眙，赶在日暮前抵达淮安。"
+  },
+  {
+    "id": "rare_literary_3",
+    "category": "rare_literary",
+    "text": "郦道元笔下的滟滪堆，曾令多少舟子踟蹰。"
+  },
+  {
+    "id": "rare_literary_4",
+    "category": "rare_literary",
+    "text": "缱绻的笛声越过葳蕤的蒹葭，惊起一只鸬鹚。"
+  },
+  {
+    "id": "messy_newlines_1",
+    "category": "messy_newlines",
+    "text": "风停了\n灯还亮着\n你呢……\n还在等我吗？！"
+  },
+  {
+    "id": "messy_newlines_2",
+    "category": "messy_newlines",
+    "text": "等一下——\r\n那是我的书！\n\n你怎么会有？！"
+  },
+  {
+    "id": "messy_newlines_3",
+    "category": "messy_newlines",
+    "text": "檐下落雨\n石阶生苔\n小巷尽头\n谁家炊烟又起"
+  },
+  {
+    "id": "messy_newlines_4",
+    "category": "messy_newlines",
+    "text": "他说……算了。\n我却想问——为什么？！\n这一次，请说清楚。"
+  },
+  {
+    "id": "multi_sentence_asym_1",
+    "category": "multi_sentence_asym",
+    "text": "清晨第一班渡船靠岸了。码头边的灯还没有熄灭。挑担的人陆续走下跳板。有人把信交给了船长。船笛又在薄雾中响起。"
+  },
+  {
+    "id": "multi_sentence_asym_2",
+    "category": "multi_sentence_asym",
+    "text": "夜色如墨，风穿过青石长街，远处的灯笼在雨雾里轻轻摇晃。他停下脚步，抬头望向黑沉沉的屋檐，心里忽然升起一丝不安。片刻后，一阵急促的马蹄声从巷口传来，打破了整条街的寂静。门扉吱呀一声被推开，微弱的烛光映出一张苍白而沉静的脸。两人对视片刻，谁也没有先开口，只有檐角的雨水滴答作响。"
+  },
+  {
+    "id": "multi_sentence_asym_3",
+    "category": "multi_sentence_asym",
+    "text": "夜色如墨，风穿过青石长街，远处的灯笼在雨雾里轻轻摇晃。他停下脚步，抬头望向黑沉沉的屋檐，听见瓦片上细密的雨声。片刻后，一阵急促的马蹄声从巷口由远及近传来，打破了整条街的死寂。来人勒住缰绳，翻身下马，手中紧握着一封沾满泥水的密信。灯火映照在他疲惫却坚定的脸上，仿佛一场席卷全城的风暴即将拉开序幕。"
+  },
+  {
+    "id": "multi_sentence_asym_4",
+    "category": "multi_sentence_asym",
+    "text": "第一扇门后藏着一把旧伞。第二扇门后放着两双雨靴。第三扇门是从里面锁上的。小满蹲下身往门缝里瞧。里面有一双眼睛也在看她。她猛地向后退了两步。走廊尽头的电话忽然响了。"
+  }
+]
