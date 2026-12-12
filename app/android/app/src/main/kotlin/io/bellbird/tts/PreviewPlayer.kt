@@ -22,7 +22,6 @@ class PreviewPlayer(
 ) {
     companion object {
         private const val TAG = "PreviewPlayer"
-        private const val BYTES_PER_SECOND = EngineBridge.SAMPLE_RATE * 2
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -35,13 +34,22 @@ class PreviewPlayer(
     @Volatile
     private var activeTrack: AudioTrack? = null
 
-    fun start(voiceId: String, text: String, speechRate: Float, startProgress: Double = 0.0) {
+    private var currentRequestId = 0L
+
+    fun start(
+        voiceId: String,
+        text: String,
+        speechRate: Float,
+        startProgress: Double = 0.0,
+        requestId: Long = 0L,
+    ) {
         stop(emitIdle = false)
         val myGen = generation.incrementAndGet()
+        currentRequestId = requestId
 
         val cleanText = text.trim()
         if (cleanText.isEmpty()) {
-            emitState(playing = false, progress = 0.0, elapsedMs = 0, totalMs = 0, completed = true)
+            emitState(myGen, requestId, playing = false, progress = 0.0, elapsedMs = 0, totalMs = 0, completed = false, failed = true)
             return
         }
 
@@ -56,12 +64,18 @@ class PreviewPlayer(
         val baseElapsedMs = (estimatedTotalMs * clampedStart).toLong()
 
         val thread = Thread({
-            if (!EngineBridge.ensureInitialized(context)) {
-                emitState(playing = false, progress = clampedStart, elapsedMs = baseElapsedMs, totalMs = estimatedTotalMs, completed = false)
+            val cancelToken = try {
+                if (EngineBridge.ensureInitialized(context)) EngineBridge.nativeCancelTokenNew() else 0L
+            } catch (e: Exception) {
+                Log.w(TAG, "Preview initialization failed", e)
+                0L
+            }
+            if (cancelToken == 0L) {
+                emitState(myGen, requestId, playing = false, progress = clampedStart,
+                    elapsedMs = baseElapsedMs, totalMs = estimatedTotalMs, completed = false, failed = true)
                 return@Thread
             }
 
-            val cancelToken = EngineBridge.nativeCancelTokenNew()
             synchronized(stateLock) {
                 if (generation.get() != myGen) {
                     EngineBridge.nativeCancelTokenFree(cancelToken)
@@ -127,24 +141,14 @@ class PreviewPlayer(
 
                 synchronized(stateLock) {
                     if (generation.get() != myGen) {
-                        track?.release()
                         return@Thread
                     }
                     activeTrack = track
                 }
 
-                emitState(
-                    playing = true,
-                    progress = clampedStart,
-                    elapsedMs = baseElapsedMs,
-                    totalMs = estimatedTotalMs,
-                    completed = false,
-                )
-
                 var started = false
                 val prefillBytes = EngineBridge.CHUNK_BYTES * 2L // 400ms prefill before AudioTrack.play()
                 var totalWrittenBytes = 0L
-                val remainingSpan = (1.0 - clampedStart).coerceAtLeast(0.05)
 
                 while (generation.get() == myGen) {
                     val readStatus = EngineBridge.nativeReadPcmInto(streamHandle, directBuf, metaBuf)
@@ -162,38 +166,35 @@ class PreviewPlayer(
                         directBuf.position(0)
                         directBuf.get(pcmBytes, 0, bytesWritten)
                         val written = track.write(pcmBytes, 0, bytesWritten, AudioTrack.WRITE_BLOCKING)
-                        if (written < 0) break
+                        if (written <= 0) break
                         totalWrittenBytes += written
-
-                        if (!started && (totalWrittenBytes >= prefillBytes || isFinal)) {
-                            track.play()
-                            started = true
-                        }
-
-                        val playedMs = (totalWrittenBytes * 1000L) / BYTES_PER_SECOND
-                        val curElapsed = (baseElapsedMs + playedMs).coerceAtMost(estimatedTotalMs)
-                        val progress = (clampedStart + (playedMs.toDouble() / (estimatedTotalMs * remainingSpan).coerceAtLeast(1.0)) * remainingSpan)
-                            .coerceIn(0.0, 0.995)
-                        val amplitude = computeRmsAmplitude(pcmBytes, bytesWritten)
-
-                        if (generation.get() == myGen) {
-                            emitState(
-                                playing = true,
-                                progress = progress,
-                                elapsedMs = curElapsed,
-                                totalMs = estimatedTotalMs,
-                                completed = false,
-                                amplitude = amplitude,
-                            )
-                        }
                     }
 
-                    if (isFinal) {
-                        if (!started && totalWrittenBytes > 0L) {
+                    // Prebuffering is not playback. Also start short utterances whose
+                    // final packet contains no samples.
+                    if (!started && totalWrittenBytes > 0 && (totalWrittenBytes >= prefillBytes || isFinal)) {
+                        synchronized(stateLock) {
+                            if (generation.get() != myGen) return@Thread
                             track.play()
-                            started = true
+                            started = track.playState == AudioTrack.PLAYSTATE_PLAYING
                         }
-                        completed = (generation.get() == myGen)
+                        if (!started) break
+                    }
+                    if (started && generation.get() == myGen) {
+                        val playedMs = track.playbackHeadPosition.toLong() * 1000L / EngineBridge.SAMPLE_RATE
+                        val elapsed = (baseElapsedMs + playedMs).coerceAtMost(estimatedTotalMs)
+                        emitState(
+                            myGen, requestId,
+                            playing = true,
+                            progress = (elapsed.toDouble() / estimatedTotalMs).coerceIn(clampedStart, 0.995),
+                            elapsedMs = elapsed,
+                            totalMs = estimatedTotalMs,
+                            completed = false,
+                            amplitude = computeRmsAmplitude(pcmBytes, bytesWritten),
+                        )
+                    }
+                    if (isFinal) {
+                        completed = started && generation.get() == myGen
                         break
                     }
                 }
@@ -222,11 +223,13 @@ class PreviewPlayer(
 
                 if (generation.get() == myGen) {
                     emitState(
+                        myGen, requestId,
                         playing = false,
                         progress = if (completed) 1.0 else clampedStart,
                         elapsedMs = if (completed) estimatedTotalMs else baseElapsedMs,
                         totalMs = estimatedTotalMs,
                         completed = completed,
+                        failed = !completed,
                     )
                 }
             }
@@ -236,7 +239,7 @@ class PreviewPlayer(
     }
 
     fun stop(emitIdle: Boolean = true) {
-        generation.incrementAndGet()
+        val stoppedGen = generation.incrementAndGet()
         val track: AudioTrack?
         synchronized(stateLock) {
             // The worker detaches under this same lock before freeing the handle.
@@ -251,7 +254,7 @@ class PreviewPlayer(
             track?.flush()
         } catch (_: Exception) {}
         if (emitIdle) {
-            emitState(playing = false, progress = -1.0, elapsedMs = -1, totalMs = -1, completed = false)
+            emitState(stoppedGen, currentRequestId, playing = false, progress = -1.0, elapsedMs = -1, totalMs = -1, completed = false)
         }
     }
 
@@ -276,14 +279,19 @@ class PreviewPlayer(
     }
 
     private fun emitState(
+        owner: Int,
+        requestId: Long,
         playing: Boolean,
         progress: Double,
         elapsedMs: Long,
         totalMs: Long,
         completed: Boolean,
         amplitude: Double = 0.0,
+        failed: Boolean = false,
     ) {
         val payload = hashMapOf<String, Any>(
+            "requestId" to requestId,
+            "failed" to failed,
             "playing" to playing,
             "progress" to progress,
             "elapsedMs" to elapsedMs,
@@ -291,6 +299,6 @@ class PreviewPlayer(
             "completed" to completed,
             "amplitude" to amplitude,
         )
-        mainHandler.post { onEvent(payload) }
+        mainHandler.post { if (generation.get() == owner) onEvent(payload) }
     }
 }

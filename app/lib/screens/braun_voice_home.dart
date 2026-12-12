@@ -36,11 +36,16 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   List<VoiceItem> _voices = VoiceItem.fallbackDefaults();
   late final _playback = ValueNotifier<VoicePlayback>((
     voice: _voices.first,
-    playing: false,
+    phase: PreviewPhase.loading,
     amplitude: 0.0,
   ));
   VoiceItem get _currentVoice => _playback.value.voice;
-  bool get _isPlaying => _playback.value.playing;
+  PreviewPhase get _phase => _playback.value.phase;
+  int _requestId = 0;
+  double _retryProgress = 0;
+  bool _loading = true;
+  bool _showWaitHint = false;
+  Timer? _hintTimer;
   VoiceItem? _pendingVoice;
   int _selectionRevision = 0;
   late Future<void> _voiceLoad;
@@ -49,8 +54,8 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   Future<SettingsDestination>? _launch;
   bool _configuring = false;
   int _refreshRevision = 0;
-  double _speechRate = 1.25;
-  EngineStatus _engineStatus = const EngineStatus(ready: true);
+  double _speechRate = 1.0;
+  EngineStatus _engineStatus = const EngineStatus(ready: false);
 
   late PassageTimeline _timeline;
   SamplePassage get _passage => _timeline.passage;
@@ -78,6 +83,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _confirmationTimer?.cancel();
+    _hintTimer?.cancel();
     _playbackSub?.cancel();
     _playback.dispose();
     _bridge.stopPreview();
@@ -88,35 +94,56 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _refreshSystemTtsStatus();
-    } else if (state == AppLifecycleState.paused && _isPlaying) {
+    } else if (state == AppLifecycleState.paused && _phase.active) {
       _stopPreview();
     }
+  }
+
+  void _setPreview(
+    PreviewPhase phase, {
+    double amplitude = 0,
+    VoiceItem? voice,
+  }) {
+    if (!phase.waiting) {
+      _hintTimer?.cancel();
+      _showWaitHint = false;
+    } else if (!_phase.waiting) {
+      _hintTimer = Timer(const Duration(milliseconds: 500), () {
+        if (mounted && _phase.waiting) setState(() => _showWaitHint = true);
+      });
+    }
+    _playback.value = (
+      voice: voice ?? _currentVoice,
+      phase: phase,
+      amplitude: amplitude,
+    );
   }
 
   void _subscribePlayback() {
     _playbackSub = _bridge.playbackEvents.listen(
       (event) {
-        if (!mounted) return;
+        if (!mounted || event.requestId != _requestId || !_phase.active) return;
         setState(() {
-          final playing = event.playing && !event.completed;
-          _playback.value = (
-            voice: _currentVoice,
-            playing: playing,
-            amplitude: playing ? event.amplitude : 0.0,
-          );
-          if (event.progress >= 0.0) {
-            _progress = event.progress.clamp(0.0, 1.0);
+          if (event.failed) {
+            _setPreview(PreviewPhase.failed);
+            return;
           }
+          if (event.progress >= 0.0) _progress = event.progress.clamp(0.0, 1.0);
           if (event.totalMs > 0) {
             _totalSeconds = (event.totalMs / 1000).round().clamp(1, 3599);
           }
-          if (event.completed) {
-            _progress = 0.0;
+          if (event.completed) _progress = 0;
+          if (event.playing && !event.completed) {
+            _setPreview(PreviewPhase.playing, amplitude: event.amplitude);
+          } else {
+            _setPreview(PreviewPhase.ready);
           }
         });
       },
       onError: (_) {
-        // Non-Android / widget test environment may not attach native EventChannel.
+        if (mounted && _phase.active) {
+          setState(() => _setPreview(PreviewPhase.failed));
+        }
       },
     );
   }
@@ -153,7 +180,14 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         _reading.refresh(setup, modelReady: engineStatus.ready);
       }
       _voices = voices;
-      _playback.value = (voice: activeVoice, playing: false, amplitude: 0.0);
+      _loading = false;
+      _playback.value = (
+        voice: activeVoice,
+        phase: _phase == PreviewPhase.queued
+            ? PreviewPhase.queued
+            : PreviewPhase.ready,
+        amplitude: 0.0,
+      );
       _speechRate = _snapSpeed(savedRate);
       _fromPalette = activeVoice.palette;
       if (!_passage.isCustom) {
@@ -166,6 +200,11 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   }
 
   Future<void> _refreshSystemTtsStatus() async {
+    // Avoid a resume racing first-load state and overwriting a queued request.
+    if (_loading) {
+      await _voiceLoad;
+      if (!mounted) return;
+    }
     final revision = ++_refreshRevision;
     // A rapid return can race the method-channel response.
     await _launch;
@@ -175,7 +214,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       _bridge.getEngineStatus(),
     ).wait;
     if (!mounted || revision != _refreshRevision) return;
-    final becameReady = !_engineStatus.ready && status.ready;
+    final becameReady = !_loading && !_engineStatus.ready && status.ready;
     setState(() {
       _engineStatus = status;
       _reading.refresh(setup, modelReady: status.ready);
@@ -187,6 +226,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       });
     }
     if (becameReady) {
+      _loading = true;
       _voiceLoad = _hydrateFromNative();
       await _voiceLoad;
     }
@@ -299,12 +339,12 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     final keep =
         _passage.isCustom || voice.languageTag == _currentVoice.languageTag;
     final play =
-        (_isPlaying || fromSheet) &&
+        (_phase.active || fromSheet) &&
         WidgetsBinding.instance.lifecycleState != AppLifecycleState.paused;
     final resume = play && keep ? _timeline.startOf(_activeLineIndex()) : 0.0;
     setState(() {
       _fromPalette = _currentVoice.palette;
-      _playback.value = (voice: voice, playing: false, amplitude: 0.0);
+      _setPreview(PreviewPhase.ready, voice: voice);
       _progress = 0;
       if (!keep) {
         _timeline = PassageTimeline(
@@ -317,12 +357,14 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   }
 
   Future<void> _cycleSpeed() async {
+    await _voiceLoad;
+    if (!mounted) return;
     final idx = _speedStops.indexOf(_speechRate);
     final nextRate = _speedStops[(idx + 1) % _speedStops.length];
     HapticFeedback.selectionClick();
 
     final resumeFrom = _progress;
-    final wasPlaying = _isPlaying;
+    final wasPlaying = _phase.active;
 
     setState(() {
       _speechRate = nextRate;
@@ -330,47 +372,61 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     });
     await _bridge.setSpeechRate(nextRate);
 
-    if (mounted && wasPlaying && _isPlaying && _speechRate == nextRate) {
+    if (mounted && wasPlaying && _phase.active && _speechRate == nextRate) {
       await _startPreview(startProgress: resumeFrom);
     }
   }
 
   Future<void> _togglePlayPause() async {
-    if (_isPlaying) {
+    if (_phase.active) {
       await _stopPreview();
     } else {
-      final start = _progress >= 0.96 ? 0.0 : _progress;
+      final start = _phase == PreviewPhase.failed
+          ? _retryProgress
+          : (_progress >= 0.96 ? 0.0 : _progress);
       await _startPreview(startProgress: start);
     }
   }
 
   Future<void> _startPreview({required double startProgress}) async {
+    final id = ++_requestId;
+    _retryProgress = startProgress.clamp(0.0, 0.92);
+    if (_loading) {
+      setState(() => _setPreview(PreviewPhase.queued));
+      await _voiceLoad;
+      if (!mounted || id != _requestId) return;
+    }
     if (!_engineStatus.ready) {
+      setState(() => _setPreview(PreviewPhase.ready));
       HapticFeedback.lightImpact();
       return;
     }
-    final p = startProgress.clamp(0.0, 0.92);
     setState(() {
-      _playback.value = (voice: _currentVoice, playing: true, amplitude: 0.0);
-      _progress = p;
+      _progress = _retryProgress;
+      _setPreview(PreviewPhase.generating);
     });
-    await _bridge.startPreview(
-      voiceId: _currentVoice.voiceId,
-      text: _timeline.text,
-      speechRate: _speechRate,
-      startProgress: p,
-    );
+    try {
+      await _bridge.startPreview(
+        requestId: id,
+        voiceId: _currentVoice.voiceId,
+        text: _timeline.text,
+        speechRate: _speechRate,
+        startProgress: _progress,
+      );
+    } on Exception {
+      if (mounted && id == _requestId) {
+        setState(() => _setPreview(PreviewPhase.failed));
+      }
+    }
   }
 
   Future<void> _stopPreview() async {
+    ++_requestId;
+    final queued = _phase == PreviewPhase.queued;
     setState(
-      () => _playback.value = (
-        voice: _currentVoice,
-        playing: false,
-        amplitude: 0.0,
-      ),
+      () => _setPreview(_loading ? PreviewPhase.loading : PreviewPhase.ready),
     );
-    await _bridge.stopPreview();
+    if (!queued) await _bridge.stopPreview();
   }
 
   Future<void> _jumpToLine(int lineIndex) async {
@@ -422,7 +478,11 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       return _timeline.lineAtSlider(position);
     }
     // Show context above the focus line before the first playback.
-    if (!_isPlaying && _progress == 0 && _timeline.lastLine >= 2) return 2;
+    if (_phase != PreviewPhase.playing &&
+        _progress == 0 &&
+        _timeline.lastLine >= 2) {
+      return 2;
+    }
     return _timeline.lineAt(_progress);
   }
 
@@ -468,15 +528,18 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
                           palette: pal,
                           voice: _currentVoice,
                           compact: compact,
-                          playing: _isPlaying,
+                          playing: _phase == PreviewPhase.playing,
                           amplitude: _playback.value.amplitude,
-                          onSelect: _openVoiceSheet,
+                          onSelect: _voices.length > 1 ? _openVoiceSheet : null,
+                          onSettings: _openSettings,
                         ),
                         Expanded(child: _buildReader(pal)),
                         PlayerControls(
                           palette: pal,
                           compact: compact,
-                          playing: _isPlaying,
+                          phase: _phase,
+                          singleVoice: _voices.length == 1,
+                          showWaitHint: _showWaitHint,
                           speed: _formatSpeed(_speechRate),
                           engineStatus: _engineStatus,
                           prompt: _reading.prompt,
@@ -509,12 +572,14 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         _scrubProgress ?? _timeline.sliderAt(activeLine, _progress);
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
-      onHorizontalDragEnd: (details) {
-        final v = details.primaryVelocity ?? 0;
-        if (v.abs() > 260) {
-          _switchVoiceByDelta(v < 0 ? 1 : -1);
-        }
-      },
+      onHorizontalDragEnd: _voices.length == 1
+          ? null
+          : (details) {
+              final v = details.primaryVelocity ?? 0;
+              if (v.abs() > 260) {
+                _switchVoiceByDelta(v < 0 ? 1 : -1);
+              }
+            },
       child: Stack(
         fit: StackFit.expand,
         children: [

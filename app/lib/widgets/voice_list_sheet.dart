@@ -28,7 +28,9 @@ Future<void> showVoiceListSheet({
               _VoiceSheetRow(
                 voice: voice,
                 selected: voice.voiceId == state.voice.voiceId,
-                playing: state.playing && voice.voiceId == state.voice.voiceId,
+                phase: voice.voiceId == state.voice.voiceId
+                    ? state.phase
+                    : PreviewPhase.ready,
                 amplitude: state.amplitude,
                 onTap: () => onTap(voice),
               ),
@@ -43,14 +45,15 @@ class _VoiceSheetRow extends StatelessWidget {
   const _VoiceSheetRow({
     required this.voice,
     required this.selected,
-    required this.playing,
+    required this.phase,
     required this.amplitude,
     required this.onTap,
   });
 
   final VoiceItem voice;
   final bool selected;
-  final bool playing;
+  final PreviewPhase phase;
+  bool get playing => phase == PreviewPhase.playing;
   final double amplitude;
   final VoidCallback onTap;
 
@@ -60,11 +63,12 @@ class _VoiceSheetRow extends StatelessWidget {
     return Semantics(
       selected: selected,
       button: true,
-      hint: playing
-          ? '暂停'
-          : selected
-          ? '播放'
-          : '切换并播放',
+      hint: switch (phase) {
+        PreviewPhase.queued || PreviewPhase.generating => '取消试听',
+        PreviewPhase.failed => '重试',
+        PreviewPhase.playing => '暂停',
+        _ => selected ? '播放' : '切换并播放',
+      },
       child: Material(
         color: selected ? accent.withValues(alpha: 0.09) : Colors.transparent,
         borderRadius: BorderRadius.circular(18),
@@ -84,27 +88,7 @@ class _VoiceSheetRow extends StatelessWidget {
                     color: accent.withValues(alpha: selected ? 0.95 : 0.12),
                   ),
                   alignment: Alignment.center,
-                  child: playing
-                      ? TweenAnimationBuilder<double>(
-                          tween: Tween(
-                            end: 0.75 + amplitude.clamp(0.0, 1.0) * 0.55,
-                          ),
-                          duration: const Duration(milliseconds: 90),
-                          builder: (_, value, child) =>
-                              Transform.scale(scaleY: value, child: child),
-                          child: PlayerIcon(
-                            PlayerSymbol.waveform,
-                            color: voice.palette.surfaceBottom,
-                            size: 21,
-                          ),
-                        )
-                      : Icon(
-                          Icons.play_arrow_rounded,
-                          color: selected
-                              ? voice.palette.surfaceBottom
-                              : accent,
-                          size: 23,
-                        ),
+                  child: _symbol(accent),
                 ),
                 const SizedBox(width: 14),
                 Expanded(
@@ -117,11 +101,32 @@ class _VoiceSheetRow extends StatelessWidget {
                     ),
                   ),
                 ),
+                if (phase == PreviewPhase.failed)
+                  Text('重试', style: TextStyle(color: accent, fontSize: 13)),
               ],
             ),
           ),
         ),
       ),
+    );
+  }
+
+  Widget _symbol(Color accent) {
+    final color = selected ? voice.palette.surfaceBottom : accent;
+    if (!playing) {
+      final icon = switch (phase) {
+        PreviewPhase.queued || PreviewPhase.generating => Icons.stop_rounded,
+        PreviewPhase.failed => Icons.refresh_rounded,
+        _ => Icons.play_arrow_rounded,
+      };
+      return Icon(icon, color: color, size: 23);
+    }
+    return TweenAnimationBuilder<double>(
+      tween: Tween(end: 0.75 + amplitude.clamp(0.0, 1.0) * 0.55),
+      duration: const Duration(milliseconds: 90),
+      builder: (_, value, child) =>
+          Transform.scale(scaleY: value, child: child),
+      child: PlayerIcon(PlayerSymbol.waveform, color: color, size: 21),
     );
   }
 }

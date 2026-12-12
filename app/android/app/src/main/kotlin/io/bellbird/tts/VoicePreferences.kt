@@ -23,7 +23,7 @@ object VoicePreferences {
     }
 
     fun getSpeechRate(context: Context): Float =
-        prefs(context).getFloat(KEY_SPEECH_RATE, 1.25f).coerceIn(0.5f, 2.5f)
+        prefs(context).getFloat(KEY_SPEECH_RATE, 1.0f).coerceIn(0.5f, 2.5f)
 
     fun setSpeechRate(context: Context, rate: Float) {
         prefs(context).edit().putFloat(KEY_SPEECH_RATE, rate.coerceIn(0.5f, 2.5f)).apply()

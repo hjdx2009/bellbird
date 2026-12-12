@@ -8,7 +8,9 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   FakeVoicePlatformBridge({
     this.systemDefaultTts = false,
     this.defaultVoiceId = 'zh_story_warm',
-    this.speechRate = 1.25,
+    this.speechRate = 1.0,
+    this.autoPlay = true,
+    this.initialization,
     this.voices,
     this.engineStatus = const EngineStatus(
       ready: true,
@@ -35,12 +37,19 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   double? lastPreviewRate;
   double lastStart = 0;
   int stopCount = 0;
+  int starts = 0;
+  int lastRequest = 0;
+  bool autoPlay;
+  Future<void>? initialization;
 
   final StreamController<PreviewPlaybackEvent> controller =
       StreamController<PreviewPlaybackEvent>.broadcast();
 
   @override
-  Future<EngineStatus> getEngineStatus() async => engineStatus;
+  Future<EngineStatus> getEngineStatus() async {
+    await initialization;
+    return engineStatus;
+  }
 
   @override
   Future<List<VoiceItem>> listVoices() async =>
@@ -94,6 +103,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
 
   @override
   Future<void> startPreview({
+    required int requestId,
     required String voiceId,
     required String text,
     required double speechRate,
@@ -103,13 +113,27 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
     lastPreviewVoiceId = voiceId;
     lastPreviewText = text;
     lastPreviewRate = speechRate;
+    starts++;
+    lastRequest = requestId;
+    if (autoPlay) emit();
+  }
+
+  void emit({
+    bool failed = false,
+    bool completed = false,
+    int? request,
+    bool stopped = false,
+  }) {
     controller.add(
       PreviewPlaybackEvent(
-        playing: true,
-        progress: startProgress,
+        requestId: request ?? lastRequest,
+        playing: !failed && !completed && !stopped,
+        failed: failed,
+        progress: stopped ? -1 : lastStart,
         elapsedMs: 0,
         totalMs: 12000,
-        completed: false,
+        completed: completed,
+        amplitude: 0.45,
       ),
     );
   }
@@ -117,15 +141,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   @override
   Future<void> stopPreview() async {
     stopCount++;
-    controller.add(
-      const PreviewPlaybackEvent(
-        playing: false,
-        progress: -1,
-        elapsedMs: -1,
-        totalMs: -1,
-        completed: false,
-      ),
-    );
+    emit(stopped: true);
   }
 
   @override

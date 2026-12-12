@@ -20,6 +20,7 @@ abstract class VoicePlatformBridge {
   Future<bool> openHyperOsBatterySettings();
   Future<bool> openHyperOsAutoStartSettings();
   Future<void> startPreview({
+    required int requestId,
     required String voiceId,
     required String text,
     required double speechRate,
@@ -109,7 +110,7 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
     try {
       return (await _channel.invokeMethod<String>('getDefaultVoiceId')) ??
           'zh_story_warm';
-    } on MissingPluginException {
+    } on Exception {
       return 'zh_story_warm';
     }
   }
@@ -128,9 +129,9 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
   @override
   Future<double> getSpeechRate() async {
     try {
-      return (await _channel.invokeMethod<double>('getSpeechRate')) ?? 1.25;
-    } on MissingPluginException {
-      return 1.25;
+      return (await _channel.invokeMethod<double>('getSpeechRate')) ?? 1.0;
+    } on Exception {
+      return 1.0;
     }
   }
 
@@ -178,21 +179,19 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
 
   @override
   Future<void> startPreview({
+    required int requestId,
     required String voiceId,
     required String text,
     required double speechRate,
     double startProgress = 0.0,
   }) async {
-    try {
-      await _channel.invokeMethod<void>('startPreview', {
-        'voiceId': voiceId,
-        'text': text,
-        'speechRate': speechRate,
-        'startProgress': startProgress,
-      });
-    } on MissingPluginException {
-      // No-op
-    }
+    await _channel.invokeMethod<void>('startPreview', {
+      'requestId': requestId,
+      'voiceId': voiceId,
+      'text': text,
+      'speechRate': speechRate,
+      'startProgress': startProgress,
+    });
   }
 
   @override

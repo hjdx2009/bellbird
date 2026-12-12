@@ -10,6 +10,7 @@ class TransportKey extends StatefulWidget {
     required this.color,
     required this.onTap,
     this.primary = false,
+    this.busy = false,
   });
 
   final String label;
@@ -17,6 +18,7 @@ class TransportKey extends StatefulWidget {
   final Color color;
   final VoidCallback onTap;
   final bool primary;
+  final bool busy;
 
   @override
   State<TransportKey> createState() => _TransportKeyState();
@@ -47,13 +49,37 @@ class _TransportKeyState extends State<TransportKey> {
           child: AnimatedScale(
             scale: _pressed ? 0.88 : 1,
             duration: const Duration(milliseconds: 110),
-            child: Icon(
-              widget.icon,
-              color: widget.color,
-              size: widget.primary ? 48 : 30,
-            ),
+            child: _glyph(context),
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _glyph(BuildContext context) {
+    if (!widget.busy) {
+      return Icon(
+        widget.icon,
+        color: widget.color,
+        size: widget.primary ? 48 : 30,
+      );
+    }
+    return SizedBox.square(
+      dimension: 34,
+      child: Stack(
+        alignment: Alignment.center,
+        children: [
+          Positioned.fill(
+            child: CircularProgressIndicator(
+              value: MediaQuery.disableAnimationsOf(context) ? 0.7 : null,
+              strokeWidth: 2,
+              strokeCap: StrokeCap.round,
+              backgroundColor: widget.color.withValues(alpha: 0.13),
+              color: widget.color,
+            ),
+          ),
+          Icon(widget.icon, color: widget.color, size: 21),
+        ],
       ),
     );
   }

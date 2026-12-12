@@ -1,0 +1,122 @@
+import 'dart:async';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:qwen_voice/screens/braun_voice_home.dart';
+import 'package:qwen_voice/widgets/braun_speaker_grille.dart';
+
+import 'fake_voice_platform_bridge.dart';
+
+final _play = find.byKey(const Key('play_pause_btn'));
+
+Future<void> _mount(WidgetTester tester, FakeVoicePlatformBridge bridge) async {
+  tester.view.physicalSize = const Size(784, 1744);
+  tester.view.devicePixelRatio = 2;
+  addTearDown(tester.view.reset);
+  await tester.pumpWidget(MaterialApp(home: BraunVoiceHome(bridge: bridge)));
+  await tester.pump();
+}
+
+Future<void> _toggle(WidgetTester tester) async {
+  await tester.tap(_play);
+  await tester.pump();
+}
+
+bool _grillePlaying(WidgetTester tester) => tester
+    .widget<BraunTopSpeakerGrille>(find.byType(BraunTopSpeakerGrille))
+    .isPlaying;
+
+void main() {
+  testWidgets(
+    'One queued tap starts only after hydration with the saved voice and speed',
+    (tester) async {
+      final ready = Completer<void>();
+      final fake = FakeVoicePlatformBridge(
+        initialization: ready.future,
+        defaultVoiceId: 'zh_narrator_calm',
+        speechRate: 1.5,
+        autoPlay: false,
+      );
+      await _mount(tester, fake);
+      expect(fake.starts, 0);
+      await _toggle(tester);
+      expect(fake.starts, 0);
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.text('正在准备声音'), findsNothing);
+      ready.complete();
+      await tester.pump();
+      expect(fake.starts, 1);
+      expect(fake.lastPreviewVoiceId, 'zh_narrator_calm');
+      expect(fake.lastPreviewRate, 1.5);
+      expect(_grillePlaying(tester), isFalse);
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text('正在准备声音'), findsOneWidget);
+      fake.emit();
+      await tester.pump();
+      expect(_grillePlaying(tester), isTrue);
+      fake.emit(completed: true);
+      await tester.pumpAndSettle();
+      expect(find.text('重试'), findsNothing);
+    },
+  );
+
+  testWidgets('Cancel during initialization discards the queued request', (
+    tester,
+  ) async {
+    final ready = Completer<void>();
+    final fake = FakeVoicePlatformBridge(initialization: ready.future);
+    await _mount(tester, fake);
+    await _toggle(tester);
+    await _toggle(tester);
+    ready.complete();
+    await tester.pumpAndSettle();
+    expect(fake.starts, 0);
+    expect(find.byType(CircularProgressIndicator), findsNothing);
+    expect(find.text('重试'), findsNothing);
+  });
+
+  testWidgets(
+    'Retry uses the same passage and ignores a previous request failure',
+    (tester) async {
+      final fake = FakeVoicePlatformBridge(autoPlay: false);
+      await _mount(tester, fake);
+      await tester.pumpAndSettle();
+      expect(fake.starts, 0);
+      await tester.tap(find.text('像一封迟迟没有寄出的旧信'));
+      await tester.pump();
+      final first = fake.lastRequest;
+      final position = fake.lastStart;
+      expect(fake.lastPreviewRate, 1.0);
+      fake.emit(failed: true);
+      await tester.pumpAndSettle();
+      expect(find.text('暂时无法播放'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('preview_retry')));
+      await tester.pump();
+      expect(fake.starts, 2);
+      expect(fake.lastStart, position);
+      fake.emit();
+      fake.emit(failed: true, request: first);
+      await tester.pump();
+      expect(_grillePlaying(tester), isTrue);
+      await _toggle(tester);
+      await tester.pumpAndSettle();
+      expect(find.text('重试'), findsNothing);
+    },
+  );
+
+  testWidgets('Going to background while generating cancels without an error', (
+    tester,
+  ) async {
+    final fake = FakeVoicePlatformBridge(autoPlay: false);
+    await _mount(tester, fake);
+    await tester.pumpAndSettle();
+    await _toggle(tester);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    fake.emit();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(fake.stopCount, 1);
+    expect(_grillePlaying(tester), isFalse);
+    expect(find.text('重试'), findsNothing);
+  });
+}

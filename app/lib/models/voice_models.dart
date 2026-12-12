@@ -234,10 +234,19 @@ class SamplePassage {
   }
 }
 
-typedef VoicePlayback = ({VoiceItem voice, bool playing, double amplitude});
+enum PreviewPhase {
+  loading, ready, queued, generating, playing, failed;
+
+  bool get waiting => this == queued || this == generating;
+  bool get active => waiting || this == playing;
+}
+
+typedef VoicePlayback = ({VoiceItem voice, PreviewPhase phase, double amplitude});
 
 class PreviewPlaybackEvent {
   const PreviewPlaybackEvent({
+    required this.requestId,
+    this.failed = false,
     required this.playing,
     required this.progress,
     required this.elapsedMs,
@@ -246,6 +255,8 @@ class PreviewPlaybackEvent {
     this.amplitude = 0.0,
   });
 
+  final int requestId;
+  final bool failed;
   final bool playing;
   final double progress;
   final int elapsedMs;
@@ -255,6 +266,8 @@ class PreviewPlaybackEvent {
 
   factory PreviewPlaybackEvent.fromMap(Map<dynamic, dynamic> map) {
     return PreviewPlaybackEvent(
+      requestId: (map['requestId'] as num?)?.toInt() ?? -1,
+      failed: map['failed'] == true,
       playing: map['playing'] == true,
       progress: (map['progress'] as num?)?.toDouble() ?? -1.0,
       elapsedMs: (map['elapsedMs'] as num?)?.toInt() ?? -1,

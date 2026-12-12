@@ -74,7 +74,7 @@ class MainActivity : FlutterActivity() {
                         result.success(VoicePreferences.getSpeechRate(applicationContext).toDouble())
                     }
                     "setSpeechRate" -> {
-                        val rate = call.argument<Double>("rate")?.toFloat() ?: 1.25f
+                        val rate = call.argument<Double>("rate")?.toFloat() ?: 1.0f
                         VoicePreferences.setSpeechRate(applicationContext, rate)
                         result.success(null)
                     }
@@ -96,9 +96,10 @@ class MainActivity : FlutterActivity() {
                         val voiceId = call.argument<String>("voiceId")
                             ?: VoicePreferences.getDefaultVoiceId(applicationContext)
                         val text = call.argument<String>("text") ?: ""
-                        val rate = call.argument<Double>("speechRate")?.toFloat() ?: 1.25f
+                        val rate = call.argument<Double>("speechRate")?.toFloat() ?: 1.0f
                         val startProgress = call.argument<Double>("startProgress") ?: 0.0
-                        previewPlayer.start(voiceId, text, rate, startProgress)
+                        val requestId = call.argument<Number>("requestId")?.toLong() ?: 0L
+                        previewPlayer.start(voiceId, text, rate, startProgress, requestId)
                         result.success(null)
                     }
                     "stopPreview" -> {

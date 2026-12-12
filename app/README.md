@@ -29,6 +29,14 @@ flutter build apk --debug --target-platform android-arm64
 
 在 `app/` 下执行 `flutter test test/render_snapshots_test.dart` 会将播放器截图写入 `build/review/`，系统朗读流程的 9 张截图位于 `build/review/setup/`。测试模拟 392 × 872 dp、1.16 倍字号和系统栏。在 Linux 上复核定稿时使用 `/usr/share/fonts/opentype/noto/` 下的 Noto Sans CJK 常规体和粗体。不同字体或 Flutter 版本可能影响像素对比。
 
+## 试听与单音色预览
+
+首次试听使用 1.0×，已保存的倍速继续生效。单音色时隐藏音色切换与列表，底部保留倍速、播放、编辑，设置移至右上角。
+
+[播放状态测试](test/preview_phase_test.dart) 覆盖等待、取消、失败重试及旧请求回调。每次试听都有独立的 `requestId`。准备期间再次点击可取消。Android 预缓冲后调用 `AudioTrack.play()` 并确认播放状态，Flutter 才展示暂停和声孔动效。该信号无法确认设备是否静音或扬声器实际出声。
+
+执行截图测试后，在 `build/review/phase2/` 查看 8 张模拟状态图。参见[多音色与单音色对比](../design/flutter_renders/phase2/layout.png)和[试听状态](../design/flutter_renders/phase2/playback.png)。
+
 ## 系统朗读启用
 
 [ReadingSetupState](lib/models/reading_setup.dart) 区分系统默认引擎、上次设置跳转与短暂的成功提示。Android 仅在实际打开设置时记住引导已完成。正常恢复前台会刷新状态，只有主动配置后复查到 Bellbird 且模型可用才显示成功。阅读应用是否使用系统朗读仍需真机验证。

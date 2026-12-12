@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import '../models/voice_models.dart';
 import '../theme/morandi_palettes.dart';
 import 'braun_speaker_grille.dart';
+import 'player_symbol.dart';
 
 class VoiceHeader extends StatelessWidget {
   const VoiceHeader({
@@ -14,6 +15,7 @@ class VoiceHeader extends StatelessWidget {
     required this.playing,
     required this.amplitude,
     required this.onSelect,
+    required this.onSettings,
   });
 
   final MorandiPalette palette;
@@ -21,12 +23,16 @@ class VoiceHeader extends StatelessWidget {
   final bool compact;
   final bool playing;
   final double amplitude;
-  final VoidCallback onSelect;
+  final VoidCallback? onSelect;
+  final VoidCallback onSettings;
 
   @override
   Widget build(BuildContext context) {
+    final height = compact ? 106.0 : 134.0;
+    const titleAlignment = Alignment(-1, 0.19);
+    final settingsTop = (height - 48) * (1 + titleAlignment.y) / 2;
     return SizedBox(
-      height: compact ? 106 : 134,
+      height: height,
       child: Stack(
         fit: StackFit.expand,
         children: [
@@ -35,10 +41,29 @@ class VoiceHeader extends StatelessWidget {
               palette: palette,
               isPlaying: playing,
               amplitude: amplitude,
+              settingsCenter: onSelect == null ? settingsTop + 24 : null,
             ),
           ),
+          if (onSelect == null)
+            Positioned(
+              right: 20,
+              top: settingsTop,
+              child: IconButton(
+                key: const Key('system_settings_btn'),
+                tooltip: '系统语音与息屏设置',
+                onPressed: onSettings,
+                constraints: const BoxConstraints.tightFor(
+                  width: 48,
+                  height: 48,
+                ),
+                icon: PlayerIcon(
+                  PlayerSymbol.settings,
+                  color: palette.ink.withValues(alpha: 0.84),
+                ),
+              ),
+            ),
           Align(
-            alignment: const Alignment(-1, 0.19),
+            alignment: titleAlignment,
             child: FractionallySizedBox(
               widthFactor: 0.79,
               child: Padding(
@@ -54,15 +79,17 @@ class VoiceHeader extends StatelessWidget {
 
   Widget _title() {
     return Semantics(
-      button: true,
-      hint: '选择音色',
+      button: onSelect != null,
+      hint: onSelect == null ? null : '选择音色',
       child: GestureDetector(
-        key: const Key('voice_title_picker_trigger'),
+        key: onSelect == null ? null : const Key('voice_title_picker_trigger'),
         behavior: HitTestBehavior.opaque,
-        onTap: () {
-          HapticFeedback.selectionClick();
-          onSelect();
-        },
+        onTap: onSelect == null
+            ? null
+            : () {
+                HapticFeedback.selectionClick();
+                onSelect!();
+              },
         child: SizedBox(
           height: 48,
           child: Row(
@@ -85,12 +112,14 @@ class VoiceHeader extends StatelessWidget {
                   ),
                 ),
               ),
-              const SizedBox(width: 5),
-              Icon(
-                Icons.keyboard_arrow_down_rounded,
-                size: 20,
-                color: palette.ink.withValues(alpha: 0.70),
-              ),
+              if (onSelect != null) ...[
+                const SizedBox(width: 5),
+                Icon(
+                  Icons.keyboard_arrow_down_rounded,
+                  size: 20,
+                  color: palette.ink.withValues(alpha: 0.70),
+                ),
+              ],
             ],
           ),
         ),

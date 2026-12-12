@@ -157,12 +157,12 @@ void main() {
       expect(find.text('沉稳男旁白'), findsOneWidget);
       expect(find.text('设为默认'), findsNothing);
 
-      // 5. Cycle speed 1.25× -> 1.5×
-      expect(find.text('1.25×'), findsOneWidget);
+      // A new installation starts at natural speed.
+      expect(find.text('1.0×'), findsOneWidget);
       await tester.tap(find.byKey(const Key('speed_cycle_btn')));
       await tester.pumpAndSettle();
-      expect(find.text('1.5×'), findsOneWidget);
-      expect(fake.speechRate, 1.5);
+      expect(find.text('1.25×'), findsOneWidget);
+      expect(fake.speechRate, 1.25);
     },
   );
 
@@ -256,7 +256,10 @@ void main() {
       tester.view.devicePixelRatio = 3.0;
       addTearDown(tester.view.reset);
 
-      final fake = FakeVoicePlatformBridge(systemDefaultTts: true);
+      final fake = FakeVoicePlatformBridge(
+        systemDefaultTts: true,
+        speechRate: 1.25,
+      );
       await tester.pumpWidget(
         MaterialApp(
           builder: (context, child) => MediaQuery(
@@ -275,7 +278,7 @@ void main() {
   );
 
   testWidgets(
-    'VoxCPM 1.5 single voice maps to Slate Mist and prev/next no-op safely',
+    'VoxCPM keeps play centered and hides all voice selection targets',
     (WidgetTester tester) async {
       tester.view.physicalSize = const Size(1200, 2670);
       tester.view.devicePixelRatio = 3.0;
@@ -303,11 +306,26 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('VoxCPM 1.5'), findsOneWidget);
-      await tester.tap(find.byKey(const Key('prev_voice_btn')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const Key('next_voice_btn')));
-      await tester.pumpAndSettle();
-      expect(find.text('VoxCPM 1.5'), findsOneWidget);
+      for (final key in [
+        'prev_voice_btn',
+        'next_voice_btn',
+        'voice_title_picker_trigger',
+        'voice_list_btn',
+      ]) {
+        expect(find.byKey(Key(key)), findsNothing);
+      }
+      expect(find.byIcon(Icons.keyboard_arrow_down_rounded), findsNothing);
+      expect(
+        tester.getCenter(find.byKey(const Key('play_pause_btn'))).dx,
+        closeTo(200, 0.1),
+      );
+      for (final key in [
+        'system_settings_btn',
+        'excerpt_editor_trigger',
+        'speed_cycle_btn',
+      ]) {
+        expect(find.byKey(Key(key)), findsOneWidget);
+      }
       expect(tester.takeException(), isNull);
     },
   );

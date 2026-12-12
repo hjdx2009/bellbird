@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -7,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:qwen_voice/models/reading_setup.dart';
+import 'package:qwen_voice/models/voice_models.dart';
 import 'package:qwen_voice/screens/braun_voice_home.dart';
 
 import 'fake_voice_platform_bridge.dart';
@@ -312,5 +314,79 @@ void main() {
       boundaryKey,
       '04_excerpt_editor_sheet.png',
     );
+    await tester.tapAt(const Offset(20, 40));
+    await tester.pumpAndSettle();
+
+    Future<void> showPlayer(String key, FakeVoicePlatformBridge bridge) async {
+      await tester.pumpWidget(
+        RepaintBoundary(
+          key: boundaryKey,
+          child: MaterialApp(
+            debugShowCheckedModeBanner: false,
+            theme: theme,
+            builder: _phone,
+            home: BraunVoiceHome(key: ValueKey(key), bridge: bridge),
+          ),
+        ),
+      );
+      await tester.pump();
+    }
+
+    Future<void> snapshot(String name) =>
+        _saveRepaintBoundary(tester, boundaryKey, 'phase2/$name.png');
+    Future<void> advance() async {
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 550));
+      await tester.pump(const Duration(milliseconds: 300));
+    }
+
+    final init = Completer<void>();
+    final slow = FakeVoicePlatformBridge(
+      autoPlay: false,
+      initialization: init.future,
+      systemDefaultTts: true,
+    );
+    await showPlayer('slow', slow);
+    await advance();
+    await snapshot('01_initializing');
+    await tester.tap(find.byKey(const Key('play_pause_btn')));
+    await advance();
+    expect(find.text('正在准备声音'), findsOneWidget);
+    await snapshot('02_prep');
+    init.complete();
+    await advance();
+    await snapshot('03_generating');
+    slow.emit(failed: true);
+    await tester.pumpAndSettle();
+    await snapshot('04_retry');
+    await tester.tap(find.byKey(const Key('preview_retry')));
+    await tester.pump();
+    slow.emit();
+    await advance();
+    await snapshot('05_playing');
+    slow.emit(completed: true);
+    await tester.pumpAndSettle();
+
+    final single = FakeVoicePlatformBridge(
+      defaultVoiceId: 'voxcpm_default',
+      voices: [
+        VoiceItem.fromJson(const {
+          'voice_id': 'voxcpm_default',
+          'display_name': 'VoxCPM 1.5 默认音色 (44.1kHz)',
+          'language_tag': 'zh-CN',
+        }),
+      ],
+    );
+    await showPlayer('single', single);
+    await tester.pumpAndSettle();
+    await snapshot('06_single');
+    single.systemDefaultTts = true;
+    await resume();
+    await snapshot('07_single_ready');
+    await tester.tap(find.text('像一封迟迟没有寄出的旧信'));
+    await advance();
+    await snapshot('08_single_playing');
+    single.emit(completed: true);
+    await tester.pumpAndSettle();
   });
 }
