@@ -113,7 +113,7 @@ void main() {
       expect(find.text('默认音色'), findsNothing);
       expect(find.text('设为默认'), findsNothing);
       expect(find.byIcon(Icons.keyboard_arrow_down_rounded), findsOneWidget);
-      expect(find.text('启用 Bellbird 朗读'), findsOneWidget);
+      expect(find.text('设为手机朗读引擎'), findsOneWidget);
       expect(find.byKey(const Key('open_tts_settings_btn')), findsOneWidget);
       // Verify zero 24kHz jargon on home screen
       expect(find.textContaining('24kHz'), findsNothing);
@@ -121,6 +121,7 @@ void main() {
       await tester.tap(find.byKey(const Key('open_tts_settings_btn')));
       await tester.pumpAndSettle();
       expect(fake.openedTtsSettings, isFalse);
+      expect(find.text('让手机用 Bellbird 朗读'), findsOneWidget);
       await tester.tap(find.text('前往系统设置'));
       await tester.pumpAndSettle();
       expect(fake.openedTtsSettings, isTrue);

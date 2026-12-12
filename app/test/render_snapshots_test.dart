@@ -265,7 +265,7 @@ void main() {
     await capture('06_unknown');
     fakeUnenabled.systemDefaultTts = true;
     await tapKey('open_tts_settings_btn');
-    expect(find.text('已启用 Bellbird'), findsOneWidget);
+    expect(find.text('手机已选用 Bellbird'), findsOneWidget);
     await capture('07_success');
     await tester.pump(const Duration(seconds: 4));
     await tester.pumpAndSettle();

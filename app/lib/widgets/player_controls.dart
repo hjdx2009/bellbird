@@ -84,7 +84,7 @@ class PlayerControls extends StatelessWidget {
                   Icon(Icons.check_rounded, size: 17, color: palette.accent),
                   const SizedBox(width: 4),
                   Text(
-                    '已启用 Bellbird',
+                    '手机已选用 Bellbird',
                     style: TextStyle(
                       color: palette.ink,
                       fontSize: 14,
@@ -95,7 +95,7 @@ class PlayerControls extends StatelessWidget {
               ),
               const SizedBox(height: 4),
               Text(
-                '在阅读应用中选择「系统朗读」',
+                '在阅读应用中选择系统语音',
                 style: TextStyle(color: palette.inkSecondary, fontSize: 12),
               ),
             ],
@@ -103,30 +103,54 @@ class PlayerControls extends StatelessWidget {
         ),
       );
     }
-    final label = switch (prompt) {
-      ReadingPrompt.resume => '继续启用 Bellbird',
+    final title = switch (prompt) {
+      ReadingPrompt.resume => '继续设置朗读引擎',
       ReadingPrompt.unknown => '未能确认 · 重新检测',
-      _ => '启用 Bellbird 朗读',
+      _ => '设为手机朗读引擎',
     };
     return Center(
       key: const Key('enable_system_tts_bar'),
       child: TextButton(
         key: const Key('open_tts_settings_btn'),
         onPressed: onEnable,
-        style: TextButton.styleFrom(foregroundColor: palette.inkSecondary),
-        child: FittedBox(
-          fit: BoxFit.scaleDown,
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(label, style: const TextStyle(fontSize: 13)),
-              const SizedBox(width: 2),
-              Icon(
-                Icons.chevron_right_rounded,
-                size: 18,
-                color: palette.accent,
+        style: TextButton.styleFrom(
+          padding: const EdgeInsets.symmetric(horizontal: 4),
+          foregroundColor: palette.ink,
+          minimumSize: const Size(48, 48),
+        ),
+        child: DecoratedBox(
+          decoration: ShapeDecoration(
+            color: palette.accent.withValues(alpha: 0.16),
+            shape: StadiumBorder(
+              side: BorderSide(
+                color: palette.accent.withValues(alpha: 0.38),
+                width: 0.8,
               ),
-            ],
+            ),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(17, 9, 10, 9),
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    title,
+                    style: const TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  Icon(
+                    Icons.chevron_right_rounded,
+                    size: 17,
+                    color: palette.accent,
+                  ),
+                ],
+              ),
+            ),
           ),
         ),
       ),

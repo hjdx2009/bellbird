@@ -412,22 +412,74 @@ Future<ReadingSettingsAction?> showReadingSettings({
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            _SettingsRow(
-              icon: setup.enabled == true
-                  ? Icons.check_rounded
-                  : Icons.record_voice_over_outlined,
-              title: '系统朗读',
-              subtitle: switch (setup.enabled) {
-                true => '当前使用 Bellbird',
-                false => '选择 Bellbird 作为首选引擎',
-                null => '暂时无法确认，轻点重新检测',
-              },
-              accent: accent,
-              onTap: () => Navigator.pop(
-                ctx,
-                setup.enabled == null
-                    ? ReadingSettingsAction.retry
-                    : ReadingSettingsAction.system,
+            Material(
+              color: accent.withValues(alpha: 0.10),
+              borderRadius: BorderRadius.circular(18),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(18),
+                onTap: () => Navigator.pop(
+                  ctx,
+                  setup.enabled == null
+                      ? ReadingSettingsAction.retry
+                      : ReadingSettingsAction.system,
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 17,
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              '手机朗读引擎',
+                              style: TextStyle(
+                                color: palette.ink,
+                                fontSize: 16,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                          if (setup.enabled == true)
+                            Icon(Icons.check_rounded, size: 17, color: accent),
+                          Text(
+                            switch (setup.enabled) {
+                              true => '已设置',
+                              false => '选择引擎',
+                              null => '重新检测',
+                            },
+                            style: TextStyle(
+                              color: accent,
+                              fontSize: 13,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                          const SizedBox(width: 3),
+                          Icon(
+                            Icons.chevron_right_rounded,
+                            size: 18,
+                            color: accent,
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        switch (setup.enabled) {
+                          true => '当前使用 Bellbird',
+                          false => '选择 Bellbird，在阅读应用中听书',
+                          null => '暂时无法确认系统使用的朗读引擎',
+                        },
+                        style: TextStyle(
+                          color: palette.inkSecondary,
+                          fontSize: 13,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               ),
             ),
             Align(
@@ -437,14 +489,14 @@ Future<ReadingSettingsAction?> showReadingSettings({
                     Navigator.pop(ctx, ReadingSettingsAction.guide),
                 style: TextButton.styleFrom(foregroundColor: accent),
                 icon: const Icon(Icons.help_outline_rounded, size: 16),
-                label: const Text('查看启用指南'),
+                label: const Text('查看设置步骤'),
               ),
             ),
             Divider(height: 24, color: _sheetInk.withValues(alpha: 0.10)),
             const Padding(
               padding: EdgeInsets.only(top: 4, bottom: 12),
               child: Text(
-                '息屏朗读中断？',
+                '锁屏后朗读中断？',
                 style: TextStyle(color: _sheetMuted, fontSize: 13),
               ),
             ),
@@ -491,9 +543,9 @@ Future<bool?> showReadingGuide({
     if (failed || manual)
       ('搜索「文字转语音」', '打开手机设置，在搜索框输入关键词')
     else
-      ('找到「首选引擎」', '在「文字转语音」设置中选择引擎'),
-    ('选择 Bellbird', '按提示确认，再返回 Bellbird'),
-    ('打开阅读应用', '在朗读设置中选择「系统朗读」'),
+      ('找到「首选引擎」', '在手机的「文字转语音」设置中查找'),
+    ('选择 Bellbird', '按系统提示确认，返回这里查看结果'),
+    ('回到阅读应用', '在朗读设置中选择系统语音'),
   ];
   return showModalBottomSheet<bool>(
     context: context,
@@ -505,7 +557,7 @@ Future<bool?> showReadingGuide({
           ? '无法打开设置'
           : manual
           ? '手动查找朗读设置'
-          : '启用 Bellbird 朗读',
+          : '让手机用 Bellbird 朗读',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -514,7 +566,7 @@ Future<bool?> showReadingGuide({
                 ? '可以按以下步骤手动设置，或重新尝试。'
                 : manual
                 ? '未能直达朗读设置，请在系统设置中搜索。'
-                : '在阅读应用中使用你选好的音色。',
+                : '支持系统语音的应用可使用当前音色。',
             style: const TextStyle(color: _sheetMuted, fontSize: 14),
           ),
           const SizedBox(height: 14),
