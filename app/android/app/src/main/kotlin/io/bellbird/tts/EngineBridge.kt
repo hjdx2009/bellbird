@@ -116,7 +116,7 @@ object EngineBridge {
 
     /**
      * If the optional QNN HTP accelerator plugin is packaged in this APK's `nativeLibraryDir`,
-     * stage any bundled `assets/htp/*.onnx` subgraphs into `cacheDir` and opt in via
+     * stage any bundled `.onnx` subgraphs under `assets/htp/` into `cacheDir` and opt in via
      * `VOICE_ACCEL_PLUGIN_DIR`. Standard CPU builds without the plugin do nothing.
      */
     private fun configureOptionalHtpPlugin(appCtx: Context) {
