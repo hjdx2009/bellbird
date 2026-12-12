@@ -3,7 +3,6 @@ package io.bellbird.tts
 import android.content.Context
 import android.os.Build
 import android.os.PowerManager
-import android.system.Os
 import android.util.Log
 import org.json.JSONArray
 import java.io.File
@@ -116,8 +115,10 @@ object EngineBridge {
 
     /**
      * If the optional QNN HTP accelerator plugin is packaged in this APK's `nativeLibraryDir`,
-     * stage any bundled `.onnx` subgraphs under `assets/htp/` into `cacheDir` and opt in via
-     * `VOICE_ACCEL_PLUGIN_DIR`. Standard CPU builds without the plugin do nothing.
+     * stage any bundled `.onnx` subgraphs under `assets/htp/` into `cacheDir`.
+     * Native `libvoice_engine.so` discovers the sibling `libvoice_plugin_qnn.so` in
+     * `nativeLibraryDir` automatically via `dladdr` without mutating process env.
+     * Standard CPU builds without the plugin do nothing.
      */
     private fun configureOptionalHtpPlugin(appCtx: Context) {
         val nativeDir = appCtx.applicationInfo.nativeLibraryDir ?: return
@@ -158,12 +159,6 @@ object EngineBridge {
                 tmp.delete()
                 Log.w(TAG, "Failed to stage HTP graph $name: ${e.message}")
             }
-        }
-        try {
-            Os.setenv("VOICE_ACCEL_PLUGIN_DIR", nativeDir, true)
-            Log.i(TAG, "Opted in to optional QNN HTP plugin dir: $nativeDir")
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to set VOICE_ACCEL_PLUGIN_DIR: ${e.message}")
         }
     }
 

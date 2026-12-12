@@ -22,6 +22,46 @@ pub const VOICE_ACCEL_FLAG_PREPARE: u32 = 1 << 2;
 
 pub const QNN_PLUGIN_FILENAME: &str = "libvoice_plugin_qnn.so";
 
+/// Discover the directory containing the currently loaded `libvoice_engine.so` (Android's
+/// `nativeLibraryDir`) when a sibling `libvoice_plugin_qnn.so` is packaged alongside it.
+///
+/// Avoids mutating process-global environment variables (`Os.setenv`) from multithreaded Android
+/// apps. Returns `None` on non-Android targets (CLI and tests opt in via explicit `plugin_dir` or
+/// `VOICE_ACCEL_PLUGIN_DIR`).
+#[cfg(target_os = "android")]
+pub fn discover_sibling_plugin_dir() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut info = std::mem::MaybeUninit::<libc::Dl_info>::zeroed();
+    let addr = discover_sibling_plugin_dir as *const () as *const c_void;
+    // Safety: `addr` is a valid code address inside this shared object and `info` points to
+    // writable stack storage for `libc::Dl_info`.
+    let rc = unsafe { libc::dladdr(addr, info.as_mut_ptr()) };
+    if rc == 0 {
+        return None;
+    }
+    // Safety: `dladdr` returned non-zero, so `info` is initialized.
+    let info = unsafe { info.assume_init() };
+    if info.dli_fname.is_null() {
+        return None;
+    }
+    // Safety: `dli_fname` is a non-null, NUL-terminated path owned by the dynamic linker.
+    let fname = unsafe { CStr::from_ptr(info.dli_fname) };
+    let dir = Path::new(std::ffi::OsStr::from_bytes(fname.to_bytes())).parent()?;
+    if dir.join(QNN_PLUGIN_FILENAME).is_file() {
+        Some(dir.to_path_buf())
+    } else {
+        None
+    }
+}
+
+/// Non-Android stub: returns `None` so CLI and tests use explicit `plugin_dir` or
+/// `VOICE_ACCEL_PLUGIN_DIR`.
+#[cfg(not(target_os = "android"))]
+pub fn discover_sibling_plugin_dir() -> Option<PathBuf> {
+    None
+}
+
 /// Performance hint matching `VOICE_PERF_*` in `voice_accel_plugin.h`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u32)]
@@ -922,5 +962,11 @@ mod tests {
             &mut [TensorOut::new(&name_out, &mut short_out, 2, [1, 4, 0, 0])],
         );
         assert!(bad_out.unwrap_err().contains("slice len 2 != shape product 4"));
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn discover_sibling_plugin_dir_returns_none_on_non_android() {
+        assert!(discover_sibling_plugin_dir().is_none());
     }
 }

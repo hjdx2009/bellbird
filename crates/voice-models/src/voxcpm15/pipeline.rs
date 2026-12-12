@@ -89,14 +89,16 @@ impl VoxCpm15Pipeline {
         // Eagerly parse 73K-vocab tokenizer ONCE and validate all tensors so broken bundles fail fast.
         let shared = Arc::new(VoxCpmSharedCache::from_qtts(&container)?);
 
-        // Opt-in pure B=1 HTP plugin path (`VOICE_ACCEL_PLUGIN_DIR`), strictly HAL-authoritative
-        // and defaulting cleanly to `CpuOnly` when unset or incompatible.
+        // Opt-in pure B=1 HTP plugin path: check `VOICE_ACCEL_PLUGIN_DIR` first, then fall back
+        // to sibling `libvoice_plugin_qnn.so` discovery on Android (`dladdr`), strictly
+        // HAL-authoritative and defaulting cleanly to `CpuOnly` when absent or incompatible.
         let dims_preview = VoxCpm15Dims::from_qtts(&container)?;
         let opt_in_plugin_dir = std::env::var("VOICE_ACCEL_PLUGIN_DIR")
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .map(std::path::PathBuf::from);
+            .map(std::path::PathBuf::from)
+            .or_else(voice_hal::plugin_abi::discover_sibling_plugin_dir);
         let htp_bundle = if dims_preview.is_v2 {
             resolve_voxcpm_htp_bundle(
                 &profile,
@@ -216,9 +218,10 @@ impl VoicePipeline for VoxCpm15Pipeline {
                     {
                         let mut slot = prepared.write().unwrap_or_else(|e| e.into_inner());
                         if slot.borrow_dependent().execution_profile().offloads_loc_dit() {
-                            eprintln!(
+                            crate::diagnostics::log(|| {
                                 "[voice-hetero] HTP backend poisoned on prior request; recovering resident engine onto CpuOnly"
-                            );
+                                    .into()
+                            });
                             let (container, repack) = slot.borrow_owner();
                             match PreparedVox::try_new(
                                 (Arc::clone(container), Arc::clone(repack)),

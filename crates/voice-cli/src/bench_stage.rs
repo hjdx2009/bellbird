@@ -12,11 +12,11 @@ use voice_models::qwen3_ar::{ArGenerateConfig, Qwen3ArEngine};
 use voice_models::qwen3_tts::split_balanced_sentences;
 use voice_models::runtime::decoder::{AudioVaeStage, Code2WavStage, StreamingDecoder};
 use voice_models::runtime::subgraph::{
-    resolve_voxcpm_profile, PatchSolveInput, PerfHint, TensorView,
+    resolve_voxcpm_htp_bundle, PatchSolveInput, PerfHint,
 };
 use voice_models::voxcpm15::{
-    fill_deterministic_gaussian, voxcpm_locdit_subgraph_id, AudioVaeDecoder, StreamingResampler,
-    VoxCpm15Dims, VoxCpm15Engine, VoxCpmGenerateConfig, VoxCpmSharedCache,
+    fill_deterministic_gaussian, AudioVaeDecoder, StreamingResampler, VoxCpm15Dims,
+    VoxCpm15Engine, VoxCpmGenerateConfig, VoxCpmSharedCache,
 };
 
 pub const USAGE: &str = "voice-cli bench-stage --stage frontend|qwen-ar|vox-ar|locdit|code2wav|audiovae|resample|sonic [--qtts PATH] [--repack-dir DIR (required for AR/locdit)] [--plugin-dir DIR] [--htp-perf burst|sustained|balanced|eco] [--timesteps 1..64] [--warmup 0..100] [--rounds 1..1000] [--frames 1..256] [--threads 1..64]";
@@ -297,21 +297,23 @@ pub fn run(args: &[String]) -> Result<Value> {
                     let cache_dir = Path::new(opts.repack.ok_or("missing --repack-dir")?);
                     let cache = container.open_or_build_repack_cache(cache_dir, profile.isa_tier)?;
                     let dims = VoxCpm15Dims::from_qtts(&container)?;
-                    let subgraph_id = voxcpm_locdit_subgraph_id(dims.is_v2);
-                    let (exec_profile, external_solver) = resolve_voxcpm_profile(
+                    let htp_bundle = resolve_voxcpm_htp_bundle(
                         &profile,
                         opts.plugin_dir.map(Path::new),
                         cache_dir,
                         container.model_fingerprint,
-                        subgraph_id,
+                        dims.is_v2,
+                        false,
+                        false,
                     );
+                    let exec_profile = htp_bundle.profile;
                     let shared = VoxCpmSharedCache::from_qtts(&container)?;
-                    let engine = VoxCpm15Engine::load_with_solver(
+                    let engine = VoxCpm15Engine::load_with_bundle(
                         &container,
                         &cache,
                         profile.isa_tier,
                         &shared,
-                        external_solver,
+                        &htp_bundle,
                     )?;
                     let pool = ClusterThreadPool::for_role(
                         &profile,
@@ -341,7 +343,7 @@ pub fn run(args: &[String]) -> Result<Value> {
                         batch_size: 1,
                         patch_size: p,
                         feat_dim: d,
-                        mu: TensorView::HostF32(&mu),
+                        mu: &mu,
                         prefix_cond: &prefix_cond,
                         init_noise: &init_noise,
                         steps: opts.timesteps,

@@ -56,7 +56,7 @@ use crate::runtime::profile::{Stage, StageTimer};
 use crate::runtime::stream::{StreamItem, StreamSender, WorkerPcmStream, WorkerPermit, STREAM_CHANNEL_CAPACITY};
 use crate::runtime::subgraph::{
     encode_patches_checked, solve_patches_checked, ExecutionProfile, LmBackboneAccel,
-    PatchDiffusionSolver, PatchEncodeInput, PatchEncoder, PatchSolveInput, PerfHint, TensorView,
+    PatchDiffusionSolver, PatchEncodeInput, PatchEncoder, PatchSolveInput, PerfHint,
     VoxCpmHtpBundle,
 };
 use crate::runtime::INTER_SENTENCE_PAUSE_MS;
@@ -90,15 +90,6 @@ fn vae_int8_enabled() -> bool {
         Ok(v) => !matches!(v.trim(), "0" | "false" | "FALSE" | "off" | "OFF"),
         Err(_) => has_arm_i8mm_w8a8(),
     })
-}
-
-/// Canonical subgraph ID for VoxCPM LocDiT batch-1 offload.
-pub const fn voxcpm_locdit_subgraph_id(is_v2: bool) -> &'static str {
-    if is_v2 {
-        "voxcpm2.locdit.b1"
-    } else {
-        "voxcpm15.locdit.b1"
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -3853,24 +3844,6 @@ impl<'a> VoxCpm15Engine<'a> {
         Self::load_with_bundle(container, repack, isa, shared, &VoxCpmHtpBundle::cpu_only())
     }
 
-    /// Load `VoxCpm15Engine` with an optional external `PatchDiffusionSolver`.
-    /// When `external_loc_dit` is `Some`, CPU `feat_decoder` (`VoxCpmLocDiT::load`) is
-    /// skipped completely so `feat_decoder.*` pages are never faulted or allocated on CPU.
-    pub fn load_with_solver(
-        container: &'a QttsContainer,
-        repack: &'a RepackCache,
-        isa: IsaTier,
-        shared: &VoxCpmSharedCache,
-        external_loc_dit: Option<Arc<dyn PatchDiffusionSolver>>,
-    ) -> Result<Self, TtsError> {
-        let bundle = VoxCpmHtpBundle {
-            profile: ExecutionProfile::CpuOnly,
-            loc_dit_b1: external_loc_dit,
-            ..Default::default()
-        };
-        Self::load_with_bundle(container, repack, isa, shared, &bundle)
-    }
-
     /// Load `VoxCpm15Engine` with a resolved `VoxCpmHtpBundle` (`LocDiT` B=1/B=4 + optional `LocEnc` B=1/B=4).
     ///
     /// Enforces single-owner weight residency:
@@ -4112,7 +4085,6 @@ impl<'a> VoxCpm15Engine<'a> {
                 input.batch_size
             )));
         }
-        let mu = input.mu.as_host_f32()?;
         let arena = StaticArena::new(4 * 1024 * 1024);
         let mut scratch = MiniCpmScratch::default();
         let mut dit_bufs = LocDiTBuffers::new(
@@ -4126,7 +4098,7 @@ impl<'a> VoxCpm15Engine<'a> {
             pool,
             &arena,
             &self.rope,
-            mu,
+            input.mu,
             input.prefix_cond,
             input.init_noise,
             input.steps,
@@ -4549,7 +4521,7 @@ impl<'a> VoxCpm15Engine<'a> {
                         batch_size: 1,
                         patch_size: p,
                         feat_dim: d,
-                        mu: TensorView::HostF32(&dit_mu),
+                        mu: &dit_mu,
                         prefix_cond: &prefix_cond,
                         init_noise: &init_noise,
                         steps: cfg.inference_timesteps,
@@ -5416,7 +5388,7 @@ impl<'a> VoxCpm15Engine<'a> {
                                     batch_size: n_act,
                                     patch_size: p,
                                     feat_dim: d,
-                                    mu: TensorView::HostF32(&mu_batch[..n_act * mu_dim]),
+                                    mu: &mu_batch[..n_act * mu_dim],
                                     prefix_cond: &prefix_batch[..n_act * pd],
                                     init_noise: &noise_batch[..n_act * pd],
                                     steps: cfg.inference_timesteps,
@@ -5437,9 +5409,7 @@ impl<'a> VoxCpm15Engine<'a> {
                                         batch_size: 1,
                                         patch_size: p,
                                         feat_dim: d,
-                                        mu: TensorView::HostF32(
-                                            &mu_batch[a * mu_dim..(a + 1) * mu_dim],
-                                        ),
+                                        mu: &mu_batch[a * mu_dim..(a + 1) * mu_dim],
                                         prefix_cond: &prefix_batch[a * pd..(a + 1) * pd],
                                         init_noise: &noise_batch[a * pd..(a + 1) * pd],
                                         steps: cfg.inference_timesteps,
@@ -5487,7 +5457,7 @@ impl<'a> VoxCpm15Engine<'a> {
                                 batch_size: 1,
                                 patch_size: p,
                                 feat_dim: d,
-                                mu: TensorView::HostF32(&mu_batch[..mu_dim]),
+                                mu: &mu_batch[..mu_dim],
                                 prefix_cond: &prefix_batch[..pd],
                                 init_noise: &noise_batch[..pd],
                                 steps: cfg.inference_timesteps,

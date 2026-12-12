@@ -115,36 +115,13 @@ impl fmt::Display for PerfHint {
     }
 }
 
-/// Tensor buffer view; v1 uses `HostF32` while reserving `DeviceBuf` for future zero-copy handoff.
-#[derive(Debug, Clone, Copy)]
-pub enum TensorView<'a> {
-    HostF32(&'a [f32]),
-    #[allow(dead_code)]
-    DeviceBuf {
-        backend_tag: u32,
-        handle: u64,
-        byte_len: usize,
-    },
-}
-
-impl<'a> TensorView<'a> {
-    pub fn as_host_f32(&self) -> Result<&'a [f32], TtsError> {
-        match self {
-            Self::HostF32(slice) => Ok(slice),
-            Self::DeviceBuf { .. } => Err(TtsError::InvalidArgument(
-                "DeviceBuf TensorView is not supported by this host solver".into(),
-            )),
-        }
-    }
-}
-
 /// Complete intent-level input for solving `batch_size` acoustic patches `[B, P, D]`.
 pub struct PatchSolveInput<'a> {
     pub batch_size: usize,
     pub patch_size: usize,
     pub feat_dim: usize,
     /// Conditioning vector `[B, mu_dim]` (`mu_dim = dit_h` for VoxCPM 1.5, `2 * dit_h` for VoxCPM2).
-    pub mu: TensorView<'a>,
+    pub mu: &'a [f32],
     /// Previous patch conditioning `[B, P, D]`.
     pub prefix_cond: &'a [f32],
     /// Deterministic Gaussian initial noise `[B, P, D]` generated on host from seed.
@@ -243,15 +220,14 @@ fn validate_patch_solve_io(
             out_patches.len()
         )));
     }
-    let mu = input.mu.as_host_f32()?;
-    if mu.is_empty() || mu.len() % input.batch_size != 0 {
+    if input.mu.is_empty() || input.mu.len() % input.batch_size != 0 {
         return Err(TtsError::InvalidArgument(format!(
             "LocDiT mu len {} is not a positive multiple of batch_size {}",
-            mu.len(),
+            input.mu.len(),
             input.batch_size
         )));
     }
-    Ok(mu.len() / input.batch_size)
+    Ok(input.mu.len() / input.batch_size)
 }
 
 /// Shared runtime health latch for an accelerator backend.
@@ -441,7 +417,6 @@ impl PatchDiffusionSolver for PluginLocDiTSolver {
             return Err(TtsError::Cancelled);
         }
         let mu_dim = validate_patch_solve_io(&self.supported_batches, input, out_patches)?;
-        let mu = input.mu.as_host_f32()?;
 
         let b_u32 = u32::try_from(input.batch_size)
             .map_err(|_| TtsError::InvalidArgument("batch_size exceeds u32".into()))?;
@@ -468,7 +443,7 @@ impl PatchDiffusionSolver for PluginLocDiTSolver {
         let name_out = CStr::from_bytes_with_nul(b"out_patch\0").expect("static NUL");
 
         let inputs = [
-            TensorIn::new(name_mu, mu, 2, [b_u32, mu_dim_u32, 0, 0]),
+            TensorIn::new(name_mu, input.mu, 2, [b_u32, mu_dim_u32, 0, 0]),
             TensorIn::new(name_cond, input.prefix_cond, 3, [b_u32, p_u32, d_u32, 0]),
             TensorIn::new(name_noise, input.init_noise, 3, [b_u32, p_u32, d_u32, 0]),
         ];
@@ -488,68 +463,6 @@ impl PatchDiffusionSolver for PluginLocDiTSolver {
                 Ok(out_patches.iter().all(|v| v.is_finite()))
             })
     }
-}
-
-/// Resolve the closed VoxCPM execution profile before binding weights so CPU can skip
-/// `feat_decoder.*` when `HybridHtpLocDiT` is active (single-owner weight residency).
-///
-/// Any missing plugin, hardware mismatch, probe error, or subgraph open error falls back
-/// deterministically to `ExecutionProfile::CpuOnly`.
-pub fn resolve_voxcpm_profile(
-    profile: &DeviceProfile,
-    plugin_dir: Option<&Path>,
-    cache_dir: &Path,
-    model_fp: [u8; 16],
-    subgraph_id: &str,
-) -> (ExecutionProfile, Option<Arc<dyn PatchDiffusionSolver>>) {
-    let Some(dir) = plugin_dir else {
-        return (ExecutionProfile::CpuOnly, None);
-    };
-
-    let Some(hal_arch) = profile.npu.qualcomm_arch() else {
-        eprintln!(
-            "[voice-hetero] HAL did not identify a supported Qualcomm Hexagon SoC; staying on CpuOnly"
-        );
-        return (ExecutionProfile::CpuOnly, None);
-    };
-    if !profile.npu.fast_rpc_accessible {
-        eprintln!(
-            "[voice-hetero] FastRPC is not accessible on this device; staying on CpuOnly"
-        );
-        return (ExecutionProfile::CpuOnly, None);
-    }
-
-    let lib = match AccelPluginLibrary::load_for_arch(dir, Some(hal_arch)) {
-        Ok(lib) => Arc::new(lib),
-        Err(err) => {
-            eprintln!("[voice-hetero] plugin load failed ({err}); falling back to CpuOnly");
-            return (ExecutionProfile::CpuOnly, None);
-        }
-    };
-
-    let (ep, reason) = select_execution_profile(
-        profile.npu,
-        Ok(lib.info().hexagon_arch),
-        true,
-        false,
-    );
-    if !ep.offloads_loc_dit() {
-        eprintln!("[voice-hetero] profile selection declined HTP ({reason}); staying on CpuOnly");
-        return (ExecutionProfile::CpuOnly, None);
-    }
-
-    let handle = match AccelSubgraphHandle::open(lib, dir, cache_dir, model_fp, subgraph_id) {
-        Ok(h) => h,
-        Err(err) => {
-            eprintln!(
-                "[voice-hetero] subgraph `{subgraph_id}` open failed ({err}); falling back to CpuOnly"
-            );
-            return (ExecutionProfile::CpuOnly, None);
-        }
-    };
-
-    let solver: Arc<dyn PatchDiffusionSolver> = Arc::new(PluginLocDiTSolver::new(handle, model_fp));
-    (ep, Some(solver))
 }
 
 /// Complete intent-level input for encoding `batch_size` acoustic patches `[B, P, D]`
@@ -972,20 +885,25 @@ pub fn resolve_voxcpm_htp_bundle(
     };
 
     let Some(hal_arch) = profile.npu.qualcomm_arch() else {
-        eprintln!(
+        crate::diagnostics::log(|| {
             "[voice-hetero] HAL did not identify a supported Qualcomm Hexagon SoC; staying on CpuOnly"
-        );
+                .into()
+        });
         return VoxCpmHtpBundle::cpu_only();
     };
     if !profile.npu.fast_rpc_accessible {
-        eprintln!("[voice-hetero] FastRPC is not accessible on this device; staying on CpuOnly");
+        crate::diagnostics::log(|| {
+            "[voice-hetero] FastRPC is not accessible on this device; staying on CpuOnly".into()
+        });
         return VoxCpmHtpBundle::cpu_only();
     }
 
     let lib = match AccelPluginLibrary::load_for_arch(dir, Some(hal_arch)) {
         Ok(lib) => Arc::new(lib),
         Err(err) => {
-            eprintln!("[voice-hetero] plugin load failed ({err}); falling back to CpuOnly");
+            crate::diagnostics::log(|| {
+                format!("[voice-hetero] plugin load failed ({err}); falling back to CpuOnly")
+            });
             return VoxCpmHtpBundle::cpu_only();
         }
     };
@@ -997,7 +915,9 @@ pub fn resolve_voxcpm_htp_bundle(
         false,
     );
     if !ep.offloads_loc_dit() {
-        eprintln!("[voice-hetero] profile selection declined HTP ({reason}); staying on CpuOnly");
+        crate::diagnostics::log(|| {
+            format!("[voice-hetero] profile selection declined HTP ({reason}); staying on CpuOnly")
+        });
         return VoxCpmHtpBundle::cpu_only();
     }
 
@@ -1008,9 +928,11 @@ pub fn resolve_voxcpm_htp_bundle(
         match AccelSubgraphHandle::open(Arc::clone(&lib), dir, cache_dir, model_fp, &locdit_b1_id) {
             Ok(h) => h,
             Err(err) => {
-                eprintln!(
-                    "[voice-hetero] subgraph `{locdit_b1_id}` open failed ({err}); falling back to CpuOnly"
-                );
+                crate::diagnostics::log(|| {
+                    format!(
+                        "[voice-hetero] subgraph `{locdit_b1_id}` open failed ({err}); falling back to CpuOnly"
+                    )
+                });
                 return VoxCpmHtpBundle::cpu_only();
             }
         };
@@ -1038,9 +960,11 @@ pub fn resolve_voxcpm_htp_bundle(
                 Some(solver)
             }
             Err(err) => {
-                eprintln!(
-                    "[voice-hetero] optional subgraph `{locdit_b4_id}` unavailable ({err}); B=4 will loop B=1"
-                );
+                crate::diagnostics::log(|| {
+                    format!(
+                        "[voice-hetero] optional subgraph `{locdit_b4_id}` unavailable ({err}); B=4 will loop B=1"
+                    )
+                });
                 None
             }
         }
@@ -1063,9 +987,11 @@ pub fn resolve_voxcpm_htp_bundle(
                 Some(enc)
             }
             Err(err) => {
-                eprintln!(
-                    "[voice-hetero] optional subgraph `{locenc_b1_id}` unavailable ({err}); LocEnc stays on CPU"
-                );
+                crate::diagnostics::log(|| {
+                    format!(
+                        "[voice-hetero] optional subgraph `{locenc_b1_id}` unavailable ({err}); LocEnc stays on CPU"
+                    )
+                });
                 None
             }
         }
@@ -1088,9 +1014,11 @@ pub fn resolve_voxcpm_htp_bundle(
                 Some(enc)
             }
             Err(err) => {
-                eprintln!(
-                    "[voice-hetero] optional subgraph `{locenc_b4_id}` unavailable ({err}); B=4 LocEnc will fall back"
-                );
+                crate::diagnostics::log(|| {
+                    format!(
+                        "[voice-hetero] optional subgraph `{locenc_b4_id}` unavailable ({err}); B=4 LocEnc will fall back"
+                    )
+                });
                 None
             }
         }
@@ -1114,9 +1042,9 @@ pub fn resolve_voxcpm_htp_bundle(
             AccelSubgraphHandle::open(Arc::clone(&lib), dir, cache_dir, model_fp, "voxcpm2.res_lm"),
         ) {
             (Ok(p0), Ok(p1), Ok(res)) => {
-                eprintln!(
+                crate::diagnostics::log(|| format!(
                     "[voice-hetero] Full-NPU VoxCPM2 active on Hexagon v{hal_arch} (base_lm.p0 + base_lm.p1 + res_lm + locdit.b1 + locenc.b1)"
-                );
+                ));
                 let lm: Arc<dyn LmBackboneAccel> =
                     Arc::new(PluginLmBackbone::new(p0, p1, res, Arc::clone(&health)));
                 (
@@ -1133,9 +1061,9 @@ pub fn resolve_voxcpm_htp_bundle(
                     .or_else(|| r2.err())
                     .map(|e| e.to_string())
                     .unwrap_or_default();
-                eprintln!(
+                crate::diagnostics::log(|| format!(
                     "[voice-hetero] optional Full-NPU LM shards unavailable ({first_err}); staying on {ep}"
-                );
+                ));
                 (ep, None)
             }
         }
@@ -1209,35 +1137,6 @@ mod tests {
     }
 
     #[test]
-    fn resolve_falls_back_to_cpu_when_plugin_missing_or_no_npu() {
-        let cache = Path::new("/tmp");
-        let fp = [7u8; 16];
-
-        // 1. plugin_dir = None -> silent CpuOnly
-        let host_profile = DeviceProfile::from_classified("x86_64", IsaFeatures::default(), 4, vec![]);
-        let (ep, solver) = resolve_voxcpm_profile(&host_profile, None, cache, fp, "voxcpm2.locdit.b1");
-        assert_eq!(ep, ExecutionProfile::CpuOnly);
-        assert!(solver.is_none());
-
-        // 2. plugin_dir = Some(missing) on non-NPU host -> CpuOnly
-        let missing = Path::new("/tmp/voice-models-missing-plugin-9999");
-        let (ep, solver) =
-            resolve_voxcpm_profile(&host_profile, Some(missing), cache, fp, "voxcpm2.locdit.b1");
-        assert_eq!(ep, ExecutionProfile::CpuOnly);
-        assert!(solver.is_none());
-
-        // 3. plugin_dir = Some(missing) on simulated Qualcomm NPU -> exercises dlopen path & falls back
-        let qcom_profile = host_profile.with_npu(NpuCapability {
-            vendor: NpuVendor::QualcommHexagon { arch: 69 },
-            fast_rpc_accessible: true,
-        });
-        let (ep, solver) =
-            resolve_voxcpm_profile(&qcom_profile, Some(missing), cache, fp, "voxcpm2.locdit.b1");
-        assert_eq!(ep, ExecutionProfile::CpuOnly);
-        assert!(solver.is_none());
-    }
-
-    #[test]
     fn checked_solver_validates_shapes_nan_and_cancellation() {
         let pool = ClusterThreadPool::with_cores(ClusterRole::AllNonLittle, vec![0]);
         let cancel = CancelToken::new();
@@ -1254,7 +1153,7 @@ mod tests {
             batch_size: 1,
             patch_size: 2,
             feat_dim: 4,
-            mu: TensorView::HostF32(&mu),
+            mu: &mu,
             prefix_cond: &cond,
             init_noise: &noise,
             steps: 6,
@@ -1412,6 +1311,8 @@ mod tests {
         let cache = Path::new("/tmp");
         let fp = [9u8; 16];
         let host_profile = DeviceProfile::from_classified("x86_64", IsaFeatures::default(), 4, vec![]);
+
+        // 1. plugin_dir = None -> silent CpuOnly
         let b1 = resolve_voxcpm_htp_bundle(&host_profile, None, cache, fp, true, true, true);
         assert_eq!(b1.profile, ExecutionProfile::CpuOnly);
         assert!(b1.loc_dit_b1.is_none());
@@ -1419,15 +1320,21 @@ mod tests {
         assert!(b1.loc_enc_b1.is_none());
         assert!(b1.loc_enc_b4.is_none());
 
+        // 2. plugin_dir = Some(missing) on non-NPU host -> CpuOnly
         let missing = Path::new("/tmp/voice-models-missing-plugin-9999");
+        let b2 = resolve_voxcpm_htp_bundle(&host_profile, Some(missing), cache, fp, true, false, false);
+        assert_eq!(b2.profile, ExecutionProfile::CpuOnly);
+        assert!(b2.loc_dit_b1.is_none());
+
+        // 3. plugin_dir = Some(missing) on simulated Qualcomm NPU -> exercises dlopen path & falls back
         let qcom_profile = host_profile.with_npu(NpuCapability {
             vendor: NpuVendor::QualcommHexagon { arch: 69 },
             fast_rpc_accessible: true,
         });
-        let b2 = resolve_voxcpm_htp_bundle(&qcom_profile, Some(missing), cache, fp, true, true, true);
-        assert_eq!(b2.profile, ExecutionProfile::CpuOnly);
-        assert!(b2.loc_dit_b1.is_none());
-        assert!(b2.loc_enc_b1.is_none());
+        let b3 = resolve_voxcpm_htp_bundle(&qcom_profile, Some(missing), cache, fp, true, true, true);
+        assert_eq!(b3.profile, ExecutionProfile::CpuOnly);
+        assert!(b3.loc_dit_b1.is_none());
+        assert!(b3.loc_enc_b1.is_none());
     }
 
     #[test]
