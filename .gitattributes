@@ -2,3 +2,4 @@
 crates/voice-hal/third_party/** linguist-vendored
 design/** linguist-documentation
 docs/** linguist-documentation
+*.html linguist-documentation
