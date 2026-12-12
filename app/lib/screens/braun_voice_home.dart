@@ -341,7 +341,12 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     final play =
         (_phase.active || fromSheet) &&
         WidgetsBinding.instance.lifecycleState != AppLifecycleState.paused;
-    final resume = play && keep ? _timeline.startOf(_activeLineIndex()) : 0.0;
+    // Before audio starts, the visual focus may be a placeholder line.
+    final resume = switch (_phase) {
+      _ when !play || !keep => 0.0,
+      PreviewPhase.queued || PreviewPhase.generating => _retryProgress,
+      _ => _timeline.startOf(_activeLineIndex()),
+    };
     setState(() {
       _fromPalette = _currentVoice.palette;
       _setPreview(PreviewPhase.ready, voice: voice);

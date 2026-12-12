@@ -92,6 +92,7 @@ class PreviewPlayer(
             var streamHandle = 0L
             var track: AudioTrack? = null
             var completed = false
+            var cancelled = false
             val wakeLock = try {
                 val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
                 pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Bellbird:PreviewPlayback")?.apply {
@@ -153,6 +154,7 @@ class PreviewPlayer(
                 while (generation.get() == myGen) {
                     val readStatus = EngineBridge.nativeReadPcmInto(streamHandle, directBuf, metaBuf)
                     if (readStatus == EngineBridge.STATUS_ERR_CANCELLED) {
+                        cancelled = true
                         break
                     }
                     if (readStatus != EngineBridge.STATUS_OK) {
@@ -213,8 +215,11 @@ class PreviewPlayer(
                         track?.pause()
                         track?.flush()
                     }
-                    track?.release()
-                } catch (_: Exception) {}
+                } catch (_: Exception) {
+                    completed = false
+                } finally {
+                    try { track?.release() } catch (_: Exception) {}
+                }
                 if (streamHandle != 0L) EngineBridge.nativeStreamFree(streamHandle)
                 if (cancelToken != 0L) EngineBridge.nativeCancelTokenFree(cancelToken)
                 try {
@@ -229,7 +234,7 @@ class PreviewPlayer(
                         elapsedMs = if (completed) estimatedTotalMs else baseElapsedMs,
                         totalMs = estimatedTotalMs,
                         completed = completed,
-                        failed = !completed,
+                        failed = !completed && !cancelled,
                     )
                 }
             }

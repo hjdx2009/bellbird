@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:qwen_voice/models/voice_models.dart';
 import 'package:qwen_voice/screens/braun_voice_home.dart';
 import 'package:qwen_voice/widgets/braun_speaker_grille.dart';
 
@@ -119,4 +120,64 @@ void main() {
     expect(_grillePlaying(tester), isFalse);
     expect(find.text('重试'), findsNothing);
   });
+  testWidgets('Switching during generation preserves the requested start', (
+    tester,
+  ) async {
+    final fake = FakeVoicePlatformBridge(autoPlay: false);
+    await _mount(tester, fake);
+    await tester.pumpAndSettle();
+    await _toggle(tester);
+    expect(fake.lastStart, 0);
+    final first = fake.lastRequest;
+    await tester.tap(find.byKey(const Key('next_voice_btn')));
+    await tester.pump();
+    expect(fake.starts, 2);
+    expect(fake.lastPreviewVoiceId, 'zh_narrator_calm');
+    expect(fake.lastStart, 0);
+    fake.emit(request: first);
+    await tester.pump();
+    expect(_grillePlaying(tester), isFalse);
+    await _toggle(tester);
+    await tester.pumpAndSettle();
+    expect(find.text('重试'), findsNothing);
+  });
+
+  testWidgets(
+    'Single voice retry and settings are reachable on narrow screens',
+    (tester) async {
+      final fake = FakeVoicePlatformBridge(
+        autoPlay: false,
+        voices: [VoiceItem.fallbackDefaults().first],
+      );
+      tester.view.physicalSize = const Size(640, 1280);
+      tester.view.devicePixelRatio = 2;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        MaterialApp(
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context).copyWith(
+              padding: const EdgeInsets.only(top: 40, bottom: 24),
+              textScaler: const TextScaler.linear(1.35),
+            ),
+            child: child!,
+          ),
+          home: BraunVoiceHome(bridge: fake),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.getCenter(_play).dx, closeTo(160, 0.1));
+      await _toggle(tester);
+      fake.emit(failed: true);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('preview_retry')));
+      await tester.pump();
+      expect(fake.starts, 2);
+      await _toggle(tester);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('system_settings_btn')));
+      await tester.pumpAndSettle();
+      expect(find.text('语音设置'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
 }
