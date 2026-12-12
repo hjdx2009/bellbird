@@ -842,15 +842,7 @@ impl<'a> Qwen3ArEngine<'a> {
         max_seq: usize,
         talker_rope: &RopeTable,
         cancel: Option<&CancelToken>,
-        t_hidden: &mut [f32],
-        t_normed: &mut [f32],
-        t_q: &mut [f32],
-        t_k: &mut [f32],
-        t_v: &mut [f32],
-        t_attn_out: &mut [f32],
-        t_proj_out: &mut [f32],
-        t_gate: &mut [f32],
-        t_up: &mut [f32],
+        sc: &mut TalkerScratch,
         k_cache: &mut [Vec<f32>],
         v_cache: &mut [Vec<f32>],
     ) -> Result<usize, TtsError> {
@@ -884,29 +876,20 @@ impl<'a> Qwen3ArEngine<'a> {
         }
 
         let h = self.dims.talker_hidden;
-        let q_dim = self.dims.talker_heads * hd;
-        let kv_dim = n_kv * hd;
-        let inter = self.dims.talker_intermediate;
-        t_hidden[..p_len * h].copy_from_slice(&prompt.prefill_embeds[..p_len * h]);
+        sc.hidden[..p_len * h].copy_from_slice(&prompt.prefill_embeds[..p_len * h]);
         self.run_talker_layers(
             pool,
             arena,
             p_len,
-            0,
-            max_seq,
+            TalkerKv::Single {
+                pos_start: 0,
+                max_seq,
+                k_caches: k_cache,
+                v_caches: v_cache,
+            },
             talker_rope,
             cancel,
-            &mut t_hidden[..p_len * h],
-            &mut t_normed[..p_len * h],
-            &mut t_q[..p_len * q_dim],
-            &mut t_k[..p_len * kv_dim],
-            &mut t_v[..p_len * kv_dim],
-            &mut t_attn_out[..p_len * q_dim],
-            &mut t_proj_out[..p_len * h],
-            &mut t_gate[..p_len * inter],
-            &mut t_up[..p_len * inter],
-            k_cache,
-            v_cache,
+            sc,
         )?;
 
         let mut k_layers = Vec::with_capacity(self.dims.talker_layers);
@@ -936,6 +919,63 @@ impl<'a> Qwen3ArEngine<'a> {
             );
         }
         Ok(p_len)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_lane(
+        &self,
+        pool: &ClusterThreadPool,
+        arena: &StaticArena,
+        prompt: &BuiltPrompt,
+        max_seq: usize,
+        talker_rope: &RopeTable,
+        cancel: Option<&CancelToken>,
+        sc: &mut TalkerScratch,
+        k_cache: &mut [Vec<f32>],
+        v_cache: &mut [Vec<f32>],
+        past_hidden_out: &mut [f32],
+        logits_out: &mut [f32],
+    ) -> Result<(), TtsError> {
+        let h = self.dims.talker_hidden;
+        let mut pos_offset = self.restore_or_build_prefix_kv(
+            pool,
+            arena,
+            prompt,
+            max_seq,
+            talker_rope,
+            cancel,
+            sc,
+            k_cache,
+            v_cache,
+        )?;
+        let mut last_chunk_m = pos_offset;
+        while pos_offset < prompt.prefill_tokens {
+            let chunk_m = (prompt.prefill_tokens - pos_offset).min(PREFILL_CHUNK);
+            sc.hidden[..chunk_m * h].copy_from_slice(
+                &prompt.prefill_embeds[pos_offset * h..(pos_offset + chunk_m) * h],
+            );
+            self.run_talker_layers(
+                pool,
+                arena,
+                chunk_m,
+                TalkerKv::Single {
+                    pos_start: pos_offset,
+                    max_seq,
+                    k_caches: k_cache,
+                    v_caches: v_cache,
+                },
+                talker_rope,
+                cancel,
+                sc,
+            )?;
+            pos_offset += chunk_m;
+            last_chunk_m = chunk_m;
+        }
+        let last_row = &sc.hidden[(last_chunk_m - 1) * h..last_chunk_m * h];
+        rmsnorm(last_row, &self.talker_final_norm, DEFAULT_RMS_EPS, past_hidden_out);
+        self.talker_codec_head
+            .matmul(&self.backend, pool, arena, 1, past_hidden_out, logits_out);
+        Ok(())
     }
 
     /// Run end-to-end AR synthesis (`Talker 28L + 5L Code Predictor`) producing `[T, 16]` RVQ codes.
@@ -1063,9 +1103,6 @@ impl<'a> Qwen3ArEngine<'a> {
         debug_assert!((2..=MAX_AR_BATCH_SIZE).contains(&batch));
 
         let h = self.dims.talker_hidden;
-        let inter = self.dims.talker_intermediate;
-        let q_dim = self.dims.talker_heads * self.dims.talker_head_dim;
-        let kv_dim = self.dims.talker_kv_heads * self.dims.talker_head_dim;
         let codec_vocab = self.dims.talker_codec_vocab;
         let mut sampling = SamplingScratch::new(codec_vocab);
 
@@ -1113,15 +1150,7 @@ impl<'a> Qwen3ArEngine<'a> {
 
         // Talker scratch buffers sized for both chunked prefill and batched decode (`max_m >= batch`)
         let max_m = max_prefill_tokens.min(PREFILL_CHUNK).max(batch);
-        let mut t_hidden = vec![0.0f32; max_m * h];
-        let mut t_normed = vec![0.0f32; max_m * h];
-        let mut t_q = vec![0.0f32; max_m * q_dim];
-        let mut t_k = vec![0.0f32; max_m * kv_dim];
-        let mut t_v = vec![0.0f32; max_m * kv_dim];
-        let mut t_attn_out = vec![0.0f32; max_m * q_dim];
-        let mut t_proj_out = vec![0.0f32; max_m * h];
-        let mut t_gate = vec![0.0f32; max_m * inter];
-        let mut t_up = vec![0.0f32; max_m * inter];
+        let mut talker_scratch = TalkerScratch::new(&self.dims, max_m);
         let mut talker_logits_batch = vec![0.0f32; batch * codec_vocab];
 
         let mut past_hidden: Vec<Vec<f32>> = vec![vec![0.0f32; h]; batch];
@@ -1151,73 +1180,21 @@ impl<'a> Qwen3ArEngine<'a> {
                 }
             }
             let t_pre = Instant::now();
-            let prefill_tokens = prompts[b].prefill_tokens;
-            let max_seq_b = lane_max_seqs[b];
-            let mut pos_offset = self.restore_or_build_prefix_kv(
+            self.prefill_lane(
                 pool,
                 &arena,
                 &prompts[b],
-                max_seq_b,
+                lane_max_seqs[b],
                 &talker_rope,
                 cancel,
-                &mut t_hidden,
-                &mut t_normed,
-                &mut t_q,
-                &mut t_k,
-                &mut t_v,
-                &mut t_attn_out,
-                &mut t_proj_out,
-                &mut t_gate,
-                &mut t_up,
+                &mut talker_scratch,
                 &mut lane_k_caches[b],
                 &mut lane_v_caches[b],
-            )?;
-            let mut last_chunk_m = pos_offset;
-            while pos_offset < prefill_tokens {
-                let chunk_m = (prefill_tokens - pos_offset).min(PREFILL_CHUNK);
-                t_hidden[..chunk_m * h].copy_from_slice(
-                    &prompts[b].prefill_embeds[pos_offset * h..(pos_offset + chunk_m) * h],
-                );
-                self.run_talker_layers(
-                    pool,
-                    &arena,
-                    chunk_m,
-                    pos_offset,
-                    max_seq_b,
-                    &talker_rope,
-                    cancel,
-                    &mut t_hidden[..chunk_m * h],
-                    &mut t_normed[..chunk_m * h],
-                    &mut t_q[..chunk_m * q_dim],
-                    &mut t_k[..chunk_m * kv_dim],
-                    &mut t_v[..chunk_m * kv_dim],
-                    &mut t_attn_out[..chunk_m * q_dim],
-                    &mut t_proj_out[..chunk_m * h],
-                    &mut t_gate[..chunk_m * inter],
-                    &mut t_up[..chunk_m * inter],
-                    &mut lane_k_caches[b],
-                    &mut lane_v_caches[b],
-                )?;
-                pos_offset += chunk_m;
-                last_chunk_m = chunk_m;
-            }
-            let last_row = &t_hidden[(last_chunk_m - 1) * h..last_chunk_m * h];
-            rmsnorm(
-                last_row,
-                &self.talker_final_norm,
-                DEFAULT_RMS_EPS,
                 &mut past_hidden[b],
-            );
-            self.talker_codec_head.matmul(
-                &self.backend,
-                pool,
-                &arena,
-                1,
-                &past_hidden[b],
                 &mut talker_logits_batch[..codec_vocab],
-            );
+            )?;
             prefill_ms[b] = t_pre.elapsed().as_secs_f64() * 1000.0;
-            pos[b] = prefill_tokens;
+            pos[b] = prompts[b].prefill_tokens;
 
             cb0[b] = sample_talker_cb0(
                 &mut sampling,
@@ -1238,7 +1215,7 @@ impl<'a> Qwen3ArEngine<'a> {
         }
 
         // --- Stage 2: Batched Autoregressive Frame Loop (active-lane compaction) ---
-        let mut cp_scratch = CpBatchScratch::new(&self.cp, batch);
+        let mut cp_scratch = CpScratch::new(&self.cp, batch);
         let mut batch_past_hidden = vec![0.0f32; batch * h];
         let mut batch_cb0_emb = vec![0.0f32; batch * h];
         let mut batch_next_talker_in = vec![0.0f32; batch * h];
@@ -1280,10 +1257,9 @@ impl<'a> Qwen3ArEngine<'a> {
             }
 
             let t_cp = Instant::now();
-            self.run_code_predictor_frame_batch(
+            self.run_code_predictor_frame(
                 pool,
                 &arena,
-                m_cp,
                 &active_cp,
                 &batch_past_hidden[..m_cp * h],
                 &batch_cb0_emb[..m_cp * h],
@@ -1325,7 +1301,7 @@ impl<'a> Qwen3ArEngine<'a> {
             talker_lane_ids.clear();
             talker_lane_pos.clear();
             for (ti, &(cp_a, b)) in active_talker.iter().enumerate() {
-                let dst_row = &mut t_hidden[ti * h..(ti + 1) * h];
+                let dst_row = &mut talker_scratch.hidden[ti * h..(ti + 1) * h];
                 dst_row.copy_from_slice(&batch_next_talker_in[cp_a * h..(cp_a + 1) * h]);
                 let step = step_idx[b];
                 let text_add = if step < prompts[b].trailing_text_hiddens.len() {
@@ -1344,39 +1320,34 @@ impl<'a> Qwen3ArEngine<'a> {
 
             // 2c. Batched 28L Talker decode step (`m = m_t`, 1× weight read via KleidiAI i8mm!)
             let t_talk = Instant::now();
-            self.run_talker_layers_batched(
+            self.run_talker_layers(
                 pool,
                 &arena,
-                &talker_lane_ids,
-                &talker_lane_pos,
-                &lane_max_seqs,
+                m_t,
+                TalkerKv::Batched {
+                    lane_ids: &talker_lane_ids,
+                    lane_pos: &talker_lane_pos,
+                    lane_max_seqs: &lane_max_seqs,
+                    k_caches: &mut lane_k_caches,
+                    v_caches: &mut lane_v_caches,
+                },
                 &talker_rope,
                 cancel,
-                &mut t_hidden[..m_t * h],
-                &mut t_normed[..m_t * h],
-                &mut t_q[..m_t * q_dim],
-                &mut t_k[..m_t * kv_dim],
-                &mut t_v[..m_t * kv_dim],
-                &mut t_attn_out[..m_t * q_dim],
-                &mut t_proj_out[..m_t * h],
-                &mut t_gate[..m_t * inter],
-                &mut t_up[..m_t * inter],
-                &mut lane_k_caches,
-                &mut lane_v_caches,
+                &mut talker_scratch,
             )?;
             rmsnorm_batch(
-                &t_hidden[..m_t * h],
+                &talker_scratch.hidden[..m_t * h],
                 &self.talker_final_norm,
                 h,
                 DEFAULT_RMS_EPS,
-                &mut t_normed[..m_t * h],
+                &mut talker_scratch.normed[..m_t * h],
             );
             self.talker_codec_head.matmul(
                 &self.backend,
                 pool,
                 &arena,
                 m_t,
-                &t_normed[..m_t * h],
+                &talker_scratch.normed[..m_t * h],
                 &mut talker_logits_batch[..m_t * codec_vocab],
             );
             let talk_step_ms = t_talk.elapsed().as_secs_f64() * 1000.0;
@@ -1384,7 +1355,7 @@ impl<'a> Qwen3ArEngine<'a> {
 
             for (ti, &b) in talker_lane_ids.iter().enumerate() {
                 talker_decode_ms[b] += talk_share;
-                past_hidden[b].copy_from_slice(&t_normed[ti * h..(ti + 1) * h]);
+                past_hidden[b].copy_from_slice(&talker_scratch.normed[ti * h..(ti + 1) * h]);
                 let next_cb0 = sample_talker_cb0(
                     &mut sampling,
                     &mut talker_logits_batch[ti * codec_vocab..(ti + 1) * codec_vocab],
@@ -1463,9 +1434,6 @@ impl<'a> Qwen3ArEngine<'a> {
         let t_all = Instant::now();
 
         let h = self.dims.talker_hidden;
-        let inter = self.dims.talker_intermediate;
-        let q_dim = self.dims.talker_heads * self.dims.talker_head_dim;
-        let kv_dim = self.dims.talker_kv_heads * self.dims.talker_head_dim;
         let codec_vocab = self.dims.talker_codec_vocab;
         let mut sampling = SamplingScratch::new(codec_vocab);
 
@@ -1502,84 +1470,31 @@ impl<'a> Qwen3ArEngine<'a> {
 
         // Talker scratch buffers (reused across prefill chunks and all decode steps)
         let max_m = prefill_tokens.min(PREFILL_CHUNK).max(1);
-        let mut t_hidden = vec![0.0f32; max_m * h];
-        let mut t_normed = vec![0.0f32; max_m * h];
-        let mut t_q = vec![0.0f32; max_m * q_dim];
-        let mut t_k = vec![0.0f32; max_m * kv_dim];
-        let mut t_v = vec![0.0f32; max_m * kv_dim];
-        let mut t_attn_out = vec![0.0f32; max_m * q_dim];
-        let mut t_proj_out = vec![0.0f32; max_m * h];
-        let mut t_gate = vec![0.0f32; max_m * inter];
-        let mut t_up = vec![0.0f32; max_m * inter];
+        let mut talker_scratch = TalkerScratch::new(&self.dims, max_m);
         let mut past_hidden = vec![0.0f32; h];
         let mut talker_logits = vec![0.0f32; codec_vocab];
 
         // --- Stage 1: Talker Prefill (reuses cached speaker/language prefix KV!) ---
         let t_prefill = Instant::now();
-        let mut pos_offset = self.restore_or_build_prefix_kv(
+        self.prefill_lane(
             pool,
             &arena,
             &built,
             max_talker_seq,
             &talker_rope,
             cancel,
-            &mut t_hidden,
-            &mut t_normed,
-            &mut t_q,
-            &mut t_k,
-            &mut t_v,
-            &mut t_attn_out,
-            &mut t_proj_out,
-            &mut t_gate,
-            &mut t_up,
+            &mut talker_scratch,
             talker_k_cache,
             talker_v_cache,
+            &mut past_hidden,
+            &mut talker_logits,
         )?;
-        let mut last_chunk_m = pos_offset;
-        while pos_offset < prefill_tokens {
-            let chunk_m = (prefill_tokens - pos_offset).min(PREFILL_CHUNK);
-            t_hidden[..chunk_m * h]
-                .copy_from_slice(&built.prefill_embeds[pos_offset * h..(pos_offset + chunk_m) * h]);
-            self.run_talker_layers(
-                pool,
-                &arena,
-                chunk_m,
-                pos_offset,
-                max_talker_seq,
-                &talker_rope,
-                cancel,
-                &mut t_hidden[..chunk_m * h],
-                &mut t_normed[..chunk_m * h],
-                &mut t_q[..chunk_m * q_dim],
-                &mut t_k[..chunk_m * kv_dim],
-                &mut t_v[..chunk_m * kv_dim],
-                &mut t_attn_out[..chunk_m * q_dim],
-                &mut t_proj_out[..chunk_m * h],
-                &mut t_gate[..chunk_m * inter],
-                &mut t_up[..chunk_m * inter],
-                talker_k_cache,
-                talker_v_cache,
-            )?;
-            pos_offset += chunk_m;
-            last_chunk_m = chunk_m;
-        }
-        // Final RMSNorm on last prefill position -> `past_hidden` & first `cb0` logits
-        let last_row = &t_hidden[(last_chunk_m - 1) * h..last_chunk_m * h];
         let text_tokens = built.text_tokens;
         let trailing_text_hiddens = built.trailing_text_hiddens;
-        rmsnorm(last_row, &self.talker_final_norm, DEFAULT_RMS_EPS, &mut past_hidden);
-        self.talker_codec_head.matmul(
-            &self.backend,
-            pool,
-            &arena,
-            1,
-            &past_hidden,
-            &mut talker_logits,
-        );
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
 
         // Allocate Code Predictor zero-alloc scratch buffers once (reused for all frames)
-        let mut cp_scratch = CpScratch::new(&self.cp);
+        let mut cp_scratch = CpScratch::new(&self.cp, 1);
 
         // --- Stage 2: Autoregressive Frame Loop (Talker + 5L Code Predictor) ---
         let mut rng = SplitMix64::new(cfg.seed);
@@ -1628,12 +1543,13 @@ impl<'a> Qwen3ArEngine<'a> {
             self.run_code_predictor_frame(
                 pool,
                 &arena,
+                &[0],
                 &past_hidden,
                 &cb0_emb,
-                cfg,
-                &mut rng,
+                std::slice::from_ref(cfg),
+                std::slice::from_mut(&mut rng),
                 &mut cp_scratch,
-                &mut frame,
+                std::slice::from_mut(&mut frame),
                 &mut next_talker_in,
                 cancel,
             )?;
@@ -1664,29 +1580,23 @@ impl<'a> Qwen3ArEngine<'a> {
 
             // 2c. Run 1 Talker decode step
             let t_talk = Instant::now();
-            t_hidden[..h].copy_from_slice(&next_talker_in);
+            talker_scratch.hidden[..h].copy_from_slice(&next_talker_in);
             self.run_talker_layers(
                 pool,
                 &arena,
                 1,
-                prefill_tokens + step,
-                max_talker_seq,
+                TalkerKv::Single {
+                    pos_start: prefill_tokens + step,
+                    max_seq: max_talker_seq,
+                    k_caches: talker_k_cache,
+                    v_caches: talker_v_cache,
+                },
                 &talker_rope,
                 cancel,
-                &mut t_hidden[..h],
-                &mut t_normed[..h],
-                &mut t_q[..q_dim],
-                &mut t_k[..kv_dim],
-                &mut t_v[..kv_dim],
-                &mut t_attn_out[..q_dim],
-                &mut t_proj_out[..h],
-                &mut t_gate[..inter],
-                &mut t_up[..inter],
-                talker_k_cache,
-                talker_v_cache,
+                &mut talker_scratch,
             )?;
             rmsnorm(
-                &t_hidden[..h],
+                &talker_scratch.hidden[..h],
                 &self.talker_final_norm,
                 DEFAULT_RMS_EPS,
                 &mut past_hidden,
@@ -1747,27 +1657,18 @@ impl<'a> Qwen3ArEngine<'a> {
         Ok(output)
     }
 
+    /// Unified 28-layer Talker forward pass supporting both single-lane prefill/decode (`Single`)
+    /// and multi-lane lockstep batched decode (`Batched`, `m = 1..=4`).
     #[allow(clippy::too_many_arguments)]
     fn run_talker_layers(
         &self,
         pool: &ClusterThreadPool,
         arena: &StaticArena,
         m: usize,
-        pos_start: usize,
-        max_seq: usize,
+        mut kv: TalkerKv<'_>,
         rope: &RopeTable,
         cancel: Option<&CancelToken>,
-        hidden: &mut [f32],
-        normed: &mut [f32],
-        q_buf: &mut [f32],
-        k_buf: &mut [f32],
-        v_buf: &mut [f32],
-        attn_out: &mut [f32],
-        proj_out: &mut [f32],
-        gate_buf: &mut [f32],
-        up_buf: &mut [f32],
-        k_caches: &mut [Vec<f32>],
-        v_caches: &mut [Vec<f32>],
+        sc: &mut TalkerScratch,
     ) -> Result<(), TtsError> {
         let h = self.dims.talker_hidden;
         let num_heads = self.dims.talker_heads;
@@ -1775,49 +1676,74 @@ impl<'a> Qwen3ArEngine<'a> {
         let head_dim = self.dims.talker_head_dim;
         let q_dim = num_heads * head_dim;
         let kv_dim = num_kv_heads * head_dim;
+        let inter = self.dims.talker_intermediate;
+
+        let hidden = &mut sc.hidden[..m * h];
+        let normed = &mut sc.normed[..m * h];
+        let q_buf = &mut sc.q[..m * q_dim];
+        let k_buf = &mut sc.k[..m * kv_dim];
+        let v_buf = &mut sc.v[..m * kv_dim];
+        let attn_out = &mut sc.attn_out[..m * q_dim];
+        let proj_out = &mut sc.proj_out[..m * h];
+        let gate_buf = &mut sc.gate[..m * inter];
+        let up_buf = &mut sc.up[..m * inter];
 
         for (layer_idx, layer) in self.talker_layers.iter().enumerate() {
-            if let Some(tok) = cancel {
-                if tok.is_cancelled() {
-                    return Err(TtsError::Cancelled);
-                }
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                return Err(TtsError::Cancelled);
             }
             // 1. Pre-attention RMSNorm
             rmsnorm_batch(hidden, &layer.input_norm, h, DEFAULT_RMS_EPS, normed);
 
-            // 2. Q / K / V projections
+            // 2. Q / K / V projections (`m >= 2` -> KleidiAI i8mm 4x8 TinyGEMM + NEON Q8 4x4)
             layer.q_proj.matmul(&self.backend, pool, arena, m, normed, q_buf);
             layer.k_proj.matmul(&self.backend, pool, arena, m, normed, k_buf);
             layer.v_proj.matmul(&self.backend, pool, arena, m, normed, v_buf);
 
-            // 3. Per-head QK-Norm -> RoPE -> write head-major KV cache
-            let k_cache = &mut k_caches[layer_idx];
-            let v_cache = &mut v_caches[layer_idx];
-            for t in 0..m {
-                let pos = pos_start + t;
-                let q_row = &mut q_buf[t * q_dim..(t + 1) * q_dim];
-                for head in 0..num_heads {
-                    rmsnorm_inplace(
-                        &mut q_row[head * head_dim..(head + 1) * head_dim],
-                        &layer.q_norm,
-                        DEFAULT_RMS_EPS,
-                    );
-                }
-                rope.apply_inplace(q_row, num_heads, pos);
-
-                let k_row = &mut k_buf[t * kv_dim..(t + 1) * kv_dim];
-                let v_row = &v_buf[t * kv_dim..(t + 1) * kv_dim];
+            // 3. Per-token/lane QK-Norm -> RoPE -> write head-major KV cache
+            for ti in 0..m {
+                let pos = match &kv {
+                    TalkerKv::Single { pos_start, .. } => *pos_start + ti,
+                    TalkerKv::Batched { lane_pos, .. } => lane_pos[ti],
+                };
+                let q_row = &mut q_buf[ti * q_dim..(ti + 1) * q_dim];
+                let k_row = &mut k_buf[ti * kv_dim..(ti + 1) * kv_dim];
+                let v_row = &v_buf[ti * kv_dim..(ti + 1) * kv_dim];
+                apply_qk_norm_rope(
+                    q_row,
+                    k_row,
+                    &layer.q_norm,
+                    &layer.k_norm,
+                    rope,
+                    num_heads,
+                    num_kv_heads,
+                    head_dim,
+                    pos,
+                );
+                let (max_seq_b, k_cache, v_cache) = match &mut kv {
+                    TalkerKv::Single {
+                        max_seq,
+                        k_caches,
+                        v_caches,
+                        ..
+                    } => (*max_seq, &mut k_caches[layer_idx], &mut v_caches[layer_idx]),
+                    TalkerKv::Batched {
+                        lane_ids,
+                        lane_max_seqs,
+                        k_caches,
+                        v_caches,
+                        ..
+                    } => {
+                        let b = lane_ids[ti];
+                        (
+                            lane_max_seqs[b],
+                            &mut k_caches[b][layer_idx],
+                            &mut v_caches[b][layer_idx],
+                        )
+                    }
+                };
                 for kh in 0..num_kv_heads {
-                    rmsnorm_inplace(
-                        &mut k_row[kh * head_dim..(kh + 1) * head_dim],
-                        &layer.k_norm,
-                        DEFAULT_RMS_EPS,
-                    );
-                }
-                rope.apply_inplace(k_row, num_kv_heads, pos);
-
-                for kh in 0..num_kv_heads {
-                    let dst_off = (kh * max_seq + pos) * head_dim;
+                    let dst_off = (kh * max_seq_b + pos) * head_dim;
                     k_cache[dst_off..dst_off + head_dim]
                         .copy_from_slice(&k_row[kh * head_dim..(kh + 1) * head_dim]);
                     v_cache[dst_off..dst_off + head_dim]
@@ -1825,20 +1751,60 @@ impl<'a> Qwen3ArEngine<'a> {
                 }
             }
 
-            // 4. Causal GQA Attention parallelized across query heads
-            gqa_causal_attn_head_major(
-                pool,
-                q_buf,
-                k_cache,
-                v_cache,
-                m,
-                pos_start,
-                max_seq,
-                num_heads,
-                num_kv_heads,
-                head_dim,
-                attn_out,
-            );
+            // 4. Causal GQA Attention parallelized across `(query/lane, head)` pairs
+            match &kv {
+                TalkerKv::Single {
+                    pos_start,
+                    max_seq,
+                    k_caches,
+                    v_caches,
+                } => gqa_causal_attn_head_major(
+                    pool,
+                    q_buf,
+                    GqaKvLayout::Single {
+                        k_cache: &k_caches[layer_idx],
+                        v_cache: &v_caches[layer_idx],
+                        pos_start: *pos_start,
+                        max_seq: *max_seq,
+                    },
+                    m,
+                    num_heads,
+                    num_kv_heads,
+                    head_dim,
+                    attn_out,
+                ),
+                TalkerKv::Batched {
+                    lane_ids,
+                    lane_pos,
+                    lane_max_seqs,
+                    k_caches,
+                    v_caches,
+                } => {
+                    let mut k_slices: [&[f32]; MAX_AR_BATCH_SIZE] = [&[]; MAX_AR_BATCH_SIZE];
+                    let mut v_slices: [&[f32]; MAX_AR_BATCH_SIZE] = [&[]; MAX_AR_BATCH_SIZE];
+                    for ti in 0..m {
+                        let b = lane_ids[ti];
+                        k_slices[ti] = &k_caches[b][layer_idx];
+                        v_slices[ti] = &v_caches[b][layer_idx];
+                    }
+                    gqa_causal_attn_head_major(
+                        pool,
+                        q_buf,
+                        GqaKvLayout::Batched {
+                            k_caches: &k_slices[..m],
+                            v_caches: &v_slices[..m],
+                            lane_ids,
+                            lane_pos,
+                            lane_max_seqs,
+                        },
+                        m,
+                        num_heads,
+                        num_kv_heads,
+                        head_dim,
+                        attn_out,
+                    );
+                }
+            }
 
             // 5. Output projection + residual add
             layer
@@ -1871,396 +1837,18 @@ impl<'a> Qwen3ArEngine<'a> {
         Ok(())
     }
 
-    /// Batched Talker decode across `m = lane_ids.len()` active sentences simultaneously,
-    /// where each active lane `ti` decodes at its own position `lane_pos[ti]` against its own
-    /// KV cache slice `lane_k_caches[lane_ids[ti]]` / `lane_v_caches[lane_ids[ti]]`.
+    /// Unified 5-layer Code Predictor transformer pass for both 2-token prefill (`tokens_per_lane = 2`,
+    /// `pos_start = 0`) and 1-token autoregressive steps (`tokens_per_lane = 1`, `pos_start = g + 1`)
+    /// across `m = 1..=4` active lanes.
     #[allow(clippy::too_many_arguments)]
-    fn run_talker_layers_batched(
-        &self,
-        pool: &ClusterThreadPool,
-        arena: &StaticArena,
-        lane_ids: &[usize],
-        lane_pos: &[usize],
-        lane_max_seqs: &[usize],
-        rope: &RopeTable,
-        cancel: Option<&CancelToken>,
-        hidden: &mut [f32],
-        normed: &mut [f32],
-        q_buf: &mut [f32],
-        k_buf: &mut [f32],
-        v_buf: &mut [f32],
-        attn_out: &mut [f32],
-        proj_out: &mut [f32],
-        gate_buf: &mut [f32],
-        up_buf: &mut [f32],
-        lane_k_caches: &mut [Vec<Vec<f32>>],
-        lane_v_caches: &mut [Vec<Vec<f32>>],
-    ) -> Result<(), TtsError> {
-        let m = lane_ids.len();
-        let h = self.dims.talker_hidden;
-        let num_heads = self.dims.talker_heads;
-        let num_kv_heads = self.dims.talker_kv_heads;
-        let head_dim = self.dims.talker_head_dim;
-        let q_dim = num_heads * head_dim;
-        let kv_dim = num_kv_heads * head_dim;
-
-        for (layer_idx, layer) in self.talker_layers.iter().enumerate() {
-            if let Some(tok) = cancel {
-                if tok.is_cancelled() {
-                    return Err(TtsError::Cancelled);
-                }
-            }
-            // 1. Pre-attention RMSNorm (`m` active lanes)
-            rmsnorm_batch(hidden, &layer.input_norm, h, DEFAULT_RMS_EPS, normed);
-
-            // 2. Batched Q / K / V projections (`m >= 2` -> KleidiAI i8mm 4x8 TinyGEMM + NEON Q8 4x4!)
-            layer.q_proj.matmul(&self.backend, pool, arena, m, normed, q_buf);
-            layer.k_proj.matmul(&self.backend, pool, arena, m, normed, k_buf);
-            layer.v_proj.matmul(&self.backend, pool, arena, m, normed, v_buf);
-
-            // 3. Per-lane QK-Norm -> RoPE(pos[b]) -> write lane's head-major KV cache
-            for ti in 0..m {
-                let b = lane_ids[ti];
-                let pos = lane_pos[ti];
-                let max_seq_b = lane_max_seqs[b];
-
-                let q_row = &mut q_buf[ti * q_dim..(ti + 1) * q_dim];
-                for head in 0..num_heads {
-                    rmsnorm_inplace(
-                        &mut q_row[head * head_dim..(head + 1) * head_dim],
-                        &layer.q_norm,
-                        DEFAULT_RMS_EPS,
-                    );
-                }
-                rope.apply_inplace(q_row, num_heads, pos);
-
-                let k_row = &mut k_buf[ti * kv_dim..(ti + 1) * kv_dim];
-                let v_row = &v_buf[ti * kv_dim..(ti + 1) * kv_dim];
-                for kh in 0..num_kv_heads {
-                    rmsnorm_inplace(
-                        &mut k_row[kh * head_dim..(kh + 1) * head_dim],
-                        &layer.k_norm,
-                        DEFAULT_RMS_EPS,
-                    );
-                }
-                rope.apply_inplace(k_row, num_kv_heads, pos);
-
-                let k_cache = &mut lane_k_caches[b][layer_idx];
-                let v_cache = &mut lane_v_caches[b][layer_idx];
-                for kh in 0..num_kv_heads {
-                    let dst_off = (kh * max_seq_b + pos) * head_dim;
-                    k_cache[dst_off..dst_off + head_dim]
-                        .copy_from_slice(&k_row[kh * head_dim..(kh + 1) * head_dim]);
-                    v_cache[dst_off..dst_off + head_dim]
-                        .copy_from_slice(&v_row[kh * head_dim..(kh + 1) * head_dim]);
-                }
-            }
-
-            let mut k_slices: [&[f32]; MAX_AR_BATCH_SIZE] = [&[]; MAX_AR_BATCH_SIZE];
-            let mut v_slices: [&[f32]; MAX_AR_BATCH_SIZE] = [&[]; MAX_AR_BATCH_SIZE];
-            for ti in 0..m {
-                let b = lane_ids[ti];
-                k_slices[ti] = &lane_k_caches[b][layer_idx];
-                v_slices[ti] = &lane_v_caches[b][layer_idx];
-            }
-
-            // 4. Batched GQA Attention across all `(lane, head)` pairs in parallel
-            gqa_causal_attn_head_major_batched(
-                pool,
-                q_buf,
-                &k_slices[..m],
-                &v_slices[..m],
-                lane_ids,
-                lane_pos,
-                lane_max_seqs,
-                num_heads,
-                num_kv_heads,
-                head_dim,
-                attn_out,
-            );
-
-            // 5. Batched Output projection + residual add
-            layer
-                .o_proj
-                .matmul(&self.backend, pool, arena, m, attn_out, proj_out);
-            for i in 0..m * h {
-                hidden[i] += proj_out[i];
-            }
-
-            // 6. Batched Post-attention RMSNorm + SwiGLU MLP + residual add
-            rmsnorm_batch(hidden, &layer.post_attn_norm, h, DEFAULT_RMS_EPS, normed);
-            layer
-                .gate_proj
-                .matmul(&self.backend, pool, arena, m, normed, gate_buf);
-            layer
-                .up_proj
-                .matmul(&self.backend, pool, arena, m, normed, up_buf);
-            for i in 0..gate_buf.len() {
-                let g = gate_buf[i];
-                gate_buf[i] = (g / (1.0 + (-g).exp())) * up_buf[i];
-            }
-            layer
-                .down_proj
-                .matmul(&self.backend, pool, arena, m, gate_buf, proj_out);
-            for i in 0..m * h {
-                hidden[i] += proj_out[i];
-            }
-        }
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn run_code_predictor_frame(
-        &self,
-        pool: &ClusterThreadPool,
-        arena: &StaticArena,
-        past_hidden: &[f32],
-        cb0_emb: &[f32],
-        cfg: &ArGenerateConfig,
-        rng: &mut SplitMix64,
-        sc: &mut CpScratch,
-        frame_out: &mut [u16; NUM_CODEBOOKS],
-        talker_sum_out: &mut [f32],
-        cancel: Option<&CancelToken>,
-    ) -> Result<(), TtsError> {
-        let cp = &self.cp;
-        let h = cp.hidden_size;
-        let q_dim = cp.num_heads * cp.head_dim;
-        let kv_dim = cp.num_kv_heads * cp.head_dim;
-        let inter = cp.intermediate_size;
-        let talker_h = past_hidden.len();
-
-        // Step A: Prefill 2 tokens `[small_to_mtp(past_hidden), small_to_mtp(cb0_emb)]` -> predicts `cb1` via `lm_head[0]`
-        sc.mtp_in_2[..talker_h].copy_from_slice(past_hidden);
-        sc.mtp_in_2[talker_h..2 * talker_h].copy_from_slice(cb0_emb);
-        self.project_small_to_mtp(pool, arena, 2, &sc.mtp_in_2, &mut sc.hidden_2);
-
-        // Run 5 CP layers for 2 prefill tokens (pos 0, pos 1)
-        for (l_idx, layer) in cp.layers.iter().enumerate() {
-            if cancel.is_some_and(CancelToken::is_cancelled) {
-                return Err(TtsError::Cancelled);
-            }
-            rmsnorm_batch(
-                &sc.hidden_2,
-                &layer.input_norm,
-                h,
-                DEFAULT_RMS_EPS,
-                &mut sc.normed_2,
-            );
-            layer
-                .q_proj
-                .matmul(&self.backend, pool, arena, 2, &sc.normed_2, &mut sc.q_2);
-            layer
-                .k_proj
-                .matmul(&self.backend, pool, arena, 2, &sc.normed_2, &mut sc.k_2);
-            layer
-                .v_proj
-                .matmul(&self.backend, pool, arena, 2, &sc.normed_2, &mut sc.v_2);
-
-            let k_cache = &mut sc.k_cache[l_idx];
-            let v_cache = &mut sc.v_cache[l_idx];
-            for pos in 0..2usize {
-                let q_row = &mut sc.q_2[pos * q_dim..(pos + 1) * q_dim];
-                for head in 0..cp.num_heads {
-                    rmsnorm_inplace(
-                        &mut q_row[head * cp.head_dim..(head + 1) * cp.head_dim],
-                        &layer.q_norm,
-                        DEFAULT_RMS_EPS,
-                    );
-                }
-                cp.rope.apply_inplace(q_row, cp.num_heads, pos);
-
-                let k_row = &mut sc.k_2[pos * kv_dim..(pos + 1) * kv_dim];
-                for kh in 0..cp.num_kv_heads {
-                    rmsnorm_inplace(
-                        &mut k_row[kh * cp.head_dim..(kh + 1) * cp.head_dim],
-                        &layer.k_norm,
-                        DEFAULT_RMS_EPS,
-                    );
-                }
-                cp.rope.apply_inplace(k_row, cp.num_kv_heads, pos);
-
-                k_cache[pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(k_row);
-                v_cache[pos * kv_dim..(pos + 1) * kv_dim]
-                    .copy_from_slice(&sc.v_2[pos * kv_dim..(pos + 1) * kv_dim]);
-
-                gqa_short_seq_attn(
-                    q_row,
-                    k_cache,
-                    v_cache,
-                    pos + 1,
-                    cp.num_heads,
-                    cp.num_kv_heads,
-                    cp.head_dim,
-                    &mut sc.attn_2[pos * q_dim..(pos + 1) * q_dim],
-                );
-            }
-
-            layer
-                .o_proj
-                .matmul(&self.backend, pool, arena, 2, &sc.attn_2, &mut sc.proj_2);
-            for i in 0..2 * h {
-                sc.hidden_2[i] += sc.proj_2[i];
-            }
-
-            rmsnorm_batch(
-                &sc.hidden_2,
-                &layer.post_attn_norm,
-                h,
-                DEFAULT_RMS_EPS,
-                &mut sc.normed_2,
-            );
-            layer
-                .gate_proj
-                .matmul(&self.backend, pool, arena, 2, &sc.normed_2, &mut sc.gate_2);
-            layer
-                .up_proj
-                .matmul(&self.backend, pool, arena, 2, &sc.normed_2, &mut sc.up_2);
-            silu_mul(&sc.gate_2, &sc.up_2, &mut sc.swiglu_2);
-            layer
-                .down_proj
-                .matmul(&self.backend, pool, arena, 2, &sc.swiglu_2, &mut sc.proj_2);
-            for i in 0..2 * h {
-                sc.hidden_2[i] += sc.proj_2[i];
-            }
-        }
-
-        // Final norm on position 1 -> `lm_head[0]` -> sample `cb1`
-        rmsnorm(
-            &sc.hidden_2[h..2 * h],
-            &cp.final_norm,
-            DEFAULT_RMS_EPS,
-            &mut sc.normed_1,
-        );
-        cp.lm_heads[0].matmul(&self.backend, pool, arena, 1, &sc.normed_1, &mut sc.logits);
-        let mut prev_cb = sample_subtalker(&mut sc.sampling, &mut sc.logits, cfg, rng);
-        frame_out[1] = prev_cb as u16;
-
-        // Step B: Autoregressive CP steps `g = 1 .. cp.num_steps` (generating `cb2..cb15`)
-        for g in 1..cp.num_steps {
-            if cancel.is_some_and(CancelToken::is_cancelled) {
-                return Err(TtsError::Cancelled);
-            }
-            // Embed `prev_cb` (`cb_g`) using `cp.codec_embeddings[g - 1]` (2048-d), accumulate into `talker_sum_out`,
-            // and project through `small_to_mtp_projection` (2048 -> 1024).
-            cp.codec_embeddings[g - 1].lookup(prev_cb as usize, &mut sc.emb_2048);
-            for j in 0..talker_h {
-                talker_sum_out[j] += sc.emb_2048[j];
-            }
-            self.project_small_to_mtp(pool, arena, 1, &sc.emb_2048, &mut sc.hidden_1);
-
-            let pos = g + 1; // pos = 2..15, seq_len = pos + 1 <= 16
-            let seq_len = pos + 1;
-
-            for (l_idx, layer) in cp.layers.iter().enumerate() {
-                if cancel.is_some_and(CancelToken::is_cancelled) {
-                    return Err(TtsError::Cancelled);
-                }
-                rmsnorm(
-                    &sc.hidden_1,
-                    &layer.input_norm,
-                    DEFAULT_RMS_EPS,
-                    &mut sc.normed_1,
-                );
-                layer
-                    .q_proj
-                    .matmul(&self.backend, pool, arena, 1, &sc.normed_1, &mut sc.q_1);
-                layer
-                    .k_proj
-                    .matmul(&self.backend, pool, arena, 1, &sc.normed_1, &mut sc.k_1);
-                layer
-                    .v_proj
-                    .matmul(&self.backend, pool, arena, 1, &sc.normed_1, &mut sc.v_1);
-
-                for head in 0..cp.num_heads {
-                    rmsnorm_inplace(
-                        &mut sc.q_1[head * cp.head_dim..(head + 1) * cp.head_dim],
-                        &layer.q_norm,
-                        DEFAULT_RMS_EPS,
-                    );
-                }
-                cp.rope.apply_inplace(&mut sc.q_1, cp.num_heads, pos);
-
-                for kh in 0..cp.num_kv_heads {
-                    rmsnorm_inplace(
-                        &mut sc.k_1[kh * cp.head_dim..(kh + 1) * cp.head_dim],
-                        &layer.k_norm,
-                        DEFAULT_RMS_EPS,
-                    );
-                }
-                cp.rope.apply_inplace(&mut sc.k_1, cp.num_kv_heads, pos);
-
-                let k_cache = &mut sc.k_cache[l_idx];
-                let v_cache = &mut sc.v_cache[l_idx];
-                k_cache[pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(&sc.k_1);
-                v_cache[pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(&sc.v_1);
-
-                gqa_short_seq_attn(
-                    &sc.q_1,
-                    k_cache,
-                    v_cache,
-                    seq_len,
-                    cp.num_heads,
-                    cp.num_kv_heads,
-                    cp.head_dim,
-                    &mut sc.attn_1,
-                );
-
-                layer
-                    .o_proj
-                    .matmul(&self.backend, pool, arena, 1, &sc.attn_1, &mut sc.proj_1);
-                for i in 0..h {
-                    sc.hidden_1[i] += sc.proj_1[i];
-                }
-
-                rmsnorm(
-                    &sc.hidden_1,
-                    &layer.post_attn_norm,
-                    DEFAULT_RMS_EPS,
-                    &mut sc.normed_1,
-                );
-                layer
-                    .gate_proj
-                    .matmul(&self.backend, pool, arena, 1, &sc.normed_1, &mut sc.gate_1);
-                layer
-                    .up_proj
-                    .matmul(&self.backend, pool, arena, 1, &sc.normed_1, &mut sc.up_1);
-                silu_mul(&sc.gate_1[..inter], &sc.up_1[..inter], &mut sc.swiglu_1[..inter]);
-                layer
-                    .down_proj
-                    .matmul(&self.backend, pool, arena, 1, &sc.swiglu_1, &mut sc.proj_1);
-                for i in 0..h {
-                    sc.hidden_1[i] += sc.proj_1[i];
-                }
-            }
-
-            rmsnorm(&sc.hidden_1, &cp.final_norm, DEFAULT_RMS_EPS, &mut sc.normed_1);
-            cp.lm_heads[g].matmul(&self.backend, pool, arena, 1, &sc.normed_1, &mut sc.logits);
-            prev_cb = sample_subtalker(&mut sc.sampling, &mut sc.logits, cfg, rng);
-            frame_out[g + 1] = prev_cb as u16;
-        }
-
-        // Accumulate final codebook embedding `cp.codec_embeddings[cp_steps - 1][cb_last]` into `talker_sum_out`!
-        cp.codec_embeddings[cp.num_steps - 1].add_lookup(prev_cb as usize, talker_sum_out);
-        Ok(())
-    }
-
-    /// Batched 5-layer Code Predictor (`L <= 16` L1-resident KV per lane) decoding `cb1..cb15`
-    /// simultaneously across `m` active sentences (reading 5L backbone + 15 lm_heads ONCE!).
-    #[allow(clippy::too_many_arguments)]
-    fn run_code_predictor_frame_batch(
+    fn run_cp_layers(
         &self,
         pool: &ClusterThreadPool,
         arena: &StaticArena,
         m: usize,
-        active_lanes: &[usize],
-        past_hidden_batch: &[f32],
-        cb0_emb_batch: &[f32],
-        requests: &[ArGenerateConfig],
-        rngs: &mut [SplitMix64],
-        sc: &mut CpBatchScratch,
-        frames_out: &mut [[u16; NUM_CODEBOOKS]],
-        talker_sum_out: &mut [f32],
+        tokens_per_lane: usize,
+        pos_start: usize,
+        sc: &mut CpScratch,
         cancel: Option<&CancelToken>,
     ) -> Result<(), TtsError> {
         let cp = &self.cp;
@@ -2268,92 +1856,50 @@ impl<'a> Qwen3ArEngine<'a> {
         let q_dim = cp.num_heads * cp.head_dim;
         let kv_dim = cp.num_kv_heads * cp.head_dim;
         let inter = cp.intermediate_size;
-        let vocab = cp.vocab_size;
-        let talker_h = self.dims.talker_hidden;
-        let m2 = 2 * m;
+        let rows = m * tokens_per_lane;
 
-        // Step A: Prefill 2 tokens per active lane (`[past_hidden[a], cb0_emb[a]]`, total `m2 = 2 * m` rows)
-        for a in 0..m {
-            let dst0 = (2 * a) * talker_h;
-            let dst1 = (2 * a + 1) * talker_h;
-            sc.mtp_in_2[dst0..dst0 + talker_h]
-                .copy_from_slice(&past_hidden_batch[a * talker_h..(a + 1) * talker_h]);
-            sc.mtp_in_2[dst1..dst1 + talker_h]
-                .copy_from_slice(&cb0_emb_batch[a * talker_h..(a + 1) * talker_h]);
-        }
-        self.project_small_to_mtp(
-            pool,
-            arena,
-            m2,
-            &sc.mtp_in_2[..m2 * talker_h],
-            &mut sc.hidden_2[..m2 * h],
-        );
+        let hidden = &mut sc.hidden[..rows * h];
+        let normed = &mut sc.normed[..rows * h];
+        let q = &mut sc.q[..rows * q_dim];
+        let k = &mut sc.k[..rows * kv_dim];
+        let v = &mut sc.v[..rows * kv_dim];
+        let attn = &mut sc.attn[..rows * q_dim];
+        let proj = &mut sc.proj[..rows * h];
+        let gate = &mut sc.gate[..rows * inter];
+        let up = &mut sc.up[..rows * inter];
+        let swiglu = &mut sc.swiglu[..rows * inter];
 
         for (l_idx, layer) in cp.layers.iter().enumerate() {
             if cancel.is_some_and(CancelToken::is_cancelled) {
                 return Err(TtsError::Cancelled);
             }
-            rmsnorm_batch(
-                &sc.hidden_2[..m2 * h],
-                &layer.input_norm,
-                h,
-                DEFAULT_RMS_EPS,
-                &mut sc.normed_2[..m2 * h],
-            );
-            layer.q_proj.matmul(
-                &self.backend,
-                pool,
-                arena,
-                m2,
-                &sc.normed_2[..m2 * h],
-                &mut sc.q_2[..m2 * q_dim],
-            );
-            layer.k_proj.matmul(
-                &self.backend,
-                pool,
-                arena,
-                m2,
-                &sc.normed_2[..m2 * h],
-                &mut sc.k_2[..m2 * kv_dim],
-            );
-            layer.v_proj.matmul(
-                &self.backend,
-                pool,
-                arena,
-                m2,
-                &sc.normed_2[..m2 * h],
-                &mut sc.v_2[..m2 * kv_dim],
-            );
+            rmsnorm_batch(hidden, &layer.input_norm, h, DEFAULT_RMS_EPS, normed);
+            layer.q_proj.matmul(&self.backend, pool, arena, rows, normed, q);
+            layer.k_proj.matmul(&self.backend, pool, arena, rows, normed, k);
+            layer.v_proj.matmul(&self.backend, pool, arena, rows, normed, v);
 
             for a in 0..m {
                 let k_cache = &mut sc.k_cache[a][l_idx];
                 let v_cache = &mut sc.v_cache[a][l_idx];
-                for pos in 0..2usize {
-                    let row = 2 * a + pos;
-                    let q_row = &mut sc.q_2[row * q_dim..(row + 1) * q_dim];
-                    for head in 0..cp.num_heads {
-                        rmsnorm_inplace(
-                            &mut q_row[head * cp.head_dim..(head + 1) * cp.head_dim],
-                            &layer.q_norm,
-                            DEFAULT_RMS_EPS,
-                        );
-                    }
-                    cp.rope.apply_inplace(q_row, cp.num_heads, pos);
-
-                    let k_row = &mut sc.k_2[row * kv_dim..(row + 1) * kv_dim];
-                    for kh in 0..cp.num_kv_heads {
-                        rmsnorm_inplace(
-                            &mut k_row[kh * cp.head_dim..(kh + 1) * cp.head_dim],
-                            &layer.k_norm,
-                            DEFAULT_RMS_EPS,
-                        );
-                    }
-                    cp.rope.apply_inplace(k_row, cp.num_kv_heads, pos);
-
+                for t in 0..tokens_per_lane {
+                    let row = a * tokens_per_lane + t;
+                    let pos = pos_start + t;
+                    let q_row = &mut q[row * q_dim..(row + 1) * q_dim];
+                    let k_row = &mut k[row * kv_dim..(row + 1) * kv_dim];
+                    apply_qk_norm_rope(
+                        q_row,
+                        k_row,
+                        &layer.q_norm,
+                        &layer.k_norm,
+                        &cp.rope,
+                        cp.num_heads,
+                        cp.num_kv_heads,
+                        cp.head_dim,
+                        pos,
+                    );
                     k_cache[pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(k_row);
                     v_cache[pos * kv_dim..(pos + 1) * kv_dim]
-                        .copy_from_slice(&sc.v_2[row * kv_dim..(row + 1) * kv_dim]);
-
+                        .copy_from_slice(&v[row * kv_dim..(row + 1) * kv_dim]);
                     gqa_short_seq_attn(
                         q_row,
                         k_cache,
@@ -2362,72 +1908,80 @@ impl<'a> Qwen3ArEngine<'a> {
                         cp.num_heads,
                         cp.num_kv_heads,
                         cp.head_dim,
-                        &mut sc.attn_2[row * q_dim..(row + 1) * q_dim],
+                        &mut attn[row * q_dim..(row + 1) * q_dim],
                     );
                 }
             }
 
-            layer.o_proj.matmul(
-                &self.backend,
-                pool,
-                arena,
-                m2,
-                &sc.attn_2[..m2 * q_dim],
-                &mut sc.proj_2[..m2 * h],
-            );
-            for i in 0..m2 * h {
-                sc.hidden_2[i] += sc.proj_2[i];
+            layer.o_proj.matmul(&self.backend, pool, arena, rows, attn, proj);
+            for i in 0..rows * h {
+                hidden[i] += proj[i];
             }
 
-            rmsnorm_batch(
-                &sc.hidden_2[..m2 * h],
-                &layer.post_attn_norm,
-                h,
-                DEFAULT_RMS_EPS,
-                &mut sc.normed_2[..m2 * h],
-            );
-            layer.gate_proj.matmul(
-                &self.backend,
-                pool,
-                arena,
-                m2,
-                &sc.normed_2[..m2 * h],
-                &mut sc.gate_2[..m2 * inter],
-            );
-            layer.up_proj.matmul(
-                &self.backend,
-                pool,
-                arena,
-                m2,
-                &sc.normed_2[..m2 * h],
-                &mut sc.up_2[..m2 * inter],
-            );
-            silu_mul(
-                &sc.gate_2[..m2 * inter],
-                &sc.up_2[..m2 * inter],
-                &mut sc.swiglu_2[..m2 * inter],
-            );
-            layer.down_proj.matmul(
-                &self.backend,
-                pool,
-                arena,
-                m2,
-                &sc.swiglu_2[..m2 * inter],
-                &mut sc.proj_2[..m2 * h],
-            );
-            for i in 0..m2 * h {
-                sc.hidden_2[i] += sc.proj_2[i];
+            rmsnorm_batch(hidden, &layer.post_attn_norm, h, DEFAULT_RMS_EPS, normed);
+            layer.gate_proj.matmul(&self.backend, pool, arena, rows, normed, gate);
+            layer.up_proj.matmul(&self.backend, pool, arena, rows, normed, up);
+            silu_mul(gate, up, swiglu);
+            layer.down_proj.matmul(&self.backend, pool, arena, rows, swiglu, proj);
+            for i in 0..rows * h {
+                hidden[i] += proj[i];
             }
         }
+        Ok(())
+    }
 
-        // Final norm on position 1 of each lane -> `lm_head[0]` (batched `m`) -> sample `cb1`
+    /// Unified 5-layer Code Predictor (`L <= 16` L1-resident KV per lane) decoding `cb1..cb15`
+    /// simultaneously across `m = active_lanes.len()` active sentences (`B = 1..=4`, reading 5L
+    /// backbone + 15 `lm_heads` ONCE per frame!).
+    #[allow(clippy::too_many_arguments)]
+    fn run_code_predictor_frame(
+        &self,
+        pool: &ClusterThreadPool,
+        arena: &StaticArena,
+        active_lanes: &[usize],
+        past_hidden_batch: &[f32],
+        cb0_emb_batch: &[f32],
+        requests: &[ArGenerateConfig],
+        rngs: &mut [SplitMix64],
+        sc: &mut CpScratch,
+        frames_out: &mut [[u16; NUM_CODEBOOKS]],
+        talker_sum_out: &mut [f32],
+        cancel: Option<&CancelToken>,
+    ) -> Result<(), TtsError> {
+        let cp = &self.cp;
+        let m = active_lanes.len();
+        debug_assert!((1..=MAX_AR_BATCH_SIZE).contains(&m));
+        let h = cp.hidden_size;
+        let vocab = cp.vocab_size;
+        let talker_h = self.dims.talker_hidden;
+        let m2 = 2 * m;
+
+        // Step A: Prefill 2 tokens per active lane (`[past_hidden[a], cb0_emb[a]]`, `m2 = 2 * m` rows)
+        for a in 0..m {
+            let dst0 = (2 * a) * talker_h;
+            let dst1 = (2 * a + 1) * talker_h;
+            sc.mtp_in[dst0..dst0 + talker_h]
+                .copy_from_slice(&past_hidden_batch[a * talker_h..(a + 1) * talker_h]);
+            sc.mtp_in[dst1..dst1 + talker_h]
+                .copy_from_slice(&cb0_emb_batch[a * talker_h..(a + 1) * talker_h]);
+        }
+        self.project_small_to_mtp(
+            pool,
+            arena,
+            m2,
+            &sc.mtp_in[..m2 * talker_h],
+            &mut sc.hidden[..m2 * h],
+        );
+        self.run_cp_layers(pool, arena, m, 2, 0, sc, cancel)?;
+
+        // Final norm on position 1 of each lane -> `lm_head[0]` -> sample `cb1`
         for a in 0..m {
             let row1 = (2 * a + 1) * h;
             rmsnorm(
-                &sc.hidden_2[row1..row1 + h],
+                &sc.hidden[row1..row1 + h],
                 &cp.final_norm,
                 DEFAULT_RMS_EPS,
-                &mut sc.normed_1[a * h..(a + 1) * h],
+                &mut sc.normed[a * h..(a + 1) * h],
             );
         }
         cp.lm_heads[0].matmul(
@@ -2435,7 +1989,7 @@ impl<'a> Qwen3ArEngine<'a> {
             pool,
             arena,
             m,
-            &sc.normed_1[..m * h],
+            &sc.normed[..m * h],
             &mut sc.logits[..m * vocab],
         );
         let mut prev_cb = [0u32; MAX_AR_BATCH_SIZE];
@@ -2451,13 +2005,13 @@ impl<'a> Qwen3ArEngine<'a> {
             frames_out[a][1] = c as u16;
         }
 
-        // Step B: Autoregressive CP steps `g = 1 .. cp.num_steps` (`cb2..cb15`, batched `m`)
+        // Step B: Autoregressive CP steps `g = 1 .. cp.num_steps` (`cb2..cb15`)
         for g in 1..cp.num_steps {
             if cancel.is_some_and(CancelToken::is_cancelled) {
                 return Err(TtsError::Cancelled);
             }
             for a in 0..m {
-                let emb_slice = &mut sc.emb_2048[a * talker_h..(a + 1) * talker_h];
+                let emb_slice = &mut sc.mtp_in[a * talker_h..(a + 1) * talker_h];
                 cp.codec_embeddings[g - 1].lookup(prev_cb[a] as usize, emb_slice);
                 let sum_slice = &mut talker_sum_out[a * talker_h..(a + 1) * talker_h];
                 for j in 0..talker_h {
@@ -2468,154 +2022,24 @@ impl<'a> Qwen3ArEngine<'a> {
                 pool,
                 arena,
                 m,
-                &sc.emb_2048[..m * talker_h],
-                &mut sc.hidden_1[..m * h],
+                &sc.mtp_in[..m * talker_h],
+                &mut sc.hidden[..m * h],
             );
-
-            let pos = g + 1;
-            let seq_len = pos + 1;
-
-            for (l_idx, layer) in cp.layers.iter().enumerate() {
-                if cancel.is_some_and(CancelToken::is_cancelled) {
-                    return Err(TtsError::Cancelled);
-                }
-                rmsnorm_batch(
-                    &sc.hidden_1[..m * h],
-                    &layer.input_norm,
-                    h,
-                    DEFAULT_RMS_EPS,
-                    &mut sc.normed_1[..m * h],
-                );
-                layer.q_proj.matmul(
-                    &self.backend,
-                    pool,
-                    arena,
-                    m,
-                    &sc.normed_1[..m * h],
-                    &mut sc.q_1[..m * q_dim],
-                );
-                layer.k_proj.matmul(
-                    &self.backend,
-                    pool,
-                    arena,
-                    m,
-                    &sc.normed_1[..m * h],
-                    &mut sc.k_1[..m * kv_dim],
-                );
-                layer.v_proj.matmul(
-                    &self.backend,
-                    pool,
-                    arena,
-                    m,
-                    &sc.normed_1[..m * h],
-                    &mut sc.v_1[..m * kv_dim],
-                );
-
-                for a in 0..m {
-                    let q_row = &mut sc.q_1[a * q_dim..(a + 1) * q_dim];
-                    for head in 0..cp.num_heads {
-                        rmsnorm_inplace(
-                            &mut q_row[head * cp.head_dim..(head + 1) * cp.head_dim],
-                            &layer.q_norm,
-                            DEFAULT_RMS_EPS,
-                        );
-                    }
-                    cp.rope.apply_inplace(q_row, cp.num_heads, pos);
-
-                    let k_row = &mut sc.k_1[a * kv_dim..(a + 1) * kv_dim];
-                    for kh in 0..cp.num_kv_heads {
-                        rmsnorm_inplace(
-                            &mut k_row[kh * cp.head_dim..(kh + 1) * cp.head_dim],
-                            &layer.k_norm,
-                            DEFAULT_RMS_EPS,
-                        );
-                    }
-                    cp.rope.apply_inplace(k_row, cp.num_kv_heads, pos);
-
-                    let k_cache = &mut sc.k_cache[a][l_idx];
-                    let v_cache = &mut sc.v_cache[a][l_idx];
-                    k_cache[pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(k_row);
-                    v_cache[pos * kv_dim..(pos + 1) * kv_dim]
-                        .copy_from_slice(&sc.v_1[a * kv_dim..(a + 1) * kv_dim]);
-
-                    gqa_short_seq_attn(
-                        q_row,
-                        k_cache,
-                        v_cache,
-                        seq_len,
-                        cp.num_heads,
-                        cp.num_kv_heads,
-                        cp.head_dim,
-                        &mut sc.attn_1[a * q_dim..(a + 1) * q_dim],
-                    );
-                }
-
-                layer.o_proj.matmul(
-                    &self.backend,
-                    pool,
-                    arena,
-                    m,
-                    &sc.attn_1[..m * q_dim],
-                    &mut sc.proj_1[..m * h],
-                );
-                for i in 0..m * h {
-                    sc.hidden_1[i] += sc.proj_1[i];
-                }
-
-                rmsnorm_batch(
-                    &sc.hidden_1[..m * h],
-                    &layer.post_attn_norm,
-                    h,
-                    DEFAULT_RMS_EPS,
-                    &mut sc.normed_1[..m * h],
-                );
-                layer.gate_proj.matmul(
-                    &self.backend,
-                    pool,
-                    arena,
-                    m,
-                    &sc.normed_1[..m * h],
-                    &mut sc.gate_1[..m * inter],
-                );
-                layer.up_proj.matmul(
-                    &self.backend,
-                    pool,
-                    arena,
-                    m,
-                    &sc.normed_1[..m * h],
-                    &mut sc.up_1[..m * inter],
-                );
-                silu_mul(
-                    &sc.gate_1[..m * inter],
-                    &sc.up_1[..m * inter],
-                    &mut sc.swiglu_1[..m * inter],
-                );
-                layer.down_proj.matmul(
-                    &self.backend,
-                    pool,
-                    arena,
-                    m,
-                    &sc.swiglu_1[..m * inter],
-                    &mut sc.proj_1[..m * h],
-                );
-                for i in 0..m * h {
-                    sc.hidden_1[i] += sc.proj_1[i];
-                }
-            }
+            self.run_cp_layers(pool, arena, m, 1, g + 1, sc, cancel)?;
 
             rmsnorm_batch(
-                &sc.hidden_1[..m * h],
+                &sc.hidden[..m * h],
                 &cp.final_norm,
                 h,
                 DEFAULT_RMS_EPS,
-                &mut sc.normed_1[..m * h],
+                &mut sc.normed[..m * h],
             );
             cp.lm_heads[g].matmul(
                 &self.backend,
                 pool,
                 arena,
                 m,
-                &sc.normed_1[..m * h],
+                &sc.normed[..m * h],
                 &mut sc.logits[..m * vocab],
             );
             for a in 0..m {
@@ -2677,112 +2101,78 @@ struct BuiltPrompt {
     trailing_text_hiddens: Vec<Vec<f32>>,
 }
 
-/// Reusable zero-allocation scratchpad for the 5L Code Predictor (`L <= 16`).
-struct CpScratch {
-    sampling: SamplingScratch,
-    mtp_in_2: Vec<f32>,
-    hidden_2: Vec<f32>,
-    normed_2: Vec<f32>,
-    q_2: Vec<f32>,
-    k_2: Vec<f32>,
-    v_2: Vec<f32>,
-    attn_2: Vec<f32>,
-    proj_2: Vec<f32>,
-    gate_2: Vec<f32>,
-    up_2: Vec<f32>,
-    swiglu_2: Vec<f32>,
-
-    emb_2048: Vec<f32>,
-    hidden_1: Vec<f32>,
-    normed_1: Vec<f32>,
-    q_1: Vec<f32>,
-    k_1: Vec<f32>,
-    v_1: Vec<f32>,
-    attn_1: Vec<f32>,
-    proj_1: Vec<f32>,
-    gate_1: Vec<f32>,
-    up_1: Vec<f32>,
-    swiglu_1: Vec<f32>,
-    logits: Vec<f32>,
-
-    k_cache: Vec<Vec<f32>>,
-    v_cache: Vec<Vec<f32>>,
+/// Reusable zero-allocation scratchpad for 28L Talker prefill and decode (`B = 1..=4`).
+struct TalkerScratch {
+    hidden: Vec<f32>,
+    normed: Vec<f32>,
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    attn_out: Vec<f32>,
+    proj_out: Vec<f32>,
+    gate: Vec<f32>,
+    up: Vec<f32>,
 }
 
-impl CpScratch {
-    fn new(cp: &CodePredictorWeights<'_>) -> Self {
-        let h = cp.hidden_size;
-        let q_dim = cp.num_heads * cp.head_dim;
-        let kv_dim = cp.num_kv_heads * cp.head_dim;
-        let inter = cp.intermediate_size;
-        let emb_dim = cp.codec_embeddings[0].dim();
+impl TalkerScratch {
+    fn new(dims: &Qwen3ArDims, max_m: usize) -> Self {
+        let h = dims.talker_hidden;
+        let q_dim = dims.talker_heads * dims.talker_head_dim;
+        let kv_dim = dims.talker_kv_heads * dims.talker_head_dim;
+        let inter = dims.talker_intermediate;
         Self {
-            sampling: SamplingScratch::new(cp.vocab_size),
-            mtp_in_2: vec![0.0f32; 2 * emb_dim],
-            hidden_2: vec![0.0f32; 2 * h],
-            normed_2: vec![0.0f32; 2 * h],
-            q_2: vec![0.0f32; 2 * q_dim],
-            k_2: vec![0.0f32; 2 * kv_dim],
-            v_2: vec![0.0f32; 2 * kv_dim],
-            attn_2: vec![0.0f32; 2 * q_dim],
-            proj_2: vec![0.0f32; 2 * h],
-            gate_2: vec![0.0f32; 2 * inter],
-            up_2: vec![0.0f32; 2 * inter],
-            swiglu_2: vec![0.0f32; 2 * inter],
-
-            emb_2048: vec![0.0f32; emb_dim],
-            hidden_1: vec![0.0f32; h],
-            normed_1: vec![0.0f32; h],
-            q_1: vec![0.0f32; q_dim],
-            k_1: vec![0.0f32; kv_dim],
-            v_1: vec![0.0f32; kv_dim],
-            attn_1: vec![0.0f32; q_dim],
-            proj_1: vec![0.0f32; h],
-            gate_1: vec![0.0f32; inter],
-            up_1: vec![0.0f32; inter],
-            swiglu_1: vec![0.0f32; inter],
-            logits: vec![0.0f32; cp.vocab_size],
-
-            k_cache: vec![vec![0.0f32; CP_MAX_SEQ * kv_dim]; cp.num_layers],
-            v_cache: vec![vec![0.0f32; CP_MAX_SEQ * kv_dim]; cp.num_layers],
+            hidden: vec![0.0f32; max_m * h],
+            normed: vec![0.0f32; max_m * h],
+            q: vec![0.0f32; max_m * q_dim],
+            k: vec![0.0f32; max_m * kv_dim],
+            v: vec![0.0f32; max_m * kv_dim],
+            attn_out: vec![0.0f32; max_m * q_dim],
+            proj_out: vec![0.0f32; max_m * h],
+            gate: vec![0.0f32; max_m * inter],
+            up: vec![0.0f32; max_m * inter],
         }
     }
 }
 
-/// Reusable zero-allocation scratchpad for batched 5L Code Predictor (`B = 1..=4`, `L <= 16` per lane).
-struct CpBatchScratch {
+enum TalkerKv<'a> {
+    Single {
+        pos_start: usize,
+        max_seq: usize,
+        k_caches: &'a mut [Vec<f32>],
+        v_caches: &'a mut [Vec<f32>],
+    },
+    Batched {
+        lane_ids: &'a [usize],
+        lane_pos: &'a [usize],
+        lane_max_seqs: &'a [usize],
+        k_caches: &'a mut [Vec<Vec<f32>>],
+        v_caches: &'a mut [Vec<Vec<f32>>],
+    },
+}
+
+/// Reusable zero-allocation scratchpad for the 5L Code Predictor (`B = 1..=4`, `L <= 16` per lane).
+/// Buffers are sized for the 2-token prefill step (`2 * max_batch`) and reused across all 1-token
+/// autoregressive steps (`max_batch`).
+struct CpScratch {
     sampling: SamplingScratch,
-    mtp_in_2: Vec<f32>,
-    hidden_2: Vec<f32>,
-    normed_2: Vec<f32>,
-    q_2: Vec<f32>,
-    k_2: Vec<f32>,
-    v_2: Vec<f32>,
-    attn_2: Vec<f32>,
-    proj_2: Vec<f32>,
-    gate_2: Vec<f32>,
-    up_2: Vec<f32>,
-    swiglu_2: Vec<f32>,
-
-    emb_2048: Vec<f32>,
-    hidden_1: Vec<f32>,
-    normed_1: Vec<f32>,
-    q_1: Vec<f32>,
-    k_1: Vec<f32>,
-    v_1: Vec<f32>,
-    attn_1: Vec<f32>,
-    proj_1: Vec<f32>,
-    gate_1: Vec<f32>,
-    up_1: Vec<f32>,
-    swiglu_1: Vec<f32>,
+    mtp_in: Vec<f32>,
+    hidden: Vec<f32>,
+    normed: Vec<f32>,
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    attn: Vec<f32>,
+    proj: Vec<f32>,
+    gate: Vec<f32>,
+    up: Vec<f32>,
+    swiglu: Vec<f32>,
     logits: Vec<f32>,
-
     /// Per-lane L1/L2-resident KV cache: `[lane][layer][CP_MAX_SEQ * kv_dim]`.
     k_cache: Vec<Vec<Vec<f32>>>,
     v_cache: Vec<Vec<Vec<f32>>>,
 }
 
-impl CpBatchScratch {
+impl CpScratch {
     fn new(cp: &CodePredictorWeights<'_>, max_batch: usize) -> Self {
         let h = cp.hidden_size;
         let q_dim = cp.num_heads * cp.head_dim;
@@ -2792,35 +2182,53 @@ impl CpBatchScratch {
         let m2 = 2 * max_batch;
         Self {
             sampling: SamplingScratch::new(cp.vocab_size),
-            mtp_in_2: vec![0.0f32; m2 * emb_dim],
-            hidden_2: vec![0.0f32; m2 * h],
-            normed_2: vec![0.0f32; m2 * h],
-            q_2: vec![0.0f32; m2 * q_dim],
-            k_2: vec![0.0f32; m2 * kv_dim],
-            v_2: vec![0.0f32; m2 * kv_dim],
-            attn_2: vec![0.0f32; m2 * q_dim],
-            proj_2: vec![0.0f32; m2 * h],
-            gate_2: vec![0.0f32; m2 * inter],
-            up_2: vec![0.0f32; m2 * inter],
-            swiglu_2: vec![0.0f32; m2 * inter],
-
-            emb_2048: vec![0.0f32; max_batch * emb_dim],
-            hidden_1: vec![0.0f32; max_batch * h],
-            normed_1: vec![0.0f32; max_batch * h],
-            q_1: vec![0.0f32; max_batch * q_dim],
-            k_1: vec![0.0f32; max_batch * kv_dim],
-            v_1: vec![0.0f32; max_batch * kv_dim],
-            attn_1: vec![0.0f32; max_batch * q_dim],
-            proj_1: vec![0.0f32; max_batch * h],
-            gate_1: vec![0.0f32; max_batch * inter],
-            up_1: vec![0.0f32; max_batch * inter],
-            swiglu_1: vec![0.0f32; max_batch * inter],
+            mtp_in: vec![0.0f32; m2 * emb_dim],
+            hidden: vec![0.0f32; m2 * h],
+            normed: vec![0.0f32; m2 * h],
+            q: vec![0.0f32; m2 * q_dim],
+            k: vec![0.0f32; m2 * kv_dim],
+            v: vec![0.0f32; m2 * kv_dim],
+            attn: vec![0.0f32; m2 * q_dim],
+            proj: vec![0.0f32; m2 * h],
+            gate: vec![0.0f32; m2 * inter],
+            up: vec![0.0f32; m2 * inter],
+            swiglu: vec![0.0f32; m2 * inter],
             logits: vec![0.0f32; max_batch * cp.vocab_size],
-
             k_cache: vec![vec![vec![0.0f32; CP_MAX_SEQ * kv_dim]; cp.num_layers]; max_batch],
             v_cache: vec![vec![vec![0.0f32; CP_MAX_SEQ * kv_dim]; cp.num_layers]; max_batch],
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn apply_qk_norm_rope(
+    q_row: &mut [f32],
+    k_row: &mut [f32],
+    q_norm: &[f32],
+    k_norm: &[f32],
+    rope: &RopeTable,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    pos: usize,
+) {
+    for head in 0..num_heads {
+        rmsnorm_inplace(
+            &mut q_row[head * head_dim..(head + 1) * head_dim],
+            q_norm,
+            DEFAULT_RMS_EPS,
+        );
+    }
+    rope.apply_inplace(q_row, num_heads, pos);
+    for kh in 0..num_kv_heads {
+        rmsnorm_inplace(
+            &mut k_row[kh * head_dim..(kh + 1) * head_dim],
+            k_norm,
+            DEFAULT_RMS_EPS,
+        );
+    }
+    rope.apply_inplace(k_row, num_kv_heads, pos);
 }
 
 // Each worker reuses its own stack slice across heads/queries. Longer
@@ -2840,30 +2248,46 @@ fn attention_scores<'a>(
     }
 }
 
-/// Parallel head-major causal GQA attention across `m` batched active sentences where each lane `ti`
-/// attends over its own `[0..=lane_pos[ti]]` slice of its per-lane KV cache.
+#[derive(Clone, Copy)]
+enum GqaKvLayout<'a> {
+    Single {
+        k_cache: &'a [f32],
+        v_cache: &'a [f32],
+        pos_start: usize,
+        max_seq: usize,
+    },
+    Batched {
+        k_caches: &'a [&'a [f32]],
+        v_caches: &'a [&'a [f32]],
+        lane_ids: &'a [usize],
+        lane_pos: &'a [usize],
+        lane_max_seqs: &'a [usize],
+    },
+}
+
+/// Unified parallel head-major causal GQA attention for both single-lane (`m` contiguous queries
+/// at `pos_start..pos_start+m`) and batched multi-lane (`m` active lanes at `lane_pos[ti]`) paths.
 #[allow(clippy::too_many_arguments)]
-fn gqa_causal_attn_head_major_batched(
+fn gqa_causal_attn_head_major(
     pool: &ClusterThreadPool,
     q: &[f32],
-    k_caches: &[&[f32]],
-    v_caches: &[&[f32]],
-    lane_ids: &[usize],
-    lane_pos: &[usize],
-    lane_max_seqs: &[usize],
+    kv: GqaKvLayout<'_>,
+    m: usize,
     num_heads: usize,
     num_kv_heads: usize,
     head_dim: usize,
     out: &mut [f32],
 ) {
-    let m = lane_ids.len();
     if m == 0 || num_heads == 0 || head_dim == 0 {
         return;
     }
     let group_size = num_heads / num_kv_heads;
     let inv_sqrt_d = 1.0f32 / (head_dim as f32).sqrt();
     let q_dim = num_heads * head_dim;
-    let max_seq_len = lane_pos.iter().copied().max().unwrap_or(0) + 1;
+    let max_seq_len = match kv {
+        GqaKvLayout::Single { pos_start, .. } => pos_start + m,
+        GqaKvLayout::Batched { lane_pos, .. } => lane_pos.iter().copied().max().unwrap_or(0) + 1,
+    };
 
     pool.parallel_chunks_mut(&mut out[..m * q_dim], 2 * head_dim, |chunk_idx, out_chunk| {
         let mut stack = [0.0; STACK_SCORES];
@@ -2876,85 +2300,27 @@ fn gqa_causal_attn_head_major_batched(
             let ti = idx / num_heads;
             let h = idx % num_heads;
             let kv_h = h / group_size;
-            let b = lane_ids[ti];
-            let seq_len = lane_pos[ti] + 1;
-            let max_seq_b = lane_max_seqs[b];
+            let (k_cache, v_cache, seq_len, max_seq_b) = match kv {
+                GqaKvLayout::Single {
+                    k_cache,
+                    v_cache,
+                    pos_start,
+                    max_seq,
+                } => (k_cache, v_cache, pos_start + ti + 1, max_seq),
+                GqaKvLayout::Batched {
+                    k_caches,
+                    v_caches,
+                    lane_ids,
+                    lane_pos,
+                    lane_max_seqs,
+                } => (
+                    k_caches[ti],
+                    v_caches[ti],
+                    lane_pos[ti] + 1,
+                    lane_max_seqs[lane_ids[ti]],
+                ),
+            };
             let kv_base = kv_h * max_seq_b * head_dim;
-            let k_cache = k_caches[ti];
-            let v_cache = v_caches[ti];
-            let q_head = &q[idx * head_dim..(idx + 1) * head_dim];
-
-            let mut max_score = f32::NEG_INFINITY;
-            for tk in 0..seq_len {
-                let k_head = &k_cache[kv_base + tk * head_dim..kv_base + (tk + 1) * head_dim];
-                let mut dot = 0.0f32;
-                for d in 0..head_dim {
-                    dot += q_head[d] * k_head[d];
-                }
-                let sc = dot * inv_sqrt_d;
-                scores[tk] = sc;
-                if sc > max_score {
-                    max_score = sc;
-                }
-            }
-
-            let mut sum_exp = 0.0f32;
-            for tk in 0..seq_len {
-                let e = (scores[tk] - max_score).exp();
-                scores[tk] = e;
-                sum_exp += e;
-            }
-            let inv_sum = 1.0f32 / sum_exp;
-
-            o_head.fill(0.0);
-            for tk in 0..seq_len {
-                let w = scores[tk] * inv_sum;
-                let v_head = &v_cache[kv_base + tk * head_dim..kv_base + (tk + 1) * head_dim];
-                for d in 0..head_dim {
-                    o_head[d] += w * v_head[d];
-                }
-            }
-        }
-    });
-}
-
-/// Parallel head-major causal GQA attention for Talker (`M` queries at `pos_start..pos_start+M`).
-/// `k_cache` and `v_cache` have layout `[num_kv_heads, max_seq, head_dim]`.
-#[allow(clippy::too_many_arguments)]
-fn gqa_causal_attn_head_major(
-    pool: &ClusterThreadPool,
-    q: &[f32],
-    k_cache: &[f32],
-    v_cache: &[f32],
-    m: usize,
-    pos_start: usize,
-    max_seq: usize,
-    num_heads: usize,
-    num_kv_heads: usize,
-    head_dim: usize,
-    out: &mut [f32],
-) {
-    if m == 0 || num_heads == 0 || head_dim == 0 {
-        return;
-    }
-    let group_size = num_heads / num_kv_heads;
-    let inv_sqrt_d = 1.0f32 / (head_dim as f32).sqrt();
-    let q_dim = num_heads * head_dim;
-
-    pool.parallel_chunks_mut(&mut out[..m * q_dim], 2 * head_dim, |chunk_idx, out_chunk| {
-        let max_len = pos_start + m;
-        let mut stack = [0.0; STACK_SCORES];
-        let mut spill = Vec::new();
-        let scores = attention_scores(max_len, &mut stack, &mut spill);
-        let item_start = chunk_idx * 2;
-
-        for (local_idx, o_head) in out_chunk.chunks_exact_mut(head_dim).enumerate() {
-            let idx = item_start + local_idx;
-            let tq = idx / num_heads;
-            let h = idx % num_heads;
-            let kv_h = h / group_size;
-            let kv_base = kv_h * max_seq * head_dim;
-            let seq_len = pos_start + tq + 1;
             let q_head = &q[idx * head_dim..(idx + 1) * head_dim];
 
             let mut max_score = f32::NEG_INFINITY;
@@ -3704,21 +3070,23 @@ mod tests {
         token.cancel();
         let h = engine.dims.talker_hidden;
         let arena = StaticArena::new(1024 * 1024);
-        let mut scratch = CpScratch::new(&engine.cp);
+        let mut scratch = CpScratch::new(&engine.cp, 1);
         let mut frame = [0; NUM_CODEBOOKS];
         let mut sum = vec![0.; h];
         let input = vec![0.; h];
         let mut rng = SplitMix64::new(42);
+        let default_cfg = ArGenerateConfig::default();
         assert_eq!(
             engine.run_code_predictor_frame(
                 &pool,
                 &arena,
+                &[0],
                 &input,
                 &input,
-                &ArGenerateConfig::default(),
-                &mut rng,
+                std::slice::from_ref(&default_cfg),
+                std::slice::from_mut(&mut rng),
                 &mut scratch,
-                &mut frame,
+                std::slice::from_mut(&mut frame),
                 &mut sum,
                 Some(&token)
             ),
