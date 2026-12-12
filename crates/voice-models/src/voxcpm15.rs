@@ -35,7 +35,7 @@ use voice_contract::{
     CancelToken, ChunkMeta, ModelSource, SynthesisRequest, ThermalLevel, TtsError, VoiceInfo,
     AUDIO_BYTES_PER_SAMPLE, AUDIO_SAMPLE_RATE,
 };
-use voice_hal::dsp::{f32_to_pcm16_le, SonicTimeScaler};
+use voice_hal::dsp::{f32_to_pcm16_le, SonicStreamScaler};
 use voice_hal::ops::{
     matmul_q8_g32_view, rmsnorm, rmsnorm_batch, sgemm_nt_f32_f16, sgemm_nt_f32_f32, silu_mul,
     snake_beta_inplace_time_major, snake_beta_time_major,
@@ -4010,7 +4010,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
                     let voc_handle = s.spawn(move || -> Result<(), TtsError> {
                         let mut state = audio_vae.new_stream_state();
                         let mut resampler = StreamingResampler::new(native_sr, AUDIO_SAMPLE_RATE);
-                        let scaler = SonicTimeScaler::new(AUDIO_SAMPLE_RATE as usize);
+                        let mut scaler = SonicStreamScaler::new(AUDIO_SAMPLE_RATE as usize);
                         let use_rate = (speech_rate - 1.0).abs() >= 1e-3;
                         let pause_samples =
                             (AUDIO_SAMPLE_RATE as usize * INTER_SENTENCE_PAUSE_MS) / 1000;
@@ -4035,11 +4035,12 @@ impl VoicePipeline for VoxCpm15Pipeline {
                             }
                             match msg {
                                 VocMsg::SentenceBreak => {
-                                    // Flush resampler tail, reset AudioVAE causal state cleanly,
-                                    // and insert a natural ~180ms inter-sentence pause.
+                                    // Flush resampler & Sonic tails cleanly before inter-sentence pause
                                     let tail_24k = resampler.push(&[], true);
                                     let out_tail = if use_rate {
-                                        scaler.process(&tail_24k, speech_rate)
+                                        let mut s = scaler.push(&tail_24k, speech_rate);
+                                        s.extend_from_slice(&scaler.flush(speech_rate));
+                                        s
                                     } else {
                                         tail_24k
                                     };
@@ -4098,7 +4099,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
                                     )?;
                                     let pcm_24k = resampler.push(&pcm_44k, false);
                                     let out_24k = if use_rate {
-                                        scaler.process(&pcm_24k, speech_rate)
+                                        scaler.push(&pcm_24k, speech_rate)
                                     } else {
                                         pcm_24k
                                     };
@@ -4109,7 +4110,9 @@ impl VoicePipeline for VoxCpm15Pipeline {
                                     if hit_break {
                                         let tail_24k = resampler.push(&[], true);
                                         let out_tail = if use_rate {
-                                            scaler.process(&tail_24k, speech_rate)
+                                            let mut s = scaler.push(&tail_24k, speech_rate);
+                                            s.extend_from_slice(&scaler.flush(speech_rate));
+                                            s
                                         } else {
                                             tail_24k
                                         };
@@ -4133,10 +4136,12 @@ impl VoicePipeline for VoxCpm15Pipeline {
                             }
                         }
 
-                        // Flush remaining resampler tail
+                        // Flush remaining resampler & Sonic tails cleanly
                         let tail_24k = resampler.push(&[], true);
                         let out_tail = if use_rate {
-                            scaler.process(&tail_24k, speech_rate)
+                            let mut s = scaler.push(&tail_24k, speech_rate);
+                            s.extend_from_slice(&scaler.flush(speech_rate));
+                            s
                         } else {
                             tail_24k
                         };

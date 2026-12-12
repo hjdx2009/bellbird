@@ -19,7 +19,7 @@ use voice_contract::{
     CancelToken, ChunkMeta, ModelSource, SynthesisRequest, ThermalLevel, TtsError, VoiceInfo,
     AUDIO_BYTES_PER_SAMPLE, AUDIO_SAMPLE_RATE,
 };
-use voice_hal::dsp::{f32_to_pcm16_le, SonicTimeScaler};
+use voice_hal::dsp::{f32_to_pcm16_le, SonicStreamScaler};
 use voice_hal::thread_pool::pin_current_thread_to_core;
 use voice_hal::{ClusterRole, ClusterThreadPool, DeviceProfile, RepackCache};
 
@@ -796,7 +796,6 @@ where
 
     let voc_pool =
         ClusterThreadPool::for_role(profile, ClusterRole::VocoderAsync, Some(voc_threads));
-    let scaler = SonicTimeScaler::new(AUDIO_SAMPLE_RATE as usize);
     let rate = opts.speech_rate.clamp(0.5, 2.5);
     let apply_sonic = (rate - 1.0).abs() >= 1e-3;
     let up = c2w.dims.total_upsample_rate;
@@ -835,13 +834,13 @@ where
         let abort_ref = &abort_flag;
         let ar_done_ref = &ar_done_flag;
         let voc_pool_ref = &voc_pool;
-        let scaler_ref = &scaler;
 
         let voc_handle = scope.spawn(move || -> Result<(f64, Option<f64>, usize), TtsError> {
             // Pin vocoder driver thread to the first Prime/Vocoder core while AR runs on Perf cores.
             if let Some(&core0) = voc_pool_ref.core_ids().first() {
                 let _ = pin_current_thread_to_core(core0);
             }
+            let mut stream_scaler = SonicStreamScaler::new(AUDIO_SAMPLE_RATE as usize);
             let silence_buf = if pause_samples > 0 {
                 vec![0.0f32; pause_samples]
             } else {
@@ -916,20 +915,25 @@ where
 
                 let skip_samples = job.skip_frames * up;
                 let raw_pcm = &wav_full[skip_samples..];
-                let scaled_owned;
-                let final_pcm: &[f32] = if apply_sonic {
-                    scaled_owned = scaler_ref.process(raw_pcm, rate);
-                    &scaled_owned
-                } else {
-                    raw_pcm
-                };
 
                 if cancel.is_cancelled() {
                     abort_ref.store(true, Ordering::Release);
                     return Err(TtsError::Cancelled);
                 }
 
+                // Sentence boundary: flush any buffered Sonic tail from the previous sentence
+                // BEFORE inserting inter-sentence pause so zero final syllables are ever clipped!
                 if job.prepend_silence_samples > 0 {
+                    if apply_sonic {
+                        let tail = stream_scaler.flush(rate);
+                        if !tail.is_empty() {
+                            if let Err(e) = on_pcm_chunk(&tail) {
+                                abort_ref.store(true, Ordering::Release);
+                                return Err(e);
+                            }
+                            total_samples += tail.len();
+                        }
+                    }
                     let s_len = job.prepend_silence_samples.min(silence_buf.len());
                     if s_len > 0 {
                         if let Err(e) = on_pcm_chunk(&silence_buf[..s_len]) {
@@ -940,12 +944,33 @@ where
                     }
                 }
 
+                let scaled_owned;
+                let final_pcm: &[f32] = if apply_sonic {
+                    scaled_owned = stream_scaler.push(raw_pcm, rate);
+                    &scaled_owned
+                } else {
+                    raw_pcm
+                };
+
                 if !final_pcm.is_empty() {
                     if let Err(e) = on_pcm_chunk(final_pcm) {
                         abort_ref.store(true, Ordering::Release);
                         return Err(e);
                     }
                     total_samples += final_pcm.len();
+                    if ttfa_ms.is_none() {
+                        ttfa_ms = Some(t_wall.elapsed().as_secs_f64() * 1000.0);
+                    }
+                }
+            }
+            if apply_sonic && !cancel.is_cancelled() && !abort_ref.load(Ordering::Acquire) {
+                let tail = stream_scaler.flush(rate);
+                if !tail.is_empty() {
+                    if let Err(e) = on_pcm_chunk(&tail) {
+                        abort_ref.store(true, Ordering::Release);
+                        return Err(e);
+                    }
+                    total_samples += tail.len();
                     if ttfa_ms.is_none() {
                         ttfa_ms = Some(t_wall.elapsed().as_secs_f64() * 1000.0);
                     }
@@ -1277,6 +1302,46 @@ where
     })
 }
 
+/// Clean raw `\r`/`\n` inside a sentence (so role-delimiter `\n` never leaks into Qwen3 text
+/// tokens) and terminate bare CJK lyric lines with `。` to prevent premature EOS cutoff.
+fn normalize_sentence_for_tts(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len() + 4);
+    let mut prev_cjk = false;
+    let mut pending_nl = false;
+    for ch in raw.trim().chars() {
+        if ch == '\r' || ch == '\n' {
+            if !cleaned.is_empty() {
+                pending_nl = true;
+            }
+            continue;
+        }
+        if pending_nl {
+            pending_nl = false;
+            let cur_cjk = ('\u{4E00}'..='\u{9FFF}').contains(&ch);
+            if prev_cjk || cur_cjk {
+                if !matches!(
+                    cleaned.chars().last(),
+                    Some('，' | '。' | '！' | '？' | '；' | '：' | ',' | '.' | '!' | '?')
+                ) {
+                    cleaned.push('，');
+                }
+            } else if !cleaned.ends_with(' ') {
+                cleaned.push(' ');
+            }
+        }
+        cleaned.push(ch);
+        prev_cjk = ('\u{4E00}'..='\u{9FFF}').contains(&ch);
+    }
+    let trimmed = cleaned.trim();
+    let mut out = trimmed.to_string();
+    if let Some(last) = out.chars().last() {
+        if ('\u{4E00}'..='\u{9FFF}').contains(&last) {
+            out.push('。');
+        }
+    }
+    out
+}
+
 /// Split an incoming paragraph (e.g. 150~500 chars from Legado) into balanced clauses
 /// suitable for S1 streaming + S2..S5 intra-paragraph Batch=4 decoding.
 pub fn split_balanced_sentences(text: &str) -> Vec<String> {
@@ -1288,16 +1353,16 @@ pub fn split_balanced_sentences(text: &str) -> Vec<String> {
         let is_soft_punct = matches!(ch, '，' | ',' | '：' | ':');
         let len = cur.chars().count();
         if (is_hard_punct && len >= 10) || (is_soft_punct && len >= 42) || len >= 64 {
-            let trimmed = cur.trim();
-            if !trimmed.is_empty() {
-                out.push(trimmed.to_string());
+            let norm = normalize_sentence_for_tts(&cur);
+            if !norm.is_empty() {
+                out.push(norm);
             }
             cur.clear();
         }
     }
-    let tail = cur.trim();
+    let tail = normalize_sentence_for_tts(&cur);
     if !tail.is_empty() {
-        out.push(tail.to_string());
+        out.push(tail);
     }
     out
 }
