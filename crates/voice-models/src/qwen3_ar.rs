@@ -1345,7 +1345,7 @@ impl<'a> Qwen3ArEngine<'a> {
             }
             active_cp.clear();
             let pool =
-                crate::qwen3_tts::frame_pool(pool, &mut limited, self.thermal_status.as_deref());
+                crate::runtime::thermal::frame_pool(pool, &mut limited, self.thermal_status.as_deref());
             for b in 0..batch {
                 if !finished[b] {
                     active_cp.push(b);
@@ -1680,7 +1680,7 @@ impl<'a> Qwen3ArEngine<'a> {
         let mut limited = None;
         for step in 0..cfg.max_frames {
             let pool =
-                crate::qwen3_tts::frame_pool(pool, &mut limited, self.thermal_status.as_deref());
+                crate::runtime::thermal::frame_pool(pool, &mut limited, self.thermal_status.as_deref());
             if let Some(tok) = cancel {
                 if tok.is_cancelled() {
                     return Err(TtsError::Cancelled);

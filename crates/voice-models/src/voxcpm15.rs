@@ -46,10 +46,9 @@ use voice_hal::{
 };
 
 use crate::qtts_format::QttsContainer;
-use crate::qwen3_tts::{
-    split_balanced_sentences, StreamItem, StreamSender, WorkerPcmStream,
-    INTER_SENTENCE_PAUSE_MS,
-};
+use crate::runtime::stream::{StreamItem, StreamSender, WorkerPcmStream, WorkerPermit, STREAM_CHANNEL_CAPACITY};
+use crate::runtime::INTER_SENTENCE_PAUSE_MS;
+use crate::text_frontend::split_sentences;
 use crate::{PcmStream, VoicePipeline};
 
 pub const VOXCPM15_SAMPLE_RATE: u32 = 44_100;
@@ -66,7 +65,6 @@ const DEFAULT_ROPE_THETA: f32 = 10_000.0;
 const SNAKE1D_EPS: f32 = 1e-9;
 const RESUNIT_DILATIONS: [usize; 3] = [1, 3, 9];
 const PREFILL_CHUNK: usize = 32;
-const STREAM_CHANNEL_CAPACITY: usize = 64;
 const VOCODER_JOB_QUEUE_CAPACITY: usize = 32;
 
 // ============================================================================
@@ -3697,7 +3695,7 @@ impl<'a> VoxCpm15Engine<'a> {
         let mut limited = None;
         for step in 0..effective_max_len {
             let pool =
-                crate::qwen3_tts::frame_pool(pool, &mut limited, self.thermal_status.as_deref());
+                crate::runtime::thermal::frame_pool(pool, &mut limited, self.thermal_status.as_deref());
             if cancel.is_cancelled() {
                 return Err(TtsError::Cancelled);
             }
@@ -4136,7 +4134,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
             .unwrap_or_else(|| Arc::new(AtomicU8::new(thermal as u8)));
         let cancel_worker = cancel.clone();
 
-        let permit = crate::qwen3_tts::WorkerPermit::acquire(&status)?;
+        let permit = WorkerPermit::acquire(&status)?;
         let (tx, rx) = mpsc::sync_channel::<StreamItem>(STREAM_CHANNEL_CAPACITY);
         let tx = StreamSender::new(tx);
         let budget = tx.budget();
@@ -4156,7 +4154,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
                     eng.thermal_status = Some(status.clone());
                     let level = || ThermalLevel::from(status.load(Ordering::Acquire));
                     let (ar_threads, voc_threads) =
-                        crate::qwen3_tts::select_thermal_threads(&profile, level());
+                        crate::runtime::thermal::select_thermal_threads(&profile, level());
                     let mut ar_pool = ClusterThreadPool::for_role(
                         &profile,
                         ClusterRole::PerfSteady,
@@ -4168,7 +4166,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
                         Some(voc_threads),
                     );
 
-                    let sentences = split_balanced_sentences(&text);
+                    let sentences = split_sentences(&text);
                     crate::diagnostics::log(|| format!(
                         "stage=vox sentences={} reused={reused} bind_us={bind_us}", sentences.len()
                     ));
@@ -4269,7 +4267,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
                                                 }
                                             }
                                         }
-                                        crate::qwen3_tts::refresh_vocoder_pool(
+                                        crate::runtime::thermal::refresh_vocoder_pool(
                                             &mut voc_pool,
                                             profile_ref,
                                             level(),
@@ -4351,7 +4349,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
                                 break;
                             }
                             let (threads, _) =
-                                crate::qwen3_tts::select_thermal_threads(&profile, level());
+                                crate::runtime::thermal::select_thermal_threads(&profile, level());
                             if ar_pool.num_threads() != threads {
                                 ar_pool = ClusterThreadPool::for_role(
                                     &profile,

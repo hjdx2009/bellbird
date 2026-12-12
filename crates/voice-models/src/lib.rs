@@ -11,6 +11,7 @@ pub mod qtts_format;
 pub mod qwen3_ar;
 pub mod qwen3_tokenizer;
 pub mod qwen3_tts;
+pub mod runtime;
 mod text_frontend;
 pub mod voxcpm15;
 
