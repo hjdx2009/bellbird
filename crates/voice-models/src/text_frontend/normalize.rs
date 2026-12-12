@@ -1,4 +1,14 @@
 //! Audiobook-oriented text normalization with exact original UTF-8 byte-offset tracking.
+//!
+//! Standards-driven components:
+//! - Unicode categories & whitespace/format detection: `unicode-properties` (UAX #44)
+//! - Emoji grapheme cluster detection: `unicode-segmentation` (UAX #29) + `unicode-properties` (UTS #51)
+//! - Canonical composition (NFC): `unicode-normalization` (UAX #15)
+//! - Web URL scanning: `linkify` (RFC 3986 / RFC 3987 linear-time scanner)
+
+use linkify::{LinkFinder, LinkKind};
+use unicode_normalization::UnicodeNormalization;
+use unicode_properties::{GeneralCategory, GeneralCategoryGroup, UnicodeGeneralCategory};
 
 use super::emoji::match_emoji_cluster;
 
@@ -87,38 +97,28 @@ pub(crate) fn is_cjk_punctuation(c: char) -> bool {
 }
 
 pub(crate) fn is_horizontal_space(c: char) -> bool {
+    c == '\t' || c.general_category() == GeneralCategory::SpaceSeparator
+}
+
+fn is_unicode_line_break(c: char) -> bool {
     matches!(
-        c,
-        ' ' | '\t'
-            | '\u{00A0}'
-            | '\u{1680}'
-            | '\u{2000}'..='\u{200A}'
-            | '\u{202F}'
-            | '\u{205F}'
-            | '\u{3000}'
+        c.general_category(),
+        GeneralCategory::LineSeparator | GeneralCategory::ParagraphSeparator
     )
 }
 
 pub(crate) fn is_invisible_or_control(c: char) -> bool {
-    if matches!(c, '\r' | '\n' | '\t') {
+    if matches!(c, '\r' | '\n' | '\t') || is_unicode_line_break(c) {
         return false;
     }
-    if c.is_control() {
-        return true;
-    }
     matches!(
-        c,
-        '\u{00AD}' // soft hyphen
-            | '\u{034F}' // combining grapheme joiner
-            | '\u{061C}' // arabic letter mark
-            | '\u{180E}' // mongolian vowel separator
-            | '\u{200B}'..='\u{200F}' // ZWSP, ZWNJ, ZWJ, LRM, RLM
-            | '\u{2028}'..='\u{202E}' // line/para sep, bidi embedding/override
-            | '\u{2060}'..='\u{206F}' // word joiner, invisible math/bidi isolates
-            | '\u{FE0E}'..='\u{FE0F}' // orphan variation selectors
-            | '\u{FEFF}' // BOM / ZWNBSP
-            | '\u{FFFC}'..='\u{FFFD}' // object replacement / replacement char
-    )
+        c.general_category(),
+        GeneralCategory::Control
+            | GeneralCategory::Format
+            | GeneralCategory::Surrogate
+            | GeneralCategory::PrivateUse
+            | GeneralCategory::Unassigned
+    ) || matches!(c, '\u{FE0E}' | '\u{FE0F}' | '\u{FFFC}' | '\u{FFFD}')
 }
 
 fn is_decorative_symbol(c: char) -> bool {
@@ -303,56 +303,67 @@ const WEB_TLDS: &[&str] = &[
     "edu", "co", "app", "dev", "site", "online", "club", "icu", "wang", "xin", "ren", "biz",
 ];
 
-/// Matches explicit web URLs (`http://...`, `https://...`, `www....`) and clear bare web domains
-/// (`example.com`, `m.biquge.la/123`) while preserving decimals (`3.14`), versions (`v1.2.3`),
-/// and code/file names (`Node.js`, `main.rs`).
-fn match_web_url(s: &str, prev: Option<char>) -> usize {
-    if prev.is_some_and(|p| p.is_ascii_alphanumeric() || matches!(p, '.' | '_' | '/' | '@')) {
-        return 0;
+/// Uses `linkify` (RFC 3986/3987 linear-time scanner) on each non-CJK run in `raw` so URLs
+/// glued directly to Chinese text (`请访问a.example.net继续`) are detected cleanly without ever
+/// swallowing surrounding Chinese prose, while preserving code/file names (`Node.js`, `main.rs`).
+fn find_web_url_spans(raw: &str) -> Vec<(usize, usize)> {
+    let mut finder = LinkFinder::new();
+    finder.kinds(&[LinkKind::Url]);
+    finder.url_must_have_scheme(false);
+
+    let mut spans = Vec::new();
+    let mut seg_start = 0usize;
+    let mut pos = 0usize;
+    while pos <= raw.len() {
+        let is_boundary = if pos == raw.len() {
+            true
+        } else {
+            let c = raw[pos..].chars().next().unwrap();
+            is_cjk(c) || is_cjk_punctuation(c)
+        };
+        if is_boundary {
+            if seg_start < pos {
+                let seg = &raw[seg_start..pos];
+                for link in finder.links(seg) {
+                    let s = link
+                        .as_str()
+                        .trim_end_matches(['.', '!', '?', ';', ':', '\'', ',']);
+                    if !s.is_empty() && is_audiobook_web_url(s) {
+                        let start = seg_start + link.start();
+                        spans.push((start, start + s.len()));
+                    }
+                }
+            }
+            if pos == raw.len() {
+                break;
+            }
+            let c = raw[pos..].chars().next().unwrap();
+            pos += c.len_utf8();
+            seg_start = pos;
+        } else {
+            let c = raw[pos..].chars().next().unwrap();
+            pos += c.len_utf8();
+        }
     }
+    spans
+}
 
-    let explicit_scheme = s
-        .get(..7)
-        .is_some_and(|x| x.eq_ignore_ascii_case("http://"))
-        || s.get(..8)
-            .is_some_and(|x| x.eq_ignore_ascii_case("https://"))
-        || s.get(..4)
-            .is_some_and(|x| x.eq_ignore_ascii_case("www."));
-
-    let bare_web_domain = if explicit_scheme {
-        false
-    } else {
-        let host_len = s
-            .bytes()
-            .take(254)
-            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
-            .count();
-        let host = s[..host_len].trim_end_matches('.');
-        host.rsplit_once('.').is_some_and(|(left, tld)| {
-            !left.is_empty()
-                && !left.starts_with('.')
-                && !left.starts_with('-')
-                && left.bytes().any(|b| b.is_ascii_alphabetic())
-                && WEB_TLDS.iter().any(|&w| tld.eq_ignore_ascii_case(w))
-        })
-    };
-
-    if !explicit_scheme && !bare_web_domain {
-        return 0;
+fn is_audiobook_web_url(s: &str) -> bool {
+    let lower_prefix = |p: &str| s.get(..p.len()).is_some_and(|x| x.eq_ignore_ascii_case(p));
+    if lower_prefix("http://") || lower_prefix("https://") || lower_prefix("ftp://") {
+        return s.len() > s.find("://").unwrap_or(0) + 3;
     }
-
-    let token = s
-        .split(|c: char| {
-            !c.is_ascii_graphic()
-                || matches!(c, '"' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | ',')
-        })
-        .next()
-        .unwrap_or("");
-    let token = token.trim_end_matches(['.', '!', '?', ';', ':', '\'']);
-    if explicit_scheme && (token.eq_ignore_ascii_case("http://") || token.eq_ignore_ascii_case("https://") || token.eq_ignore_ascii_case("www.")) {
-        return 0;
+    if lower_prefix("www.") {
+        return s.len() > 4;
     }
-    token.len()
+    // For scheme-less bare domains, require a common web TLD so `Node.js` / `main.rs` stay intact.
+    let host = s.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.split(':').next().unwrap_or(host);
+    host.rsplit_once('.').is_some_and(|(left, tld)| {
+        !left.is_empty()
+            && left.bytes().any(|b| b.is_ascii_alphabetic())
+            && WEB_TLDS.iter().any(|&w| tld.eq_ignore_ascii_case(w))
+    })
 }
 
 /// Matches an inline repeated decorative symbol run (3+ identical chars like `====`, `~~~~`, `****`, `----`, `····`).
@@ -425,25 +436,32 @@ fn push_inline_cleaned(mapped: &mut MappedText, slice: &str, base_offset: usize)
 
 /// Pass 1: clean raw audiobook text while keeping exact original UTF-8 byte offsets.
 pub(crate) fn preclean(raw: &str) -> MappedText {
+    let url_spans = find_web_url_spans(raw);
+    let mut url_idx = 0usize;
     let mut mapped = MappedText::with_capacity(raw.len());
     let mut pos = 0usize;
     let mut at_line_start = true;
 
     while pos < raw.len() {
+        while url_idx < url_spans.len() && url_spans[url_idx].1 <= pos {
+            url_idx += 1;
+        }
         let s = &raw[pos..];
 
-        // Normalize CRLF / CR / LF.
+        // Normalize CRLF / CR / LF / Unicode Line & Paragraph Separators.
         if s.starts_with("\r\n") {
             mapped.push_char('\n', pos);
             pos += 2;
             at_line_start = true;
             continue;
         }
-        if s.starts_with('\r') || s.starts_with('\n') {
-            mapped.push_char('\n', pos);
-            pos += 1;
-            at_line_start = true;
-            continue;
+        if let Some(first) = s.chars().next() {
+            if matches!(first, '\r' | '\n') || is_unicode_line_break(first) {
+                mapped.push_char('\n', pos);
+                pos += first.len_utf8();
+                at_line_start = true;
+                continue;
+            }
         }
 
         if at_line_start {
@@ -469,7 +487,7 @@ pub(crate) fn preclean(raw: &str) -> MappedText {
             }
         }
 
-        // Emoji grapheme cluster.
+        // Emoji grapheme cluster (UAX #29 + UTS #51).
         let emoji_len = match_emoji_cluster(s);
         if emoji_len > 0 {
             maybe_insert_gap_space(&mut mapped, &s[emoji_len..], pos);
@@ -493,14 +511,15 @@ pub(crate) fn preclean(raw: &str) -> MappedText {
             continue;
         }
 
-        // Explicit web URLs -> skip in audiobook reading.
-        let prev_raw = raw[..pos].chars().next_back();
-        let url_len = match_web_url(s, prev_raw);
-        if url_len > 0 {
-            maybe_insert_gap_space(&mut mapped, &s[url_len..], pos);
-            pos += url_len;
-            at_line_start = false;
-            continue;
+        // Web URLs discovered by `linkify` -> skip in audiobook reading.
+        if let Some(&(u_start, u_end)) = url_spans.get(url_idx) {
+            if u_start == pos && u_end > pos {
+                maybe_insert_gap_space(&mut mapped, &raw[u_end..], pos);
+                pos = u_end;
+                url_idx += 1;
+                at_line_start = false;
+                continue;
+            }
         }
 
         // Inline repeated decorative runs (`====`, `----`, `****`, `~~~~`, `····`).
@@ -512,6 +531,7 @@ pub(crate) fn preclean(raw: &str) -> MappedText {
             continue;
         }
 
+        let prev_raw = raw[..pos].chars().next_back();
         let c = s.chars().next().unwrap();
         let clen = c.len_utf8();
 
@@ -885,24 +905,21 @@ fn strip_empty_pairs(s: &str) -> String {
     }
 }
 
-/// Returns true iff `s` contains at least one speakable character (CJK, kana, hangul, letter, digit).
+/// Returns true iff `s` contains at least one speakable Unicode Letter or Number (UAX #44).
 /// Prevents pure-punctuation / pure-symbol strings (`……`, `——`, `？！`) from reaching TTS models.
 pub(crate) fn has_speakable_char(s: &str) -> bool {
     s.chars().any(|c| {
-        c.is_alphanumeric()
-            || is_cjk(c)
-            || matches!(
-                c as u32,
-                0x3040..=0x309F // Hiragana
-                    | 0x30A0..=0x30FF // Katakana
-                    | 0xAC00..=0xD7AF // Hangul Syllables
-            )
+        matches!(
+            c.general_category_group(),
+            GeneralCategoryGroup::Letter | GeneralCategoryGroup::Number
+        )
     })
 }
 
-/// Pass 3: finalize a segmented sentence chunk into clean spoken text for Qwen3 / VoxCPM.
+/// Pass 3: finalize a segmented sentence chunk into clean NFC spoken text for Qwen3 / VoxCPM.
 pub(crate) fn finalize_spoken(raw: &str) -> String {
-    let unwrapped = unwrap_inline_markdown(raw);
+    let nfc: String = raw.nfc().collect();
+    let unwrapped = unwrap_inline_markdown(&nfc);
     let compact = clean_whitespace_and_newlines(&unwrapped);
     if compact.is_empty() {
         return String::new();

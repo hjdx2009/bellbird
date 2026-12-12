@@ -56,6 +56,11 @@ fn strips_web_urls_for_audiobooks() {
         split_sentences("Read more at https://example.org/v2.3?q=1.2&k=4 now."),
         ["Read more at now."]
     );
+    // Parenthesized Wikipedia URL handled cleanly by `linkify`.
+    assert_eq!(
+        split_sentences("参见(https://en.wikipedia.org/wiki/Link_(The_Legend_of_Zelda))正文。"),
+        ["参见正文。"]
+    );
     // Pure URL input yields nothing to speak.
     assert!(split_sentences("https://example.org/book/999").is_empty());
 }
@@ -114,7 +119,7 @@ fn strips_emoji_clusters_and_preserves_ideographs_and_ascii() {
     assert_eq!(split_sentences("12🌙34"), ["12 34"]);
     assert_eq!(split_sentences("one🙂two"), ["one two"]);
     assert_eq!(
-        split_sentences("👨‍👩‍👧‍👦一家人👍🏽太棒了🇨🇳❤️‍🔥！"),
+        split_sentences("👨‍👩‍👧‍👦一家人👍🏽太棒了🇨🇳🏴󠁧󠁢󠁥󠁮󠁧󠁿❤️‍🔥！"),
         ["一家人太棒了！"]
     );
     // Keycap emoji stripped, plain digits/#/* preserved.
@@ -178,6 +183,11 @@ fn normalizes_spaces_and_newlines_for_audiobooks() {
     );
     // Em-dash before newline does not gain a redundant comma.
     assert_eq!(split_sentences("他说——\n你先走。"), ["他说——你先走。"]);
+    // NFC canonical composition (decomposed `e + U+0301` -> `é`) & Unicode line/paragraph separators.
+    assert_eq!(
+        split_sentences("Cafe\u{0301}\u{2028}第一行\u{2029}\u{2029}第二段。"),
+        ["Café，第一行。", "第二段。"]
+    );
 }
 
 #[test]
