@@ -29,15 +29,22 @@ object VoicePreferences {
         prefs(context).edit().putFloat(KEY_SPEECH_RATE, rate.coerceIn(0.5f, 2.5f)).apply()
     }
 
-    fun isDefaultSystemTts(context: Context): Boolean {
+    fun hasOpenedSetup(context: Context): Boolean =
+        prefs(context).getBoolean("opened_tts_setup", false)
+
+    fun markSetupOpened(context: Context) {
+        prefs(context).edit().putBoolean("opened_tts_setup", true).apply()
+    }
+
+    fun isDefaultSystemTts(context: Context): Boolean? {
         return try {
             val defaultEngine = Settings.Secure.getString(
                 context.contentResolver,
                 "tts_default_synth",
             )
-            defaultEngine == context.packageName
+            defaultEngine?.takeIf { it.isNotBlank() }?.let { it == context.packageName }
         } catch (_: Exception) {
-            false
+            null
         }
     }
 }

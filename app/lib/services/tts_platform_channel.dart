@@ -1,22 +1,24 @@
 import 'dart:async';
 import 'dart:convert';
+
 import 'package:flutter/services.dart';
 
 import '../models/voice_models.dart';
+import '../models/reading_setup.dart';
 
 /// Platform bridge contract between single-page Flutter UI and Kotlin Android shell.
 /// Injectable for clean widget tests.
 abstract class VoicePlatformBridge {
   Future<EngineStatus> getEngineStatus();
   Future<List<VoiceItem>> listVoices();
-  Future<bool> isDefaultTtsEngine();
+  Future<ReadingSetup> readingSetup();
   Future<String> getDefaultVoiceId();
   Future<void> setDefaultVoiceId(String voiceId);
   Future<double> getSpeechRate();
   Future<void> setSpeechRate(double rate);
-  Future<void> openTtsSettings();
-  Future<void> openHyperOsBatterySettings();
-  Future<void> openHyperOsAutoStartSettings();
+  Future<SettingsDestination> openTtsSettings({bool general = false});
+  Future<bool> openHyperOsBatterySettings();
+  Future<bool> openHyperOsAutoStartSettings();
   Future<void> startPreview({
     required String voiceId,
     required String text,
@@ -31,15 +33,18 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
   AndroidVoicePlatformBridge();
 
   static const MethodChannel _channel = MethodChannel('io.bellbird.tts/tts');
-  static const EventChannel _eventChannel =
-      EventChannel('io.bellbird.tts/preview_events');
+  static const EventChannel _eventChannel = EventChannel(
+    'io.bellbird.tts/preview_events',
+  );
 
   Stream<PreviewPlaybackEvent>? _cachedStream;
 
   @override
   Future<EngineStatus> getEngineStatus() async {
     try {
-      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>('getEngineStatus');
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'getEngineStatus',
+      );
       if (raw == null) {
         return const EngineStatus(ready: true);
       }
@@ -84,11 +89,18 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
   }
 
   @override
-  Future<bool> isDefaultTtsEngine() async {
+  Future<ReadingSetup> readingSetup() async {
     try {
-      return (await _channel.invokeMethod<bool>('isDefaultTtsEngine')) ?? false;
-    } on MissingPluginException {
-      return false;
+      final data = await _channel.invokeMapMethod<String, dynamic>(
+        'readingSetup',
+      );
+      return ReadingSetup(
+        enabled: data?['enabled'] as bool?,
+        opened: data?['opened'] == true,
+        autoStart: data?['autoStart'] == true,
+      );
+    } on Exception {
+      return const ReadingSetup();
     }
   }
 
@@ -105,7 +117,9 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
   @override
   Future<void> setDefaultVoiceId(String voiceId) async {
     try {
-      await _channel.invokeMethod<void>('setDefaultVoiceId', {'voiceId': voiceId});
+      await _channel.invokeMethod<void>('setDefaultVoiceId', {
+        'voiceId': voiceId,
+      });
     } on MissingPluginException {
       // No-op on non-Android hosts
     }
@@ -130,31 +144,37 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
   }
 
   @override
-  Future<void> openTtsSettings() async {
+  Future<SettingsDestination> openTtsSettings({bool general = false}) async {
     try {
-      await _channel.invokeMethod<void>('openTtsSettings');
-    } on MissingPluginException {
-      // No-op
+      final route = await _channel.invokeMethod<String>('openTtsSettings', {
+        'general': general,
+      });
+      return switch (route) {
+        'tts' => SettingsDestination.tts,
+        'manual' => SettingsDestination.manual,
+        'general' => SettingsDestination.general,
+        _ => SettingsDestination.failed,
+      };
+    } on Exception {
+      return SettingsDestination.failed;
+    }
+  }
+
+  Future<bool> _openBackgroundSettings(String method) async {
+    try {
+      return await _channel.invokeMethod<bool>(method) ?? false;
+    } on Exception {
+      return false;
     }
   }
 
   @override
-  Future<void> openHyperOsBatterySettings() async {
-    try {
-      await _channel.invokeMethod<void>('openHyperOsBatterySettings');
-    } on MissingPluginException {
-      // No-op
-    }
-  }
+  Future<bool> openHyperOsBatterySettings() =>
+      _openBackgroundSettings('openHyperOsBatterySettings');
 
   @override
-  Future<void> openHyperOsAutoStartSettings() async {
-    try {
-      await _channel.invokeMethod<void>('openHyperOsAutoStartSettings');
-    } on MissingPluginException {
-      // No-op
-    }
-  }
+  Future<bool> openHyperOsAutoStartSettings() =>
+      _openBackgroundSettings('openHyperOsAutoStartSettings');
 
   @override
   Future<void> startPreview({

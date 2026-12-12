@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'package:qwen_voice/models/reading_setup.dart';
 import 'package:qwen_voice/screens/braun_voice_home.dart';
 
 import 'fake_voice_platform_bridge.dart';
@@ -183,7 +184,7 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 500));
     expect(
-      find.byKey(const ValueKey('default_mark_zh_story_warm')),
+      find.byKey(const ValueKey('voice_row_zh_narrator_calm')),
       findsOneWidget,
     );
     await _saveRepaintBoundary(tester, boundaryKey, 'playing_picker.png');
@@ -209,13 +210,6 @@ void main() {
     await drag.cancel();
     await tester.pumpAndSettle();
 
-    // Capture both default states without changing the line, voice or palette.
-    await _saveRepaintBoundary(tester, boundaryKey, 'default_unselected.png');
-    await tester.tap(find.byKey(const Key('default_voice_pill')));
-    await tester.pumpAndSettle();
-    expect(find.text('默认音色'), findsOneWidget);
-    await _saveRepaintBoundary(tester, boundaryKey, 'default_selected.png');
-
     // 3. Unenabled System TTS Prompt Bar state (温润女播音 · 未启用引导态)
     final fakeUnenabled = FakeVoicePlatformBridge(systemDefaultTts: false);
     await tester.pumpWidget(
@@ -239,6 +233,50 @@ void main() {
       '03_unenabled_tts_prompt.png',
     );
 
+    Future<void> capture(String name) =>
+        _saveRepaintBoundary(tester, boundaryKey, 'setup/$name.png');
+    Future<void> tapKey(String name) async {
+      await tester.tap(find.byKey(Key(name)));
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> resume() async {
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+    }
+
+    await capture('01_home');
+    await tapKey('open_tts_settings_btn');
+    await capture('02_guide');
+    await tapKey('launch_reading_settings');
+    await resume();
+    await capture('03_continue');
+    fakeUnenabled.destination = SettingsDestination.manual;
+    await tapKey('open_tts_settings_btn');
+    await capture('04_manual');
+    fakeUnenabled.destination = SettingsDestination.failed;
+    await tapKey('launch_reading_settings');
+    await capture('05_failure');
+    fakeUnenabled.destination = SettingsDestination.tts;
+    await tapKey('launch_reading_settings');
+    fakeUnenabled.systemDefaultTts = null;
+    await resume();
+    await capture('06_unknown');
+    fakeUnenabled.systemDefaultTts = true;
+    await tapKey('open_tts_settings_btn');
+    expect(find.text('已设置'), findsOneWidget);
+    await capture('07_success');
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
+    await capture('08_ready');
+    await tapKey('system_settings_btn');
+    await capture('09_settings');
+    await tester.tapAt(const Offset(20, 40));
+    await tester.pumpAndSettle();
+    fakeUnenabled.systemDefaultTts = false;
+    await resume();
+
     // Open the voice selector from the title.
     await tester.tap(find.byKey(const Key('voice_title_picker_trigger')));
     await tester.pumpAndSettle();
@@ -247,8 +285,18 @@ void main() {
       boundaryKey,
       '04_voice_picker_sheet.png',
     );
+    await tester.tap(find.text('沉稳男旁白'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 550));
+    expect(fakeUnenabled.defaultVoiceId, 'zh_narrator_calm');
+    expect(find.text('试听中'), findsNothing);
+    await _saveRepaintBoundary(tester, boundaryKey, 'compare.png');
+    await tapKey('voice_row_zh_narrator_calm');
+    await _saveRepaintBoundary(tester, boundaryKey, 'chosen_picker.png');
     await tester.tapAt(const Offset(20, 40));
     await tester.pumpAndSettle();
+    await _saveRepaintBoundary(tester, boundaryKey, 'chosen.png');
+    await tapKey('prev_voice_btn');
 
     await tester.tap(find.byKey(const Key('system_settings_btn')));
     await tester.pumpAndSettle();

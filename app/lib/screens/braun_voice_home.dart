@@ -5,9 +5,12 @@ import 'package:material_ui/material_ui.dart';
 
 import '../models/passage_timeline.dart';
 import '../models/voice_models.dart';
+import '../models/reading_setup.dart';
 import '../services/tts_platform_channel.dart';
 import '../theme/morandi_palettes.dart';
-import '../widgets/bottom_sheets.dart';
+import '../widgets/excerpt_editor_sheet.dart';
+import '../widgets/reading_settings_sheet.dart';
+import '../widgets/voice_list_sheet.dart';
 import '../widgets/player_controls.dart';
 import '../widgets/voice_header.dart';
 import '../widgets/vertical_glass_vernier.dart';
@@ -31,25 +34,32 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   StreamSubscription<PreviewPlaybackEvent>? _playbackSub;
 
   List<VoiceItem> _voices = VoiceItem.fallbackDefaults();
-  int _voiceIndex = 0;
-  String _defaultVoiceId = 'zh_story_warm';
-  bool _isSystemDefaultTts = false;
+  late final _playback = ValueNotifier<VoicePlayback>((
+    voice: _voices.first,
+    playing: false,
+    amplitude: 0.0,
+  ));
+  VoiceItem get _currentVoice => _playback.value.voice;
+  bool get _isPlaying => _playback.value.playing;
+  VoiceItem? _pendingVoice;
+  int _selectionRevision = 0;
+  late Future<void> _voiceLoad;
+  final _reading = ReadingSetupState();
+  Timer? _confirmationTimer;
+  Future<SettingsDestination>? _launch;
+  bool _configuring = false;
+  int _refreshRevision = 0;
   double _speechRate = 1.25;
   EngineStatus _engineStatus = const EngineStatus(ready: true);
 
   late PassageTimeline _timeline;
   SamplePassage get _passage => _timeline.passage;
 
-  bool _isPlaying = false;
   double? _scrubProgress;
   double _progress = 0.0;
-  double _amplitude = 0.0;
   int _totalSeconds = 12;
 
   MorandiPalette _fromPalette = MorandiPalette.dustyRose;
-
-  VoiceItem get _currentVoice =>
-      _voices[_voiceIndex.clamp(0, _voices.length - 1)];
 
   @override
   void initState() {
@@ -61,13 +71,15 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     );
     _recomputeEstimatedSeconds();
     _subscribePlayback();
-    _hydrateFromNative();
+    _voiceLoad = _hydrateFromNative();
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _confirmationTimer?.cancel();
     _playbackSub?.cancel();
+    _playback.dispose();
     _bridge.stopPreview();
     super.dispose();
   }
@@ -86,8 +98,12 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       (event) {
         if (!mounted) return;
         setState(() {
-          _isPlaying = event.playing;
-          _amplitude = event.playing ? event.amplitude : 0.0;
+          final playing = event.playing && !event.completed;
+          _playback.value = (
+            voice: _currentVoice,
+            playing: playing,
+            amplitude: playing ? event.amplitude : 0.0,
+          );
           if (event.progress >= 0.0) {
             _progress = event.progress.clamp(0.0, 1.0);
           }
@@ -95,7 +111,6 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
             _totalSeconds = (event.totalMs / 1000).round().clamp(1, 3599);
           }
           if (event.completed) {
-            _isPlaying = false;
             _progress = 0.0;
           }
         });
@@ -107,16 +122,17 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   }
 
   Future<void> _hydrateFromNative() async {
+    final revision = _refreshRevision;
     final (
       engineStatus,
       loadedVoices,
-      isDefaultEngine,
+      setup,
       savedDefaultVoiceId,
       savedRate,
     ) = await (
       _bridge.getEngineStatus(),
       _bridge.listVoices(),
-      _bridge.isDefaultTtsEngine(),
+      _bridge.readingSetup(),
       _bridge.getDefaultVoiceId(),
       _bridge.getSpeechRate(),
     ).wait;
@@ -132,13 +148,12 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     final activeVoice = voices[initialIdx];
 
     setState(() {
-      _engineStatus = engineStatus;
+      if (revision == _refreshRevision) {
+        _engineStatus = engineStatus;
+        _reading.refresh(setup, modelReady: engineStatus.ready);
+      }
       _voices = voices;
-      _voiceIndex = initialIdx;
-      _defaultVoiceId = matchedIdx >= 0
-          ? savedDefaultVoiceId
-          : activeVoice.voiceId;
-      _isSystemDefaultTts = isDefaultEngine;
+      _playback.value = (voice: activeVoice, playing: false, amplitude: 0.0);
       _speechRate = _snapSpeed(savedRate);
       _fromPalette = activeVoice.palette;
       if (!_passage.isCustom) {
@@ -151,22 +166,78 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   }
 
   Future<void> _refreshSystemTtsStatus() async {
-    final (enabled, status) = await (
-      _bridge.isDefaultTtsEngine(),
+    final revision = ++_refreshRevision;
+    // A rapid return can race the method-channel response.
+    await _launch;
+    if (!mounted || revision != _refreshRevision) return;
+    final (setup, status) = await (
+      _bridge.readingSetup(),
       _bridge.getEngineStatus(),
     ).wait;
-    if (!mounted) return;
+    if (!mounted || revision != _refreshRevision) return;
     final becameReady = !_engineStatus.ready && status.ready;
-    if (enabled != _isSystemDefaultTts ||
-        status.ready != _engineStatus.ready ||
-        status.error != _engineStatus.error) {
-      setState(() {
-        _isSystemDefaultTts = enabled;
-        _engineStatus = status;
+    setState(() {
+      _engineStatus = status;
+      _reading.refresh(setup, modelReady: status.ready);
+    });
+    _confirmationTimer?.cancel();
+    if (_reading.prompt == ReadingPrompt.confirmed) {
+      _confirmationTimer = Timer(const Duration(seconds: 3), () {
+        if (mounted) setState(_reading.dismissConfirmation);
       });
     }
     if (becameReady) {
-      await _hydrateFromNative();
+      _voiceLoad = _hydrateFromNative();
+      await _voiceLoad;
+    }
+  }
+
+  Future<SettingsDestination> _launchSettings(bool general) async {
+    final route = await _bridge.openTtsSettings(general: general);
+    if (route == SettingsDestination.tts ||
+        route == SettingsDestination.general) {
+      _reading.openedSettings();
+    }
+    return route;
+  }
+
+  Future<void> _enableReading({bool showGuide = false}) async {
+    if (_configuring) return;
+    _configuring = true;
+    try {
+      if (!showGuide && _reading.prompt == ReadingPrompt.unknown) {
+        await _refreshSystemTtsStatus();
+        if (!mounted || _reading.prompt != ReadingPrompt.unknown) return;
+        showGuide = true;
+      }
+      final setup = _reading.snapshot;
+      if (showGuide || (!setup.opened && setup.enabled != true)) {
+        final proceed = await showReadingGuide(
+          context: context,
+          palette: _currentVoice.palette,
+        );
+        if (!mounted || proceed != true) return;
+      }
+      var general = false;
+      while (mounted) {
+        _launch = _launchSettings(general);
+        final route = await _launch;
+        if (!mounted ||
+            route == SettingsDestination.tts ||
+            route == SettingsDestination.general) {
+          return;
+        }
+        final retry = await showReadingGuide(
+          context: context,
+          palette: _currentVoice.palette,
+          fallback: route,
+        );
+        if (retry != true) return;
+        general = route == SettingsDestination.manual;
+      }
+    } finally {
+      _launch = null;
+      _configuring = false;
     }
   }
 
@@ -195,60 +266,54 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   }
 
   Future<void> _switchVoiceByDelta(int delta) async {
-    if (_voices.length <= 1) return;
-    final nextIdx = (_voiceIndex + delta + _voices.length) % _voices.length;
-    await _selectVoiceAt(nextIdx);
+    // Resolve relative to the persisted selection, never to the fallback list.
+    await _voiceLoad;
+    if (!mounted || _voices.length <= 1) return;
+    final index = _voices.indexOf(_pendingVoice ?? _currentVoice);
+    await _selectVoice(_voices[(index + delta) % _voices.length]);
   }
 
-  Future<void> _selectVoiceAt(
-    int newIndex, {
-    bool startAudition = false,
-  }) async {
-    if (newIndex < 0 || newIndex >= _voices.length) return;
-    final wasPlaying = _isPlaying;
-    final nextVoice = _voices[newIndex];
-    final keepPassage =
-        _passage.isCustom || nextVoice.languageTag == _currentVoice.languageTag;
-    final resumeFrom = wasPlaying && keepPassage
-        ? _timeline.startOf(_activeLineIndex())
-        : 0.0;
-    final prevPalette = _currentVoice.palette;
-
-    if (wasPlaying) {
-      await _bridge.stopPreview();
+  Future<void> _selectVoice(VoiceItem voice, {bool fromSheet = false}) async {
+    if (_pendingVoice == null && voice == _currentVoice) {
+      if (fromSheet) await _togglePlayPause();
+      return;
     }
+    if (!_engineStatus.ready) return;
+    // MethodChannel writes are ordered. Only the latest tap should start audio.
+    final revision = ++_selectionRevision;
+    _pendingVoice = voice;
+    try {
+      await _bridge.setDefaultVoiceId(voice.voiceId);
+    } on PlatformException {
+      if (mounted && revision == _selectionRevision) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('未能切换音色，请重试')));
+      }
+      return;
+    } finally {
+      if (revision == _selectionRevision) _pendingVoice = null;
+    }
+    if (!mounted || revision != _selectionRevision) return;
 
-    if (!mounted) return;
     HapticFeedback.selectionClick();
-
+    final keep =
+        _passage.isCustom || voice.languageTag == _currentVoice.languageTag;
+    final play =
+        (_isPlaying || fromSheet) &&
+        WidgetsBinding.instance.lifecycleState != AppLifecycleState.paused;
+    final resume = play && keep ? _timeline.startOf(_activeLineIndex()) : 0.0;
     setState(() {
-      _fromPalette = prevPalette;
-      _voiceIndex = newIndex;
-      _isPlaying = false;
-      _progress = 0.0;
-      if (!keepPassage) {
+      _fromPalette = _currentVoice.palette;
+      _playback.value = (voice: voice, playing: false, amplitude: 0.0);
+      _progress = 0;
+      if (!keep) {
         _timeline = PassageTimeline(
-          SamplePassage.defaultForVoice(nextVoice.voiceId),
+          SamplePassage.defaultForVoice(voice.voiceId),
         );
       }
       _recomputeEstimatedSeconds();
     });
-
-    if (startAudition || wasPlaying) {
-      await _startPreview(startProgress: resumeFrom);
-    }
-  }
-
-  Future<void> _setAsDefaultVoice(VoiceItem voice) async {
-    HapticFeedback.mediumImpact();
-    try {
-      await _bridge.setDefaultVoiceId(voice.voiceId);
-      if (mounted) setState(() => _defaultVoiceId = voice.voiceId);
-    } on PlatformException {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('默认音色保存失败，请重试')));
-    }
+    if (play) await _startPreview(startProgress: resume);
   }
 
   Future<void> _cycleSpeed() async {
@@ -286,7 +351,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     }
     final p = startProgress.clamp(0.0, 0.92);
     setState(() {
-      _isPlaying = true;
+      _playback.value = (voice: _currentVoice, playing: true, amplitude: 0.0);
       _progress = p;
     });
     await _bridge.startPreview(
@@ -298,7 +363,13 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   }
 
   Future<void> _stopPreview() async {
-    setState(() => _isPlaying = false);
+    setState(
+      () => _playback.value = (
+        voice: _currentVoice,
+        playing: false,
+        amplitude: 0.0,
+      ),
+    );
     await _bridge.stopPreview();
   }
 
@@ -307,25 +378,14 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     await _startPreview(startProgress: _timeline.startOf(lineIndex));
   }
 
-  void _openVoiceSheet() {
-    showVoiceListSheet(
+  Future<void> _openVoiceSheet() async {
+    await _voiceLoad;
+    if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+    await showVoiceListSheet(
       context: context,
       voices: _voices,
-      currentVoice: _currentVoice,
-      defaultVoiceId: _defaultVoiceId,
-      onSelectVoice: (voice) {
-        final idx = _voices.indexWhere((v) => v.voiceId == voice.voiceId);
-        if (idx >= 0) {
-          _selectVoiceAt(idx, startAudition: true);
-        }
-      },
-      onSetDefaultVoice: (voice) {
-        final idx = _voices.indexWhere((v) => v.voiceId == voice.voiceId);
-        if (idx >= 0 && idx != _voiceIndex) {
-          _selectVoiceAt(idx);
-        }
-        _setAsDefaultVoice(voice);
-      },
+      playback: _playback,
+      onTap: (voice) => _selectVoice(voice, fromSheet: true),
     );
   }
 
@@ -345,15 +405,16 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     );
   }
 
-  void _openHyperOsSheet() {
-    showHyperOsInfoSheet(
+  Future<void> _openSettings() async {
+    final action = await showReadingSettings(
       context: context,
       palette: _currentVoice.palette,
-      isSystemDefaultTts: _isSystemDefaultTts,
-      onOpenTtsSettings: _bridge.openTtsSettings,
-      onOpenBatterySettings: _bridge.openHyperOsBatterySettings,
-      onOpenAutoStartSettings: _bridge.openHyperOsAutoStartSettings,
+      setup: _reading.snapshot,
+      openBattery: _bridge.openHyperOsBatterySettings,
+      openAutoStart: _bridge.openHyperOsAutoStartSettings,
     );
+    if (!mounted || action == null) return;
+    await _enableReading(showGuide: action == ReadingSettingsAction.guide);
   }
 
   int _activeLineIndex() {
@@ -406,12 +467,10 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
                         VoiceHeader(
                           palette: pal,
                           voice: _currentVoice,
-                          isDefault: _currentVoice.voiceId == _defaultVoiceId,
                           compact: compact,
                           playing: _isPlaying,
-                          amplitude: _amplitude,
+                          amplitude: _playback.value.amplitude,
                           onSelect: _openVoiceSheet,
-                          onSetDefault: () => _setAsDefaultVoice(_currentVoice),
                         ),
                         Expanded(child: _buildReader(pal)),
                         PlayerControls(
@@ -420,10 +479,10 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
                           playing: _isPlaying,
                           speed: _formatSpeed(_speechRate),
                           engineStatus: _engineStatus,
-                          isSystemDefault: _isSystemDefaultTts,
+                          prompt: _reading.prompt,
                           onEdit: _openExcerptSheet,
-                          onSettings: _openHyperOsSheet,
-                          onEnable: _bridge.openTtsSettings,
+                          onSettings: _openSettings,
+                          onEnable: _enableReading,
                           onSpeed: _cycleSpeed,
                           onSkip: _switchVoiceByDelta,
                           onPlay: _togglePlayPause,
