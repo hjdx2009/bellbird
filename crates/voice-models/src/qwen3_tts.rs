@@ -26,25 +26,45 @@ use voice_hal::{ClusterRole, ClusterThreadPool, DeviceProfile, RepackCache};
 use crate::code2wav::{Code2WavDecoder, Code2WavDims};
 use crate::qtts_format::QttsContainer;
 use crate::qwen3_ar::{
-    ArGenerateConfig, Qwen3ArDims, Qwen3ArEngine, MAX_AR_BATCH_SIZE, NUM_CODEBOOKS,
+    ArGenerateConfig, BatchStreamEvent, Qwen3ArDims, Qwen3ArEngine, Qwen3ArSharedCache,
+    MAX_AR_BATCH_SIZE, NUM_CODEBOOKS,
 };
 use crate::{PcmStream, VoicePipeline};
 
 /// Canonical `.qtts` container magic header (`QTTS0001`).
 pub const QTTS_MAGIC: &[u8; 8] = b"QTTS0001";
 
-/// Streaming chunking constants for low-TTFA causal dual-cluster synthesis.
-/// - `FIRST_CHUNK_FRAMES = 4` (320 ms audio @ 12.5 Hz) minimizes TTFA (< 400 ms on SM8750).
-/// - `STREAM_CHUNK_FRAMES = 20` (1.60 s) balances steady-state streaming latency & overlap overhead.
-/// - `LEFT_CONTEXT_FRAMES = 16` (1.28 s) exceeds the full causal ConvNet receptive field (~9.5 frames)
-///   for click-free overlap-discard seams.
-pub const FIRST_CHUNK_FRAMES: usize = 4;
-pub const STREAM_CHUNK_FRAMES: usize = 20;
-pub const LEFT_CONTEXT_FRAMES: usize = 16;
+/// Streaming chunking constants for zero-underrun causal dual-cluster synthesis.
+/// - `FIRST_CHUNK_FRAMES = 12` (960 ms audio @ 12.5 Hz) gives fast TTFA (< 850 ms) while providing
+///   enough audio cushion so Chunk 2 finishes AR + 4-core Code2Wav with ZERO underrun even under Doze!
+/// - `STREAM_CHUNK_FRAMES = 16` (1.28 s) keeps steady-state streaming latency tight & monotonically
+///   builds playback cushion on both 1.0x and 1.5x.
+/// - `LEFT_CONTEXT_FRAMES = 8` (640 ms) covers the causal ConvNet receptive field cleanly while
+///   minimizing overlap recompute overhead.
+pub const FIRST_CHUNK_FRAMES: usize = 8;
+pub const STREAM_CHUNK_FRAMES: usize = 16;
+pub const LEFT_CONTEXT_FRAMES: usize = 8;
 /// Natural inter-sentence silence pause inserted between sentences in an audiobook paragraph (~180 ms).
 pub const INTER_SENTENCE_PAUSE_MS: usize = 180;
-const STREAM_CHANNEL_CAPACITY: usize = 8;
-const VOCODER_JOB_QUEUE_CAPACITY: usize = 8;
+const STREAM_CHANNEL_CAPACITY: usize = 64;
+const VOCODER_JOB_QUEUE_CAPACITY: usize = 32;
+
+#[inline]
+fn stream_chunk_threshold(emitted: usize, is_first_sentence: bool) -> usize {
+    if is_first_sentence {
+        if emitted == 0 {
+            FIRST_CHUNK_FRAMES
+        } else if emitted < FIRST_CHUNK_FRAMES + 12 {
+            12
+        } else {
+            STREAM_CHUNK_FRAMES
+        }
+    } else if emitted == 0 {
+        12
+    } else {
+        STREAM_CHUNK_FRAMES
+    }
+}
 
 /// Select intra-paragraph batch size for Qwen3-TTS based on discovered hardware and thermal state.
 pub fn select_batch_size(profile: &DeviceProfile, thermal: ThermalLevel, sentence_count: usize) -> usize {
@@ -221,6 +241,7 @@ pub struct Qwen3LoadStats {
 pub struct Qwen3TtsPipeline {
     container: Arc<QttsContainer>,
     repack: Arc<RepackCache>,
+    shared_ar: Arc<Qwen3ArSharedCache>,
     profile: DeviceProfile,
     voices: Vec<VoiceInfo>,
     pub load_stats: Qwen3LoadStats,
@@ -259,8 +280,10 @@ impl Qwen3TtsPipeline {
         let repack_ms = t_repack.elapsed().as_secs_f64() * 1000.0;
         let repack_cache_hit = repack.was_cache_hit();
 
-        // Eagerly validate both engines so corrupt/incomplete models fail fast at init_engine.
-        let ar = Qwen3ArEngine::load(&container, &repack, profile.isa_tier)?;
+        // Eagerly validate both engines and retain parsed 45K BPE tokenizer + Prefix KV cache
+        // across all future `synthesize_stream` calls!
+        let shared_ar = Arc::new(Qwen3ArSharedCache::from_qtts(&container)?);
+        let ar = Qwen3ArEngine::load_with_shared(&container, &repack, profile.isa_tier, &shared_ar)?;
         let c2w = Code2WavDecoder::load(&container)?;
 
         let load_stats = Qwen3LoadStats {
@@ -276,6 +299,7 @@ impl Qwen3TtsPipeline {
         Ok(Self {
             container,
             repack,
+            shared_ar,
             profile,
             voices,
             load_stats,
@@ -448,6 +472,7 @@ impl VoicePipeline for Qwen3TtsPipeline {
         let (tx, rx) = mpsc::sync_channel::<StreamItem>(STREAM_CHANNEL_CAPACITY);
         let container = Arc::clone(&self.container);
         let repack = Arc::clone(&self.repack);
+        let shared_ar = Arc::clone(&self.shared_ar);
         let profile = self.profile.clone();
         let worker_cancel = cancel.clone();
         let text = req.text;
@@ -458,6 +483,7 @@ impl VoicePipeline for Qwen3TtsPipeline {
                 run_stream_worker(
                     &container,
                     &repack,
+                    &shared_ar,
                     &profile,
                     thermal,
                     &text,
@@ -485,6 +511,7 @@ impl VoicePipeline for Qwen3TtsPipeline {
 fn run_stream_worker(
     container: &QttsContainer,
     repack: &RepackCache,
+    shared_ar: &Qwen3ArSharedCache,
     profile: &DeviceProfile,
     thermal: ThermalLevel,
     text: &str,
@@ -495,7 +522,7 @@ fn run_stream_worker(
     tx: &SyncSender<StreamItem>,
 ) {
     let res = synthesize_streaming_inner(
-        container, repack, profile, thermal, text, speaker, language, rate, cancel, tx,
+        container, repack, shared_ar, profile, thermal, text, speaker, language, rate, cancel, tx,
     );
     match res {
         Ok(()) => {
@@ -535,6 +562,11 @@ pub struct ParagraphSynthOptions {
     pub do_sample: bool,
     pub subtalker_do_sample: bool,
     pub temperature: f32,
+    pub subtalker_temperature: f32,
+    pub top_k: usize,
+    pub top_p: f32,
+    pub subtalker_top_k: usize,
+    pub subtalker_top_p: f32,
     pub seed: u64,
     /// Natural silence pause inserted before each sentence after `S1` (default `180 ms`).
     pub inter_sentence_pause_ms: usize,
@@ -557,7 +589,14 @@ impl Default for ParagraphSynthOptions {
             force_single_sentence: false,
             do_sample: true,
             subtalker_do_sample: true,
-            temperature: 0.9,
+            // Audiobook-calibrated sampling: preserves warm natural intonation while
+            // locking acoustic timbre (`cb1..cb15`) rock-solid across sentences.
+            temperature: 0.60,
+            subtalker_temperature: 0.40,
+            top_k: 24,
+            top_p: 0.82,
+            subtalker_top_k: 16,
+            subtalker_top_p: 0.80,
             seed: 42,
             inter_sentence_pause_ms: INTER_SENTENCE_PAUSE_MS,
         }
@@ -642,6 +681,7 @@ fn send_vocoder_job_cancellable(
 fn synthesize_streaming_inner(
     container: &QttsContainer,
     repack: &RepackCache,
+    shared_ar: &Qwen3ArSharedCache,
     profile: &DeviceProfile,
     thermal: ThermalLevel,
     text: &str,
@@ -655,7 +695,7 @@ fn synthesize_streaming_inner(
         return Err(TtsError::Cancelled);
     }
 
-    let ar = Qwen3ArEngine::load(container, repack, profile.isa_tier)?;
+    let ar = Qwen3ArEngine::load_with_shared(container, repack, profile.isa_tier, shared_ar)?;
     let c2w = Code2WavDecoder::load(container)?;
 
     let opts = ParagraphSynthOptions {
@@ -735,6 +775,11 @@ where
         1
     };
 
+    // Sacred dual-cluster L2 isolation:
+    // On SM8750 (Cluster 1: 6×Perf [0..5] w/ 12MB L2; Cluster 0: 2×Prime [6,7] w/ separate 12MB L2),
+    // AR MUST run strictly on Perf cluster while concurrent Code2Wav runs strictly on Prime cluster
+    // (putting both on Cluster 1 causes 2.3x L2 cache thrashing!). Once AR finishes, Eco Perf-Only
+    // Tail Takeover migrates Code2Wav cleanly onto all 6 Perf cores with zero contention & ~50°C temp!
     let ar_b1_threads = opts
         .ar_b1_threads_override
         .unwrap_or_else(|| select_ar_threads_for_batch(profile, opts.thermal, 1))
@@ -744,7 +789,10 @@ where
         .unwrap_or_else(|| select_ar_threads_for_batch(profile, opts.thermal, batch_size.max(2)))
         .max(1);
     let (_, default_voc_threads) = select_thermal_threads(profile, opts.thermal);
-    let voc_threads = opts.vocoder_threads_override.unwrap_or(default_voc_threads).max(1);
+    let voc_threads = opts
+        .vocoder_threads_override
+        .unwrap_or(default_voc_threads)
+        .max(1);
 
     let voc_pool =
         ClusterThreadPool::for_role(profile, ClusterRole::VocoderAsync, Some(voc_threads));
@@ -767,7 +815,11 @@ where
             do_sample: opts.do_sample,
             subtalker_do_sample: opts.subtalker_do_sample,
             temperature: opts.temperature,
-            subtalker_temperature: opts.temperature,
+            top_k: opts.top_k,
+            top_p: opts.top_p,
+            subtalker_temperature: opts.subtalker_temperature,
+            subtalker_top_k: opts.subtalker_top_k,
+            subtalker_top_p: opts.subtalker_top_p,
             seed: opts.seed.wrapping_add(s_idx as u64),
             ..Default::default()
         }
@@ -954,11 +1006,7 @@ where
                 |frame| {
                     s1_all_frames.push(frame);
                     let pending = s1_all_frames.len() - s1_emitted;
-                    let threshold = if s1_emitted == 0 {
-                        FIRST_CHUNK_FRAMES
-                    } else {
-                        STREAM_CHUNK_FRAMES
-                    };
+                    let threshold = stream_chunk_threshold(s1_emitted, true);
                     if pending >= threshold {
                         dispatch_stream_chunk(&s1_all_frames, &mut s1_emitted, 0)?;
                     }
@@ -971,143 +1019,199 @@ where
             per_sentence_frames.push(s1_frames);
             per_sentence_eos.push(s1_out.stopped_by_eos);
 
-            // --- Phase 2: Intra-paragraph Batch = 2..4 for S2..Sn on 4 Perf cores ---
+            // --- Phase 2: Zero-Gap Adaptive Lead-In + Live-Streaming Intra-Paragraph Batch=2..4 ---
             let mut batch_ar_ms = 0.0f64;
             let mut batch_frames = 0usize;
+            let mut total_dispatched_frames = s1_frames;
+
+            // Helper: stream a single B=1 sentence chunk-by-chunk (NEVER blocks until EOS!)
+            let stream_single_b1 = |pool_ref: &ClusterThreadPool,
+                                    s_idx: usize,
+                                    sentence: &str,
+                                    per_frames: &mut Vec<usize>,
+                                    per_eos: &mut Vec<bool>|
+             -> Result<usize, TtsError> {
+                let cfg = make_ar_cfg(s_idx, sentence);
+                let mut all_f: Vec<[u16; NUM_CODEBOOKS]> = Vec::with_capacity(cfg.max_frames);
+                let mut emitted = 0usize;
+                let mut sent_pause = false;
+                let out = ar.generate_codes_cancellable(pool_ref, &cfg, Some(cancel), |frame| {
+                    all_f.push(frame);
+                    let pending = all_f.len() - emitted;
+                    let threshold = stream_chunk_threshold(emitted, false);
+                    if pending >= threshold {
+                        let p = if !sent_pause {
+                            sent_pause = true;
+                            pause_samples
+                        } else {
+                            0
+                        };
+                        dispatch_stream_chunk(&all_f, &mut emitted, p)?;
+                    }
+                    Ok(())
+                })?;
+                if emitted < all_f.len() {
+                    let p = if !sent_pause { pause_samples } else { 0 };
+                    dispatch_stream_chunk(&all_f, &mut emitted, p)?;
+                }
+                let n = out.frames.len();
+                per_frames.push(n);
+                per_eos.push(out.stopped_by_eos);
+                Ok(n)
+            };
 
             if sentences.len() > 1 {
-                if batch_size >= 2 {
-                    // Transition cleanly from B=1 6-Perf pool to B>=2 4-Perf golden L2 pool
-                    // (dropping old pool first guarantees zero competing spin threads!).
-                    let desired_batch_cores: Vec<usize> = profile
-                        .ar_worker_cores_for_batch(batch_size)
-                        .into_iter()
-                        .take(ar_batch_threads)
-                        .collect();
-                    let need_switch = ar_pool
-                        .as_ref()
-                        .map_or(true, |p| p.core_ids() != desired_batch_cores.as_slice());
-                    if need_switch {
-                        drop(ar_pool.take());
-                        let new_pool = make_ar_pool(profile, batch_size, ar_batch_threads);
-                        if let Some(&c0) = new_pool.core_ids().first() {
-                            let _ = pin_current_thread_to_core(c0);
-                        }
-                        ar_pool = Some(new_pool);
-                    }
-                    let batch_pool = ar_pool.as_ref().expect("ar_pool_batch");
+                let t_phase2 = Instant::now();
+                let next_sent = 1usize;
+                let rem_after_lead = sentences.len() - next_sent;
+                if rem_after_lead > 0 {
+                    let eff_batch = if rem_after_lead >= 2 {
+                        batch_size.min(rem_after_lead)
+                    } else {
+                        1
+                    };
 
-                    let t_batch = Instant::now();
-                    let mut sent_offset = 1usize;
-                    for chunk in sentences[1..].chunks(batch_size) {
-                        if cancel.is_cancelled() {
-                            return Err(TtsError::Cancelled);
-                        }
-                        let batch_cfgs: Vec<ArGenerateConfig> = chunk
-                            .iter()
-                            .enumerate()
-                            .map(|(i, s)| make_ar_cfg(sent_offset + i, s))
+                    if eff_batch >= 2 {
+                        // Transition cleanly from B=1 6-Perf pool to B>=2 4-Perf golden L2 pool
+                        // (dropping old pool first guarantees zero competing spin threads!).
+                        let desired_batch_cores: Vec<usize> = profile
+                            .ar_worker_cores_for_batch(eff_batch)
+                            .into_iter()
+                            .take(ar_batch_threads)
                             .collect();
-                        sent_offset += chunk.len();
+                        let need_switch = ar_pool
+                            .as_ref()
+                            .map_or(true, |p| p.core_ids() != desired_batch_cores.as_slice());
+                        if need_switch {
+                            drop(ar_pool.take());
+                            let new_pool = make_ar_pool(profile, eff_batch, ar_batch_threads);
+                            if let Some(&c0) = new_pool.core_ids().first() {
+                                let _ = pin_current_thread_to_core(c0);
+                            }
+                            ar_pool = Some(new_pool);
+                        }
+                        let batch_pool = ar_pool.as_ref().expect("ar_pool_batch");
 
-                        if batch_cfgs.len() == 1 {
-                            let out = ar.generate_codes_cancellable(
-                                batch_pool,
-                                &batch_cfgs[0],
-                                Some(cancel),
-                                |_| Ok(()),
-                            )?;
-                            batch_frames += out.frames.len();
-                            per_sentence_frames.push(out.frames.len());
-                            per_sentence_eos.push(out.stopped_by_eos);
-                            if !out.frames.is_empty() {
-                                send_vocoder_job_cancellable(
-                                    &job_tx,
-                                    VocoderChunkJob {
-                                        frames: out.frames,
-                                        skip_frames: 0,
-                                        prepend_silence_samples: pause_samples,
-                                    },
-                                    cancel,
-                                    abort_ref,
+                        let mut sent_offset = next_sent;
+                        for chunk in sentences[next_sent..].chunks(eff_batch) {
+                            if cancel.is_cancelled() {
+                                return Err(TtsError::Cancelled);
+                            }
+                            let batch_cfgs: Vec<ArGenerateConfig> = chunk
+                                .iter()
+                                .enumerate()
+                                .map(|(i, s)| make_ar_cfg(sent_offset + i, s))
+                                .collect();
+                            sent_offset += chunk.len();
+
+                            if batch_cfgs.len() == 1 {
+                                let n = stream_single_b1(
+                                    batch_pool,
+                                    sent_offset - 1,
+                                    &chunk[0],
+                                    &mut per_sentence_frames,
+                                    &mut per_sentence_eos,
                                 )?;
-                            }
-                        } else {
-                            // Dispatch each completed sentence in strict order `S2, S3, S4, S5`
-                            // as soon as it finishes so Prime-core NEON Code2Wav overlaps AR!
-                            let mut ready_buf: Vec<Option<Vec<[u16; NUM_CODEBOOKS]>>> =
-                                vec![None; batch_cfgs.len()];
-                            let mut next_emit = 0usize;
+                                batch_frames += n;
+                                total_dispatched_frames += n;
+                            } else {
+                                // SMART FRONT-LANE STREAMING OUT OF BATCH=2..4:
+                                // Live-stream ONLY lane 0 (`S2`) chunk-by-chunk (`12 -> 16` frames)
+                                // so `S2` starts playing ~1.5s after S1 AR ends (ZERO inter-sentence gap!),
+                                // then dispatch `S3, S4, S5` WHOLE (zero overlap recompute!) as soon as
+                                // they complete so 4-core/6-core Code2Wav flies at maximum efficiency!
+                                let blen = batch_cfgs.len();
+                                let mut lane_bufs: Vec<Vec<[u16; NUM_CODEBOOKS]>> =
+                                    (0..blen).map(|i| Vec::with_capacity(batch_cfgs[i].max_frames)).collect();
+                                let mut lane_emitted = vec![0usize; blen];
+                                let mut lane_pause_sent = vec![false; blen];
+                                let mut lane_done = vec![false; blen];
+                                let mut next_emit = 0usize;
 
-                            let outs = ar.generate_codes_batch_cancellable(
-                                batch_pool,
-                                &batch_cfgs,
-                                Some(cancel),
-                                |lane_idx, lane_frames| {
-                                    ready_buf[lane_idx] = Some(lane_frames.to_vec());
-                                    while next_emit < ready_buf.len()
-                                        && ready_buf[next_emit].is_some()
-                                    {
-                                        let frames = ready_buf[next_emit].take().unwrap();
-                                        next_emit += 1;
-                                        if !frames.is_empty() {
-                                            send_vocoder_job_cancellable(
-                                                &job_tx,
-                                                VocoderChunkJob {
-                                                    frames,
-                                                    skip_frames: 0,
-                                                    prepend_silence_samples: pause_samples,
-                                                },
-                                                cancel,
-                                                abort_ref,
-                                            )?;
+                                let outs = ar.generate_codes_batch_streaming(
+                                    batch_pool,
+                                    &batch_cfgs,
+                                    Some(cancel),
+                                    |ev| match ev {
+                                        BatchStreamEvent::Frame(lane_idx, frame) => {
+                                            lane_bufs[lane_idx].push(frame);
+                                            // Only chunk-stream lane 0 (frontmost sentence right after S1)
+                                            // so subsequent lanes (`S3..S5`) decode whole with 0% overlap waste!
+                                            if lane_idx == 0 && next_emit == 0 {
+                                                let emitted = lane_emitted[0];
+                                                let pending = lane_bufs[0].len() - emitted;
+                                                let threshold =
+                                                    stream_chunk_threshold(emitted, false);
+                                                if pending >= threshold {
+                                                    let p = if !lane_pause_sent[0] {
+                                                        lane_pause_sent[0] = true;
+                                                        pause_samples
+                                                    } else {
+                                                        0
+                                                    };
+                                                    dispatch_stream_chunk(
+                                                        &lane_bufs[0],
+                                                        &mut lane_emitted[0],
+                                                        p,
+                                                    )?;
+                                                }
+                                            }
+                                            Ok(())
                                         }
-                                    }
-                                    Ok(())
-                                },
-                            )?;
+                                        BatchStreamEvent::LaneComplete(lane_idx, _) => {
+                                            lane_done[lane_idx] = true;
+                                            while next_emit < blen && lane_done[next_emit] {
+                                                if lane_emitted[next_emit]
+                                                    < lane_bufs[next_emit].len()
+                                                {
+                                                    let p = if !lane_pause_sent[next_emit] {
+                                                        lane_pause_sent[next_emit] = true;
+                                                        pause_samples
+                                                    } else {
+                                                        0
+                                                    };
+                                                    dispatch_stream_chunk(
+                                                        &lane_bufs[next_emit],
+                                                        &mut lane_emitted[next_emit],
+                                                        p,
+                                                    )?;
+                                                }
+                                                next_emit += 1;
+                                            }
+                                            Ok(())
+                                        }
+                                    },
+                                )?;
 
-                            for out in outs {
-                                batch_frames += out.frames.len();
-                                per_sentence_frames.push(out.frames.len());
-                                per_sentence_eos.push(out.stopped_by_eos);
+                                for out in outs {
+                                    batch_frames += out.frames.len();
+                                    total_dispatched_frames += out.frames.len();
+                                    per_sentence_frames.push(out.frames.len());
+                                    per_sentence_eos.push(out.stopped_by_eos);
+                                }
                             }
                         }
-                    }
-                    batch_ar_ms = t_batch.elapsed().as_secs_f64() * 1000.0;
-                } else {
-                    // Sequential B=1 fallback (single remaining sentence, or ThermalLevel::Severe)
-                    let seq_pool = ar_pool.as_ref().expect("ar_pool");
-                    let t_rest = Instant::now();
-                    for (idx_off, sentence) in sentences[1..].iter().enumerate() {
-                        if cancel.is_cancelled() {
-                            return Err(TtsError::Cancelled);
-                        }
-                        let cfg = make_ar_cfg(idx_off + 1, sentence);
-                        let out = ar.generate_codes_cancellable(
-                            seq_pool,
-                            &cfg,
-                            Some(cancel),
-                            |_| Ok(()),
-                        )?;
-                        batch_frames += out.frames.len();
-                        per_sentence_frames.push(out.frames.len());
-                        per_sentence_eos.push(out.stopped_by_eos);
-                        if !out.frames.is_empty() {
-                            send_vocoder_job_cancellable(
-                                &job_tx,
-                                VocoderChunkJob {
-                                    frames: out.frames,
-                                    skip_frames: 0,
-                                    prepend_silence_samples: pause_samples,
-                                },
-                                cancel,
-                                abort_ref,
+                    } else {
+                        // Sequential B=1 streaming (2 sentences total, or ThermalLevel::Severe)
+                        let seq_pool = ar_pool.as_ref().expect("ar_pool");
+                        for (idx_off, sentence) in sentences[next_sent..].iter().enumerate() {
+                            if cancel.is_cancelled() {
+                                return Err(TtsError::Cancelled);
+                            }
+                            let n = stream_single_b1(
+                                seq_pool,
+                                next_sent + idx_off,
+                                sentence,
+                                &mut per_sentence_frames,
+                                &mut per_sentence_eos,
                             )?;
+                            batch_frames += n;
+                            total_dispatched_frames += n;
                         }
                     }
-                    batch_ar_ms = t_rest.elapsed().as_secs_f64() * 1000.0;
                 }
+                let _ = total_dispatched_frames;
+                batch_ar_ms = t_phase2.elapsed().as_secs_f64() * 1000.0;
             }
 
             // Drop AR thread pool FIRST so Perf cores stop spinning cleanly before

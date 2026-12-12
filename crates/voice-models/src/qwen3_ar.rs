@@ -72,14 +72,16 @@ impl Default for ArGenerateConfig {
             min_frames: 2,
             non_streaming_mode: true,
             do_sample: true,
-            temperature: 0.9,
-            top_k: 50,
-            top_p: 1.0,
+            // Audiobook-calibrated sampling: keeps natural prosody while preventing
+            // dramatic delivery swings & acoustic timbre drift across sentences.
+            temperature: 0.60,
+            top_k: 24,
+            top_p: 0.82,
             repetition_penalty: 1.05,
             subtalker_do_sample: true,
-            subtalker_temperature: 0.9,
-            subtalker_top_k: 50,
-            subtalker_top_p: 1.0,
+            subtalker_temperature: 0.40,
+            subtalker_top_k: 16,
+            subtalker_top_p: 0.80,
             seed: 42,
         }
     }
@@ -126,6 +128,14 @@ impl ArTimingStats {
     pub fn steady_ar_rtf(&self) -> f64 {
         self.total_ms_per_frame() / 80.0
     }
+}
+
+/// Streaming event emitted during batched AR synthesis (`B = 1..=4`).
+pub enum BatchStreamEvent<'a> {
+    /// A newly generated 12.5 Hz RVQ frame for `lane_idx`.
+    Frame(usize, [u16; NUM_CODEBOOKS]),
+    /// `lane_idx` reached `CODEC_EOS_ID` or `max_frames`; slice contains all generated frames.
+    LaneComplete(usize, &'a [[u16; NUM_CODEBOOKS]]),
 }
 
 /// Output of `Qwen3ArEngine::generate_codes`: `[T, 16]` RVQ codes ready for `Code2Wav`.
@@ -294,17 +304,33 @@ pub struct Qwen3ArDims {
 
 /// Cached head-major KV snapshot for a speaker/language fixed prompt prefix (`0..prefix_tokens`),
 /// eliminating redundant Talker prefill on every subsequent sentence & warm synthesis call.
-struct PrefixKvSnapshot {
+pub struct PrefixKvSnapshot {
     prefix_tokens: usize,
     k_layers: Vec<Vec<f32>>, // [layer][kv_head * prefix_tokens * head_dim]
     v_layers: Vec<Vec<f32>>, // [layer][kv_head * prefix_tokens * head_dim]
+}
+
+/// Persistent process-wide AR state shared across `Qwen3TtsPipeline::synthesize_stream` calls
+/// so 45K BPE tokenizer parsing and speaker/language Prefix KV caches survive every utterance.
+pub struct Qwen3ArSharedCache {
+    pub tokenizer: Arc<Qwen3Tokenizer>,
+    prefix_kv_cache: Arc<Mutex<HashMap<(Option<u32>, Option<u32>), Arc<PrefixKvSnapshot>>>>,
+}
+
+impl Qwen3ArSharedCache {
+    pub fn from_qtts(container: &QttsContainer) -> Result<Self, TtsError> {
+        Ok(Self {
+            tokenizer: Arc::new(Qwen3Tokenizer::from_qtts(container)?),
+            prefix_kv_cache: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
 }
 
 /// Zero-copy `Qwen3-TTS-12Hz-1.7B-CustomVoice` AR engine borrowing weights directly from
 /// `QttsContainer` (`mmap`) and `RepackCache` (`mmap`).
 pub struct Qwen3ArEngine<'a> {
     pub dims: Qwen3ArDims,
-    pub tokenizer: Qwen3Tokenizer,
+    pub tokenizer: Arc<Qwen3Tokenizer>,
     backend: KleidiCpuBackend,
     text_embedding: EmbeddingTable<'a>,
     text_projection: TextProjectionWeights<'a>,
@@ -315,7 +341,7 @@ pub struct Qwen3ArEngine<'a> {
     cp: CodePredictorWeights<'a>,
     speaker_ids: HashMap<String, u32>,
     language_ids: HashMap<String, u32>,
-    prefix_kv_cache: Mutex<HashMap<(Option<u32>, Option<u32>), Arc<PrefixKvSnapshot>>>,
+    prefix_kv_cache: Arc<Mutex<HashMap<(Option<u32>, Option<u32>), Arc<PrefixKvSnapshot>>>>,
 }
 
 impl<'a> Qwen3ArEngine<'a> {
@@ -325,7 +351,18 @@ impl<'a> Qwen3ArEngine<'a> {
         repack: &'a RepackCache,
         isa: IsaTier,
     ) -> Result<Self, TtsError> {
-        let tokenizer = Qwen3Tokenizer::from_qtts(container)?;
+        let shared = Qwen3ArSharedCache::from_qtts(container)?;
+        Self::load_with_shared(container, repack, isa, &shared)
+    }
+
+    /// Zero-parse load reusing a persistent `Qwen3ArSharedCache` (tokenizer + Prefix KV cache).
+    pub fn load_with_shared(
+        container: &'a QttsContainer,
+        repack: &'a RepackCache,
+        isa: IsaTier,
+        shared: &Qwen3ArSharedCache,
+    ) -> Result<Self, TtsError> {
+        let tokenizer = Arc::clone(&shared.tokenizer);
         let text_embedding = load_embedding(container, "talker.model.text_embedding.weight")?;
         let talker_codec_embedding =
             load_embedding(container, "talker.model.codec_embedding.weight")?;
@@ -486,7 +523,7 @@ impl<'a> Qwen3ArEngine<'a> {
             cp,
             speaker_ids,
             language_ids,
-            prefix_kv_cache: Mutex::new(HashMap::new()),
+            prefix_kv_cache: Arc::clone(&shared.prefix_kv_cache),
         })
     }
 
@@ -895,6 +932,25 @@ impl<'a> Qwen3ArEngine<'a> {
     where
         F: FnMut(usize, &[[u16; NUM_CODEBOOKS]]) -> Result<(), TtsError>,
     {
+        self.generate_codes_batch_streaming(pool, requests, cancel, |ev| match ev {
+            BatchStreamEvent::Frame(_, _) => Ok(()),
+            BatchStreamEvent::LaneComplete(idx, frames) => on_lane_complete(idx, frames),
+        })
+    }
+
+    /// Live-streaming batched AR synthesis invoking `on_event` for every newly generated frame AND
+    /// every lane completion, allowing the frontmost sentence in a batch to stream immediately into
+    /// `Code2Wav` with ZERO inter-sentence stall!
+    pub fn generate_codes_batch_streaming<F>(
+        &self,
+        pool: &ClusterThreadPool,
+        requests: &[ArGenerateConfig],
+        cancel: Option<&CancelToken>,
+        mut on_event: F,
+    ) -> Result<Vec<ArGenerateOutput>, TtsError>
+    where
+        F: FnMut(BatchStreamEvent<'_>) -> Result<(), TtsError>,
+    {
         if requests.is_empty() {
             return Ok(Vec::new());
         }
@@ -904,8 +960,10 @@ impl<'a> Qwen3ArEngine<'a> {
             }
         }
         if requests.len() == 1 {
-            let out = self.generate_codes_cancellable(pool, &requests[0], cancel, |_| Ok(()))?;
-            on_lane_complete(0, &out.frames)?;
+            let out = self.generate_codes_cancellable(pool, &requests[0], cancel, |frame| {
+                on_event(BatchStreamEvent::Frame(0, frame))
+            })?;
+            on_event(BatchStreamEvent::LaneComplete(0, &out.frames))?;
             return Ok(vec![out]);
         }
 
@@ -914,12 +972,19 @@ impl<'a> Qwen3ArEngine<'a> {
         for (chunk_idx, chunk) in requests.chunks(MAX_AR_BATCH_SIZE).enumerate() {
             let base = chunk_idx * MAX_AR_BATCH_SIZE;
             if chunk.len() == 1 {
-                let out = self.generate_codes_cancellable(pool, &chunk[0], cancel, |_| Ok(()))?;
-                on_lane_complete(base, &out.frames)?;
+                let out = self.generate_codes_cancellable(pool, &chunk[0], cancel, |frame| {
+                    on_event(BatchStreamEvent::Frame(base, frame))
+                })?;
+                on_event(BatchStreamEvent::LaneComplete(base, &out.frames))?;
                 all_outputs.push(out);
             } else {
-                let mut group = self.run_batch_group(pool, chunk, cancel, |local_idx, frames| {
-                    on_lane_complete(base + local_idx, frames)
+                let mut group = self.run_batch_group(pool, chunk, cancel, |ev| match ev {
+                    BatchStreamEvent::Frame(local_idx, frame) => {
+                        on_event(BatchStreamEvent::Frame(base + local_idx, frame))
+                    }
+                    BatchStreamEvent::LaneComplete(local_idx, frames) => {
+                        on_event(BatchStreamEvent::LaneComplete(base + local_idx, frames))
+                    }
                 })?;
                 all_outputs.append(&mut group);
             }
@@ -932,10 +997,10 @@ impl<'a> Qwen3ArEngine<'a> {
         pool: &ClusterThreadPool,
         requests: &[ArGenerateConfig],
         cancel: Option<&CancelToken>,
-        mut on_lane_complete: F,
+        mut on_event: F,
     ) -> Result<Vec<ArGenerateOutput>, TtsError>
     where
-        F: FnMut(usize, &[[u16; NUM_CODEBOOKS]]) -> Result<(), TtsError>,
+        F: FnMut(BatchStreamEvent<'_>) -> Result<(), TtsError>,
     {
         let batch = requests.len();
         debug_assert!((2..=MAX_AR_BATCH_SIZE).contains(&batch));
@@ -1106,10 +1171,10 @@ impl<'a> Qwen3ArEngine<'a> {
             if cb0[b] == CODEC_EOS_ID {
                 stopped_by_eos[b] = true;
                 finished[b] = true;
-                on_lane_complete(b, &frames[b])?;
+                on_event(BatchStreamEvent::LaneComplete(b, &frames[b]))?;
             } else if requests[b].max_frames == 0 {
                 finished[b] = true;
-                on_lane_complete(b, &frames[b])?;
+                on_event(BatchStreamEvent::LaneComplete(b, &frames[b]))?;
             }
         }
 
@@ -1173,10 +1238,12 @@ impl<'a> Qwen3ArEngine<'a> {
             active_talker.clear();
             for (a, &b) in active_cp.iter().enumerate() {
                 cp_total_ms[b] += cp_share;
-                frames[b].push(batch_frames[a]);
+                let frame = batch_frames[a];
+                frames[b].push(frame);
+                on_event(BatchStreamEvent::Frame(b, frame))?;
                 if frames[b].len() >= requests[b].max_frames {
                     finished[b] = true;
-                    on_lane_complete(b, &frames[b])?;
+                    on_event(BatchStreamEvent::LaneComplete(b, &frames[b]))?;
                 } else {
                     active_talker.push((a, b));
                 }
@@ -1267,7 +1334,7 @@ impl<'a> Qwen3ArEngine<'a> {
                 if next_cb0 == CODEC_EOS_ID {
                     stopped_by_eos[b] = true;
                     finished[b] = true;
-                    on_lane_complete(b, &frames[b])?;
+                    on_event(BatchStreamEvent::LaneComplete(b, &frames[b]))?;
                 }
             }
         }

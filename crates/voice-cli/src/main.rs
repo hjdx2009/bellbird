@@ -28,9 +28,10 @@ use voice_models::qtts_format::{ModelArch, QttsContainer};
 use voice_models::qwen3_ar::{write_codes_bin, ArGenerateConfig, Qwen3ArEngine};
 use voice_models::qwen3_tts::{
     resolve_voice_and_language, split_balanced_sentences, synthesize_paragraph_f32,
-    ParagraphSynthOptions, INTER_SENTENCE_PAUSE_MS,
+    ParagraphSynthOptions, Qwen3TtsPipeline, INTER_SENTENCE_PAUSE_MS,
 };
-use voice_models::voxcpm15::{VoxCpm15Engine, VoxCpmGenerateConfig};
+use voice_models::voxcpm15::{VoxCpm15Engine, VoxCpm15Pipeline, VoxCpmGenerateConfig};
+use voice_models::VoicePipeline;
 
 const DEFAULT_AUDIOBOOK_PARAGRAPH: &str = "夜色如墨，风穿过青石长街，远处的灯笼在雨雾里轻轻摇晃。他停下脚步，抬头望向黑沉沉的屋檐，心里忽然升起一丝不安。片刻后，一阵急促的马蹄声从巷口传来，打破了整条街的寂静。门扉吱呀一声被推开，微弱的烛光映出一张苍白而沉静的脸。两人对视片刻，谁也没有先开口，只有檐角的雨水滴答作响。";
 
@@ -46,6 +47,7 @@ fn main() {
         "synth" => run_synth(&args[2..]),
         "bench-paragraph" => run_bench_paragraph(&args[2..]),
         "stress" => run_stress(&args[2..]),
+        "stream-sim" => run_stream_sim(&args[2..]),
         "profile" => print_profile(&DeviceProfile::probe()),
         other => {
             eprintln!("Unknown subcommand: {other}");
@@ -786,6 +788,7 @@ fn run_synth(args: &[String]) {
         temperature,
         seed,
         inter_sentence_pause_ms: pause_ms,
+        ..Default::default()
     };
 
     let (pcm_f32, stats) = synthesize_paragraph_f32(
@@ -922,6 +925,7 @@ fn run_bench_paragraph(args: &[String]) {
         temperature,
         seed,
         inter_sentence_pause_ms: pause_ms,
+        ..Default::default()
     };
 
     let (pcm_f32, stats) = synthesize_paragraph_f32(
@@ -1297,5 +1301,159 @@ fn run_stress(args: &[String]) {
     if let Some(wav_path) = out_wav {
         write_wav_pcm16_mono(&wav_path, out_sr, &all_pcm).expect("write stress WAV");
         println!("  Saved full stress chapter WAV -> {}", wav_path.display());
+    }
+}
+
+/// Real-time Android `AudioTrack` streaming continuity simulator exercising the EXACT production
+/// 6-API pipeline (`init_engine` -> `synthesize_stream` -> `read_pcm_into` in 9600-byte 200ms chunks).
+///
+/// Tracks `TTFA`, `underrun_count`, `total_stall_ms`, `max_stall_ms`, and E2E `RTF` across one or
+/// more consecutive synthesis calls (to verify warm Prefix KV / VoxCPM voice-lock persistence!).
+fn run_stream_sim(args: &[String]) {
+    let qtts_path = parse_string_flag(args, "--qtts").unwrap_or_else(|| {
+        eprintln!("Missing required --qtts <path>");
+        std::process::exit(2);
+    });
+    let repack_dir = parse_string_flag(args, "--repack-dir")
+        .unwrap_or_else(|| "/tmp/qtts_repack".to_string());
+    let text_arg = parse_string_flag(args, "--text");
+    let voice_arg = parse_string_flag(args, "--speaker")
+        .or_else(|| parse_string_flag(args, "--voice"));
+    let rate = parse_string_flag(args, "--rate")
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(1.0)
+        .clamp(0.5, 2.5);
+    let rounds = parse_usize_flag(args, "--rounds", 1).max(1);
+    let out_wav = parse_string_flag(args, "--out").map(PathBuf::from);
+
+    let t_init = Instant::now();
+    let profile = DeviceProfile::probe();
+    let container = std::sync::Arc::new(
+        QttsContainer::open(&ModelSource::FilePath(qtts_path.clone())).expect("open qtts"),
+    );
+    let cache_path = Path::new(&repack_dir);
+    let pipeline: Box<dyn VoicePipeline> = match container.arch() {
+        ModelArch::Qwen3Tts => Box::new(
+            Qwen3TtsPipeline::from_container(container, cache_path, profile)
+                .expect("init Qwen3TtsPipeline"),
+        ),
+        ModelArch::VoxCpm15 => Box::new(
+            VoxCpm15Pipeline::from_container(container, cache_path, profile)
+                .expect("init VoxCpm15Pipeline"),
+        ),
+        ModelArch::Unknown(other) => {
+            eprintln!("Unsupported .qtts arch: {other}");
+            std::process::exit(2);
+        }
+    };
+    let init_ms = t_init.elapsed().as_secs_f64() * 1000.0;
+    let voices = pipeline.list_voices();
+    let voice_id = voice_arg.unwrap_or_else(|| {
+        voices
+            .first()
+            .map(|v| v.voice_id.clone())
+            .unwrap_or_else(|| "zh_narrator_calm".to_string())
+    });
+    println!(
+        "=== REAL-TIME AUDIOTRACK STREAM-SIM ===\n  pipeline={} | qtts={} | init={:.2}ms | voice={} | rate={:.2}x | rounds={}",
+        pipeline.pipeline_name(), qtts_path, init_ms, voice_id, rate, rounds
+    );
+
+    let mut all_pcm_f32: Vec<f32> = Vec::new();
+    let bytes_per_sec = (AUDIO_SAMPLE_RATE as f64) * (AUDIO_BYTES_PER_SAMPLE as f64);
+
+    for r in 0..rounds {
+        let text = text_arg
+            .clone()
+            .unwrap_or_else(|| STRESS_NOVEL_PARAGRAPHS[r % STRESS_NOVEL_PARAGRAPHS.len()].to_string());
+        let t_req = Instant::now();
+        let mut stream = pipeline
+            .synthesize_stream(
+                SynthesisRequest {
+                    text: text.clone(),
+                    voice_id: voice_id.clone(),
+                    speech_rate: rate,
+                },
+                CancelToken::new(),
+                ThermalLevel::None,
+            )
+            .expect("synthesize_stream");
+
+        let mut buf = vec![0u8; 9600]; // Exact 200ms DirectByteBuffer chunk size from Bellbird!
+        let mut ttfa_ms: Option<f64> = None;
+        let mut play_origin: Option<Instant> = None;
+        let mut playhead_end_sec = 0.0f64;
+        let mut total_bytes = 0usize;
+        let mut underrun_count = 0usize;
+        let mut total_stall_ms = 0.0f64;
+        let mut max_stall_ms = 0.0f64;
+        let mut chunk_idx = 0usize;
+
+        while let Some(meta) = stream.read_pcm_into(&mut buf).expect("read_pcm_into") {
+            let n = meta.bytes_written as usize;
+            if n > 0 {
+                let now = Instant::now();
+                let chunk_audio_sec = (n as f64) / bytes_per_sec;
+                if ttfa_ms.is_none() {
+                    ttfa_ms = Some(t_req.elapsed().as_secs_f64() * 1000.0);
+                    play_origin = Some(now);
+                    playhead_end_sec = chunk_audio_sec;
+                } else {
+                    let elapsed_play = play_origin.unwrap().elapsed().as_secs_f64();
+                    if elapsed_play > playhead_end_sec {
+                        let stall_ms = (elapsed_play - playhead_end_sec) * 1000.0;
+                        underrun_count += 1;
+                        total_stall_ms += stall_ms;
+                        max_stall_ms = max_stall_ms.max(stall_ms);
+                        println!(
+                            "    [UNDERRUN #{underrun_count}] at play_t={:.2}s (chunk {chunk_idx}): stall={:.1}ms",
+                            elapsed_play, stall_ms
+                        );
+                        playhead_end_sec = elapsed_play + chunk_audio_sec;
+                    } else {
+                        playhead_end_sec += chunk_audio_sec;
+                    }
+                }
+                total_bytes += n;
+                chunk_idx += 1;
+
+                if out_wav.is_some() {
+                    for pair in buf[..n].chunks_exact(2) {
+                        let s = i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32768.0;
+                        all_pcm_f32.push(s);
+                    }
+                }
+            }
+            if meta.is_final {
+                break;
+            }
+        }
+
+        let wall_sec = t_req.elapsed().as_secs_f64();
+        let audio_sec = (total_bytes as f64) / bytes_per_sec;
+        let rtf = wall_sec / audio_sec.max(1e-6);
+        println!(
+            "  [round {}/{}] chars={} | audio={:.2}s | wall={:.2}s | RTF={:.4} | TTFA={:.1}ms | underruns={} | total_stall={:.1}ms | max_stall={:.1}ms | vm_rss={:.1}MB",
+            r + 1,
+            rounds,
+            text.chars().count(),
+            audio_sec,
+            wall_sec,
+            rtf,
+            ttfa_ms.unwrap_or(0.0),
+            underrun_count,
+            total_stall_ms,
+            max_stall_ms,
+            read_vm_rss_mb(),
+        );
+        if out_wav.is_some() && r + 1 < rounds {
+            all_pcm_f32.resize(all_pcm_f32.len() + (AUDIO_SAMPLE_RATE as usize * 350) / 1000, 0.0);
+        }
+    }
+
+    if let Some(wav_path) = out_wav {
+        write_wav_pcm16_mono(&wav_path, AUDIO_SAMPLE_RATE, &all_pcm_f32)
+            .expect("write stream-sim WAV");
+        println!("  Saved streamed 24kHz WAV -> {}", wav_path.display());
     }
 }
