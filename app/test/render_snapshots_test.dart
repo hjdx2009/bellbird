@@ -184,7 +184,7 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 500));
     expect(
-      find.byKey(const ValueKey('selected_zh_narrator_calm')),
+      find.byKey(const ValueKey('voice_row_zh_narrator_calm')),
       findsOneWidget,
     );
     await _saveRepaintBoundary(tester, boundaryKey, 'playing_picker.png');
@@ -285,16 +285,18 @@ void main() {
       boundaryKey,
       '04_voice_picker_sheet.png',
     );
-    await tapKey('preview_zh_narrator_calm');
-    expect(fakeUnenabled.defaultVoiceId, 'zh_story_warm');
-    expect(find.text('试听中'), findsOneWidget);
-    await _saveRepaintBoundary(tester, boundaryKey, 'compare.png');
-    await tapKey('choose_zh_narrator_calm');
+    await tester.tap(find.text('沉稳男旁白'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 550));
     expect(fakeUnenabled.defaultVoiceId, 'zh_narrator_calm');
-    await _saveRepaintBoundary(tester, boundaryKey, 'chosen.png');
-    await tapKey('voice_list_btn');
+    expect(find.text('试听中'), findsNothing);
+    await _saveRepaintBoundary(tester, boundaryKey, 'compare.png');
+    await tapKey('voice_row_zh_narrator_calm');
     await _saveRepaintBoundary(tester, boundaryKey, 'chosen_picker.png');
-    await tapKey('choose_zh_story_warm');
+    await tester.tapAt(const Offset(20, 40));
+    await tester.pumpAndSettle();
+    await _saveRepaintBoundary(tester, boundaryKey, 'chosen.png');
+    await tapKey('prev_voice_btn');
 
     await tester.tap(find.byKey(const Key('system_settings_btn')));
     await tester.pumpAndSettle();

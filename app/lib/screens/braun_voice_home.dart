@@ -32,10 +32,15 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   StreamSubscription<PreviewPlaybackEvent>? _playbackSub;
 
   List<VoiceItem> _voices = VoiceItem.fallbackDefaults();
-  int _voiceIndex = 0;
-  final _auditionId = ValueNotifier<String?>(null);
-  bool _sheetPlaying = false;
-  bool _savingVoice = false;
+  late final _playback = ValueNotifier<VoicePlayback>((
+    voice: _voices.first,
+    playing: false,
+    amplitude: 0.0,
+  ));
+  VoiceItem get _currentVoice => _playback.value.voice;
+  bool get _isPlaying => _playback.value.playing;
+  VoiceItem? _pendingVoice;
+  int _selectionRevision = 0;
   final _reading = ReadingSetupState();
   Timer? _confirmationTimer;
   Future<SettingsDestination>? _launch;
@@ -47,16 +52,11 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   late PassageTimeline _timeline;
   SamplePassage get _passage => _timeline.passage;
 
-  bool _isPlaying = false;
   double? _scrubProgress;
   double _progress = 0.0;
-  double _amplitude = 0.0;
   int _totalSeconds = 12;
 
   MorandiPalette _fromPalette = MorandiPalette.dustyRose;
-
-  VoiceItem get _currentVoice =>
-      _voices[_voiceIndex.clamp(0, _voices.length - 1)];
 
   @override
   void initState() {
@@ -76,7 +76,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     WidgetsBinding.instance.removeObserver(this);
     _confirmationTimer?.cancel();
     _playbackSub?.cancel();
-    _auditionId.dispose();
+    _playback.dispose();
     _bridge.stopPreview();
     super.dispose();
   }
@@ -85,8 +85,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _refreshSystemTtsStatus();
-    } else if (state == AppLifecycleState.paused &&
-        (_isPlaying || _sheetPlaying)) {
+    } else if (state == AppLifecycleState.paused && _isPlaying) {
       _stopPreview();
     }
   }
@@ -95,15 +94,13 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     _playbackSub = _bridge.playbackEvents.listen(
       (event) {
         if (!mounted) return;
-        final sample = _sheetPlaying;
-        if (event.completed || !event.playing) {
-          _sheetPlaying = false;
-          _auditionId.value = null;
-        }
-        if (sample) return;
         setState(() {
-          _isPlaying = event.playing;
-          _amplitude = event.playing ? event.amplitude : 0.0;
+          final playing = event.playing && !event.completed;
+          _playback.value = (
+            voice: _currentVoice,
+            playing: playing,
+            amplitude: playing ? event.amplitude : 0.0,
+          );
           if (event.progress >= 0.0) {
             _progress = event.progress.clamp(0.0, 1.0);
           }
@@ -111,7 +108,6 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
             _totalSeconds = (event.totalMs / 1000).round().clamp(1, 3599);
           }
           if (event.completed) {
-            _isPlaying = false;
             _progress = 0.0;
           }
         });
@@ -150,7 +146,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     setState(() {
       _engineStatus = engineStatus;
       _voices = voices;
-      _voiceIndex = initialIdx;
+      _playback.value = (voice: activeVoice, playing: false, amplitude: 0.0);
       _reading.refresh(setup, modelReady: engineStatus.ready);
       _speechRate = _snapSpeed(savedRate);
       _fromPalette = activeVoice.palette;
@@ -262,48 +258,51 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
 
   Future<void> _switchVoiceByDelta(int delta) async {
     if (_voices.length <= 1) return;
-    final nextIdx = (_voiceIndex + delta) % _voices.length;
-    await _selectVoiceAt(nextIdx);
+    final index = _voices.indexOf(_pendingVoice ?? _currentVoice);
+    await _selectVoice(_voices[(index + delta) % _voices.length]);
   }
 
-  bool _canReusePassage(VoiceItem voice) =>
-      _passage.isCustom || voice.languageTag == _currentVoice.languageTag;
-
-  Future<void> _selectVoiceAt(int index) async {
-    if (index == _voiceIndex || _savingVoice) return;
-    final next = _voices[index];
-    _savingVoice = true;
+  Future<void> _selectVoice(VoiceItem voice, {bool fromSheet = false}) async {
+    if (_pendingVoice == null && voice == _currentVoice) {
+      if (fromSheet) await _togglePlayPause();
+      return;
+    }
+    if (!_engineStatus.ready) return;
+    // MethodChannel writes are ordered. Only the latest tap should start audio.
+    final revision = ++_selectionRevision;
+    _pendingVoice = voice;
     try {
-      await _bridge.setDefaultVoiceId(next.voiceId);
+      await _bridge.setDefaultVoiceId(voice.voiceId);
     } on PlatformException {
-      if (mounted) {
+      if (mounted && revision == _selectionRevision) {
         ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('音色保存失败，请重试')));
+            .showSnackBar(const SnackBar(content: Text('未能切换音色，请重试')));
       }
       return;
     } finally {
-      _savingVoice = false;
+      if (revision == _selectionRevision) _pendingVoice = null;
     }
-    if (!mounted) return;
+    if (!mounted || revision != _selectionRevision) return;
+
     HapticFeedback.selectionClick();
-    final keep = _canReusePassage(next);
-    final playing = _isPlaying;
-    final resume = playing && keep
-        ? _timeline.startOf(_activeLineIndex())
-        : 0.0;
+    final keep =
+        _passage.isCustom || voice.languageTag == _currentVoice.languageTag;
+    final play =
+        (_isPlaying || fromSheet) &&
+        WidgetsBinding.instance.lifecycleState != AppLifecycleState.paused;
+    final resume = play && keep ? _timeline.startOf(_activeLineIndex()) : 0.0;
     setState(() {
       _fromPalette = _currentVoice.palette;
-      _voiceIndex = index;
+      _playback.value = (voice: voice, playing: false, amplitude: 0.0);
       _progress = 0;
       if (!keep) {
         _timeline = PassageTimeline(
-          SamplePassage.defaultForVoice(next.voiceId),
+          SamplePassage.defaultForVoice(voice.voiceId),
         );
       }
       _recomputeEstimatedSeconds();
     });
-    // Native startPreview replaces the previous track atomically.
-    if (playing) await _startPreview(startProgress: resume);
+    if (play) await _startPreview(startProgress: resume);
   }
 
   Future<void> _cycleSpeed() async {
@@ -341,7 +340,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     }
     final p = startProgress.clamp(0.0, 0.92);
     setState(() {
-      _isPlaying = true;
+      _playback.value = (voice: _currentVoice, playing: true, amplitude: 0.0);
       _progress = p;
     });
     await _bridge.startPreview(
@@ -353,7 +352,13 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   }
 
   Future<void> _stopPreview() async {
-    setState(() => _isPlaying = false);
+    setState(
+      () => _playback.value = (
+        voice: _currentVoice,
+        playing: false,
+        amplitude: 0.0,
+      ),
+    );
     await _bridge.stopPreview();
   }
 
@@ -362,56 +367,13 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     await _startPreview(startProgress: _timeline.startOf(lineIndex));
   }
 
-  Future<void> _openVoiceSheet() async {
-    // All samples in this comparison start at the same line, even as audio advances.
-    final start = _timeline.startOf(_activeLineIndex());
-    _auditionId.value = _isPlaying ? _currentVoice.voiceId : null;
-    final choice = await showVoiceListSheet(
+  void _openVoiceSheet() {
+    showVoiceListSheet(
       context: context,
       voices: _voices,
-      selected: _currentVoice,
-      playingId: _auditionId,
-      onPreview: (voice) => _previewInSheet(voice, start),
+      playback: _playback,
+      onTap: (voice) => _selectVoice(voice, fromSheet: true),
     );
-    if (!mounted) return;
-    final sampled = _sheetPlaying;
-    _sheetPlaying = false;
-    _auditionId.value = null;
-    if (sampled) await _bridge.stopPreview();
-    if (!mounted || choice == null) return;
-    final index = _voices.indexWhere((v) => v.voiceId == choice.voiceId);
-    if (index >= 0) await _selectVoiceAt(index);
-  }
-
-  Future<void> _previewInSheet(VoiceItem voice, double start) async {
-    if (!_engineStatus.ready) return;
-    HapticFeedback.selectionClick();
-    if (_auditionId.value == voice.voiceId) {
-      _auditionId.value = null;
-      _sheetPlaying = false;
-      await _stopPreview();
-      return;
-    }
-    final keep = _canReusePassage(voice);
-    _sheetPlaying = true;
-    _auditionId.value = voice.voiceId;
-    // Freeze the home transcript while listening to an unsaved sample.
-    setState(() => _isPlaying = false);
-    try {
-      await _bridge.startPreview(
-        voiceId: voice.voiceId,
-        text: keep
-            ? _timeline.text
-            : SamplePassage.defaultForVoice(voice.voiceId).fullText,
-        speechRate: _speechRate,
-        startProgress: keep ? start.clamp(0.0, 0.92) : 0,
-      );
-    } on PlatformException {
-      if (mounted && _auditionId.value == voice.voiceId) {
-        _sheetPlaying = false;
-        _auditionId.value = null;
-      }
-    }
   }
 
   void _openExcerptSheet() {
@@ -494,7 +456,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
                           voice: _currentVoice,
                           compact: compact,
                           playing: _isPlaying,
-                          amplitude: _amplitude,
+                          amplitude: _playback.value.amplitude,
                           onSelect: _openVoiceSheet,
                         ),
                         Expanded(child: _buildReader(pal)),

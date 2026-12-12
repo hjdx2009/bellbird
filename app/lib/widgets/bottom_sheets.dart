@@ -13,34 +13,32 @@ const Color _sheetCardBg = Color(0x16FFFFFF);
 const Color _sheetInk = Color(0xFFF8F2F0);
 const Color _sheetMuted = Color(0xFFCCBEBC);
 
-/// The play target only auditions. The name returns the choice to the home screen.
-Future<VoiceItem?> showVoiceListSheet({
+/// One tap target per voice. Dismissing the sheet leaves playback untouched.
+Future<void> showVoiceListSheet({
   required BuildContext context,
   required List<VoiceItem> voices,
-  required VoiceItem selected,
-  required ValueListenable<String?> playingId,
-  required ValueChanged<VoiceItem> onPreview,
+  required ValueListenable<VoicePlayback> playback,
+  required ValueChanged<VoiceItem> onTap,
 }) {
-  return showModalBottomSheet<VoiceItem>(
+  return showModalBottomSheet<void>(
     context: context,
     backgroundColor: Colors.transparent,
     isScrollControlled: true,
-    builder: (ctx) => _SheetContainer(
-      tint: selected.palette.surfaceFlat,
-      title: '选择音色',
-      trailingText: '点名称选用',
-      child: ValueListenableBuilder<String?>(
-        valueListenable: playingId,
-        builder: (context, playing, _) => Column(
+    builder: (_) => ValueListenableBuilder<VoicePlayback>(
+      valueListenable: playback,
+      builder: (context, state, _) => _SheetContainer(
+        tint: state.voice.palette.surfaceFlat,
+        title: '选择音色',
+        child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
             for (final voice in voices)
               _VoiceSheetRow(
                 voice: voice,
-                selected: voice.voiceId == selected.voiceId,
-                playing: voice.voiceId == playing,
-                onPreview: () => onPreview(voice),
-                onChoose: () => Navigator.pop(ctx, voice),
+                selected: voice.voiceId == state.voice.voiceId,
+                playing: state.playing && voice.voiceId == state.voice.voiceId,
+                amplitude: state.amplitude,
+                onTap: () => onTap(voice),
               ),
           ],
         ),
@@ -54,96 +52,82 @@ class _VoiceSheetRow extends StatelessWidget {
     required this.voice,
     required this.selected,
     required this.playing,
-    required this.onPreview,
-    required this.onChoose,
+    required this.amplitude,
+    required this.onTap,
   });
 
   final VoiceItem voice;
   final bool selected;
   final bool playing;
-  final VoidCallback onPreview;
-  final VoidCallback onChoose;
+  final double amplitude;
+  final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     final accent = voice.palette.accent;
-    return Material(
-      color: selected ? accent.withValues(alpha: 0.09) : Colors.transparent,
-      borderRadius: BorderRadius.circular(18),
-      child: Padding(
-        padding: const EdgeInsets.only(left: 4),
-        child: Row(
-          children: [
-            IconButton(
-              key: ValueKey('preview_${voice.voiceId}'),
-              tooltip: playing ? '停止试听' : '试听${voice.title}',
-              onPressed: onPreview,
-              padding: const EdgeInsets.all(6),
-              icon: Container(
-                width: 36,
-                height: 36,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: accent.withValues(alpha: playing ? 0.95 : 0.12),
-                ),
-                alignment: Alignment.center,
-                child: playing
-                    ? PlayerIcon(
-                        PlayerSymbol.waveform,
-                        color: voice.palette.surfaceBottom,
-                        size: 21,
-                      )
-                    : Icon(Icons.play_arrow_rounded, color: accent, size: 23),
-              ),
-            ),
-            Expanded(
-              child: Semantics(
-                selected: selected,
-                button: true,
-                hint: '选用音色',
-                child: InkWell(
-                  key: ValueKey('choose_${voice.voiceId}'),
-                  onTap: onChoose,
-                  borderRadius: BorderRadius.circular(16),
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(minHeight: 68),
-                    child: Padding(
-                      padding: const EdgeInsets.fromLTRB(8, 10, 16, 10),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: Text(
-                              voice.title,
-                              style: TextStyle(
-                                color: selected ? accent : _sheetInk,
-                                fontSize: 15.5,
-                                fontWeight: selected
-                                    ? FontWeight.w600
-                                    : FontWeight.w400,
-                              ),
-                            ),
+    return Semantics(
+      selected: selected,
+      button: true,
+      hint: playing
+          ? '暂停'
+          : selected
+          ? '播放'
+          : '切换并播放',
+      child: Material(
+        color: selected ? accent.withValues(alpha: 0.09) : Colors.transparent,
+        borderRadius: BorderRadius.circular(18),
+        child: InkWell(
+          key: ValueKey('voice_row_${voice.voiceId}'),
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(18),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 16),
+            child: Row(
+              children: [
+                Container(
+                  width: 36,
+                  height: 36,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: accent.withValues(alpha: selected ? 0.95 : 0.12),
+                  ),
+                  alignment: Alignment.center,
+                  child: playing
+                      ? TweenAnimationBuilder<double>(
+                          tween: Tween(
+                            end: 0.75 + amplitude.clamp(0.0, 1.0) * 0.55,
                           ),
-                          if (playing && !selected)
-                            Text(
-                              '试听中',
-                              style: TextStyle(color: accent, fontSize: 12),
-                            ),
-                          if (selected)
-                            Icon(
-                              Icons.check_rounded,
-                              key: ValueKey('selected_${voice.voiceId}'),
-                              color: accent,
-                              size: 22,
-                              semanticLabel: '已选用',
-                            ),
-                        ],
-                      ),
+                          duration: const Duration(milliseconds: 90),
+                          builder: (_, value, child) =>
+                              Transform.scale(scaleY: value, child: child),
+                          child: PlayerIcon(
+                            PlayerSymbol.waveform,
+                            color: voice.palette.surfaceBottom,
+                            size: 21,
+                          ),
+                        )
+                      : Icon(
+                          Icons.play_arrow_rounded,
+                          color: selected
+                              ? voice.palette.surfaceBottom
+                              : accent,
+                          size: 23,
+                        ),
+                ),
+                const SizedBox(width: 14),
+                Expanded(
+                  child: Text(
+                    voice.title,
+                    style: TextStyle(
+                      color: selected ? accent : _sheetInk,
+                      fontSize: 15.5,
+                      fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
                     ),
                   ),
                 ),
-              ),
+              ],
             ),
-          ],
+          ),
         ),
       ),
     );
@@ -687,13 +671,11 @@ class _SheetContainer extends StatelessWidget {
   const _SheetContainer({
     required this.tint,
     required this.title,
-    this.trailingText,
     required this.child,
   });
 
   final String title;
   final Color tint;
-  final String? trailingText;
   final Widget child;
 
   @override
@@ -734,15 +716,6 @@ class _SheetContainer extends StatelessWidget {
                     ),
                   ),
                 ),
-                if (trailingText case final hint?)
-                  Text(
-                    hint,
-                    style: const TextStyle(
-                      color: _sheetMuted,
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w500,
-                    ),
-                  ),
               ],
             ),
             const SizedBox(height: 14),

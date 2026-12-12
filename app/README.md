@@ -3,7 +3,7 @@
 本目录承载 Bellbird 应用侧全部代码，严格遵循 [docs/SPEC.md](../docs/SPEC.md) 冻结 6-API 契约：
 
 - **后台纯原生铁律**：`BellbirdTtsService`（[BellbirdTtsService.kt](android/app/src/main/kotlin/io/bellbird/tts/BellbirdTtsService.kt)）在息屏听书时**绝不拉起 Flutter Engine**，直接通过 `EngineBridge` + `libvoice_jni.so`（9.6KB `DirectByteBuffer` 零拷贝）调用 Rust `libvoice_engine.so`。
-- **单页试听**采用深色莫兰迪配色。首页左右滑动或点击前后切换键会保存音色。点标题打开音色列表，左侧播放键仅试听，点名称才选用。下滑收起列表会停止临时试听。参见 [首页预览](../design/flutter_renders/voice_selection/bellbird-voice-selection.png) 和 [音色列表](../design/flutter_renders/voice_selection/bellbird-voice-picker.png)。
+- **单页试听**采用深色莫兰迪配色。首页左右滑动或点击前后切换键会保存音色。点标题打开列表，轻点任意一行即可切换、保存并播放。再点当前行暂停或继续。收起面板保留当前选择和播放状态。参见 [首页预览](../design/flutter_renders/voice_selection/bellbird-voice-selection.png) 和 [音色列表](../design/flutter_renders/voice_selection/bellbird-voice-picker.png)。
 - **双模零拷贝模型发现**：`build.gradle.kts` 已配置 `androidResources { noCompress += "qtts" }` 与 `useLegacyPackaging = false`（16KB 页对齐）。`EngineBridge` 优先通过 `AssetFileDescriptor` 零拷贝 `mmap` 挂载 APK 内置 `assets/*.qtts`（支持 `Qwen3-TTS 1.7B` / `VoxCPM 1.5`），次选外部私有目录 `getExternalFilesDir("models")/*.qtts`。发版可直接运行仓库根目录 `../scripts/release.sh`。
 
 ## 构建与校验
@@ -22,7 +22,7 @@ flutter build apk --debug --target-platform android-arm64
 
 ## 维护试听页
 
-- [BraunVoiceHome](lib/screens/braun_voice_home.dart) 管理平台事件、前后台切换、音色和播放状态。[VoiceHeader](lib/widgets/voice_header.dart) 与 [PlayerControls](lib/widgets/player_controls.dart) 通过回调传递操作。默认朗读音色和 Android 默认 TTS 引擎是两项独立设置。
+- [BraunVoiceHome](lib/screens/braun_voice_home.dart) 管理平台事件、前后台切换、音色和播放状态。[VoiceHeader](lib/widgets/voice_header.dart) 与 [PlayerControls](lib/widgets/player_controls.dart) 通过回调传递操作。切换音色沿用原有 Android 存储键，不改变系统朗读引擎。
 - [PassageTimeline](lib/models/passage_timeline.dart) 在选段变化时缓存每行的 UTF-16 起点。游标按行等分，Android 试听按全文字符比例定位。变更分行方式时，需同时检查 [进度换算测试](test/passage_timeline_test.dart) 和 [PreviewPlayer](android/app/src/main/kotlin/io/bellbird/tts/PreviewPlayer.kt) 的截取逻辑。
 - [ReadingWindow](lib/widgets/reading_window.dart) 负责高亮、滚动和渐隐。界面使用引擎返回的估算进度，实际朗读节奏可能与高亮略有偏差。
 

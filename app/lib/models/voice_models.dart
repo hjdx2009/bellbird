@@ -32,7 +32,9 @@ class VoiceItem {
     return VoiceItem(
       voiceId: voiceId,
       rawDisplayName: rawName,
-      title: parsed.$1,
+      title: voiceId.startsWith('voxcpm')
+          ? parsed.$1.replaceFirst(RegExp(r'\s+默认音色$'), '')
+          : parsed.$1,
       genre: parsed.$2,
       languageTag: lang,
       previewText: preview,
@@ -231,6 +233,8 @@ class SamplePassage {
     return curatedPassages.first;
   }
 }
+
+typedef VoicePlayback = ({VoiceItem voice, bool playing, double amplitude});
 
 class PreviewPlaybackEvent {
   const PreviewPlaybackEvent({
