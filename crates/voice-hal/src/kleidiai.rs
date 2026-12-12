@@ -197,6 +197,47 @@ extern "C" {
         alpha_exp: *const f32,
         inv_beta: *const f32,
     ) -> i32;
+    pub(crate) fn voice_kai_quantize_rows_i8(
+        m: usize,
+        k: usize,
+        a_f32: *const f32,
+        a_q8_out: *mut i8,
+        a_scales_out: *mut f32,
+    ) -> i32;
+    pub(crate) fn voice_kai_pack_b_w8_smmla(
+        n: usize,
+        k: usize,
+        b_nxk: *const i8,
+        b_packed_out: *mut i8,
+    ) -> i32;
+    pub(crate) fn voice_kai_sgemm_nt_w8a8_portable_slice(
+        m: usize,
+        n_start: usize,
+        n_count: usize,
+        k: usize,
+        a_q8: *const i8,
+        a_scales: *const f32,
+        b_packed: *const i8,
+        b_scales: *const f32,
+        bias_opt: *const f32,
+        c: *mut f32,
+        c_stride: usize,
+        beta: f32,
+    ) -> i32;
+    pub(crate) fn voice_kai_sgemm_nt_w8a8_i8mm_slice(
+        m: usize,
+        n_start: usize,
+        n_count: usize,
+        k: usize,
+        a_q8: *const i8,
+        a_scales: *const f32,
+        b_packed: *const i8,
+        b_scales: *const f32,
+        bias_opt: *const f32,
+        c: *mut f32,
+        c_stride: usize,
+        beta: f32,
+    ) -> i32;
 }
 
 /// Returns `true` if this binary links real Arm KleidiAI AArch64 C/ASM microkernels.

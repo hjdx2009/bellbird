@@ -1840,3 +1840,166 @@ int32_t voice_kai_sgemm_nt_f32_f16_slice(
         m, n_start, n_count, k, a, a_stride, b_f16, b_stride, NULL, c, c_stride, beta
     );
 }
+
+int32_t voice_kai_quantize_rows_i8(
+    size_t m,
+    size_t k,
+    const float* a_f32,
+    int8_t* a_q8_out,
+    float* a_scales_out
+) {
+    if (k == 0 || (k % 16) != 0) {
+        return -1;
+    }
+    if (m == 0) {
+        return 0;
+    }
+    if (!a_f32 || !a_q8_out || !a_scales_out) {
+        return -1;
+    }
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+    const float32x4_t vmin = vdupq_n_f32(-127.0f);
+    const float32x4_t vmax_clamp = vdupq_n_f32(127.0f);
+    for (size_t r = 0; r < m; ++r) {
+        const float* src = a_f32 + r * k;
+        int8_t* dst = a_q8_out + r * k;
+        float32x4_t vabs0 = vdupq_n_f32(0.0f);
+        float32x4_t vabs1 = vdupq_n_f32(0.0f);
+        float32x4_t vabs2 = vdupq_n_f32(0.0f);
+        float32x4_t vabs3 = vdupq_n_f32(0.0f);
+        for (size_t i = 0; i < k; i += 16) {
+            vabs0 = vmaxq_f32(vabs0, vabsq_f32(vld1q_f32(src + i + 0)));
+            vabs1 = vmaxq_f32(vabs1, vabsq_f32(vld1q_f32(src + i + 4)));
+            vabs2 = vmaxq_f32(vabs2, vabsq_f32(vld1q_f32(src + i + 8)));
+            vabs3 = vmaxq_f32(vabs3, vabsq_f32(vld1q_f32(src + i + 12)));
+        }
+        float32x4_t vmax_all = vmaxq_f32(vmaxq_f32(vabs0, vabs1), vmaxq_f32(vabs2, vabs3));
+        float max_abs = vmaxvq_f32(vmax_all);
+        if (!(max_abs > 1e-12f) || !isfinite(max_abs)) {
+            a_scales_out[r] = 0.0f;
+            memset(dst, 0, k);
+            continue;
+        }
+        float scale = max_abs / 127.0f;
+        float inv_scale = 127.0f / max_abs;
+        a_scales_out[r] = scale;
+        for (size_t i = 0; i < k; i += 16) {
+            float32x4_t f0 = vmaxq_f32(vmin, vminq_f32(vmax_clamp, vmulq_n_f32(vld1q_f32(src + i + 0), inv_scale)));
+            float32x4_t f1 = vmaxq_f32(vmin, vminq_f32(vmax_clamp, vmulq_n_f32(vld1q_f32(src + i + 4), inv_scale)));
+            float32x4_t f2 = vmaxq_f32(vmin, vminq_f32(vmax_clamp, vmulq_n_f32(vld1q_f32(src + i + 8), inv_scale)));
+            float32x4_t f3 = vmaxq_f32(vmin, vminq_f32(vmax_clamp, vmulq_n_f32(vld1q_f32(src + i + 12), inv_scale)));
+            int16x8_t q01 = vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(f0)), vqmovn_s32(vcvtnq_s32_f32(f1)));
+            int16x8_t q23 = vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(f2)), vqmovn_s32(vcvtnq_s32_f32(f3)));
+            vst1q_s8(dst + i, vcombine_s8(vqmovn_s16(q01), vqmovn_s16(q23)));
+        }
+    }
+#else
+    for (size_t r = 0; r < m; ++r) {
+        const float* src = a_f32 + r * k;
+        int8_t* dst = a_q8_out + r * k;
+        float max_abs = 0.0f;
+        for (size_t i = 0; i < k; ++i) {
+            float a = fabsf(src[i]);
+            if (a > max_abs) max_abs = a;
+        }
+        if (!(max_abs > 1e-12f) || !isfinite(max_abs)) {
+            a_scales_out[r] = 0.0f;
+            memset(dst, 0, k);
+            continue;
+        }
+        float scale = max_abs / 127.0f;
+        float inv_scale = 127.0f / max_abs;
+        a_scales_out[r] = scale;
+        for (size_t i = 0; i < k; ++i) {
+            float v = src[i] * inv_scale;
+            if (v > 127.0f) v = 127.0f;
+            if (v < -127.0f) v = -127.0f;
+            int q = (int)lrintf(v);
+            if (q > 127) q = 127;
+            if (q < -127) q = -127;
+            dst[i] = (int8_t)q;
+        }
+    }
+#endif
+    return 0;
+}
+
+int32_t voice_kai_pack_b_w8_smmla(
+    size_t n,
+    size_t k,
+    const int8_t* b_nxk,
+    int8_t* b_packed_out
+) {
+    if (n == 0 || k == 0 || (n % 8) != 0 || (k % 16) != 0 || !b_nxk || !b_packed_out) {
+        return -1;
+    }
+    const size_t k_blocks = k / 8;
+    for (size_t nb = 0; nb < n / 8; ++nb) {
+        const size_t col = nb * 8;
+        int8_t* dst_nb = b_packed_out + nb * k_blocks * 64;
+        for (size_t kb = 0; kb < k_blocks; ++kb) {
+            const size_t kk = kb * 8;
+            int8_t* bp = dst_nb + kb * 64;
+            for (size_t j = 0; j < 8; ++j) {
+                memcpy(bp + j * 8, b_nxk + (col + j) * k + kk, 8);
+            }
+        }
+    }
+    return 0;
+}
+
+int32_t voice_kai_sgemm_nt_w8a8_portable_slice(
+    size_t m,
+    size_t n_start,
+    size_t n_count,
+    size_t k,
+    const int8_t* a_q8,
+    const float* a_scales,
+    const int8_t* b_packed,
+    const float* b_scales,
+    const float* bias_opt,
+    float* c,
+    size_t c_stride,
+    float beta
+) {
+    if (k == 0 || k > INT32_MAX / (128 * 128) || (k % 16) != 0 || (n_start % 8) != 0 || (n_count % 8) != 0) {
+        return -1;
+    }
+    if (m == 0 || n_count == 0) {
+        return 0;
+    }
+    if (!a_q8 || !a_scales || !b_packed || !b_scales || !c || c_stride < n_start + n_count) {
+        return -1;
+    }
+    const size_t k_blocks = k / 8;
+    const size_t n_end = n_start + n_count;
+    for (size_t row = 0; row < m; ++row) {
+        const int8_t* ax = a_q8 + row * k;
+        const float sa = a_scales[row];
+        float* c_row = c + row * c_stride;
+        for (size_t col = n_start; col < n_end; col += 8) {
+            const int8_t* bp = b_packed + (col / 8) * k_blocks * 64;
+            int32_t acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            for (size_t kb = 0; kb < k_blocks; ++kb) {
+                const int8_t* ak = ax + kb * 8;
+                const int8_t* bk = bp + kb * 64;
+                for (size_t j = 0; j < 8; ++j) {
+                    const int8_t* bj = bk + j * 8;
+                    int32_t s = 0;
+                    for (size_t t = 0; t < 8; ++t) {
+                        s += (int32_t)ak[t] * (int32_t)bj[t];
+                    }
+                    acc[j] += s;
+                }
+            }
+            for (size_t j = 0; j < 8; ++j) {
+                float val = (float)acc[j] * (sa * b_scales[col + j]);
+                if (bias_opt) val += bias_opt[col + j];
+                if (beta != 0.0f) val += beta * c_row[col + j];
+                c_row[col + j] = val;
+            }
+        }
+    }
+    return 0;
+}

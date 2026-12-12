@@ -318,6 +318,213 @@ int32_t voice_kai_matmul_q8_g32_i8mm_slice(
     return 0;
 }
 
+static inline void voice_i8mm_store_w8a8_row8(
+    float* dst,
+    int32x4_t m0,
+    int32x4_t m1,
+    int32x4_t m2,
+    int32x4_t m3,
+    int is_high,
+    float32x4_t scl_lo,
+    float32x4_t scl_hi,
+    const float* bias_opt,
+    float beta
+) {
+    int32x4_t il = is_high
+        ? vcombine_s32(vget_high_s32(m0), vget_high_s32(m1))
+        : vcombine_s32(vget_low_s32(m0), vget_low_s32(m1));
+    int32x4_t ih = is_high
+        ? vcombine_s32(vget_high_s32(m2), vget_high_s32(m3))
+        : vcombine_s32(vget_low_s32(m2), vget_low_s32(m3));
+    float32x4_t fl = vmulq_f32(vcvtq_f32_s32(il), scl_lo);
+    float32x4_t fh = vmulq_f32(vcvtq_f32_s32(ih), scl_hi);
+    if (bias_opt) {
+        fl = vaddq_f32(fl, vld1q_f32(bias_opt + 0));
+        fh = vaddq_f32(fh, vld1q_f32(bias_opt + 4));
+    }
+    if (beta != 0.0f) {
+        fl = vfmaq_n_f32(fl, vld1q_f32(dst + 0), beta);
+        fh = vfmaq_n_f32(fh, vld1q_f32(dst + 4), beta);
+    }
+    vst1q_f32(dst + 0, fl);
+    vst1q_f32(dst + 4, fh);
+}
+
+/* Pure-INT32-loop 6x8 ARMv8.6-A i8mm SMMLA (`vmmlaq_s32`) W8A8 NT GEMM:
+ * - Zero dequant / zero float conversion inside the entire K loop!
+ * - Sequential 64B cache-line loads on pre-packed `[N/8][K/8][64B]` weights.
+ * - 6x8 register tile (24 vmmlaq_s32 = 768 INT8 MACs per k+=16 iteration, zero spills).
+ */
+int32_t voice_kai_sgemm_nt_w8a8_i8mm_slice(
+    size_t m,
+    size_t n_start,
+    size_t n_count,
+    size_t k,
+    const int8_t* a_q8,
+    const float* a_scales,
+    const int8_t* b_packed,
+    const float* b_scales,
+    const float* bias_opt,
+    float* c,
+    size_t c_stride,
+    float beta
+) {
+    if (k == 0 || k > INT32_MAX / (128 * 128) || (k % 16) != 0 || (n_start % 8) != 0 || (n_count % 8) != 0) {
+        return -1;
+    }
+    if (m == 0 || n_count == 0) {
+        return 0;
+    }
+    if (!a_q8 || !a_scales || !b_packed || !b_scales || !c || c_stride < n_start + n_count) {
+        return -1;
+    }
+
+    const size_t k_blocks = k / 8;
+    const size_t n_end = n_start + n_count;
+    const int32x4_t zero = vdupq_n_s32(0);
+    const size_t MC = 96;
+
+    for (size_t mc = 0; mc < m; mc += MC) {
+        const size_t mc_end = (mc + MC < m) ? (mc + MC) : m;
+
+        for (size_t col = n_start; col < n_end; col += 8) {
+            const int8_t* b_col_base = b_packed + (col / 8) * k_blocks * 64;
+            const float32x4_t bs_lo = vld1q_f32(b_scales + col + 0);
+            const float32x4_t bs_hi = vld1q_f32(b_scales + col + 4);
+            const float* bias_col = bias_opt ? (bias_opt + col) : NULL;
+
+            size_t row = mc;
+            for (; row + 6 <= mc_end; row += 6) {
+                const int8_t* a0 = a_q8 + (row + 0) * k;
+                const int8_t* a1 = a_q8 + (row + 1) * k;
+                const int8_t* a2 = a_q8 + (row + 2) * k;
+                const int8_t* a3 = a_q8 + (row + 3) * k;
+                const int8_t* a4 = a_q8 + (row + 4) * k;
+                const int8_t* a5 = a_q8 + (row + 5) * k;
+
+                int32x4_t m00 = zero, m01 = zero, m02 = zero, m03 = zero;
+                int32x4_t m10 = zero, m11 = zero, m12 = zero, m13 = zero;
+                int32x4_t m20 = zero, m21 = zero, m22 = zero, m23 = zero;
+
+                const int8_t* bp = b_col_base;
+                for (size_t kk = 0; kk < k; kk += 16) {
+                    uint64x2_t r0 = vreinterpretq_u64_s8(vld1q_s8(a0 + kk));
+                    uint64x2_t r1 = vreinterpretq_u64_s8(vld1q_s8(a1 + kk));
+                    uint64x2_t r2 = vreinterpretq_u64_s8(vld1q_s8(a2 + kk));
+                    uint64x2_t r3 = vreinterpretq_u64_s8(vld1q_s8(a3 + kk));
+                    uint64x2_t r4 = vreinterpretq_u64_s8(vld1q_s8(a4 + kk));
+                    uint64x2_t r5 = vreinterpretq_u64_s8(vld1q_s8(a5 + kk));
+
+                    /* First 8 K elements (kk .. kk+8) */
+                    int8x16_t a01 = vreinterpretq_s8_u64(vzip1q_u64(r0, r1));
+                    int8x16_t a23 = vreinterpretq_s8_u64(vzip1q_u64(r2, r3));
+                    int8x16_t a45 = vreinterpretq_s8_u64(vzip1q_u64(r4, r5));
+
+                    int8x16_t b01 = vld1q_s8(bp + 0);
+                    int8x16_t b23 = vld1q_s8(bp + 16);
+                    int8x16_t b45 = vld1q_s8(bp + 32);
+                    int8x16_t b67 = vld1q_s8(bp + 48);
+
+                    m00 = vmmlaq_s32(m00, a01, b01);
+                    m01 = vmmlaq_s32(m01, a01, b23);
+                    m02 = vmmlaq_s32(m02, a01, b45);
+                    m03 = vmmlaq_s32(m03, a01, b67);
+
+                    m10 = vmmlaq_s32(m10, a23, b01);
+                    m11 = vmmlaq_s32(m11, a23, b23);
+                    m12 = vmmlaq_s32(m12, a23, b45);
+                    m13 = vmmlaq_s32(m13, a23, b67);
+
+                    m20 = vmmlaq_s32(m20, a45, b01);
+                    m21 = vmmlaq_s32(m21, a45, b23);
+                    m22 = vmmlaq_s32(m22, a45, b45);
+                    m23 = vmmlaq_s32(m23, a45, b67);
+
+                    /* Second 8 K elements (kk+8 .. kk+16) */
+                    a01 = vreinterpretq_s8_u64(vzip2q_u64(r0, r1));
+                    a23 = vreinterpretq_s8_u64(vzip2q_u64(r2, r3));
+                    a45 = vreinterpretq_s8_u64(vzip2q_u64(r4, r5));
+
+                    b01 = vld1q_s8(bp + 64);
+                    b23 = vld1q_s8(bp + 80);
+                    b45 = vld1q_s8(bp + 96);
+                    b67 = vld1q_s8(bp + 112);
+
+                    m00 = vmmlaq_s32(m00, a01, b01);
+                    m01 = vmmlaq_s32(m01, a01, b23);
+                    m02 = vmmlaq_s32(m02, a01, b45);
+                    m03 = vmmlaq_s32(m03, a01, b67);
+
+                    m10 = vmmlaq_s32(m10, a23, b01);
+                    m11 = vmmlaq_s32(m11, a23, b23);
+                    m12 = vmmlaq_s32(m12, a23, b45);
+                    m13 = vmmlaq_s32(m13, a23, b67);
+
+                    m20 = vmmlaq_s32(m20, a45, b01);
+                    m21 = vmmlaq_s32(m21, a45, b23);
+                    m22 = vmmlaq_s32(m22, a45, b45);
+                    m23 = vmmlaq_s32(m23, a45, b67);
+
+                    bp += 128;
+                }
+
+                voice_i8mm_store_w8a8_row8(c + (row + 0) * c_stride + col, m00, m01, m02, m03, 0, vmulq_n_f32(bs_lo, a_scales[row + 0]), vmulq_n_f32(bs_hi, a_scales[row + 0]), bias_col, beta);
+                voice_i8mm_store_w8a8_row8(c + (row + 1) * c_stride + col, m00, m01, m02, m03, 1, vmulq_n_f32(bs_lo, a_scales[row + 1]), vmulq_n_f32(bs_hi, a_scales[row + 1]), bias_col, beta);
+                voice_i8mm_store_w8a8_row8(c + (row + 2) * c_stride + col, m10, m11, m12, m13, 0, vmulq_n_f32(bs_lo, a_scales[row + 2]), vmulq_n_f32(bs_hi, a_scales[row + 2]), bias_col, beta);
+                voice_i8mm_store_w8a8_row8(c + (row + 3) * c_stride + col, m10, m11, m12, m13, 1, vmulq_n_f32(bs_lo, a_scales[row + 3]), vmulq_n_f32(bs_hi, a_scales[row + 3]), bias_col, beta);
+                voice_i8mm_store_w8a8_row8(c + (row + 4) * c_stride + col, m20, m21, m22, m23, 0, vmulq_n_f32(bs_lo, a_scales[row + 4]), vmulq_n_f32(bs_hi, a_scales[row + 4]), bias_col, beta);
+                voice_i8mm_store_w8a8_row8(c + (row + 5) * c_stride + col, m20, m21, m22, m23, 1, vmulq_n_f32(bs_lo, a_scales[row + 5]), vmulq_n_f32(bs_hi, a_scales[row + 5]), bias_col, beta);
+            }
+
+            for (; row + 2 <= mc_end; row += 2) {
+                const int8_t* a0 = a_q8 + (row + 0) * k;
+                const int8_t* a1 = a_q8 + (row + 1) * k;
+                int32x4_t m00 = zero, m01 = zero, m02 = zero, m03 = zero;
+                const int8_t* bp = b_col_base;
+                for (size_t kk = 0; kk < k; kk += 16) {
+                    uint64x2_t r0 = vreinterpretq_u64_s8(vld1q_s8(a0 + kk));
+                    uint64x2_t r1 = vreinterpretq_u64_s8(vld1q_s8(a1 + kk));
+                    int8x16_t a01 = vreinterpretq_s8_u64(vzip1q_u64(r0, r1));
+                    m00 = vmmlaq_s32(m00, a01, vld1q_s8(bp + 0));
+                    m01 = vmmlaq_s32(m01, a01, vld1q_s8(bp + 16));
+                    m02 = vmmlaq_s32(m02, a01, vld1q_s8(bp + 32));
+                    m03 = vmmlaq_s32(m03, a01, vld1q_s8(bp + 48));
+                    a01 = vreinterpretq_s8_u64(vzip2q_u64(r0, r1));
+                    m00 = vmmlaq_s32(m00, a01, vld1q_s8(bp + 64));
+                    m01 = vmmlaq_s32(m01, a01, vld1q_s8(bp + 80));
+                    m02 = vmmlaq_s32(m02, a01, vld1q_s8(bp + 96));
+                    m03 = vmmlaq_s32(m03, a01, vld1q_s8(bp + 112));
+                    bp += 128;
+                }
+                voice_i8mm_store_w8a8_row8(c + (row + 0) * c_stride + col, m00, m01, m02, m03, 0, vmulq_n_f32(bs_lo, a_scales[row + 0]), vmulq_n_f32(bs_hi, a_scales[row + 0]), bias_col, beta);
+                voice_i8mm_store_w8a8_row8(c + (row + 1) * c_stride + col, m00, m01, m02, m03, 1, vmulq_n_f32(bs_lo, a_scales[row + 1]), vmulq_n_f32(bs_hi, a_scales[row + 1]), bias_col, beta);
+            }
+
+            if (row < mc_end) {
+                const int8_t* a0 = a_q8 + row * k;
+                int32x4_t m00 = zero, m01 = zero, m02 = zero, m03 = zero;
+                const int8_t* bp = b_col_base;
+                for (size_t kk = 0; kk < k; kk += 16) {
+                    uint64x2_t r0 = vreinterpretq_u64_s8(vld1q_s8(a0 + kk));
+                    int8x16_t a00 = vreinterpretq_s8_u64(vzip1q_u64(r0, r0));
+                    m00 = vmmlaq_s32(m00, a00, vld1q_s8(bp + 0));
+                    m01 = vmmlaq_s32(m01, a00, vld1q_s8(bp + 16));
+                    m02 = vmmlaq_s32(m02, a00, vld1q_s8(bp + 32));
+                    m03 = vmmlaq_s32(m03, a00, vld1q_s8(bp + 48));
+                    a00 = vreinterpretq_s8_u64(vzip2q_u64(r0, r0));
+                    m00 = vmmlaq_s32(m00, a00, vld1q_s8(bp + 64));
+                    m01 = vmmlaq_s32(m01, a00, vld1q_s8(bp + 80));
+                    m02 = vmmlaq_s32(m02, a00, vld1q_s8(bp + 96));
+                    m03 = vmmlaq_s32(m03, a00, vld1q_s8(bp + 112));
+                    bp += 128;
+                }
+                voice_i8mm_store_w8a8_row8(c + row * c_stride + col, m00, m01, m02, m03, 0, vmulq_n_f32(bs_lo, a_scales[row]), vmulq_n_f32(bs_hi, a_scales[row]), bias_col, beta);
+            }
+        }
+    }
+    return 0;
+}
+
 #else
 
 int32_t voice_kai_matmul_q8_g32_i8mm_slice(
@@ -345,6 +552,25 @@ int32_t voice_kai_matmul_q8_g32_i8mm_slice(
         rhs_scales_bf16,
         dst_f32,
         dst_stride_elems
+    );
+}
+
+int32_t voice_kai_sgemm_nt_w8a8_i8mm_slice(
+    size_t m,
+    size_t n_start,
+    size_t n_count,
+    size_t k,
+    const int8_t* a_q8,
+    const float* a_scales,
+    const int8_t* b_packed,
+    const float* b_scales,
+    const float* bias_opt,
+    float* c,
+    size_t c_stride,
+    float beta
+) {
+    return voice_kai_sgemm_nt_w8a8_portable_slice(
+        m, n_start, n_count, k, a_q8, a_scales, b_packed, b_scales, bias_opt, c, c_stride, beta
     );
 }
 

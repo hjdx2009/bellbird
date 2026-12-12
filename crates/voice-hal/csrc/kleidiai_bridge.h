@@ -277,6 +277,61 @@ int32_t voice_kai_snake_beta_f32(
     const float* inv_beta
 );
 
+/* Per-row symmetric INT8 quantization for Code2Wav W8A8 GEMM (`k % 16 == 0`).
+ * `a_f32`: [m, k] contiguous; outputs `a_q8`: [m, k] and `a_scales`: [m].
+ */
+int32_t voice_kai_quantize_rows_i8(
+    size_t m,
+    size_t k,
+    const float* a_f32,
+    int8_t* a_q8_out,
+    float* a_scales_out
+);
+
+/* Pack row-major per-channel INT8 weights `[n, k]` (`n % 8 == 0`, `k % 16 == 0`) into
+ * `[n/8][k/8][64B]` 2x8 SMMLA-ready sequential cache-line layout (`n * k` bytes).
+ */
+int32_t voice_kai_pack_b_w8_smmla(
+    size_t n,
+    size_t k,
+    const int8_t* b_nxk,
+    int8_t* b_packed_out
+);
+
+/* Portable reference W8A8 NT GEMM operating on `voice_kai_pack_b_w8_smmla` weights. */
+int32_t voice_kai_sgemm_nt_w8a8_portable_slice(
+    size_t m,
+    size_t n_start,
+    size_t n_count,
+    size_t k,
+    const int8_t* a_q8,
+    const float* a_scales,
+    const int8_t* b_packed,
+    const float* b_scales,
+    const float* bias_opt,
+    float* c,
+    size_t c_stride,
+    float beta
+);
+
+/* ARMv8.6-A pure-INT32-loop 6x8 i8mm SMMLA (`vmmlaq_s32`) W8A8 NT GEMM.
+ * Caller must verify `HWCAP2_I8MM && HWCAP_ASIMDDP` on AArch64 before calling.
+ */
+int32_t voice_kai_sgemm_nt_w8a8_i8mm_slice(
+    size_t m,
+    size_t n_start,
+    size_t n_count,
+    size_t k,
+    const int8_t* a_q8,
+    const float* a_scales,
+    const int8_t* b_packed,
+    const float* b_scales,
+    const float* bias_opt,
+    float* c,
+    size_t c_stride,
+    float beta
+);
+
 #ifdef __cplusplus
 }
 #endif

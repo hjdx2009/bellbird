@@ -14,10 +14,12 @@ use crate::kleidiai::{
     voice_kai_matmul_q8_g32_dotprod_slice, voice_kai_sgemm_nt_f32_f16_native_slice,
 };
 use crate::kleidiai::{
-    voice_kai_matmul_q8_g32_i8mm_slice, voice_kai_matmul_q8_g32_slice,
-    voice_kai_quantize_lhs_q8_g32, voice_kai_sgemm_nt_f32_f16_bias_slice,
-    voice_kai_sgemm_nt_f32_f16_slice, voice_kai_sgemm_nt_f32_f32_bias_slice,
-    voice_kai_sgemm_nt_f32_f32_slice, voice_kai_snake_beta_f32,
+    voice_kai_matmul_q8_g32_i8mm_slice, voice_kai_matmul_q8_g32_slice, voice_kai_pack_b_w8_smmla,
+    voice_kai_quantize_lhs_q8_g32, voice_kai_quantize_rows_i8,
+    voice_kai_sgemm_nt_f32_f16_bias_slice, voice_kai_sgemm_nt_f32_f16_slice,
+    voice_kai_sgemm_nt_f32_f32_bias_slice, voice_kai_sgemm_nt_f32_f32_slice,
+    voice_kai_sgemm_nt_w8a8_i8mm_slice, voice_kai_sgemm_nt_w8a8_portable_slice,
+    voice_kai_snake_beta_f32,
 };
 use crate::quant::{CanonicalQ8G32, CanonicalQ8G32View};
 use crate::thread_pool::ClusterThreadPool;
@@ -604,6 +606,161 @@ pub fn sgemm_nt_f32_f16(
     }
 }
 
+/// Returns `true` if this CPU supports the hardware ARMv8.6-A `i8mm` (`SMMLA`) W8A8 GEMM path.
+#[inline]
+pub fn has_arm_i8mm_w8a8() -> bool {
+    let f = runtime_features();
+    f.arm_i8mm && f.arm_dotprod
+}
+
+/// Quantize `a_f32[m, k]` (`k % 16 == 0`) per-row into symmetric `int8` (`a_q8[m, k]`) and
+/// `a_scales[m]`. Parallelizes across `pool` for large `m`.
+pub fn quantize_rows_i8(
+    pool: &ClusterThreadPool,
+    m: usize,
+    k: usize,
+    a_f32: &[f32],
+    a_q8_out: &mut [i8],
+    a_scales_out: &mut [f32],
+) {
+    assert!(k > 0 && k % 16 == 0);
+    assert_eq!(a_f32.len(), elements(m, k));
+    assert_eq!(a_q8_out.len(), elements(m, k));
+    assert_eq!(a_scales_out.len(), m);
+    if m == 0 {
+        return;
+    }
+    let threads = pool.num_threads();
+    if threads <= 1 || m < 128 {
+        let rc = unsafe {
+            voice_kai_quantize_rows_i8(
+                m,
+                k,
+                a_f32.as_ptr(),
+                a_q8_out.as_mut_ptr(),
+                a_scales_out.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0, "voice_kai_quantize_rows_i8 failed");
+        return;
+    }
+    let src_addr = a_f32.as_ptr() as usize;
+    let dst_addr = a_q8_out.as_mut_ptr() as usize;
+    let sc_addr = a_scales_out.as_mut_ptr() as usize;
+    let grain = (m / (threads * 2)).clamp(32, 256);
+    pool.parallel_for(m, grain, |r0, r1| {
+        let rc = unsafe {
+            voice_kai_quantize_rows_i8(
+                r1 - r0,
+                k,
+                (src_addr as *const f32).add(r0 * k),
+                (dst_addr as *mut i8).add(r0 * k),
+                (sc_addr as *mut f32).add(r0),
+            )
+        };
+        assert_eq!(rc, 0, "voice_kai_quantize_rows_i8 slice failed");
+    });
+}
+
+/// Pack row-major per-channel INT8 weights `[n, k]` (`n % 8 == 0`, `k % 16 == 0`) into the
+/// sequential cache-line `[n/8][k/8][64B]` layout expected by `sgemm_nt_w8a8`.
+pub fn pack_b_w8_smmla(n: usize, k: usize, b_nxk: &[i8], b_packed_out: &mut [i8]) {
+    assert!(n > 0 && n % 8 == 0 && k > 0 && k % 16 == 0);
+    assert_eq!(b_nxk.len(), elements(n, k));
+    assert_eq!(b_packed_out.len(), elements(n, k));
+    let rc = unsafe { voice_kai_pack_b_w8_smmla(n, k, b_nxk.as_ptr(), b_packed_out.as_mut_ptr()) };
+    assert_eq!(rc, 0, "voice_kai_pack_b_w8_smmla failed");
+}
+
+/// Multi-threaded W8A8 NT GEMM using pure-INT32-loop `6x8` ARMv8.6-A `i8mm SMMLA` (`vmmlaq_s32`)
+/// when available (and exact portable reference otherwise).
+///
+/// Computes `C[r * c_stride + col] = beta * C[...] + (a_scales[r] * b_scales[col]) * dot(a_q8[r], b[col]) + bias[col]`.
+#[allow(clippy::too_many_arguments)]
+pub fn sgemm_nt_w8a8(
+    pool: &ClusterThreadPool,
+    m: usize,
+    n: usize,
+    k: usize,
+    a_q8: &[i8],
+    a_scales: &[f32],
+    b_packed: &[i8],
+    b_scales: &[f32],
+    bias: Option<&[f32]>,
+    c: &mut [f32],
+    c_stride: usize,
+    beta: f32,
+) {
+    assert!(n > 0 && n % 8 == 0 && k > 0 && k % 16 == 0);
+    // Even a public caller using -128 for both operands must fit an int32 dot product.
+    assert!(k <= i32::MAX as usize / (128 * 128), "W8A8 accumulation overflow");
+    assert_eq!(a_q8.len(), elements(m, k));
+    assert_eq!(a_scales.len(), m);
+    assert_eq!(b_packed.len(), elements(n, k));
+    assert_eq!(b_scales.len(), n);
+    if let Some(bv) = bias {
+        assert!(bv.len() >= n);
+    }
+    if m == 0 {
+        return;
+    }
+
+    check_stride(c.len(), m, n, c_stride);
+    let features = runtime_features();
+    let kernel = if features.arm_i8mm && features.arm_dotprod {
+        voice_kai_sgemm_nt_w8a8_i8mm_slice
+    } else {
+        voice_kai_sgemm_nt_w8a8_portable_slice
+    };
+
+    let a_addr = a_q8.as_ptr() as usize;
+    let as_addr = a_scales.as_ptr() as usize;
+    let b_addr = b_packed.as_ptr() as usize;
+    let bs_addr = b_scales.as_ptr() as usize;
+    let c_addr = c.as_mut_ptr() as usize;
+    let bias_addr = bias.map_or(0usize, |s| s.as_ptr() as usize);
+    let threads = pool.num_threads();
+
+    let call_slice = |m_start: usize, m_count: usize, n_start: usize, n_count: usize| {
+        let rc = unsafe {
+            kernel(
+                m_count,
+                n_start,
+                n_count,
+                k,
+                (a_addr as *const i8).add(m_start * k),
+                (as_addr as *const f32).add(m_start),
+                b_addr as *const i8,
+                bs_addr as *const f32,
+                bias_addr as *const f32,
+                (c_addr as *mut f32).add(m_start * c_stride),
+                c_stride,
+                beta,
+            )
+        };
+        assert_eq!(rc, 0, "voice_kai_sgemm_nt_w8a8 failed");
+    };
+
+    if threads <= 1 || (m < 12 && n < 16) {
+        call_slice(0, m, 0, n);
+        return;
+    }
+
+    let split_m = m >= threads * 12 || n < threads * 16;
+    if split_m {
+        let raw_grain = (m / threads).clamp(12, 288);
+        let grain = ((raw_grain / 6) * 6).max(6);
+        pool.parallel_for(m, grain, |m_start, m_end| {
+            call_slice(m_start, m_end - m_start, 0, n);
+        });
+    } else {
+        let grain = ((n / (threads * 2)) / 8 * 8).clamp(8, 64);
+        pool.parallel_for(n, grain, |n_start, n_end| {
+            call_slice(0, m, n_start, n_end - n_start);
+        });
+    }
+}
+
 /// Multi-threaded, NEON-vectorized time-major `SnakeBeta` activation (out-of-place):
 /// `dst[t, ch] = src[t, ch] + inv_beta[ch] * sin^2(src[t, ch] * alpha_exp[ch])`.
 pub fn snake_beta_time_major(
@@ -934,6 +1091,99 @@ mod tests {
     }
 
     #[test]
+    fn sgemm_nt_w8a8_matches_fp32_with_high_sqnr_across_tiles_and_strides() {
+        use crate::thread_pool::ClusterRole;
+        use crate::topology::DeviceProfile;
+
+        let profile = DeviceProfile::probe();
+        let pool = ClusterThreadPool::for_role(&profile, ClusterRole::PerfSteady, Some(4));
+
+        for &(m, n, k, c_stride) in &[
+            (1usize, 32usize, 32usize, 32usize),
+            (7, 48, 64, 96),
+            (13, 64, 96, 64),
+            (103, 96, 128, 192),
+        ] {
+            let a: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.17).sin() * 1.4).collect();
+            let b: Vec<f32> = (0..n * k).map(|i| ((i as f32) * 0.23).cos() * 0.9).collect();
+            let bias: Vec<f32> = (0..n).map(|i| (i as f32) * 0.01 - 0.2).collect();
+
+            let mut b_i8 = vec![0i8; n * k];
+            let mut b_sc = vec![0.0f32; n];
+            for oc in 0..n {
+                let row = &b[oc * k..(oc + 1) * k];
+                let max_abs = row.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
+                b_sc[oc] = max_abs / 127.0;
+                let inv = 127.0 / max_abs;
+                for ic in 0..k {
+                    b_i8[oc * k + ic] = (row[ic] * inv).round().clamp(-127.0, 127.0) as i8;
+                }
+            }
+            let mut b_packed = vec![0i8; n * k];
+            pack_b_w8_smmla(n, k, &b_i8, &mut b_packed);
+
+            let mut a_q8 = vec![0i8; m * k];
+            let mut a_sc = vec![0.0f32; m];
+            quantize_rows_i8(&pool, m, k, &a, &mut a_q8, &mut a_sc);
+
+            for &(beta, use_bias) in &[(0.0f32, false), (0.0, true), (1.0, false), (1.0, true)] {
+                let c_init: Vec<f32> = (0..m * c_stride)
+                    .map(|i| ((i as f32) * 0.07).sin() * 0.5)
+                    .collect();
+                let mut c_ref = c_init.clone();
+                sgemm_nt_f32_f32(
+                    &pool,
+                    m,
+                    n,
+                    k,
+                    &a,
+                    k,
+                    &b,
+                    k,
+                    if use_bias { Some(&bias) } else { None },
+                    &mut c_ref,
+                    c_stride,
+                    beta,
+                );
+                let mut c_w8 = c_init.clone();
+                sgemm_nt_w8a8(
+                    &pool,
+                    m,
+                    n,
+                    k,
+                    &a_q8,
+                    &a_sc,
+                    &b_packed,
+                    &b_sc,
+                    if use_bias { Some(&bias) } else { None },
+                    &mut c_w8,
+                    c_stride,
+                    beta,
+                );
+
+                let mut sig_pow = 0.0f64;
+                let mut err_pow = 0.0f64;
+                for r in 0..m {
+                    for col in 0..n {
+                        let rv = c_ref[r * c_stride + col] as f64;
+                        let wv = c_w8[r * c_stride + col] as f64;
+                        sig_pow += rv * rv;
+                        err_pow += (rv - wv) * (rv - wv);
+                    }
+                    for gap in n..c_stride {
+                        assert_eq!(c_w8[r * c_stride + gap], c_init[r * c_stride + gap]);
+                    }
+                }
+                let snr_db = 10.0 * (sig_pow / err_pow.max(1e-20)).log10();
+                assert!(
+                    snr_db > 40.0,
+                    "sgemm_nt_w8a8 SQNR too low: {snr_db:.2} dB (m={m}, n={n}, k={k}, beta={beta}, bias={use_bias})"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn snake_beta_time_major_matches_scalar_reference_within_1e5() {
         use crate::thread_pool::ClusterRole;
         use crate::topology::DeviceProfile;
@@ -1075,5 +1325,20 @@ mod tests {
             assert!(row[1].is_nan());
             assert_eq!(&row[2..], &[9.; 14]);
         }
+    }
+
+    #[test]
+    fn empty_w8a8_does_not_evaluate_last_row_stride() {
+        let pool = ClusterThreadPool::with_cores(crate::ClusterRole::PerfSteady, vec![0]);
+        let mut dst = [17.; 8];
+        sgemm_nt_w8a8(&pool, 0, 8, 16, &[], &[], &[0; 128], &[1.; 8], None, &mut dst, 8, 0.);
+        assert_eq!(dst, [17.; 8]);
+    }
+
+    #[test]
+    #[should_panic(expected = "W8A8 accumulation overflow")]
+    fn reject_overwide_w8a8_dot() {
+        let pool = ClusterThreadPool::with_cores(crate::ClusterRole::PerfSteady, vec![0]);
+        sgemm_nt_w8a8(&pool, 1, 8, 131072, &[], &[], &[], &[], None, &mut [0.; 8], 8, 0.);
     }
 }
