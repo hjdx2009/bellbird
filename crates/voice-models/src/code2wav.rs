@@ -23,696 +23,21 @@
 //! entire graph!), and every Conv1d, polyphase ConvTranspose1d, and Linear reduces to one
 //! multi-threaded, register-blocked `sgemm_nt_strided` kernel parallelized via `ClusterThreadPool`.
 
-use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-use memmap2::Mmap;
 use voice_contract::{CancelToken, TtsError};
-use voice_hal::arena::align_up;
 use voice_hal::ops::{
-    has_arm_i8mm_w8a8, pack_b_w8_smmla, quantize_rows_i8, rmsnorm, sgemm_nt_f32_f16,
-    sgemm_nt_f32_f32, sgemm_nt_w8a8, snake_beta_inplace_time_major, snake_beta_time_major,
-    RopeTable,
+    rmsnorm, sgemm_nt_f32_f16, sgemm_nt_f32_f32, snake_beta_inplace_time_major,
+    snake_beta_time_major, RopeTable,
 };
 use voice_hal::quant::{bf16_to_f32, f16_to_f32, QuantDType};
 use voice_hal::ClusterThreadPool;
 
-use crate::qtts_format::{crc32_ieee, QttsContainer};
+use crate::qtts_format::QttsContainer;
 use crate::qwen3_ar::NUM_CODEBOOKS;
 
-const C2W_TAPS_MAGIC: &[u8; 8] = b"C2WTAP01";
-const C2W_TAPS_VERSION: u32 = 1;
-const C2W_TAPS_HEADER_BYTES: usize = 64;
-const C2W_I8P_MAGIC: &[u8; 8] = b"C2WI8P01";
-const C2W_I8P_VERSION: u32 = 1;
-static C2W_TAPS_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-#[inline]
-fn code2wav_int8_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| match std::env::var("VOICE_C2W_INT8") {
-        Ok(v) => matches!(v.trim(), "1" | "true" | "on") && (has_arm_i8mm_w8a8() || cfg!(test)),
-        Err(_) => false,
-    })
-}
-
-#[derive(Clone, Copy)]
-enum TapLayoutKind {
-    /// Conv1d `[c_out, c_in, k]` -> `[k, c_out, c_in]`
-    Conv1d,
-    /// TransConv1d `[c_in, c_out, k]` -> `[k, c_out, c_in]`
-    TransConv1d,
-}
-
-/// Zero-copy `mmap` cache of pre-transposed `Code2Wav` FP16 Conv1d / TransConv1d taps (`[k, c_out, c_in]`).
-///
-/// Eliminates ~111.5 MB of per-chunk runtime weight extraction & transposition (223 MB/chunk DRAM
-/// traffic on 12-frame streaming chunks!) with **0 MB extra heap RSS** and `< 0.5 ms` warm open.
-pub struct Code2WavTapCache {
-    mmap: Mmap,
-    offsets: HashMap<String, (usize, usize)>, // tensor_name -> (byte_offset, num_u16_elems)
-    i8_mmap: Option<Mmap>,
-    i8_offsets: HashMap<String, (usize, usize, usize, usize)>, // tensor_name -> (b_off, b_elems, sc_off, sc_elems)
-    was_cache_hit: bool,
-    path: PathBuf,
-}
-
-impl Code2WavTapCache {
-    pub fn was_cache_hit(&self) -> bool {
-        self.was_cache_hit
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// Number of convolution weight tensors available in the optional W8A8 cache.
-    pub fn int8_tensor_count(&self) -> usize {
-        self.i8_offsets.len()
-    }
-
-    /// Borrow pre-transposed `[kernel, c_out, c_in]` FP16 slice if present and validated.
-    #[inline]
-    pub fn get_f16(&self, tensor_name: &str, expected_elems: usize) -> Option<&[u16]> {
-        let &(off, n) = self.offsets.get(tensor_name)?;
-        if n != expected_elems || off % 2 != 0 {
-            return None;
-        }
-        let byte_len = n.checked_mul(2)?;
-        let end = off.checked_add(byte_len)?;
-        if end > self.mmap.len() {
-            return None;
-        }
-        let ptr = unsafe { self.mmap.as_ptr().add(off) };
-        if (ptr as usize) % 2 != 0 {
-            return None;
-        }
-        Some(unsafe { std::slice::from_raw_parts(ptr as *const u16, n) })
-    }
-
-    /// Borrow pre-packed SMMLA INT8 weights (`[kernel, c_out * c_in]`) and per-channel FP32 scales
-    /// (`[kernel, c_out]`) if present and validated.
-    #[inline]
-    fn get_i8_packed(
-        &self,
-        tensor_name: &str,
-        expected_b_elems: usize,
-        expected_sc_elems: usize,
-    ) -> Option<(&[i8], &[f32])> {
-        let mmap = self.i8_mmap.as_ref()?;
-        let &(b_off, b_n, sc_off, sc_n) = self.i8_offsets.get(tensor_name)?;
-        if b_n != expected_b_elems || sc_n != expected_sc_elems || sc_off % 4 != 0 {
-            return None;
-        }
-        let b_end = b_off.checked_add(b_n)?;
-        let sc_end = sc_off.checked_add(sc_n.checked_mul(4)?)?;
-        if b_end > mmap.len() || sc_end > mmap.len() {
-            return None;
-        }
-        let b_ptr = unsafe { mmap.as_ptr().add(b_off) as *const i8 };
-        let sc_ptr = unsafe { mmap.as_ptr().add(sc_off) };
-        if (sc_ptr as usize) % 4 != 0 {
-            return None;
-        }
-        Some(unsafe {
-            (
-                std::slice::from_raw_parts(b_ptr, b_n),
-                std::slice::from_raw_parts(sc_ptr as *const f32, sc_n),
-            )
-        })
-    }
-
-    // Bind this choice once at load time. A valid FP16 cache must remain usable if the optional second cache cannot be built.
-    fn optional_i8(
-        container: &QttsContainer,
-        cache_dir: &Path,
-        fp_hex: &str,
-    ) -> (Option<Mmap>, HashMap<String, (usize, usize, usize, usize)>) {
-        if !code2wav_int8_enabled() {
-            return (None, HashMap::new());
-        }
-        match Self::open_or_build_i8(container, cache_dir, fp_hex) {
-            Ok(cache) => cache,
-            Err(_) => {
-                crate::diagnostics::log(|| "stage=code2wav i8_cache_error=1 fallback=fp16".to_string());
-                (None, HashMap::new())
-            }
-        }
-    }
-
-    fn open_or_build_i8(
-        container: &QttsContainer,
-        cache_dir: &Path,
-        fp_hex: &str,
-    ) -> Result<(Option<Mmap>, HashMap<String, (usize, usize, usize, usize)>), TtsError> {
-        let root = "speech_tokenizer.decoder";
-        let mut specs: Vec<(String, TapLayoutKind, usize, usize, usize, &[u16])> = Vec::new();
-        let mut try_push = |name: String, kind: TapLayoutKind| -> Result<(), TtsError> {
-            let Some((entry, _)) = container.tensor_bytes(&name) else {
-                return Ok(());
-            };
-            if entry.dtype != QuantDType::F16 || entry.ndim != 3 {
-                return Ok(());
-            }
-            let view = FloatWeightView::from_qtts(container, &name)?;
-            let Some(slice) = view.as_f16_slice() else {
-                return Ok(());
-            };
-            let (c_out, c_in, k_size) = match kind {
-                TapLayoutKind::Conv1d => (view.shape[0], view.shape[1], view.shape[2]),
-                TapLayoutKind::TransConv1d => (view.shape[1], view.shape[0], view.shape[2]),
-            };
-            if c_in > i32::MAX as usize / (128 * 128)
-                || k_size == 0 || c_out < 32 || c_out % 8 != 0
-                || c_in == 0 || c_in % 16 != 0
-            {
-                return Ok(());
-            }
-            specs.push((name, kind, c_out, c_in, k_size, slice));
-            Ok(())
-        };
-
-        try_push(format!("{root}.pre_conv.conv.weight"), TapLayoutKind::Conv1d)?;
-        for u in 0..8 {
-            let name = format!("{root}.upsample.{u}.0.conv.weight");
-            if container.tensor_bytes(&name).is_none() {
-                break;
-            }
-            try_push(name, TapLayoutKind::TransConv1d)?;
-        }
-        try_push(format!("{root}.decoder.0.conv.weight"), TapLayoutKind::Conv1d)?;
-        let mut idx = 1usize;
-        loop {
-            let bp = format!("{root}.decoder.{idx}.block");
-            if container.tensor_bytes(&format!("{bp}.1.conv.weight")).is_none() {
-                break;
-            }
-            try_push(format!("{bp}.1.conv.weight"), TapLayoutKind::TransConv1d)?;
-            for r_idx in 0..RESUNIT_DILATIONS.len() {
-                try_push(
-                    format!("{bp}.{}.conv1.conv.weight", 2 + r_idx),
-                    TapLayoutKind::Conv1d,
-                )?;
-                try_push(
-                    format!("{bp}.{}.conv2.conv.weight", 2 + r_idx),
-                    TapLayoutKind::Conv1d,
-                )?;
-            }
-            idx += 1;
-        }
-        if specs.is_empty() {
-            return Ok((None, HashMap::new()));
-        }
-
-        let mut offsets = HashMap::with_capacity(specs.len());
-        let mut plan: Vec<(usize, usize, usize, usize, usize, usize, usize, TapLayoutKind, &[u16])> =
-            Vec::with_capacity(specs.len());
-        let mut cursor = C2W_TAPS_HEADER_BYTES;
-        let mut sig_bytes: Vec<u8> = Vec::with_capacity(specs.len() * 64);
-
-        for (name, kind, c_out, c_in, k_size, src_f16) in &specs {
-            let b_elems = c_out
-                .checked_mul(*c_in)
-                .and_then(|v| v.checked_mul(*k_size))
-                .ok_or_else(|| TtsError::InvalidModel("Code2Wav i8 size overflow".into()))?;
-            let sc_elems = c_out
-                .checked_mul(*k_size)
-                .ok_or_else(|| TtsError::InvalidModel("Code2Wav i8 scale overflow".into()))?;
-            let b_off = align_up(cursor, 64);
-            let sc_off = align_up(
-                b_off
-                    .checked_add(b_elems)
-                    .ok_or_else(|| TtsError::InvalidModel("Code2Wav i8 offset overflow".into()))?,
-                64,
-            );
-            cursor = sc_off
-                .checked_add(
-                    sc_elems
-                        .checked_mul(4)
-                        .ok_or_else(|| TtsError::InvalidModel("Code2Wav i8 scale bytes overflow".into()))?,
-                )
-                .ok_or_else(|| TtsError::InvalidModel("Code2Wav i8 cache overflow".into()))?;
-            offsets.insert(name.clone(), (b_off, b_elems, sc_off, sc_elems));
-            plan.push((b_off, b_elems, sc_off, sc_elems, *c_out, *c_in, *k_size, *kind, *src_f16));
-
-            sig_bytes.extend_from_slice(name.as_bytes());
-            sig_bytes.extend_from_slice(&(*c_out as u32).to_le_bytes());
-            sig_bytes.extend_from_slice(&(*c_in as u32).to_le_bytes());
-            sig_bytes.extend_from_slice(&(*k_size as u32).to_le_bytes());
-            let s_len = src_f16.len();
-            if s_len > 0 {
-                for &sample_idx in &[0usize, s_len / 2, s_len - 1] {
-                    sig_bytes.extend_from_slice(&src_f16[sample_idx].to_le_bytes());
-                }
-            }
-        }
-        let total_bytes = align_up(cursor, 64);
-        let sig_crc = crc32_ieee(&sig_bytes);
-
-        let mut hdr = [0u8; C2W_TAPS_HEADER_BYTES];
-        hdr[0..8].copy_from_slice(C2W_I8P_MAGIC);
-        hdr[8..12].copy_from_slice(&C2W_I8P_VERSION.to_le_bytes());
-        hdr[12..16].copy_from_slice(&(specs.len() as u32).to_le_bytes());
-        hdr[16..32].copy_from_slice(&container.model_fingerprint);
-        hdr[32..40].copy_from_slice(&(total_bytes as u64).to_le_bytes());
-        hdr[40..44].copy_from_slice(&sig_crc.to_le_bytes());
-        let hdr_crc = crc32_ieee(&hdr[0..60]);
-        hdr[60..64].copy_from_slice(&hdr_crc.to_le_bytes());
-
-        let final_path = cache_dir.join(format!("{fp_hex}_c2w_i8p_v{C2W_I8P_VERSION}.bin"));
-        let try_open = |p: &Path| -> Option<Mmap> {
-            let f = File::open(p).ok()?;
-            if f.metadata().ok()?.len() != total_bytes as u64 {
-                return None;
-            }
-            let mmap = unsafe { Mmap::map(&f).ok()? };
-            if mmap.len() != total_bytes || mmap[..C2W_TAPS_HEADER_BYTES] != hdr {
-                return None;
-            }
-            Some(mmap)
-        };
-        if let Some(mmap) = try_open(&final_path) {
-            return Ok((Some(mmap), offsets));
-        }
-
-        let lock_path = cache_dir.join(format!("{fp_hex}_c2w_i8p_v{C2W_I8P_VERSION}.lock"));
-        let lock_file = File::options()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .map_err(|e| TtsError::Internal(format!("cannot open Code2Wav i8 lock: {e}")))?;
-        lock_file
-            .lock()
-            .map_err(|e| TtsError::Internal(format!("cannot lock Code2Wav i8 cache: {e}")))?;
-        if let Some(mmap) = try_open(&final_path) {
-            return Ok((Some(mmap), offsets));
-        }
-
-        let seq = C2W_TAPS_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = cache_dir.join(format!(
-            "{fp_hex}_c2w_i8p_v{C2W_I8P_VERSION}.{}.{seq}.tmp",
-            std::process::id()
-        ));
-
-        let build_res = (|| -> Result<(), TtsError> {
-            let mut out_file = File::options()
-                .create_new(true)
-                .write(true)
-                .open(&tmp_path)
-                .map_err(|e| TtsError::Internal(format!("cannot create i8 cache tmp: {e}")))?;
-            out_file
-                .write_all(&hdr)
-                .map_err(|e| TtsError::Internal(format!("write i8 cache header: {e}")))?;
-            let mut written = C2W_TAPS_HEADER_BYTES;
-            let zero_pad = [0u8; 64];
-            let mut tap_f32: Vec<f32> = Vec::new();
-            let mut tap_i8: Vec<i8> = Vec::new();
-            let mut packed_i8: Vec<i8> = Vec::new();
-            let mut scales_f32: Vec<f32> = Vec::new();
-
-            let write_pad = |f: &mut File, cur: &mut usize, target: usize| -> Result<(), TtsError> {
-                if target > *cur {
-                    let mut pad = target - *cur;
-                    while pad > 0 {
-                        let n = pad.min(zero_pad.len());
-                        f.write_all(&zero_pad[..n])
-                            .map_err(|e| TtsError::Internal(format!("write i8 pad: {e}")))?;
-                        pad -= n;
-                    }
-                    *cur = target;
-                }
-                Ok(())
-            };
-
-            for &(b_off, b_elems, sc_off, sc_elems, c_out, c_in, k_size, kind, src_f16) in &plan {
-                write_pad(&mut out_file, &mut written, b_off)?;
-                let tap_stride = c_out * c_in;
-                tap_f32.resize(tap_stride, 0.0);
-                tap_i8.resize(tap_stride, 0);
-                packed_i8.resize(b_elems, 0);
-                scales_f32.resize(sc_elems, 0.0);
-
-                for k in 0..k_size {
-                    match kind {
-                        TapLayoutKind::Conv1d => {
-                            for oc in 0..c_out {
-                                let src_oc = oc * c_in * k_size + k;
-                                let dst_row = &mut tap_f32[oc * c_in..(oc + 1) * c_in];
-                                for ic in 0..c_in {
-                                    dst_row[ic] = f16_to_f32(src_f16[src_oc + ic * k_size]);
-                                }
-                            }
-                        }
-                        TapLayoutKind::TransConv1d => {
-                            for oc in 0..c_out {
-                                let dst_row = &mut tap_f32[oc * c_in..(oc + 1) * c_in];
-                                for ic in 0..c_in {
-                                    dst_row[ic] = f16_to_f32(src_f16[(ic * c_out + oc) * k_size + k]);
-                                }
-                            }
-                        }
-                    }
-
-                    let sc_dst = &mut scales_f32[k * c_out..(k + 1) * c_out];
-                    for oc in 0..c_out {
-                        let row = &tap_f32[oc * c_in..(oc + 1) * c_in];
-                        let q_row = &mut tap_i8[oc * c_in..(oc + 1) * c_in];
-                        let mut max_abs = 0.0f32;
-                        for &v in row {
-                            let a = v.abs();
-                            if a > max_abs {
-                                max_abs = a;
-                            }
-                        }
-                        if max_abs > 1e-12 && max_abs.is_finite() {
-                            sc_dst[oc] = max_abs / 127.0;
-                            let inv = 127.0 / max_abs;
-                            for (dst_q, &v) in q_row.iter_mut().zip(row.iter()) {
-                                *dst_q = (v * inv).round().clamp(-127.0, 127.0) as i8;
-                            }
-                        } else {
-                            sc_dst[oc] = 0.0;
-                            q_row.fill(0);
-                        }
-                    }
-                    pack_b_w8_smmla(
-                        c_out,
-                        c_in,
-                        &tap_i8,
-                        &mut packed_i8[k * tap_stride..(k + 1) * tap_stride],
-                    );
-                }
-
-                let b_bytes = unsafe {
-                    std::slice::from_raw_parts(packed_i8.as_ptr() as *const u8, b_elems)
-                };
-                out_file
-                    .write_all(b_bytes)
-                    .map_err(|e| TtsError::Internal(format!("write i8 payload: {e}")))?;
-                written += b_elems;
-
-                write_pad(&mut out_file, &mut written, sc_off)?;
-                let sc_bytes = unsafe {
-                    std::slice::from_raw_parts(scales_f32.as_ptr() as *const u8, sc_elems * 4)
-                };
-                out_file
-                    .write_all(sc_bytes)
-                    .map_err(|e| TtsError::Internal(format!("write i8 scales: {e}")))?;
-                written += sc_elems * 4;
-            }
-            write_pad(&mut out_file, &mut written, total_bytes)?;
-            out_file
-                .sync_all()
-                .map_err(|e| TtsError::Internal(format!("fsync i8 cache: {e}")))?;
-            drop(out_file);
-            fs::rename(&tmp_path, &final_path)
-                .map_err(|e| TtsError::Internal(format!("rename i8 cache: {e}")))?;
-            Ok(())
-        })();
-        if let Err(e) = build_res {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(e);
-        }
-
-        let mmap = try_open(&final_path)
-            .ok_or_else(|| TtsError::Internal("failed to mmap freshly built Code2Wav i8 cache".into()))?;
-        Ok((Some(mmap), offsets))
-    }
-
-    /// Open an existing immutable `Code2WavTapCache` or atomically build one in `cache_dir`.
-    pub fn open_or_build(container: &QttsContainer, cache_dir: &Path) -> Result<Self, TtsError> {
-        fs::create_dir_all(cache_dir).map_err(|e| {
-            TtsError::Internal(format!(
-                "cannot create Code2Wav tap cache dir {}: {e}",
-                cache_dir.display()
-            ))
-        })?;
-
-        // Collect all Code2Wav FP16 Conv1d (k > 1, c_in > 1) & TransConv1d weight tensors in canonical order.
-        let root = "speech_tokenizer.decoder";
-        let mut specs: Vec<(String, TapLayoutKind, usize, usize, usize, &[u16])> = Vec::new();
-        let mut try_push = |name: String, kind: TapLayoutKind| -> Result<(), TtsError> {
-            let Some((entry, _)) = container.tensor_bytes(&name) else {
-                return Ok(());
-            };
-            if entry.dtype != QuantDType::F16 || entry.ndim != 3 {
-                return Ok(());
-            }
-            let view = FloatWeightView::from_qtts(container, &name)?;
-            let Some(slice) = view.as_f16_slice() else {
-                return Ok(());
-            };
-            let (c_out, c_in, k_size) = match kind {
-                TapLayoutKind::Conv1d => (view.shape[0], view.shape[1], view.shape[2]),
-                TapLayoutKind::TransConv1d => (view.shape[1], view.shape[0], view.shape[2]),
-            };
-            if k_size <= 1 || c_in == 0 || c_out == 0 {
-                return Ok(());
-            }
-            specs.push((name, kind, c_out, c_in, k_size, slice));
-            Ok(())
-        };
-
-        try_push(format!("{root}.pre_conv.conv.weight"), TapLayoutKind::Conv1d)?;
-        for u in 0..8 {
-            let name = format!("{root}.upsample.{u}.0.conv.weight");
-            if container.tensor_bytes(&name).is_none() {
-                break;
-            }
-            try_push(name, TapLayoutKind::TransConv1d)?;
-        }
-        try_push(format!("{root}.decoder.0.conv.weight"), TapLayoutKind::Conv1d)?;
-        let mut idx = 1usize;
-        loop {
-            let bp = format!("{root}.decoder.{idx}.block");
-            if container.tensor_bytes(&format!("{bp}.1.conv.weight")).is_none() {
-                break;
-            }
-            try_push(format!("{bp}.1.conv.weight"), TapLayoutKind::TransConv1d)?;
-            for r_idx in 0..RESUNIT_DILATIONS.len() {
-                try_push(
-                    format!("{bp}.{}.conv1.conv.weight", 2 + r_idx),
-                    TapLayoutKind::Conv1d,
-                )?;
-            }
-            idx += 1;
-        }
-        try_push(
-            format!("{root}.decoder.{}.conv.weight", idx + 1),
-            TapLayoutKind::Conv1d,
-        )?;
-
-        // Compute deterministic 64B-aligned layout & sampled content digest (< 1ms!)
-        let mut offsets = HashMap::with_capacity(specs.len());
-        let mut plan: Vec<(usize, usize, usize, usize, usize, TapLayoutKind, &[u16])> =
-            Vec::with_capacity(specs.len());
-        let mut cursor = C2W_TAPS_HEADER_BYTES;
-        let mut sig_bytes: Vec<u8> = Vec::with_capacity(specs.len() * 64);
-
-        for (name, kind, c_out, c_in, k_size, src_f16) in &specs {
-            let elems = c_out
-                .checked_mul(*c_in)
-                .and_then(|v| v.checked_mul(*k_size))
-                .ok_or_else(|| TtsError::InvalidModel("Code2Wav tap size overflow".into()))?;
-            let byte_len = elems
-                .checked_mul(2)
-                .ok_or_else(|| TtsError::InvalidModel("Code2Wav tap bytes overflow".into()))?;
-            cursor = align_up(cursor, 64);
-            offsets.insert(name.clone(), (cursor, elems));
-            plan.push((cursor, elems, *c_out, *c_in, *k_size, *kind, *src_f16));
-            cursor = cursor
-                .checked_add(byte_len)
-                .ok_or_else(|| TtsError::InvalidModel("Code2Wav tap cache overflow".into()))?;
-
-            sig_bytes.extend_from_slice(name.as_bytes());
-            sig_bytes.extend_from_slice(&(*c_out as u32).to_le_bytes());
-            sig_bytes.extend_from_slice(&(*c_in as u32).to_le_bytes());
-            sig_bytes.extend_from_slice(&(*k_size as u32).to_le_bytes());
-            // Sample head + mid + tail u16 words so any weight swap invalidates the cache in O(1)
-            let s_len = src_f16.len();
-            if s_len > 0 {
-                for &sample_idx in &[0usize, s_len / 2, s_len - 1] {
-                    sig_bytes.extend_from_slice(&src_f16[sample_idx].to_le_bytes());
-                }
-            }
-        }
-        let total_bytes = align_up(cursor, 64);
-        let sig_crc = crc32_ieee(&sig_bytes);
-
-        let mut hdr = [0u8; C2W_TAPS_HEADER_BYTES];
-        hdr[0..8].copy_from_slice(C2W_TAPS_MAGIC);
-        hdr[8..12].copy_from_slice(&C2W_TAPS_VERSION.to_le_bytes());
-        hdr[12..16].copy_from_slice(&(specs.len() as u32).to_le_bytes());
-        hdr[16..32].copy_from_slice(&container.model_fingerprint);
-        hdr[32..40].copy_from_slice(&(total_bytes as u64).to_le_bytes());
-        hdr[40..44].copy_from_slice(&sig_crc.to_le_bytes());
-        let hdr_crc = crc32_ieee(&hdr[0..60]);
-        hdr[60..64].copy_from_slice(&hdr_crc.to_le_bytes());
-
-        let mut fp_hex = String::with_capacity(32);
-        for b in container.model_fingerprint {
-            use std::fmt::Write as _;
-            let _ = write!(&mut fp_hex, "{b:02x}");
-        }
-        let final_path = cache_dir.join(format!("{fp_hex}_c2w_taps_v{C2W_TAPS_VERSION}.bin"));
-
-        let try_open = |p: &Path| -> Option<Mmap> {
-            let f = File::open(p).ok()?;
-            if f.metadata().ok()?.len() != total_bytes as u64 {
-                return None;
-            }
-            let mmap = unsafe { Mmap::map(&f).ok()? };
-            if mmap.len() != total_bytes || mmap[..C2W_TAPS_HEADER_BYTES] != hdr {
-                return None;
-            }
-            Some(mmap)
-        };
-
-        if let Some(mmap) = try_open(&final_path) {
-            let (i8_mmap, i8_offsets) = Self::optional_i8(container, cache_dir, &fp_hex);
-            return Ok(Self {
-                mmap,
-                offsets,
-                i8_mmap,
-                i8_offsets,
-                was_cache_hit: true,
-                path: final_path,
-            });
-        }
-
-        // Cold build: serialize via lock file + unique temp file + fsync + atomic rename
-        let lock_path = cache_dir.join(format!("{fp_hex}_c2w_taps_v{C2W_TAPS_VERSION}.lock"));
-        let lock_file = File::options()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .map_err(|e| TtsError::Internal(format!("cannot open Code2Wav tap lock: {e}")))?;
-        lock_file
-            .lock()
-            .map_err(|e| TtsError::Internal(format!("cannot lock Code2Wav tap cache: {e}")))?;
-
-        if let Some(mmap) = try_open(&final_path) {
-            let (i8_mmap, i8_offsets) = Self::optional_i8(container, cache_dir, &fp_hex);
-            return Ok(Self {
-                mmap,
-                offsets,
-                i8_mmap,
-                i8_offsets,
-                was_cache_hit: true,
-                path: final_path,
-            });
-        }
-
-        let seq = C2W_TAPS_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = cache_dir.join(format!(
-            "{fp_hex}_c2w_taps_v{C2W_TAPS_VERSION}.{}.{seq}.tmp",
-            std::process::id()
-        ));
-
-        let build_res = (|| -> Result<(), TtsError> {
-            let mut out_file = File::options()
-                .create_new(true)
-                .write(true)
-                .open(&tmp_path)
-                .map_err(|e| TtsError::Internal(format!("cannot create tap cache tmp: {e}")))?;
-            out_file
-                .write_all(&hdr)
-                .map_err(|e| TtsError::Internal(format!("write tap cache header: {e}")))?;
-            let mut written = C2W_TAPS_HEADER_BYTES;
-            let zero_pad = [0u8; 64];
-            let mut scratch: Vec<u16> = Vec::new();
-
-            for &(off, elems, c_out, c_in, k_size, kind, src_f16) in &plan {
-                if off > written {
-                    let mut pad = off - written;
-                    while pad > 0 {
-                        let n = pad.min(zero_pad.len());
-                        out_file
-                            .write_all(&zero_pad[..n])
-                            .map_err(|e| TtsError::Internal(format!("write tap pad: {e}")))?;
-                        pad -= n;
-                    }
-                    written = off;
-                }
-                scratch.resize(elems, 0);
-                let tap_stride = c_out * c_in;
-                match kind {
-                    TapLayoutKind::Conv1d => {
-                        // [c_out, c_in, k] -> [k, c_out, c_in]
-                        for oc in 0..c_out {
-                            let src_oc = oc * c_in * k_size;
-                            for ic in 0..c_in {
-                                let src_base = src_oc + ic * k_size;
-                                for k in 0..k_size {
-                                    scratch[k * tap_stride + oc * c_in + ic] = src_f16[src_base + k];
-                                }
-                            }
-                        }
-                    }
-                    TapLayoutKind::TransConv1d => {
-                        // [c_in, c_out, k] -> [k, c_out, c_in]
-                        for ic in 0..c_in {
-                            let src_ic = ic * c_out * k_size;
-                            for oc in 0..c_out {
-                                let src_base = src_ic + oc * k_size;
-                                for k in 0..k_size {
-                                    scratch[k * tap_stride + oc * c_in + ic] = src_f16[src_base + k];
-                                }
-                            }
-                        }
-                    }
-                }
-                let raw_bytes = unsafe {
-                    std::slice::from_raw_parts(scratch.as_ptr() as *const u8, elems * 2)
-                };
-                out_file
-                    .write_all(raw_bytes)
-                    .map_err(|e| TtsError::Internal(format!("write tap payload: {e}")))?;
-                written += elems * 2;
-            }
-            if total_bytes > written {
-                let mut pad = total_bytes - written;
-                while pad > 0 {
-                    let n = pad.min(zero_pad.len());
-                    out_file
-                        .write_all(&zero_pad[..n])
-                        .map_err(|e| TtsError::Internal(format!("write tap tail pad: {e}")))?;
-                    pad -= n;
-                }
-            }
-            out_file
-                .sync_all()
-                .map_err(|e| TtsError::Internal(format!("fsync tap cache: {e}")))?;
-            drop(out_file);
-            fs::rename(&tmp_path, &final_path)
-                .map_err(|e| TtsError::Internal(format!("rename tap cache: {e}")))?;
-            Ok(())
-        })();
-        if let Err(e) = build_res {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(e);
-        }
-
-        let mmap = try_open(&final_path)
-            .ok_or_else(|| TtsError::Internal("failed to mmap freshly built Code2Wav tap cache".into()))?;
-        let (i8_mmap, i8_offsets) = Self::optional_i8(container, cache_dir, &fp_hex);
-        Ok(Self {
-            mmap,
-            offsets,
-            i8_mmap,
-            i8_offsets,
-            was_cache_hit: false,
-            path: final_path,
-        })
-    }
-}
+mod cache;
+mod packed;
+pub use cache::{Code2WavPrecision, Code2WavTapCache};
+use packed::PackedTaps;
 
 const PRE_TRANSFORMER_RMS_EPS: f32 = 1e-5;
 const PRE_TRANSFORMER_ROPE_THETA: f32 = 10_000.0;
@@ -968,8 +293,7 @@ impl<'a> RvqCodebook<'a> {
 
 struct Conv1dWeights<'a> {
     weight: FloatWeightView<'a>, // [c_out, c_in, kernel]
-    prepacked_taps: Option<&'a [u16]>, // optional pre-transposed [kernel, c_out, c_in] FP16
-    prepacked_i8: Option<(&'a [i8], &'a [f32])>, // optional pre-packed SMMLA INT8 + scales
+    packed: Option<PackedTaps<'a>>,
     bias: Vec<f32>,              // [c_out]
     c_out: usize,
     c_in: usize,
@@ -996,26 +320,13 @@ impl<'a> Conv1dWeights<'a> {
         let c_out = weight.shape[0];
         let c_in = weight.shape[1];
         let kernel = weight.shape[2];
-        let total_elems = c_out
-            .checked_mul(c_in)
-            .and_then(|v| v.checked_mul(kernel));
-        let prepacked_taps = if kernel > 1 {
-            total_elems.and_then(|elems| tap_cache.and_then(|c| c.get_f16(&w_name, elems)))
-        } else {
-            None
-        };
-        let prepacked_i8 = total_elems.and_then(|b_elems| {
-            c_out
-                .checked_mul(kernel)
-                .and_then(|sc_elems| tap_cache.and_then(|c| c.get_i8_packed(&w_name, b_elems, sc_elems)))
-        });
+        let packed = tap_cache.and_then(|c| c.bind(&w_name, c_in, c_out, kernel));
         Ok(Self {
             c_out,
             c_in,
             kernel,
             weight,
-            prepacked_taps,
-            prepacked_i8,
+            packed,
             bias,
         })
     }
@@ -1023,8 +334,7 @@ impl<'a> Conv1dWeights<'a> {
 
 struct TransConv1dWeights<'a> {
     weight: FloatWeightView<'a>, // PyTorch ConvTranspose1d layout: [c_in, c_out, kernel]
-    prepacked_taps: Option<&'a [u16]>, // optional pre-transposed [kernel, c_out, c_in] FP16
-    prepacked_i8: Option<(&'a [i8], &'a [f32])>, // optional pre-packed SMMLA INT8 + scales
+    packed: Option<PackedTaps<'a>>,
     bias: Vec<f32>,              // [c_out]
     c_in: usize,
     c_out: usize,
@@ -1053,24 +363,14 @@ impl<'a> TransConv1dWeights<'a> {
         let c_in = weight.shape[0];
         let c_out = weight.shape[1];
         let kernel = weight.shape[2];
-        let total_elems = c_out
-            .checked_mul(c_in)
-            .and_then(|v| v.checked_mul(kernel));
-        let prepacked_taps =
-            total_elems.and_then(|elems| tap_cache.and_then(|c| c.get_f16(&w_name, elems)));
-        let prepacked_i8 = total_elems.and_then(|b_elems| {
-            c_out
-                .checked_mul(kernel)
-                .and_then(|sc_elems| tap_cache.and_then(|c| c.get_i8_packed(&w_name, b_elems, sc_elems)))
-        });
+        let packed = tap_cache.and_then(|c| c.bind(&w_name, c_in, c_out, kernel));
         Ok(Self {
             c_in,
             c_out,
             kernel,
             stride,
             weight,
-            prepacked_taps,
-            prepacked_i8,
+            packed,
             bias,
         })
     }
@@ -2699,41 +1999,8 @@ fn causal_conv1d_tm(
 
     let init_beta = if add_to_out { 1.0f32 } else { 0.0f32 };
 
-    // Quantize each input row once and reuse it across taps.
-    if let Some((b_i8, b_sc)) = conv.prepacked_i8 {
-        w_scratch.a_q8_buf.resize(t_len * c_in, 0);
-        w_scratch.a_sc_buf.resize(t_len, 0.0);
-        quantize_rows_i8(
-            pool,
-            t_len,
-            c_in,
-            input,
-            &mut w_scratch.a_q8_buf,
-            &mut w_scratch.a_sc_buf,
-        );
-        let tap_stride = c_out * c_in;
-        for k in (0..k_size).rev() {
-            let tap = (k_size - 1 - k) * dilation;
-            if tap >= t_len {
-                continue;
-            }
-            let m = t_len - tap;
-            let is_first = k == k_size - 1;
-            sgemm_nt_w8a8(
-                pool,
-                m,
-                c_out,
-                c_in,
-                &w_scratch.a_q8_buf[..m * c_in],
-                &w_scratch.a_sc_buf[..m],
-                &b_i8[k * tap_stride..(k + 1) * tap_stride],
-                &b_sc[k * c_out..(k + 1) * c_out],
-                if is_first { Some(&conv.bias) } else { None },
-                &mut out[tap * c_out..],
-                c_out,
-                if is_first { init_beta } else { 1.0 },
-            );
-        }
+    if let Some(taps) = conv.packed {
+        taps.convolve(pool, input, conv, dilation, 0, w_scratch, out, add_to_out);
         return;
     }
 
@@ -2784,33 +2051,6 @@ fn causal_conv1d_tm(
                 out,
                 c_out,
                 init_beta,
-            );
-        }
-        return;
-    }
-
-    if let Some(taps) = conv.prepacked_taps {
-        let tap_stride = c_out * c_in;
-        for k in (0..k_size).rev() {
-            let tap = (k_size - 1 - k) * dilation;
-            if tap >= t_len {
-                continue;
-            }
-            let m = t_len - tap;
-            let is_first = k == k_size - 1;
-            sgemm_nt_f32_f16(
-                pool,
-                m,
-                c_out,
-                c_in,
-                &input[..m * c_in],
-                c_in,
-                &taps[k * tap_stride..(k + 1) * tap_stride],
-                c_in,
-                if is_first { Some(&conv.bias) } else { None },
-                &mut out[tap * c_out..],
-                c_out,
-                if is_first { init_beta } else { 1.0 },
             );
         }
         return;
@@ -2908,62 +2148,8 @@ fn causal_conv1d_tm_stateful(
     let ext = state.push_and_build_ext(input, t_len);
     let init_beta = if add_to_out { 1.0f32 } else { 0.0f32 };
 
-    if let Some((b_i8, b_sc)) = conv.prepacked_i8 {
-        let ext_rows = hist_len + t_len;
-        w_scratch.a_q8_buf.resize(ext_rows * c_in, 0);
-        w_scratch.a_sc_buf.resize(ext_rows, 0.0);
-        quantize_rows_i8(
-            pool,
-            ext_rows,
-            c_in,
-            &ext,
-            &mut w_scratch.a_q8_buf,
-            &mut w_scratch.a_sc_buf,
-        );
-        let tap_stride = c_out * c_in;
-        for k in (0..k_size).rev() {
-            let tap = (k_size - 1 - k) * dilation;
-            let row_start = hist_len - tap;
-            let is_first = k == k_size - 1;
-            sgemm_nt_w8a8(
-                pool,
-                t_len,
-                c_out,
-                c_in,
-                &w_scratch.a_q8_buf[row_start * c_in..(row_start + t_len) * c_in],
-                &w_scratch.a_sc_buf[row_start..row_start + t_len],
-                &b_i8[k * tap_stride..(k + 1) * tap_stride],
-                &b_sc[k * c_out..(k + 1) * c_out],
-                if is_first { Some(&conv.bias) } else { None },
-                out,
-                c_out,
-                if is_first { init_beta } else { 1.0 },
-            );
-        }
-        return;
-    }
-
-    if let Some(taps) = conv.prepacked_taps {
-        let tap_stride = c_out * c_in;
-        for k in (0..k_size).rev() {
-            let tap = (k_size - 1 - k) * dilation;
-            let in_start = (hist_len - tap) * c_in;
-            let is_first = k == k_size - 1;
-            sgemm_nt_f32_f16(
-                pool,
-                t_len,
-                c_out,
-                c_in,
-                &ext[in_start..in_start + t_len * c_in],
-                c_in,
-                &taps[k * tap_stride..(k + 1) * tap_stride],
-                c_in,
-                if is_first { Some(&conv.bias) } else { None },
-                out,
-                c_out,
-                if is_first { init_beta } else { 1.0 },
-            );
-        }
+    if let Some(taps) = conv.packed {
+        taps.convolve(pool, &ext, conv, dilation, hist_len, w_scratch, out, add_to_out);
         return;
     }
 
@@ -3047,102 +2233,8 @@ fn causal_trans_conv1d_tm(
 
     let ldc = stride * c_out;
 
-    if let Some((b_i8, b_sc)) = tc.prepacked_i8 {
-        w_scratch.a_q8_buf.resize(t_in * c_in, 0);
-        w_scratch.a_sc_buf.resize(t_in, 0.0);
-        quantize_rows_i8(
-            pool,
-            t_in,
-            c_in,
-            input,
-            &mut w_scratch.a_q8_buf,
-            &mut w_scratch.a_sc_buf,
-        );
-        let tap_stride = c_out * c_in;
-        for phase in 0..stride {
-            sgemm_nt_w8a8(
-                pool,
-                t_in,
-                c_out,
-                c_in,
-                &w_scratch.a_q8_buf[..t_in * c_in],
-                &w_scratch.a_sc_buf[..t_in],
-                &b_i8[phase * tap_stride..(phase + 1) * tap_stride],
-                &b_sc[phase * c_out..(phase + 1) * c_out],
-                Some(&tc.bias),
-                &mut out[phase * c_out..],
-                ldc,
-                0.0,
-            );
-            let mut lag = 1usize;
-            while lag * stride + phase < k_size {
-                if t_in > lag {
-                    let k = lag * stride + phase;
-                    let m = t_in - lag;
-                    let out_start = (lag * stride + phase) * c_out;
-                    sgemm_nt_w8a8(
-                        pool,
-                        m,
-                        c_out,
-                        c_in,
-                        &w_scratch.a_q8_buf[..m * c_in],
-                        &w_scratch.a_sc_buf[..m],
-                        &b_i8[k * tap_stride..(k + 1) * tap_stride],
-                        &b_sc[k * c_out..(k + 1) * c_out],
-                        None,
-                        &mut out[out_start..],
-                        ldc,
-                        1.0,
-                    );
-                }
-                lag += 1;
-            }
-        }
-        return;
-    }
-
-    if let Some(taps) = tc.prepacked_taps {
-        let tap_stride = c_out * c_in;
-        for phase in 0..stride {
-            sgemm_nt_f32_f16(
-                pool,
-                t_in,
-                c_out,
-                c_in,
-                input,
-                c_in,
-                &taps[phase * tap_stride..(phase + 1) * tap_stride],
-                c_in,
-                Some(&tc.bias),
-                &mut out[phase * c_out..],
-                ldc,
-                0.0,
-            );
-
-            let mut lag = 1usize;
-            while lag * stride + phase < k_size {
-                if t_in > lag {
-                    let k = lag * stride + phase;
-                    let m = t_in - lag;
-                    let out_start = (lag * stride + phase) * c_out;
-                    sgemm_nt_f32_f16(
-                        pool,
-                        m,
-                        c_out,
-                        c_in,
-                        &input[..m * c_in],
-                        c_in,
-                        &taps[k * tap_stride..(k + 1) * tap_stride],
-                        c_in,
-                        None,
-                        &mut out[out_start..],
-                        ldc,
-                        1.0,
-                    );
-                }
-                lag += 1;
-            }
-        }
+    if let Some(taps) = tc.packed {
+        taps.transpose(pool, input, tc, 0, w_scratch, out);
         return;
     }
 
@@ -3292,97 +2384,8 @@ fn causal_trans_conv1d_tm_stateful(
     let ext = state.push_and_build_ext(input, t_in);
     let ldc = stride * c_out;
 
-    if let Some((b_i8, b_sc)) = tc.prepacked_i8 {
-        let ext_rows = hist_len + t_in;
-        w_scratch.a_q8_buf.resize(ext_rows * c_in, 0);
-        w_scratch.a_sc_buf.resize(ext_rows, 0.0);
-        quantize_rows_i8(
-            pool,
-            ext_rows,
-            c_in,
-            &ext,
-            &mut w_scratch.a_q8_buf,
-            &mut w_scratch.a_sc_buf,
-        );
-        let tap_stride = c_out * c_in;
-        for phase in 0..stride {
-            sgemm_nt_w8a8(
-                pool,
-                t_in,
-                c_out,
-                c_in,
-                &w_scratch.a_q8_buf[hist_len * c_in..(hist_len + t_in) * c_in],
-                &w_scratch.a_sc_buf[hist_len..hist_len + t_in],
-                &b_i8[phase * tap_stride..(phase + 1) * tap_stride],
-                &b_sc[phase * c_out..(phase + 1) * c_out],
-                Some(&tc.bias),
-                &mut out[phase * c_out..],
-                ldc,
-                0.0,
-            );
-            let mut lag = 1usize;
-            while lag * stride + phase < k_size {
-                let k = lag * stride + phase;
-                let row_start = hist_len - lag;
-                sgemm_nt_w8a8(
-                    pool,
-                    t_in,
-                    c_out,
-                    c_in,
-                    &w_scratch.a_q8_buf[row_start * c_in..(row_start + t_in) * c_in],
-                    &w_scratch.a_sc_buf[row_start..row_start + t_in],
-                    &b_i8[k * tap_stride..(k + 1) * tap_stride],
-                    &b_sc[k * c_out..(k + 1) * c_out],
-                    None,
-                    &mut out[phase * c_out..],
-                    ldc,
-                    1.0,
-                );
-                lag += 1;
-            }
-        }
-        return;
-    }
-
-    if let Some(taps) = tc.prepacked_taps {
-        let tap_stride = c_out * c_in;
-        for phase in 0..stride {
-            sgemm_nt_f32_f16(
-                pool,
-                t_in,
-                c_out,
-                c_in,
-                &ext[hist_len * c_in..(hist_len + t_in) * c_in],
-                c_in,
-                &taps[phase * tap_stride..(phase + 1) * tap_stride],
-                c_in,
-                Some(&tc.bias),
-                &mut out[phase * c_out..],
-                ldc,
-                0.0,
-            );
-
-            let mut lag = 1usize;
-            while lag * stride + phase < k_size {
-                let k = lag * stride + phase;
-                let in_start = (hist_len - lag) * c_in;
-                sgemm_nt_f32_f16(
-                    pool,
-                    t_in,
-                    c_out,
-                    c_in,
-                    &ext[in_start..in_start + t_in * c_in],
-                    c_in,
-                    &taps[k * tap_stride..(k + 1) * tap_stride],
-                    c_in,
-                    None,
-                    &mut out[phase * c_out..],
-                    ldc,
-                    1.0,
-                );
-                lag += 1;
-            }
-        }
+    if let Some(taps) = tc.packed {
+        taps.transpose(pool, &ext, tc, hist_len, w_scratch, out);
         return;
     }
 
@@ -3832,8 +2835,7 @@ mod tests {
             c_out,
             kernel,
             stride,
-            prepacked_taps: None,
-            prepacked_i8: None,
+            packed: None,
         };
         let mut scratch = WeightScratch::default();
         let mut got = vec![0.0f32; t_in * stride * c_out];
@@ -3863,8 +2865,7 @@ mod tests {
             c_out,
             kernel,
             stride,
-            prepacked_taps: None,
-            prepacked_i8: None,
+            packed: None,
         };
         let mut got_f16 = vec![0.0f32; t_in * stride * c_out];
         causal_trans_conv1d_tm(&pool, &input, t_in, &tc_f16, &mut scratch, &mut got_f16);
@@ -3921,8 +2922,7 @@ mod tests {
             c_out,
             c_in,
             kernel,
-            prepacked_taps: None,
-            prepacked_i8: None,
+            packed: None,
         };
 
         let mut scratch = WeightScratch::default();
@@ -3967,8 +2967,7 @@ mod tests {
             c_out,
             c_in,
             kernel: 1,
-            prepacked_taps: None,
-            prepacked_i8: None,
+            packed: None,
         };
         let base_out: Vec<f32> = (0..t_len * c_out)
             .map(|i| ((i as f32) * 0.19).cos() * 0.5)
@@ -4337,80 +3336,63 @@ mod tests {
             "stateful reset diverged from full decode: max_diff={max_reset_diff}"
         );
 
-        // Verify Code2WavTapCache (miss -> build -> hit -> mmap) produces identical waveform
-        // to uncached load for both full decode and stateful streaming decode!
-        let tap_cache_dir = dir.join("tap_cache");
-        let tap_cache_miss =
-            Code2WavTapCache::open_or_build(&container, &tap_cache_dir).expect("build tap cache");
-        assert!(!tap_cache_miss.was_cache_hit, "first open_or_build should be a cache miss");
-        let tap_cache_hit =
-            Code2WavTapCache::open_or_build(&container, &tap_cache_dir).expect("hit tap cache");
-        assert!(tap_cache_hit.was_cache_hit, "second open_or_build should be a cache hit");
-        assert_eq!(tap_cache_miss.offsets.len(), tap_cache_hit.offsets.len());
-        assert!(!tap_cache_hit.offsets.is_empty());
+        // Compare both packed formats against the uncached float decoder on every host.
+        for cache in cache::check_policies(&container, &dir) {
+            let int8 = cache.int8_tensor_count() > 0;
+            let cached_decoder = Code2WavDecoder::load_with_tap_cache(&container, Some(&cache))
+                .expect("load Code2WavDecoder with tap cache");
+            let cached_full = cached_decoder
+                .decode_codes(&pool, &long_codes)
+                .expect("cached full decode");
+            assert_eq!(cached_full.len(), full_wav.len());
+            let max_cached_full_diff = cached_full
+                .iter()
+                .zip(full_wav.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let full_tol = if int8 { 5e-4 } else { 1e-5 };
+            assert!(
+                max_cached_full_diff < full_tol,
+                "Code2WavTapCache full decode diverged: max_diff={max_cached_full_diff} (tol={full_tol})"
+            );
 
-        let has_i8 = std::fs::read_dir(&tap_cache_dir).unwrap().any(|entry| {
-            entry.unwrap().file_name().to_string_lossy().contains("_c2w_i8p_")
-        });
-        assert_eq!(has_i8, code2wav_int8_enabled());
-        assert_eq!(tap_cache_hit.i8_mmap.is_some(), code2wav_int8_enabled());
-        assert_eq!(tap_cache_hit.int8_tensor_count() > 0, code2wav_int8_enabled());
-        if code2wav_int8_enabled() {
-            let (mm, offsets) = Code2WavTapCache::optional_i8(&container, &qtts_path, "test");
-            assert!(mm.is_none() && offsets.is_empty());
+            let mut cached_state = cached_decoder.new_stream_state();
+            let mut cached_stream = Vec::with_capacity(full_wav.len());
+            let mut cpos = 0usize;
+            for &sz in &[5usize, 3, 7, 1, 12] {
+                let chunk = cached_decoder
+                    .decode_step_cancellable(
+                        &mut cached_state,
+                        &pool,
+                        &long_codes[cpos..cpos + sz],
+                        None,
+                    )
+                    .expect("cached stateful step ok");
+                cached_stream.extend_from_slice(&chunk);
+                cpos += sz;
+            }
+            assert_eq!(cached_stream.len(), cached_full.len());
+            assert!(cached_stream.iter().chain(&cached_full).all(|v| v.is_finite()));
+            let max_cached_stream_diff = cached_stream
+                .iter()
+                .zip(full_wav.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let stream_tol = if int8 { 5e-4 } else { 1e-4 };
+            assert!(
+                max_cached_stream_diff < stream_tol,
+                "Code2WavTapCache stateful decode diverged: max_diff={max_cached_stream_diff} (tol={stream_tol})"
+            );
+            let max_chunk_diff = cached_stream
+                .iter()
+                .zip(cached_full.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_chunk_diff < 1e-4,
+                "Code2WavTapCache stateful vs full diverged: max_diff={max_chunk_diff}"
+            );
         }
-        let cached_decoder = Code2WavDecoder::load_with_tap_cache(&container, Some(&tap_cache_hit))
-            .expect("load Code2WavDecoder with tap cache");
-        let cached_full = cached_decoder
-            .decode_codes(&pool, &long_codes)
-            .expect("cached full decode");
-        assert_eq!(cached_full.len(), full_wav.len());
-        let max_cached_full_diff = cached_full
-            .iter()
-            .zip(full_wav.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
-        let full_tol = if code2wav_int8_enabled() { 5e-4 } else { 1e-5 };
-        assert!(
-            max_cached_full_diff < full_tol,
-            "Code2WavTapCache full decode diverged: max_diff={max_cached_full_diff} (tol={full_tol})"
-        );
-
-        let mut cached_state = cached_decoder.new_stream_state();
-        let mut cached_stream = Vec::with_capacity(full_wav.len());
-        let mut cpos = 0usize;
-        for &sz in &[5usize, 3, 7, 1, 12] {
-            let chunk = cached_decoder
-                .decode_step_cancellable(
-                    &mut cached_state,
-                    &pool,
-                    &long_codes[cpos..cpos + sz],
-                    None,
-                )
-                .expect("cached stateful step ok");
-            cached_stream.extend_from_slice(&chunk);
-            cpos += sz;
-        }
-        let max_cached_stream_diff = cached_stream
-            .iter()
-            .zip(full_wav.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
-        let stream_tol = if code2wav_int8_enabled() { 5e-4 } else { 1e-4 };
-        assert!(
-            max_cached_stream_diff < stream_tol,
-            "Code2WavTapCache stateful decode diverged: max_diff={max_cached_stream_diff} (tol={stream_tol})"
-        );
-        // Also verify stateful INT8 == full INT8 to near-machine-epsilon!
-        let max_i8_consistency = cached_stream
-            .iter()
-            .zip(cached_full.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
-        assert!(
-            max_i8_consistency < 1e-4,
-            "Code2WavTapCache stateful vs full diverged: max_diff={max_i8_consistency}"
-        );
 
         // Verify cancellation aborts cleanly
         let cancel = CancelToken::new();

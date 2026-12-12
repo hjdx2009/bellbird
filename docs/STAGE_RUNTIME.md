@@ -56,7 +56,20 @@ Rust 调用方可在加载流水线后、开始请求前调用 `with_decoder_fac
 
 ## Qwen3 声码器的可选 INT8 卷积
 
-默认使用已有的 FP16 路径。在支持 i8mm 和 DotProd 的 ARM64 设备上，可以单独为 Code2Wav 开启 W8A8 卷积。此开关不改变 Talker、Code Predictor、模型文件或 PCM 输出格式。权重按输出通道和卷积位置量化，激活按行量化。每个进程首次加载缓存时读取一次开关，请用不同进程做对照。
+默认仍为 FP16。Rust 调用方可在加载 Qwen3 时显式传入 `Code2WavPrecision::Auto` 或 `Code2WavPrecision::Fp16`，同一进程内的模型可以独立选择。Auto 只在设备支持 i8mm 和 DotProd、张量形状合适且缓存可用时绑定 INT8，其余层保持原来的浮点路径。每层只绑定一种预打包权重，播放过程中不会切换。更换策略需要重新加载模型，无需更改模型包或重启进程。
+
+```rust
+use voice_models::code2wav::Code2WavPrecision;
+use voice_models::qwen3_tts::Qwen3TtsPipeline;
+
+let pipeline = Qwen3TtsPipeline::load_with_precision(
+    &source, cache_dir, profile, Code2WavPrecision::Auto,
+)?;
+```
+
+直接使用声码器时可调用 `Code2WavTapCache::open_with_precision`。原来的加载接口仍兼容进程环境变量 `VOICE_C2W_INT8`，取值 `auto`、`1`、`true` 或 `on` 选择 Auto，未设置或其他取值选择 FP16。仅在第一次使用环境变量入口时读取，CLI 对照应使用不同进程。显式策略优先于环境变量。
+
+[缓存和精度策略](../crates/voice-models/src/code2wav/cache.rs) 负责张量筛选、文件布局与发布，兼容原有 v1 缓存。[预打包卷积](../crates/voice-models/src/code2wav/packed.rs) 负责整段与流式共用的卷积位置和历史索引。W8A8 按输出通道和卷积位置量化权重，按行量化激活。Talker、Code Predictor 和 PCM 输出格式不变。
 
 ```sh
 VOICE_C2W_INT8=0 ./voice-cli bench-stage --stage code2wav --qtts "$QWEN" --repack-dir ./cache --frames 12 --threads 4 --warmup 2 --rounds 10

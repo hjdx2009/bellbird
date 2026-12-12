@@ -25,7 +25,7 @@ use voice_hal::{
     ClusterThreadPool, DeviceProfile, RepackCache,
 };
 
-use crate::code2wav::{Code2WavDecoder, Code2WavDims, Code2WavTapCache};
+use crate::code2wav::{Code2WavDecoder, Code2WavDims, Code2WavPrecision, Code2WavTapCache};
 use crate::qtts_format::QttsContainer;
 use crate::qwen3_ar::{
     ArGenerateConfig, BatchStreamEvent, Qwen3ArDims, Qwen3ArEngine, Qwen3ArSharedCache,
@@ -270,10 +270,20 @@ impl Qwen3TtsPipeline {
         cache_dir: &Path,
         profile: DeviceProfile,
     ) -> Result<Self, TtsError> {
+        Self::load_with_precision(source, cache_dir, profile, Code2WavPrecision::from_env())
+    }
+
+    /// Bind a per-model convolution policy without changing process-wide defaults.
+    pub fn load_with_precision(
+        source: &ModelSource,
+        cache_dir: &Path,
+        profile: DeviceProfile,
+        precision: Code2WavPrecision,
+    ) -> Result<Self, TtsError> {
         let t_open = Instant::now();
         let container = Arc::new(QttsContainer::open(source)?);
         let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
-        Self::from_container_with_open_ms(container, open_ms, cache_dir, profile)
+        Self::from_container_with_open_ms(container, open_ms, cache_dir, profile, precision)
     }
 
     /// Initialize `Qwen3TtsPipeline` from an already-opened `QttsContainer` (used by dynamic arch dispatch).
@@ -282,7 +292,9 @@ impl Qwen3TtsPipeline {
         cache_dir: &Path,
         profile: DeviceProfile,
     ) -> Result<Self, TtsError> {
-        Self::from_container_with_open_ms(container, 0.0, cache_dir, profile)
+        Self::from_container_with_open_ms(
+            container, 0.0, cache_dir, profile, Code2WavPrecision::from_env(),
+        )
     }
 
     fn from_container_with_open_ms(
@@ -290,6 +302,7 @@ impl Qwen3TtsPipeline {
         open_ms: f64,
         cache_dir: &Path,
         profile: DeviceProfile,
+        precision: Code2WavPrecision,
     ) -> Result<Self, TtsError> {
         let t_repack = Instant::now();
         let repack = Arc::new(container.open_or_build_repack_cache(cache_dir, profile.isa_tier)?);
@@ -298,7 +311,9 @@ impl Qwen3TtsPipeline {
 
         // Eagerly validate both engines and retain parsed 45K BPE tokenizer + Prefix KV cache
         // + pre-transposed FP16 Code2Wav tap mmap cache across all future `synthesize_stream` calls!
-        let c2w_taps = Arc::new(Code2WavTapCache::open_or_build(&container, cache_dir)?);
+        let c2w_taps = Arc::new(Code2WavTapCache::open_with_precision(
+            &container, cache_dir, precision,
+        )?);
         let shared_ar = Arc::new(Qwen3ArSharedCache::from_qtts(&container)?);
         let prepared = PreparedQwen::try_new(
             (container.clone(), repack.clone(), c2w_taps.clone()),
