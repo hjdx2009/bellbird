@@ -1,4 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Standard audio playback CPU wake lock to prevent screen-off Doze throttling (zero network permissions) -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
     <application
         android:label="Bellbird"
         android:name="${applicationName}"

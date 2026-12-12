@@ -1,6 +1,8 @@
 package com.qwen.voice
 
+import android.content.Context
 import android.media.AudioFormat
+import android.os.PowerManager
 import android.speech.tts.SynthesisCallback
 import android.speech.tts.SynthesisRequest
 import android.speech.tts.TextToSpeech
@@ -20,6 +22,7 @@ import java.util.Locale
 class QwenTtsService : TextToSpeechService() {
     companion object {
         private const val TAG = "QwenTtsService"
+        private const val WAKE_LOCK_TIMEOUT_MS = 10 * 60 * 1000L // 10 min safety cap per utterance
     }
 
     private val cancelLock = Any()
@@ -118,6 +121,7 @@ class QwenTtsService : TextToSpeechService() {
         }
 
         var streamHandle = 0L
+        val wakeLock = acquireSynthesisWakeLock()
         try {
             streamHandle = EngineBridge.nativeSynthesizeStream(
                 text,
@@ -190,6 +194,7 @@ class QwenTtsService : TextToSpeechService() {
             if (cancelToken != 0L) {
                 EngineBridge.nativeCancelTokenFree(cancelToken)
             }
+            releaseWakeLock(wakeLock)
         }
     }
 
@@ -212,5 +217,22 @@ class QwenTtsService : TextToSpeechService() {
             return requested
         }
         return onGetDefaultVoiceNameFor(request.language, request.country, request.variant)
+    }
+
+    private fun acquireSynthesisWakeLock(): PowerManager.WakeLock? = try {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Bellbird:TtsSynthesis")?.apply {
+            setReferenceCounted(false)
+            acquire(WAKE_LOCK_TIMEOUT_MS)
+        }
+    } catch (e: Exception) {
+        Log.w(TAG, "WakeLock acquire skipped: ${e.message}")
+        null
+    }
+
+    private fun releaseWakeLock(wakeLock: PowerManager.WakeLock?) {
+        try {
+            if (wakeLock?.isHeld == true) wakeLock.release()
+        } catch (_: Exception) {}
     }
 }

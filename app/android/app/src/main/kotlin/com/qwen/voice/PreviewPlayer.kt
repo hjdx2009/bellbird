@@ -6,6 +6,7 @@ import android.media.AudioFormat
 import android.media.AudioTrack
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.util.Log
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicInteger
@@ -77,6 +78,15 @@ class PreviewPlayer(
             var streamHandle = 0L
             var track: AudioTrack? = null
             var completed = false
+            val wakeLock = try {
+                val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Bellbird:PreviewPlayback")?.apply {
+                    setReferenceCounted(false)
+                    acquire(10 * 60 * 1000L)
+                }
+            } catch (_: Exception) {
+                null
+            }
 
             try {
                 streamHandle = EngineBridge.nativeSynthesizeStream(
@@ -191,6 +201,9 @@ class PreviewPlayer(
                 } catch (_: Exception) {}
                 if (streamHandle != 0L) EngineBridge.nativeStreamFree(streamHandle)
                 if (cancelToken != 0L) EngineBridge.nativeCancelTokenFree(cancelToken)
+                try {
+                    if (wakeLock?.isHeld == true) wakeLock.release()
+                } catch (_: Exception) {}
 
                 if (generation.get() == myGen) {
                     emitState(
