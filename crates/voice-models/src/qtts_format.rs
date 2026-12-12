@@ -77,7 +77,8 @@ impl ModelArch {
     pub fn from_arch_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "" | "qwen3_tts" | "qwen3-tts" => Self::Qwen3Tts,
-            "voxcpm15" | "voxcpm1.5" | "voxcpm-1.5" | "voxcpm" => Self::VoxCpm15,
+            "voxcpm15" | "voxcpm1.5" | "voxcpm-1.5" | "voxcpm" | "voxcpm2" | "voxcpm2.0"
+            | "voxcpm-2" => Self::VoxCpm15,
             other => Self::Unknown(other.to_owned()),
         }
     }

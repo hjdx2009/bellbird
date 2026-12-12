@@ -1,0 +1,712 @@
+//! Safe Rust FFI bindings and lazy `dlopen` loader for `voice_accel_plugin.h` (`v1`).
+//!
+//! Core `libvoice_engine.so` never links vendor NPU SDKs directly; optional accelerator
+//! plugins (e.g. `libvoice_plugin_qnn.so`) are loaded lazily at runtime via this 6-function
+//! C-ABI and gracefully fall back to CPU whenever unavailable.
+
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+pub const VOICE_ACCEL_ABI_VERSION: u32 = 1;
+
+pub const VOICE_ACCEL_OK: i32 = 0;
+pub const VOICE_ACCEL_ERR_INVALID: i32 = -1;
+pub const VOICE_ACCEL_ERR_UNSUP: i32 = -2;
+pub const VOICE_ACCEL_ERR_IO: i32 = -3;
+pub const VOICE_ACCEL_ERR_RUNTIME: i32 = -4;
+
+pub const VOICE_ACCEL_FLAG_BALANCED: u32 = 1 << 0;
+pub const VOICE_ACCEL_FLAG_ZERO_COPY: u32 = 1 << 1;
+pub const VOICE_ACCEL_FLAG_PREPARE: u32 = 1 << 2;
+
+pub const QNN_PLUGIN_FILENAME: &str = "libvoice_plugin_qnn.so";
+
+/// Performance hint matching `VOICE_PERF_*` in `voice_accel_plugin.h`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u32)]
+pub enum AccelPerfHint {
+    Burst = 0,
+    #[default]
+    Sustained = 1,
+    Balanced = 2,
+    Eco = 3,
+}
+
+impl AccelPerfHint {
+    pub const fn as_u32(self) -> u32 {
+        self as u32
+    }
+
+    pub fn from_str_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "burst" => Some(Self::Burst),
+            "sustained" => Some(Self::Sustained),
+            "balanced" => Some(Self::Balanced),
+            "eco" => Some(Self::Eco),
+            _ => None,
+        }
+    }
+}
+
+/// Raw C-ABI struct matching `VoiceAccelInfo` in `voice_accel_plugin.h`.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct RawVoiceAccelInfo {
+    pub abi_version: u32,
+    pub max_batch: u32,
+    pub flags: u32,
+    pub hexagon_arch: u16,
+    pub reserved: u16,
+    pub backend_name: [c_char; 32],
+}
+
+impl Default for RawVoiceAccelInfo {
+    fn default() -> Self {
+        Self {
+            abi_version: 0,
+            max_batch: 0,
+            flags: 0,
+            hexagon_arch: 0,
+            reserved: 0,
+            backend_name: [0; 32],
+        }
+    }
+}
+
+/// Safe validated accelerator capability metadata returned by `voice_accel_probe`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccelInfo {
+    pub abi_version: u32,
+    pub max_batch: u32,
+    pub flags: u32,
+    pub hexagon_arch: u16,
+    pub backend_name: String,
+}
+
+impl AccelInfo {
+    /// Validate and convert a raw `VoiceAccelInfo` returned by a plugin.
+    pub fn validate_raw(raw: &RawVoiceAccelInfo) -> Result<Self, String> {
+        if raw.abi_version != VOICE_ACCEL_ABI_VERSION {
+            return Err(format!(
+                "unsupported plugin ABI version {} (expected {})",
+                raw.abi_version, VOICE_ACCEL_ABI_VERSION
+            ));
+        }
+        if raw.max_batch == 0 {
+            return Err("plugin reported invalid max_batch=0".to_string());
+        }
+        let nul_pos = raw
+            .backend_name
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(raw.backend_name.len());
+        let bytes: Vec<u8> = raw.backend_name[..nul_pos]
+            .iter()
+            .map(|&c| c as u8)
+            .collect();
+        let backend_name = String::from_utf8_lossy(&bytes).trim().to_string();
+        if backend_name.is_empty() {
+            return Err("plugin reported empty backend_name".to_string());
+        }
+        Ok(Self {
+            abi_version: raw.abi_version,
+            max_batch: raw.max_batch,
+            flags: raw.flags,
+            hexagon_arch: raw.hexagon_arch,
+            backend_name,
+        })
+    }
+
+    pub const fn supports_balanced(&self) -> bool {
+        (self.flags & VOICE_ACCEL_FLAG_BALANCED) != 0
+    }
+
+    pub const fn supports_prepare(&self) -> bool {
+        (self.flags & VOICE_ACCEL_FLAG_PREPARE) != 0
+    }
+}
+
+/// Raw C-ABI struct matching `VoiceTensorIn` in `voice_accel_plugin.h`.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct AccelTensorIn {
+    pub name: *const c_char,
+    pub data: *const f32,
+    pub rank: u32,
+    pub dims: [u32; 4],
+}
+
+/// Raw C-ABI struct matching `VoiceTensorOut` in `voice_accel_plugin.h`.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct AccelTensorOut {
+    pub name: *const c_char,
+    pub data: *mut f32,
+    pub rank: u32,
+    pub dims: [u32; 4],
+}
+
+/// Raw C-ABI struct matching `VoiceAccelRunParams` in `voice_accel_plugin.h`.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct AccelRunParams {
+    pub batch_size: u32,
+    pub steps: u32,
+    pub cfg_scale: f32,
+    pub use_cfg_zero_star: u32,
+    pub perf_hint: u32,
+    pub reserved: [u32; 3],
+}
+
+impl AccelRunParams {
+    pub const fn new(
+        batch_size: u32,
+        steps: u32,
+        cfg_scale: f32,
+        use_cfg_zero_star: bool,
+        perf_hint: AccelPerfHint,
+    ) -> Self {
+        Self {
+            batch_size,
+            steps,
+            cfg_scale,
+            use_cfg_zero_star: if use_cfg_zero_star { 1 } else { 0 },
+            perf_hint: perf_hint.as_u32(),
+            reserved: [0; 3],
+        }
+    }
+}
+
+type FnProbe = unsafe extern "C" fn(*const c_char, *mut RawVoiceAccelInfo) -> i32;
+type FnOpen = unsafe extern "C" fn(
+    *const c_char,
+    *const c_char,
+    *const u8,
+    *const c_char,
+    *mut *mut c_void,
+) -> i32;
+type FnRun = unsafe extern "C" fn(
+    *mut c_void,
+    *const AccelRunParams,
+    *const AccelTensorIn,
+    u32,
+    *const AccelTensorOut,
+    u32,
+) -> i32;
+type FnClose = unsafe extern "C" fn(*mut c_void);
+type FnLastError = unsafe extern "C" fn(*mut c_void) -> *const c_char;
+type FnPrepareCache =
+    unsafe extern "C" fn(*const c_char, *const c_char, *const c_char, u32) -> i32;
+
+/// Dynamically loaded accelerator plugin library (`libvoice_plugin_qnn.so`).
+pub struct AccelPluginLibrary {
+    dl_handle: *mut c_void,
+    plugin_dir: PathBuf,
+    info: AccelInfo,
+    fn_open: FnOpen,
+    fn_run: FnRun,
+    fn_close: FnClose,
+    fn_last_error: FnLastError,
+    fn_prepare_cache: Option<FnPrepareCache>,
+}
+
+// Safety: Function pointers and `dlopen` handles remain valid for the lifetime of
+// `AccelPluginLibrary`, which is held via `Arc` by all open `AccelSubgraphHandle`s.
+unsafe impl Send for AccelPluginLibrary {}
+unsafe impl Sync for AccelPluginLibrary {}
+
+impl Drop for AccelPluginLibrary {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if !self.dl_handle.is_null() {
+            unsafe {
+                libc::dlclose(self.dl_handle);
+            }
+            self.dl_handle = std::ptr::null_mut();
+        }
+    }
+}
+
+impl AccelPluginLibrary {
+    /// Lazily `dlopen` `libvoice_plugin_qnn.so` inside `plugin_dir`, resolve the 6 C-ABI
+    /// entry points, and verify `voice_accel_probe` + `VOICE_ACCEL_ABI_VERSION == 1`.
+    pub fn load(plugin_dir: &Path) -> Result<Self, String> {
+        let so_path = plugin_dir.join(QNN_PLUGIN_FILENAME);
+        if !so_path.is_file() {
+            return Err(format!(
+                "accelerator plugin not found at {}",
+                so_path.display()
+            ));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = so_path;
+            return Err("dynamic accelerator plugins are only supported on Unix targets".to_string());
+        }
+        #[cfg(unix)]
+        {
+            let c_so = path_to_cstring(&so_path)?;
+            let c_runtime_dir = path_to_cstring(plugin_dir)?;
+            // Safety: `c_so` is a NUL-terminated path to an existing shared object.
+            let dl_handle = unsafe { libc::dlopen(c_so.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+            if dl_handle.is_null() {
+                return Err(format!(
+                    "dlopen({}) failed: {}",
+                    so_path.display(),
+                    dlerror_string()
+                ));
+            }
+
+            let resolve_req = |sym: &str| -> Result<*mut c_void, String> {
+                let c_sym = CString::new(sym)
+                    .map_err(|_| format!("invalid symbol name {sym}"))?;
+                let ptr = unsafe { libc::dlsym(dl_handle, c_sym.as_ptr()) };
+                if ptr.is_null() {
+                    Err(format!(
+                        "missing required symbol `{sym}` in {}: {}",
+                        so_path.display(),
+                        dlerror_string()
+                    ))
+                } else {
+                    Ok(ptr)
+                }
+            };
+
+            let load_syms = || -> Result<
+                (
+                    FnProbe,
+                    FnOpen,
+                    FnRun,
+                    FnClose,
+                    FnLastError,
+                    Option<FnPrepareCache>,
+                ),
+                String,
+            > {
+                let p_probe = resolve_req("voice_accel_probe")?;
+                let p_open = resolve_req("voice_accel_open")?;
+                let p_run = resolve_req("voice_accel_run")?;
+                let p_close = resolve_req("voice_accel_close")?;
+                let p_last_err = resolve_req("voice_accel_last_error")?;
+                let p_prepare = {
+                    let c_sym = CString::new("voice_accel_prepare_cache").unwrap();
+                    let ptr = unsafe { libc::dlsym(dl_handle, c_sym.as_ptr()) };
+                    if ptr.is_null() {
+                        None
+                    } else {
+                        Some(unsafe { std::mem::transmute::<*mut c_void, FnPrepareCache>(ptr) })
+                    }
+                };
+                unsafe {
+                    Ok((
+                        std::mem::transmute::<*mut c_void, FnProbe>(p_probe),
+                        std::mem::transmute::<*mut c_void, FnOpen>(p_open),
+                        std::mem::transmute::<*mut c_void, FnRun>(p_run),
+                        std::mem::transmute::<*mut c_void, FnClose>(p_close),
+                        std::mem::transmute::<*mut c_void, FnLastError>(p_last_err),
+                        p_prepare,
+                    ))
+                }
+            };
+
+            let (fn_probe, fn_open, fn_run, fn_close, fn_last_error, fn_prepare_cache) =
+                match load_syms() {
+                    Ok(syms) => syms,
+                    Err(err) => {
+                        unsafe {
+                            libc::dlclose(dl_handle);
+                        }
+                        return Err(err);
+                    }
+                };
+
+            let mut raw_info = RawVoiceAccelInfo::default();
+            let rc = unsafe { fn_probe(c_runtime_dir.as_ptr(), &mut raw_info) };
+            if rc != VOICE_ACCEL_OK {
+                let detail = read_last_error(fn_last_error, std::ptr::null_mut());
+                unsafe {
+                    libc::dlclose(dl_handle);
+                }
+                return Err(format!(
+                    "voice_accel_probe failed (rc={rc}): {detail}"
+                ));
+            }
+            let info = match AccelInfo::validate_raw(&raw_info) {
+                Ok(info) => info,
+                Err(err) => {
+                    unsafe {
+                        libc::dlclose(dl_handle);
+                    }
+                    return Err(err);
+                }
+            };
+
+            Ok(Self {
+                dl_handle,
+                plugin_dir: plugin_dir.to_path_buf(),
+                info,
+                fn_open,
+                fn_run,
+                fn_close,
+                fn_last_error,
+                fn_prepare_cache,
+            })
+        }
+    }
+
+    pub fn info(&self) -> &AccelInfo {
+        &self.info
+    }
+
+    pub fn plugin_dir(&self) -> &Path {
+        &self.plugin_dir
+    }
+
+    /// Optional on-device cache preparation (`voice_accel_prepare_cache`).
+    pub fn prepare_cache(
+        &self,
+        runtime_dir: &Path,
+        source_path: &Path,
+        out_ctx_path: &Path,
+        opt_level: u32,
+    ) -> Result<(), String> {
+        let Some(fn_prepare) = self.fn_prepare_cache else {
+            return Err("plugin does not export voice_accel_prepare_cache".to_string());
+        };
+        let c_runtime = path_to_cstring(runtime_dir)?;
+        let c_src = path_to_cstring(source_path)?;
+        let c_out = path_to_cstring(out_ctx_path)?;
+        let rc = unsafe {
+            fn_prepare(
+                c_runtime.as_ptr(),
+                c_src.as_ptr(),
+                c_out.as_ptr(),
+                opt_level,
+            )
+        };
+        if rc != VOICE_ACCEL_OK {
+            let detail = read_last_error(self.fn_last_error, std::ptr::null_mut());
+            return Err(format!(
+                "voice_accel_prepare_cache failed (rc={rc}): {detail}"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Owned handle to an opened static subgraph inside an accelerator plugin.
+pub struct AccelSubgraphHandle {
+    lib: Arc<AccelPluginLibrary>,
+    raw: *mut c_void,
+    run_lock: Mutex<()>,
+}
+
+// Safety: `raw` is exclusively owned by this handle, serialized on `run_lock` during
+// `run`, and released in `Drop` before `lib` (`Arc<AccelPluginLibrary>`) can be dropped.
+unsafe impl Send for AccelSubgraphHandle {}
+unsafe impl Sync for AccelSubgraphHandle {}
+
+impl Drop for AccelSubgraphHandle {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            let _guard = self.run_lock.lock();
+            unsafe {
+                (self.lib.fn_close)(self.raw);
+            }
+            self.raw = std::ptr::null_mut();
+        }
+    }
+}
+
+impl AccelSubgraphHandle {
+    /// Open a static subgraph bound to `model_fp` + `subgraph_id`.
+    pub fn open(
+        lib: Arc<AccelPluginLibrary>,
+        runtime_dir: &Path,
+        cache_dir: &Path,
+        model_fp: [u8; 16],
+        subgraph_id: &str,
+    ) -> Result<Self, String> {
+        if subgraph_id.is_empty() {
+            return Err("subgraph_id must not be empty".to_string());
+        }
+        let c_runtime = path_to_cstring(runtime_dir)?;
+        let c_cache = path_to_cstring(cache_dir)?;
+        let c_subgraph = CString::new(subgraph_id)
+            .map_err(|_| format!("subgraph_id contains interior NUL: {subgraph_id}"))?;
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe {
+            (lib.fn_open)(
+                c_runtime.as_ptr(),
+                c_cache.as_ptr(),
+                model_fp.as_ptr(),
+                c_subgraph.as_ptr(),
+                &mut raw,
+            )
+        };
+        if rc != VOICE_ACCEL_OK {
+            let detail = read_last_error(lib.fn_last_error, raw);
+            if !raw.is_null() {
+                unsafe {
+                    (lib.fn_close)(raw);
+                }
+            }
+            return Err(format!(
+                "voice_accel_open({subgraph_id}) failed (rc={rc}): {detail}"
+            ));
+        }
+        if raw.is_null() {
+            return Err(format!(
+                "voice_accel_open({subgraph_id}) returned OK with NULL handle"
+            ));
+        }
+        Ok(Self {
+            lib,
+            raw,
+            run_lock: Mutex::new(()),
+        })
+    }
+
+    pub fn info(&self) -> &AccelInfo {
+        self.lib.info()
+    }
+
+    /// Execute the static subgraph synchronously with validated C-ABI tensor descriptors.
+    pub fn run(
+        &self,
+        params: &AccelRunParams,
+        inputs: &[AccelTensorIn],
+        outputs: &[AccelTensorOut],
+    ) -> Result<(), String> {
+        validate_run_descriptors(params, inputs, outputs)?;
+        let _guard = self
+            .run_lock
+            .lock()
+            .map_err(|_| "accelerator handle mutex poisoned".to_string())?;
+        let rc = unsafe {
+            (self.lib.fn_run)(
+                self.raw,
+                params as *const AccelRunParams,
+                inputs.as_ptr(),
+                inputs.len() as u32,
+                outputs.as_ptr(),
+                outputs.len() as u32,
+            )
+        };
+        if rc != VOICE_ACCEL_OK {
+            let detail = read_last_error(self.lib.fn_last_error, self.raw);
+            return Err(format!("voice_accel_run failed (rc={rc}): {detail}"));
+        }
+        Ok(())
+    }
+
+    /// Delegate optional cache preparation to the backing plugin library.
+    pub fn prepare_cache(
+        &self,
+        runtime_dir: &Path,
+        source_path: &Path,
+        out_ctx_path: &Path,
+        opt_level: u32,
+    ) -> Result<(), String> {
+        self.lib
+            .prepare_cache(runtime_dir, source_path, out_ctx_path, opt_level)
+    }
+}
+
+pub(crate) fn validate_run_descriptors(
+    params: &AccelRunParams,
+    inputs: &[AccelTensorIn],
+    outputs: &[AccelTensorOut],
+) -> Result<(), String> {
+    if params.batch_size == 0 {
+        return Err("AccelRunParams.batch_size must be >= 1".to_string());
+    }
+    if inputs.is_empty() {
+        return Err("voice_accel_run requires at least one input tensor".to_string());
+    }
+    if outputs.is_empty() {
+        return Err("voice_accel_run requires at least one output tensor".to_string());
+    }
+    for (idx, t) in inputs.iter().enumerate() {
+        if t.name.is_null() {
+            return Err(format!("input tensor [{idx}] has NULL name"));
+        }
+        if t.rank == 0 || t.rank > 4 {
+            return Err(format!("input tensor [{idx}] has invalid rank {}", t.rank));
+        }
+        let elems = checked_tensor_elems(t.rank, &t.dims)?;
+        if elems > 0 && t.data.is_null() {
+            return Err(format!("input tensor [{idx}] has NULL data pointer"));
+        }
+    }
+    for (idx, t) in outputs.iter().enumerate() {
+        if t.name.is_null() {
+            return Err(format!("output tensor [{idx}] has NULL name"));
+        }
+        if t.rank == 0 || t.rank > 4 {
+            return Err(format!("output tensor [{idx}] has invalid rank {}", t.rank));
+        }
+        let elems = checked_tensor_elems(t.rank, &t.dims)?;
+        if elems > 0 && t.data.is_null() {
+            return Err(format!("output tensor [{idx}] has NULL data pointer"));
+        }
+    }
+    Ok(())
+}
+
+fn checked_tensor_elems(rank: u32, dims: &[u32; 4]) -> Result<usize, String> {
+    let mut elems: usize = 1;
+    for &d in &dims[..rank as usize] {
+        elems = elems
+            .checked_mul(d as usize)
+            .ok_or_else(|| format!("tensor dims overflow usize: {dims:?}"))?;
+    }
+    Ok(elems)
+}
+
+fn path_to_cstring(path: &Path) -> Result<CString, String> {
+    let s = path
+        .to_str()
+        .ok_or_else(|| format!("non-UTF8 path: {}", path.display()))?;
+    CString::new(s).map_err(|_| format!("path contains interior NUL: {}", path.display()))
+}
+
+fn read_last_error(fn_last_error: FnLastError, handle: *mut c_void) -> String {
+    let ptr = unsafe { fn_last_error(handle) };
+    if ptr.is_null() {
+        return "no diagnostic message".to_string();
+    }
+    unsafe { CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .trim()
+        .to_string()
+}
+
+#[cfg(unix)]
+fn dlerror_string() -> String {
+    let err = unsafe { libc::dlerror() };
+    if err.is_null() {
+        "unknown dlopen/dlsym error".to_string()
+    } else {
+        unsafe { CStr::from_ptr(err) }
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::topology::{NpuCapability, NpuVendor};
+    use std::ffi::CString;
+
+    #[test]
+    fn c_abi_struct_sizes_match_header_contract() {
+        assert_eq!(std::mem::size_of::<RawVoiceAccelInfo>(), 48);
+        assert_eq!(std::mem::size_of::<AccelRunParams>(), 32);
+        assert_eq!(AccelPerfHint::Burst.as_u32(), 0);
+        assert_eq!(AccelPerfHint::Sustained.as_u32(), 1);
+        assert_eq!(AccelPerfHint::Balanced.as_u32(), 2);
+        assert_eq!(AccelPerfHint::Eco.as_u32(), 3);
+        assert_eq!(AccelPerfHint::from_str_name("Balanced"), Some(AccelPerfHint::Balanced));
+        assert_eq!(AccelPerfHint::from_str_name("unknown"), None);
+    }
+
+    #[test]
+    fn missing_plugin_returns_graceful_err() {
+        let missing = Path::new("/tmp/voice-hal-nonexistent-plugin-dir-9999");
+        let err = match AccelPluginLibrary::load(missing) {
+            Ok(_) => panic!("missing plugin dir must fail gracefully"),
+            Err(e) => e,
+        };
+        assert!(err.contains(QNN_PLUGIN_FILENAME), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn rejects_invalid_abi_and_null_descriptors() {
+        let mut raw = RawVoiceAccelInfo {
+            abi_version: 2,
+            max_batch: 4,
+            flags: VOICE_ACCEL_FLAG_BALANCED,
+            hexagon_arch: 69,
+            reserved: 0,
+            backend_name: [0; 32],
+        };
+        for (i, b) in b"qnn-htp-v69".iter().enumerate() {
+            raw.backend_name[i] = *b as c_char;
+        }
+        let err = AccelInfo::validate_raw(&raw).unwrap_err();
+        assert!(err.contains("ABI version"));
+
+        raw.abi_version = VOICE_ACCEL_ABI_VERSION;
+        raw.max_batch = 0;
+        assert!(AccelInfo::validate_raw(&raw).is_err());
+
+        raw.max_batch = 4;
+        let info = AccelInfo::validate_raw(&raw).unwrap();
+        assert_eq!(info.backend_name, "qnn-htp-v69");
+        assert_eq!(info.hexagon_arch, 69);
+        assert!(info.supports_balanced());
+        assert!(!info.supports_prepare());
+
+        // Null pointer & invalid batch checks on run descriptors
+        let cname = CString::new("mu").unwrap();
+        let mut out_buf = [0.0f32; 4];
+        let good_in = AccelTensorIn {
+            name: cname.as_ptr(),
+            data: out_buf.as_ptr(),
+            rank: 2,
+            dims: [1, 4, 0, 0],
+        };
+        let good_out = AccelTensorOut {
+            name: cname.as_ptr(),
+            data: out_buf.as_mut_ptr(),
+            rank: 2,
+            dims: [1, 4, 0, 0],
+        };
+        let bad_params = AccelRunParams::new(0, 6, 2.0, true, AccelPerfHint::Balanced);
+        assert!(validate_run_descriptors(&bad_params, &[good_in], &[good_out]).is_err());
+
+        let good_params = AccelRunParams::new(1, 6, 2.0, true, AccelPerfHint::Balanced);
+        assert!(validate_run_descriptors(&good_params, &[good_in], &[good_out]).is_ok());
+
+        let null_name_in = AccelTensorIn {
+            name: std::ptr::null(),
+            ..good_in
+        };
+        assert!(validate_run_descriptors(&good_params, &[null_name_in], &[good_out]).is_err());
+
+        let null_data_out = AccelTensorOut {
+            data: std::ptr::null_mut(),
+            ..good_out
+        };
+        assert!(validate_run_descriptors(&good_params, &[good_in], &[null_data_out]).is_err());
+    }
+
+    #[test]
+    fn parses_qualcomm_npu_soc_models_ids_and_htp_stubs() {
+        assert_eq!(NpuCapability::parse_qualcomm_soc_model("SM8475"), Some(69));
+        assert_eq!(NpuCapability::parse_qualcomm_soc_model("SM8550"), Some(73));
+        assert_eq!(NpuCapability::parse_qualcomm_soc_model("SM8650"), Some(75));
+        assert_eq!(NpuCapability::parse_qualcomm_soc_model("SM8750"), Some(79));
+        assert_eq!(NpuCapability::parse_qualcomm_soc_model("SM8850"), Some(81));
+        assert_eq!(NpuCapability::parse_qualcomm_soc_model("MT6989"), None);
+
+        assert_eq!(NpuCapability::parse_qualcomm_soc_id("530\n"), Some(69));
+        assert_eq!(NpuCapability::parse_qualcomm_soc_id("618"), Some(79));
+        assert_eq!(NpuCapability::parse_qualcomm_soc_id("999999"), None);
+
+        assert_eq!(NpuCapability::parse_htp_stub_filename("libSnpeHtpV69Stub.so"), Some(69));
+        assert_eq!(NpuCapability::parse_htp_stub_filename("libSnpeHtpV79Stub.so"), Some(79));
+        assert_eq!(NpuCapability::parse_htp_stub_filename("libQnnHtpV75Stub.so"), Some(75));
+        assert_eq!(NpuCapability::parse_htp_stub_filename("libcdsprpc.so"), None);
+
+        let cap = NpuCapability {
+            vendor: NpuVendor::QualcommHexagon { arch: 69 },
+            fast_rpc_accessible: true,
+        };
+        assert_eq!(cap.qualcomm_arch(), Some(69));
+        assert_eq!(NpuCapability::default().qualcomm_arch(), None);
+    }
+}

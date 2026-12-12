@@ -232,6 +232,7 @@ fn stateful_transconv_and_final_conv_match_full_sequence_exact() {
         }),
         taps_mmap_f16: None,
         taps_f16: None,
+        taps_i8: None,
         bias,
         c_in,
         c_out,
@@ -248,6 +249,8 @@ fn stateful_transconv_and_final_conv_match_full_sequence_exact() {
     let mut has_prev_full = false;
     let mut wf16 = Vec::new();
     let mut wf32 = Vec::new();
+    let mut aq8 = Vec::new();
+    let mut asc = Vec::new();
     let mut out_full = vec![0.0f32; t_in * stride * c_out];
     tc.forward_stateful(
         &pool,
@@ -257,6 +260,8 @@ fn stateful_transconv_and_final_conv_match_full_sequence_exact() {
         &mut has_prev_full,
         &mut wf16,
         &mut wf32,
+        &mut aq8,
+        &mut asc,
         &mut out_full,
     );
 
@@ -276,6 +281,8 @@ fn stateful_transconv_and_final_conv_match_full_sequence_exact() {
             &mut has_prev_stream,
             &mut wf16,
             &mut wf32,
+            &mut aq8,
+            &mut asc,
             &mut out_stream[out_s..out_e],
         );
     }
@@ -373,6 +380,7 @@ fn audio_vae_decode_chunk_stateful_rejects_mismatched_inputs_and_state() {
                 shape: [latent_dim, latent_dim, 1, 0],
                 ndim: 3,
             },
+            packed_i8: None,
             bias: vec![0.0f32; latent_dim],
             c_in: latent_dim,
             c_out: latent_dim,

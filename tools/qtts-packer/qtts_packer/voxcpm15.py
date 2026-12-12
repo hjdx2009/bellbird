@@ -63,6 +63,7 @@ _SMALL_PROJ_PREFIXES = (
     "enc_to_lm_proj.",
     "lm_to_dit_proj.",
     "res_to_dit_proj.",
+    "fusion_concat_proj.",
     "fsq_layer.",
     "stop_proj.",
     "stop_head.",
@@ -224,6 +225,7 @@ def classify_voxcpm15_module(name: str) -> TensorModule:
             "enc_to_lm_proj.",
             "lm_to_dit_proj.",
             "res_to_dit_proj.",
+            "fusion_concat_proj.",
             "stop_proj.",
             "stop_head.",
         )
@@ -240,9 +242,15 @@ def select_voxcpm15_quant_dtype(
     """Mixed-precision quantization policy for VoxCPM 1.5."""
     low = name.lower()
 
-    # AudioVAE decoder: folded conv weights in F16, biases & Snake alpha in F32
+    # AudioVAE decoder: folded conv weights in F16, biases/Snake alpha/SR-cond embeddings in F32
     if name.startswith("audio_vae."):
-        if low.endswith(".bias") or low.endswith(".alpha") or len(shape) == 1:
+        if (
+            low.endswith(".bias")
+            or low.endswith(".alpha")
+            or "sr_cond_model." in low
+            or low.endswith("sr_bin_boundaries")
+            or len(shape) == 1
+        ):
             return QuantDType.F32, 0
         return QuantDType.F16, 0
 
@@ -368,40 +376,59 @@ def pack_voxcpm15(
     # 3. Full tokenizer.json embedded in Section 2 (unpruned)
     vocab = _load_voxcpm15_vocab(model_dir, vocab_size)
 
-    # 4. Build metadata JSON (with model_arch="voxcpm15" + full config.json)
+    # 4. Build metadata JSON (with model_arch="voxcpm15" or "voxcpm2" + full config.json)
     lm_cfg = hf_config.get("lm_config", {})
     vae_cfg = hf_config.get("audio_vae_config", {})
     enc_cfg = hf_config.get("encoder_config", {})
     dit_cfg = hf_config.get("dit_config", {})
 
-    sample_rate = int(vae_cfg.get("sample_rate", 44100))
-    decoder_rates = list(vae_cfg.get("decoder_rates", [7, 7, 6, 3, 2]))
+    is_v2 = str(hf_config.get("architecture", "")).lower() == "voxcpm2" or any(
+        t.name == "fusion_concat_proj.weight" for t in packed_tensors
+    )
+    sample_rate = int(vae_cfg.get("out_sample_rate", vae_cfg.get("sample_rate", 44100)))
+    decoder_rates = list(
+        vae_cfg.get("decoder_rates", [8, 6, 5, 2, 2, 2] if is_v2 else [7, 7, 6, 3, 2])
+    )
     hop_length = int(math.prod(decoder_rates))
     patch_size = int(hf_config.get("patch_size", 4))
     frame_rate_hz = float(sample_rate) / float(hop_length * patch_size)
 
-    hidden_size = int(lm_cfg.get("hidden_size", 1024))
+    hidden_size = int(lm_cfg.get("hidden_size", 2048 if is_v2 else 1024))
     num_heads = int(lm_cfg.get("num_attention_heads", 16))
+    head_dim = int(lm_cfg.get("kv_channels") or (hidden_size // num_heads))
 
     flags = QTTS_FLAG_ENCODER_STRIPPED if cfg.strip_vae_encoder else 0
 
+    model_id = "openbmb/VoxCPM2" if is_v2 and cfg.model_id == "openbmb/VoxCPM1.5" else cfg.model_id
+    preset = "voxcpm-2" if is_v2 and cfg.preset == "voxcpm-1.5" else cfg.preset
+    voices = cfg.voices
+    if is_v2 and voices == DEFAULT_VOXCPM15_VOICES:
+        voices = [
+            {
+                "voice_id": "voxcpm_default",
+                "display_name": "VoxCPM2 默认音色 (48kHz)",
+                "language_tag": "zh-CN",
+                "preview_text": "夜色如墨，风穿过青石长街，远处的灯笼在雨雾里轻轻摇晃。",
+            }
+        ]
+
     metadata = {
-        "model_arch": "voxcpm15",
-        "model_id": cfg.model_id,
-        "preset": cfg.preset,
+        "model_arch": "voxcpm2" if is_v2 else "voxcpm15",
+        "model_id": model_id,
+        "preset": preset,
         "sample_rate": sample_rate,
         "frame_rate_hz": frame_rate_hz,
         "num_codebooks": 0,
         "architecture": {
-            "lm_layers": int(lm_cfg.get("num_hidden_layers", 24)),
+            "lm_layers": int(lm_cfg.get("num_hidden_layers", 28 if is_v2 else 24)),
             "residual_lm_layers": int(hf_config.get("residual_lm_num_layers", 8)),
-            "encoder_layers": int(enc_cfg.get("num_layers", 8)),
-            "dit_layers": int(dit_cfg.get("num_layers", 8)),
+            "encoder_layers": int(enc_cfg.get("num_layers", 12 if is_v2 else 8)),
+            "dit_layers": int(dit_cfg.get("num_layers", 12 if is_v2 else 8)),
             "hidden_size": hidden_size,
-            "intermediate_size": int(lm_cfg.get("intermediate_size", 4096)),
+            "intermediate_size": int(lm_cfg.get("intermediate_size", 6144 if is_v2 else 4096)),
             "num_heads": num_heads,
             "num_kv_heads": int(lm_cfg.get("num_key_value_heads", 2)),
-            "head_dim": hidden_size // num_heads,
+            "head_dim": head_dim,
             "patch_size": patch_size,
             "feat_dim": int(hf_config.get("feat_dim", 64)),
             "hop_length": hop_length,
@@ -417,7 +444,7 @@ def pack_voxcpm15(
             "audio_vae_decoder": "F16",
             "audio_vae_weight_norm": "folded_offline",
         },
-        "voices": cfg.voices,
+        "voices": voices,
     }
 
     fingerprint = write_qtts_container(

@@ -148,6 +148,102 @@ pub struct CpuCluster {
     pub core_ids: Vec<usize>,
 }
 
+/// Detected NPU vendor and architecture (read-only startup probe).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NpuVendor {
+    #[default]
+    None,
+    /// Qualcomm Hexagon HTP architecture generation (e.g. 69=SM8475, 73=SM8550, 75=SM8650, 79=SM8750, 81=SM8850).
+    QualcommHexagon { arch: u16 },
+}
+
+/// Read-only NPU capability discovered on startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NpuCapability {
+    pub vendor: NpuVendor,
+    /// True when `/dev/adsprpc-smd` and `/vendor/lib64/libcdsprpc.so` are both accessible.
+    pub fast_rpc_accessible: bool,
+}
+
+impl NpuCapability {
+    /// Read-only probe for local NPU hardware and FastRPC accessibility.
+    /// Never loads vendor SDKs, never opens device nodes with ioctls, and never panics.
+    pub fn probe() -> Self {
+        let fast_rpc_accessible = is_path_readable("/dev/adsprpc-smd")
+            && is_path_readable("/vendor/lib64/libcdsprpc.so");
+        let arch = probe_qualcomm_hexagon_arch();
+        let vendor = match arch {
+            Some(a) => NpuVendor::QualcommHexagon { arch: a },
+            None => NpuVendor::None,
+        };
+        Self {
+            vendor,
+            fast_rpc_accessible,
+        }
+    }
+
+    /// Returns the Qualcomm Hexagon architecture number if present (e.g. 69, 73, 75, 79, 81).
+    pub const fn qualcomm_arch(&self) -> Option<u16> {
+        match self.vendor {
+            NpuVendor::QualcommHexagon { arch } => Some(arch),
+            NpuVendor::None => None,
+        }
+    }
+
+    /// Map a Qualcomm SoC model string (e.g. `"SM8475"`, `"SM8750"`, `"SM8650-AB"`) to Hexagon arch.
+    pub fn parse_qualcomm_soc_model(raw: &str) -> Option<u16> {
+        let upper = raw.trim().to_ascii_uppercase();
+        if upper.is_empty() {
+            return None;
+        }
+        if upper.contains("SM8850") {
+            Some(81)
+        } else if upper.contains("SM8750") {
+            Some(79)
+        } else if upper.contains("SM8650") {
+            Some(75)
+        } else if upper.contains("SM8550") {
+            Some(73)
+        } else if upper.contains("SM8475") || upper.contains("SM8450") {
+            Some(69)
+        } else {
+            None
+        }
+    }
+
+    /// Map a Qualcomm `/sys/devices/soc0/soc_id` numeric value to Hexagon arch.
+    pub fn parse_qualcomm_soc_id(raw: &str) -> Option<u16> {
+        let id = raw.trim().parse::<u32>().ok()?;
+        match id {
+            // SM8450 (457/482) & SM8475 / Snapdragon 8+ Gen 1 (530/531) -> Hexagon v69
+            457 | 482 | 530 | 531 => Some(69),
+            // SM8550 / Snapdragon 8 Gen 2 -> Hexagon v73
+            519 | 536 => Some(73),
+            // SM8650 / Snapdragon 8 Gen 3 -> Hexagon v75
+            557 | 577 => Some(75),
+            // SM8750 / Snapdragon 8 Elite -> Hexagon v79
+            618 => Some(79),
+            // SM8850 / Snapdragon 8 Elite Gen 5 -> Hexagon v81
+            660 => Some(81),
+            _ => None,
+        }
+    }
+
+    /// Extract Hexagon arch from vendor stub library filenames such as
+    /// `libSnpeHtpV69Stub.so`, `libSnpeHtpV79Stub.so`, or `libQnnHtpV75Stub.so`.
+    pub fn parse_htp_stub_filename(name: &str) -> Option<u16> {
+        let rest = name
+            .strip_prefix("libSnpeHtpV")
+            .or_else(|| name.strip_prefix("libQnnHtpV"))?;
+        let digits = rest.strip_suffix("Stub.so")?;
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let arch = digits.parse::<u16>().ok()?;
+        (arch >= 68 && arch <= 99).then_some(arch)
+    }
+}
+
 /// Runtime hardware profile discovered on startup.
 #[derive(Debug, Clone)]
 pub struct DeviceProfile {
@@ -159,6 +255,8 @@ pub struct DeviceProfile {
     pub clusters: Vec<CpuCluster>,
     /// Recommended max steady-state batch size for intra-paragraph parallel decode.
     pub recommended_batch_size: usize,
+    /// Read-only NPU capability discovered at startup.
+    pub npu: NpuCapability,
 }
 
 impl DeviceProfile {
@@ -174,12 +272,14 @@ impl DeviceProfile {
         let isa_features = probe_isa_features();
         let (raw_clusters, cap_by_core, midr_by_core) = probe_linux_cpu_clusters(&cpu_ids);
         let clusters = classify_clusters_with_signals(raw_clusters, &cap_by_core, &midr_by_core);
-        Self::from_classified(
+        let mut profile = Self::from_classified(
             std::env::consts::ARCH,
             isa_features,
             logical_cores,
             clusters,
-        )
+        );
+        profile.npu = NpuCapability::probe();
+        profile
     }
 
     /// Construct a `DeviceProfile` from already-discovered raw topology (useful for unit tests
@@ -232,7 +332,14 @@ impl DeviceProfile {
             logical_cores,
             clusters,
             recommended_batch_size,
+            npu: NpuCapability::default(),
         }
+    }
+
+    /// Builder helper to override detected NPU capability (e.g. in tests).
+    pub fn with_npu(mut self, npu: NpuCapability) -> Self {
+        self.npu = npu;
+        self
     }
 
     /// Compute active batch size adapted to current OS thermal status.
@@ -761,6 +868,74 @@ fn probe_linux_cpu_clusters(
         })
         .collect();
     (clusters, cap_by_core, midr_by_core)
+}
+
+fn is_path_readable(path: &str) -> bool {
+    #[cfg(unix)]
+    {
+        if let Ok(cstr) = std::ffi::CString::new(path) {
+            // Safety: `access` with `R_OK` is a read-only metadata/permission check.
+            return unsafe { libc::access(cstr.as_ptr(), libc::R_OK) == 0 };
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        std::path::Path::new(path).exists()
+    }
+}
+
+fn read_android_soc_model() -> Option<String> {
+    #[cfg(target_os = "android")]
+    {
+        extern "C" {
+            fn __system_property_get(name: *const libc::c_char, value: *mut libc::c_char) -> libc::c_int;
+        }
+        let mut buf = [0u8; 92]; // PROP_VALUE_MAX
+        if let Ok(key) = std::ffi::CString::new("ro.soc.model") {
+            let len = unsafe {
+                __system_property_get(key.as_ptr(), buf.as_mut_ptr() as *mut libc::c_char)
+            };
+            if len > 0 {
+                let s = String::from_utf8_lossy(&buf[..len as usize]).trim().to_string();
+                if !s.is_empty() {
+                    return Some(s);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn probe_qualcomm_hexagon_arch() -> Option<u16> {
+    if let Some(model) = read_android_soc_model() {
+        if let Some(arch) = NpuCapability::parse_qualcomm_soc_model(&model) {
+            return Some(arch);
+        }
+    }
+    for sysfs_path in ["/sys/devices/soc0/machine", "/sys/devices/soc0/soc_id"] {
+        if let Ok(raw) = std::fs::read_to_string(sysfs_path) {
+            if let Some(arch) = NpuCapability::parse_qualcomm_soc_model(&raw)
+                .or_else(|| NpuCapability::parse_qualcomm_soc_id(&raw))
+            {
+                return Some(arch);
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir("/vendor/lib64") {
+        let mut best: Option<u16> = None;
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if let Some(arch) = NpuCapability::parse_htp_stub_filename(name) {
+                    best = Some(best.map_or(arch, |prev| prev.max(arch)));
+                }
+            }
+        }
+        if best.is_some() {
+            return best;
+        }
+    }
+    None
 }
 
 /// Probe runtime CPU ISA features.

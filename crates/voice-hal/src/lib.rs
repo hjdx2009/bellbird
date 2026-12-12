@@ -14,6 +14,7 @@ pub mod code_predictor;
 pub mod dsp;
 pub mod kleidiai;
 pub mod ops;
+pub mod plugin_abi;
 pub mod quant;
 pub mod repack;
 pub mod thread_pool;
@@ -29,7 +30,9 @@ pub use repack::{CanonicalQ4Source, RepackCache, REPACK_MAGIC};
 pub use thread_pool::{
     pin_current_thread_to_mask, ClusterRole, ClusterThreadPool, WorkerCapGuard,
 };
-pub use topology::{ClusterKind, CpuCluster, DeviceProfile, IsaFeatures, IsaTier};
+pub use topology::{
+    ClusterKind, CpuCluster, DeviceProfile, IsaFeatures, IsaTier, NpuCapability, NpuVendor,
+};
 
 /// Model-agnostic compute backend extension point (KleidiAI CPU / QNN HTP / Apple Metal / AVX).
 pub trait ComputeBackend: Send + Sync {

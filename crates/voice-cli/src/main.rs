@@ -32,7 +32,11 @@ use voice_models::qwen3_tts::{
     resolve_voice_and_language, split_balanced_sentences, synthesize_paragraph_f32,
     ParagraphSynthOptions, Qwen3TtsPipeline, INTER_SENTENCE_PAUSE_MS,
 };
-use voice_models::voxcpm15::{VoxCpm15Engine, VoxCpm15Pipeline, VoxCpmGenerateConfig};
+use voice_models::runtime::subgraph::{resolve_voxcpm_profile, PerfHint};
+use voice_models::voxcpm15::{
+    voxcpm_locdit_subgraph_id, VoxCpm15Dims, VoxCpm15Engine, VoxCpm15Pipeline,
+    VoxCpmGenerateConfig, VoxCpmSharedCache,
+};
 use voice_models::VoicePipeline;
 
 const DEFAULT_AUDIOBOOK_PARAGRAPH: &str = "夜色如墨，风穿过青石长街，远处的灯笼在雨雾里轻轻摇晃。他停下脚步，抬头望向黑沉沉的屋檐，心里忽然升起一丝不安。片刻后，一阵急促的马蹄声从巷口传来，打破了整条街的寂静。门扉吱呀一声被推开，微弱的烛光映出一张苍白而沉静的脸。两人对视片刻，谁也没有先开口，只有檐角的雨水滴答作响。";
@@ -67,7 +71,7 @@ fn main() {
             eprintln!("  voice-cli bench-cp [--batch 1|4] [--threads N] [--frames F] [--warmup W]");
             eprintln!("  voice-cli inspect-qtts <file.qtts> [--repack-dir <dir>]");
             eprintln!("  voice-cli synth-codes --qtts <file.qtts> --repack-dir <dir> --text <text> [--speaker uncle_fu] [--language chinese] [--max-frames 80] [--threads N] [--out-codes <file.bin>] [--greedy] [--streaming-text] [--seed 42]");
-            eprintln!("  voice-cli synth --qtts <file.qtts> --repack-dir <dir> --text <text> [--speaker uncle_fu] [--language auto] [--mode auto|single|paragraph] [--batch-size N] [--rate 1.0] [--max-frames 120] [--threads N] [--batch-threads N] [--vocoder-threads N] --out <file.wav>");
+            eprintln!("  voice-cli synth --qtts <file.qtts> --repack-dir <dir> --text <text> [--speaker uncle_fu] [--language auto] [--mode auto|single|paragraph] [--batch-size N] [--rate 1.0] [--max-frames 120] [--threads N] [--batch-threads N] [--vocoder-threads N] [--plugin-dir <dir>] [--htp-perf burst|sustained|balanced|eco] --out <file.wav>");
             eprintln!("  voice-cli bench-paragraph --qtts <file.qtts> --repack-dir <dir> [--text <paragraph>] [--speaker uncle_fu] [--batch-size 4] [--threads N] [--batch-threads 4] [--vocoder-threads N] [--max-frames 120] [--compare-b1] --out <file.wav>");
             std::process::exit(2);
         }
@@ -76,13 +80,15 @@ fn main() {
 
 fn print_profile(profile: &DeviceProfile) {
     println!(
-        "DeviceProfile: arch={} isa={:?} arm_kleidiai={} cores={} clusters={} rec_batch={}",
+        "DeviceProfile: arch={} isa={:?} arm_kleidiai={} cores={} clusters={} rec_batch={} npu={:?} fast_rpc={}",
         profile.arch,
         profile.isa_tier,
         has_arm_kleidiai_kernels(),
         profile.logical_cores,
         profile.clusters.len(),
         profile.recommended_batch_size,
+        profile.npu.vendor,
+        profile.npu.fast_rpc_accessible,
     );
     for (i, c) in profile.clusters.iter().enumerate() {
         println!(
@@ -587,6 +593,14 @@ fn run_synth(args: &[String]) {
     let ar_batch_threads_override = parse_optional_usize_flag(args, "--batch-threads");
     let voc_threads_override = parse_optional_usize_flag(args, "--vocoder-threads");
     let pause_ms = parse_usize_flag(args, "--pause-ms", INTER_SENTENCE_PAUSE_MS);
+    let plugin_dir = parse_string_flag(args, "--plugin-dir").map(PathBuf::from);
+    let htp_perf = match parse_string_flag(args, "--htp-perf") {
+        Some(raw) => PerfHint::from_str_name(&raw).unwrap_or_else(|| {
+            eprintln!("Invalid --htp-perf `{raw}` (expected burst|sustained|balanced|eco)");
+            std::process::exit(2);
+        }),
+        None => PerfHint::Sustained,
+    };
 
     let profile = DeviceProfile::probe();
     print_profile(&profile);
@@ -614,8 +628,24 @@ fn run_synth(args: &[String]) {
         let no_retry = has_flag(args, "--no-retry");
 
         let t_bind = Instant::now();
-        let vox = VoxCpm15Engine::load(&container, &repack, profile.isa_tier)
-            .expect("load VoxCpm15Engine");
+        let dims_preview = VoxCpm15Dims::from_qtts(&container).expect("parse VoxCPM dims");
+        let subgraph_id = voxcpm_locdit_subgraph_id(dims_preview.is_v2);
+        let (exec_profile, external_solver) = resolve_voxcpm_profile(
+            &profile,
+            plugin_dir.as_deref(),
+            &repack_dir,
+            container.model_fingerprint,
+            subgraph_id,
+        );
+        let shared = VoxCpmSharedCache::from_qtts(&container).expect("load VoxCpmSharedCache");
+        let vox = VoxCpm15Engine::load_with_solver(
+            &container,
+            &repack,
+            profile.isa_tier,
+            &shared,
+            external_solver,
+        )
+        .expect("load VoxCpm15Engine");
         let bind_ms = t_bind.elapsed().as_secs_f64() * 1000.0;
 
         let vox_cfg = VoxCpmGenerateConfig {
@@ -626,6 +656,7 @@ fn run_synth(args: &[String]) {
             temperature: vox_temp,
             retry_badcase: !no_retry,
             seed,
+            perf_hint: htp_perf,
             ..Default::default()
         };
 
@@ -637,7 +668,7 @@ fn run_synth(args: &[String]) {
                 voc_threads_override,
                 &CancelToken::new(),
             )
-            .expect("VoxCPM 1.5 synthesis failed");
+            .expect("VoxCPM synthesis failed");
 
         let native_sr = vox.dims.sample_rate;
         if (rate - 1.0).abs() >= 1e-3 && !pcm_f32.is_empty() {
@@ -647,17 +678,26 @@ fn run_synth(args: &[String]) {
 
         let (rms_db, peak, non_finite) = compute_pcm_quality(&pcm_f32);
         let peak_rss_mb = read_peak_rss_mb();
-        write_wav_pcm16_mono(&out_wav, native_sr, &pcm_f32).expect("write 44.1kHz WAV file");
+        write_wav_pcm16_mono(&out_wav, native_sr, &pcm_f32).expect("write WAV file");
 
+        let model_label = if vox.dims.is_v2 {
+            "VoxCPM2"
+        } else {
+            "VoxCPM 1.5"
+        };
         println!(
-            "\nVoxCPM 1.5 E2E Synthesis Complete [backend={} isa={:?}] -> {}\n  \
+            "\n{} E2E Synthesis Complete [backend={} isa={:?} execution_profile={} loc_dit_backend={} htp_perf={}] -> {}\n  \
              text_tokens={} | patches={} (6.25Hz) | stopped_by_head={} | timesteps={} | cfg={:.2} | rate={:.2}x\n  \
              threads(ar={}, voc={}) | samples={} ({}Hz PCM16 mono) | non_finite={} | peak={:.4}\n  \
              open_ms={:.2} | repack_ms={:.2} (hit={}) | bind_ms={:.2} | ttfa_ms={:.2}\n  \
              prefill_ms={:.2} | ar_dit_ms={:.2} | vae_ms={:.2} | wall_ms={:.2} | audio_sec={:.3} | rtf={:.4}\n  \
              peak_rss_mb={:.1} | rms_db={:.2}",
+            model_label,
             vox.backend_name(),
             profile.isa_tier,
+            exec_profile,
+            vox.loc_dit_backend_name(),
+            htp_perf,
             out_wav.display(),
             stats.text_tokens,
             stats.patches_generated,
