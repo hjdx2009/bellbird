@@ -1779,7 +1779,7 @@ fn run_bench_vox2_batch(args: &[String]) {
                 scfg.text = s.clone();
                 scfg.seed = seed.wrapping_add(s_idx as u64);
                 scfg.prompt = locked_prompt.clone();
-                let (spcm, spatches, sstats) = vox
+                let out = vox
                     .synthesize_native_44k_with_patches(
                         &profile,
                         &scfg,
@@ -1788,6 +1788,7 @@ fn run_bench_vox2_batch(args: &[String]) {
                         &CancelToken::new(),
                     )
                     .expect("VoxCPM Full-NPU B=1 synthesis failed");
+                let (spcm, spatches, sstats) = (out.pcm, out.patches, out.stats);
                 if lock_voice
                     && locked_prompt.is_none()
                     && sstats.stopped_by_head

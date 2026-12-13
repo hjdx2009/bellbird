@@ -649,6 +649,8 @@ def verify_lm_shards(out_dir: str, eval_steps: List[dict], cos_lm: np.ndarray, s
 
     base_refs, base_outs = [], []
     res_refs, res_outs = [], []
+    all_base_refs, all_base_outs = [], []
+    all_res_refs, all_res_outs = [], []
 
     for st in eval_steps:
         pos = st["pos"]
@@ -692,17 +694,27 @@ def verify_lm_shards(out_dir: str, eval_steps: List[dict], cos_lm: np.ndarray, s
             rk[i][:, :, pos : pos + 1, :] = or_[1 + 2 * i]
             rv[i][:, :, pos : pos + 1, :] = or_[2 + 2 * i]
 
+        all_base_refs.append(st["base_out"])
+        all_base_outs.append(b_out)
+        all_res_refs.append(st["res_out"])
+        all_res_outs.append(r_out)
         if st["is_audio"]:
             base_refs.append(st["base_out"])
             base_outs.append(b_out)
             res_refs.append(st["res_out"])
             res_outs.append(r_out)
 
+    label = "audio steps"
+    if not base_refs:
+        label = "all eval steps"
+        base_refs, base_outs = all_base_refs, all_base_outs
+        res_refs, res_outs = all_res_refs, all_res_outs
+
     bc, bp, bs, bm = calc_metrics(np.concatenate(base_refs), np.concatenate(base_outs))
     rc, rp, rs, rm = calc_metrics(np.concatenate(res_refs), np.concatenate(res_outs))
     print("\n================ FULL-NPU LM HOST NUMERICAL VERIFICATION GATE ================")
-    print(f"[base_lm  28L W4A16 (2 shards, {len(base_refs)} audio steps)]: cosine={bc:.6f}  pearson={bp:.6f}  SNR={bs:.2f} dB  max_abs={bm:.4f}")
-    print(f"[res_lm    8L W4A16 (1 shard,  {len(res_refs)} audio steps)]: cosine={rc:.6f}  pearson={rp:.6f}  SNR={rs:.2f} dB  max_abs={rm:.4f}")
+    print(f"[base_lm  28L W4A16 (2 shards, {len(base_refs)} {label})]: cosine={bc:.6f}  pearson={bp:.6f}  SNR={bs:.2f} dB  max_abs={bm:.4f}")
+    print(f"[res_lm    8L W4A16 (1 shard,  {len(res_refs)} {label})]: cosine={rc:.6f}  pearson={rp:.6f}  SNR={rs:.2f} dB  max_abs={rm:.4f}")
     print("==============================================================================\n")
 
 

@@ -745,6 +745,7 @@ int32_t run_lm_shard(
     // Clear stale KV positions at or after `pos`.
     // - `pos == 0`: full reset (guarantees zero cross-utterance leakage).
     // - `0 < pos < lm_kv_valid_len`: in-place rewind to a verified prefix boundary (preserves KV[0..pos]!).
+    // - `pos > lm_kv_valid_len`: reject out-of-order jump so unpopulated KV slots are never attended.
     if (pos == 0u) {
         for (uint32_t li = 0; li < h->lm_layers; ++li) {
             std::memset(h->lm_k_in_bufs[li].data(), 0, h->lm_k_in_bufs[li].size() * sizeof(float));
@@ -761,6 +762,11 @@ int32_t run_lm_shard(
             }
         }
         h->lm_kv_valid_len = pos;
+    } else if (pos > h->lm_kv_valid_len) {
+        return set_handle_error(
+            h, VOICE_ACCEL_ERR_INVALID,
+            "voice_accel_run(" + h->subgraph_id + "): pos=" + std::to_string(pos) +
+                " exceeds valid KV prefix len=" + std::to_string(h->lm_kv_valid_len));
     }
 
     try {

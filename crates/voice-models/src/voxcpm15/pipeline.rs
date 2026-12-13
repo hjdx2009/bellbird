@@ -605,9 +605,18 @@ impl VoicePipeline for VoxCpm15Pipeline {
                                         } else {
                                             PerfHint::from_thermal(level())
                                         };
+                                    let ref_patches = if eng.dims.is_v2
+                                        && captured_patches.len()
+                                            > super::VOXCPM2_REF_PREFIX_MAX_PATCHES
+                                    {
+                                        captured_patches[..super::VOXCPM2_REF_PREFIX_MAX_PATCHES]
+                                            .to_vec()
+                                    } else {
+                                        captured_patches
+                                    };
                                     let cached_embeds = match eng.preencode_prompt_patches(
                                         &ar_pool,
-                                        &captured_patches,
+                                        &ref_patches,
                                         preencode_perf_hint,
                                         &cancel_worker,
                                     ) {
@@ -618,8 +627,14 @@ impl VoicePipeline for VoxCpm15Pipeline {
                                         }
                                     };
                                     let vp = VoxCpmVoicePrompt {
-                                        prompt_text: sentence.clone(),
-                                        prompt_patches: captured_patches,
+                                        // VoxCPM2 uses native `[103, ref_audio, 104]` reference-only
+                                        // isolation and never needs to retain prior book text in RAM.
+                                        prompt_text: if eng.dims.is_v2 {
+                                            String::new()
+                                        } else {
+                                            sentence.clone()
+                                        },
+                                        prompt_patches: ref_patches,
                                         cached_feat_embeds: cached_embeds,
                                     };
                                     // Concurrent cold starts must adopt the same winning prompt.

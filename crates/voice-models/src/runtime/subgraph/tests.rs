@@ -719,3 +719,165 @@ fn lm_backbone_default_prefill_validates_bounds_slices_and_partitions_tokens() {
     );
     assert!(sess.base_calls.is_empty() && sess.res_calls.is_empty());
 }
+
+#[test]
+fn lm_prefix_cache_default_and_stateful_rewind_contract() {
+    let cancel = CancelToken::new();
+    // 1. Default LmBackboneSession trait returns false (safe opt-in for non-caching backends).
+    struct DefaultNoopLmSession;
+    impl LmBackboneSession for DefaultNoopLmSession {
+        fn max_seq(&self) -> usize {
+            64
+        }
+        fn step_base(
+            &mut self,
+            x_in: &[f32],
+            _pos: usize,
+            _cos_t: &[f32],
+            _sin_t: &[f32],
+            _perf_hint: PerfHint,
+            x_out: &mut [f32],
+            _cancel: &CancelToken,
+        ) -> Result<(), TtsError> {
+            x_out.copy_from_slice(x_in);
+            Ok(())
+        }
+        fn step_res(
+            &mut self,
+            x_in: &[f32],
+            _pos: usize,
+            _perf_hint: PerfHint,
+            x_out: &mut [f32],
+            _cancel: &CancelToken,
+        ) -> Result<(), TtsError> {
+            x_out.copy_from_slice(x_in);
+            Ok(())
+        }
+    }
+    let mut default_sess = DefaultNoopLmSession;
+    assert!(!default_sess.has_cached_prefix(0x1234, 32));
+    default_sess.mark_prefix_cached(0x1234, 32);
+    assert!(!default_sess.has_cached_prefix(0x1234, 32));
+    default_sess.clear_cached_prefix();
+
+    // 2. Stateful prefix-caching session simulates in-place KV[0..prefix_len] reuse & invalidation.
+    struct PrefixCachingSession {
+        max_seq: usize,
+        kv_valid_len: usize,
+        kv_slots: Vec<f32>,
+        cached_prefix: Option<(u64, usize)>,
+        poisoned: bool,
+    }
+    impl LmBackboneSession for PrefixCachingSession {
+        fn max_seq(&self) -> usize {
+            self.max_seq
+        }
+        fn has_cached_prefix(&self, prefix_hash: u64, prefix_len: usize) -> bool {
+            !self.poisoned
+                && prefix_len > 0
+                && prefix_len < self.max_seq
+                && self.cached_prefix == Some((prefix_hash, prefix_len))
+        }
+        fn mark_prefix_cached(&mut self, prefix_hash: u64, prefix_len: usize) {
+            self.cached_prefix = Some((prefix_hash, prefix_len));
+        }
+        fn clear_cached_prefix(&mut self) {
+            self.cached_prefix = None;
+        }
+        fn step_base(
+            &mut self,
+            x_in: &[f32],
+            pos: usize,
+            _cos_t: &[f32],
+            _sin_t: &[f32],
+            _perf_hint: PerfHint,
+            x_out: &mut [f32],
+            _cancel: &CancelToken,
+        ) -> Result<(), TtsError> {
+            if pos == 0 {
+                self.cached_prefix = None;
+                self.kv_slots.fill(0.0);
+                self.kv_valid_len = 0;
+            } else if pos < self.kv_valid_len {
+                self.kv_slots[pos..].fill(0.0);
+                self.kv_valid_len = pos;
+            } else if pos > self.kv_valid_len {
+                return Err(TtsError::InvalidArgument("out-of-order KV pos".into()));
+            }
+            self.kv_slots[pos] = x_in[0];
+            self.kv_valid_len = pos + 1;
+            let prefix_sum: f32 = self.kv_slots[..=pos].iter().sum();
+            x_out.fill(prefix_sum);
+            Ok(())
+        }
+        fn step_res(
+            &mut self,
+            x_in: &[f32],
+            _pos: usize,
+            _perf_hint: PerfHint,
+            x_out: &mut [f32],
+            _cancel: &CancelToken,
+        ) -> Result<(), TtsError> {
+            x_out.copy_from_slice(x_in);
+            Ok(())
+        }
+    }
+
+    let mut sess = PrefixCachingSession {
+        max_seq: 16,
+        kv_valid_len: 0,
+        kv_slots: vec![0.0; 16],
+        cached_prefix: None,
+        poisoned: false,
+    };
+    let cos = vec![1.0f32; 4 * 2];
+    let sin = vec![0.0f32; 4 * 2];
+    // Cold utterance 1: prefix [10, 20] + target1 [3, 4]
+    let x1 = vec![10.0, 0.0, 20.0, 0.0, 3.0, 0.0, 4.0, 0.0];
+    let mut out1 = vec![0.0f32; 8];
+    sess.prefill_base(&x1, 0, 4, &cos, &sin, PerfHint::Balanced, &mut out1, &cancel)
+        .unwrap();
+    sess.mark_prefix_cached(0xABCD, 2);
+    assert!(sess.has_cached_prefix(0xABCD, 2));
+    assert_eq!(out1[6], 37.0); // 10 + 20 + 3 + 4
+
+    // Warm utterance 2: rewind in-place to pos=2 and feed target2 [5, 6]
+    let x2_tail = vec![5.0, 0.0, 6.0, 0.0];
+    let mut out2_cached = vec![0.0f32; 4];
+    sess.prefill_base(
+        &x2_tail,
+        2,
+        2,
+        &cos[..4],
+        &sin[..4],
+        PerfHint::Balanced,
+        &mut out2_cached,
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(out2_cached[2], 41.0); // 10 + 20 + 5 + 6, stale [3, 4] cleared!
+
+    // Compare against full cold recompute of utterance 2: must be bit-identical and clear old cache.
+    let x2_full = vec![10.0, 0.0, 20.0, 0.0, 5.0, 0.0, 6.0, 0.0];
+    let mut out2_cold = vec![0.0f32; 8];
+    sess.prefill_base(
+        &x2_full,
+        0,
+        4,
+        &cos,
+        &sin,
+        PerfHint::Balanced,
+        &mut out2_cold,
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(out2_cached[2], out2_cold[6]);
+    assert!(!sess.has_cached_prefix(0xABCD, 2)); // pos==0 invalidated stale prefix
+
+    // Out-of-order jump beyond kv_valid_len must fail rather than read unpopulated slots.
+    let mut bad = vec![0.0f32; 2];
+    assert!(matches!(
+        sess.step_base(&[1.0, 0.0], 7, &cos[..2], &sin[..2], PerfHint::Balanced, &mut bad, &cancel),
+        Err(TtsError::InvalidArgument(_))
+    ));
+}
