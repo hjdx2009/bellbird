@@ -218,6 +218,10 @@ fn assert_ascii_ident(val: &str, max_len: usize, allow_colon: bool, ctx: &str) {
         "soc_registry.toml: {ctx} length out of bounds (1..={max_len}): `{val}`"
     );
     assert!(
+        !val.contains(".."),
+        "soc_registry.toml: {ctx} must not contain `..`: `{val}`"
+    );
+    assert!(
         val.bytes().all(|b| {
             b.is_ascii_lowercase()
                 || b.is_ascii_digit()
@@ -232,6 +236,10 @@ fn assert_ascii_printable(val: &str, max_len: usize, ctx: &str) {
     assert!(
         !val.is_empty() && val.len() <= max_len,
         "soc_registry.toml: {ctx} length out of bounds (1..={max_len}): `{val}`"
+    );
+    assert!(
+        !val.contains(".."),
+        "soc_registry.toml: {ctx} must not contain `..`: `{val}`"
     );
     assert!(
         val.bytes().all(|b| (0x20..=0x7e).contains(&b)),
@@ -282,6 +290,10 @@ fn flush_section(
             );
             let default_qnn_soc_model =
                 parse_toml_u32(get("default_qnn_soc_model"), "hexagon_arch.default_qnn_soc_model");
+            assert!(
+                default_qnn_soc_model > 0,
+                "soc_registry.toml: hexagon_arch.default_qnn_soc_model must be > 0 for v{arch}"
+            );
             let native_w4a16 = parse_toml_bool(get("native_w4a16"), "hexagon_arch.native_w4a16");
             let pref_u32 =
                 parse_toml_u32(get("preferred_weight_bits"), "hexagon_arch.preferred_weight_bits");
@@ -475,6 +487,11 @@ fn generate_soc_registry(toml_path: &Path, out_path: &Path) {
             );
         }
         if s.backend == "qnn" {
+            assert_eq!(
+                s.vendor, "qualcomm",
+                "soc_registry.toml: soc `{}` declares backend=qnn but vendor is `{}` (must be qualcomm)",
+                s.id, s.vendor
+            );
             let arch_spec = arch_map.get(&s.hexagon_arch).unwrap_or_else(|| {
                 panic!(
                     "soc_registry.toml: soc `{}` references unknown hexagon_arch `{}`",
@@ -486,7 +503,36 @@ fn generate_soc_registry(toml_path: &Path, out_path: &Path) {
                 "soc_registry.toml: soc `{}` target_tag `{}` != arch target_tag `{}`",
                 s.id, s.target_tag, arch_spec.target_tag
             );
+        } else {
+            assert_eq!(
+                s.hexagon_arch, 0,
+                "soc_registry.toml: non-qnn soc `{}` must set hexagon_arch=0",
+                s.id
+            );
+            assert_eq!(
+                s.qnn_soc_model, 0,
+                "soc_registry.toml: non-qnn soc `{}` must set qnn_soc_model=0",
+                s.id
+            );
+            assert!(
+                s.soc_ids.is_empty(),
+                "soc_registry.toml: non-qualcomm soc `{}` must not populate numeric soc_ids until a vendor numeric resolver exists",
+                s.id
+            );
         }
+    }
+    // Verify each hexagon_arch.default_qnn_soc_model matches at least one registered Qualcomm SoC of that arch.
+    for h in &hex_arches {
+        let matched = socs.iter().any(|s| {
+            s.vendor == "qualcomm"
+                && s.hexagon_arch == h.arch
+                && s.qnn_soc_model == h.default_qnn_soc_model
+        });
+        assert!(
+            matched,
+            "soc_registry.toml: hexagon_arch v{} default_qnn_soc_model={} does not match any [[soc]] entry",
+            h.arch, h.default_qnn_soc_model
+        );
     }
 
     let mut out = String::new();

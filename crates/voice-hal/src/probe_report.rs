@@ -194,6 +194,7 @@ pub struct FastRpcProbeInfo {
     pub vendor_libcdsprpc_stat: PathAccessStatus,
     pub dlopen_libcdsprpc_status: String,
     pub dlopen_error_code: Option<String>,
+    pub public_libs_status: String,
     pub vendor_public_libs: Vec<String>,
 }
 
@@ -205,8 +206,25 @@ impl FastRpcProbeInfo {
             vendor_libcdsprpc_stat: PathAccessStatus::Other,
             dlopen_libcdsprpc_status: sanitize_token(status, 24),
             dlopen_error_code: Some(sanitize_token(status, 32)),
+            public_libs_status: sanitize_token(status, 24),
             vendor_public_libs: Vec::new(),
         }
+    }
+
+    /// Combine already-collected safe layers (nodes/stat/public libs) with a separately
+    /// executed `dlopen("libcdsprpc.so")` status (e.g. from `:probe` isolated worker).
+    pub fn with_dlopen_result(
+        mut self,
+        dlopen_status: &str,
+        dlopen_error_code: Option<&str>,
+    ) -> Self {
+        self.dlopen_libcdsprpc_status = sanitize_token(dlopen_status, 24);
+        self.dlopen_error_code = dlopen_error_code.map(|s| sanitize_token(s, 32));
+        if self.dlopen_libcdsprpc_status == "crashed" || self.dlopen_libcdsprpc_status == "timeout"
+        {
+            self.status = "partial".to_string();
+        }
+        self
     }
 }
 
@@ -426,6 +444,11 @@ pub fn fastrpc_to_json(f: &FastRpcProbeInfo) -> String {
         "    \"dlopen_error_code\": {},",
         json_opt_str(&f.dlopen_error_code)
     );
+    let _ = writeln!(
+        s,
+        "    \"public_libs_status\": {},",
+        json_str(&f.public_libs_status)
+    );
     s.push_str("    \"vendor_public_libs\": [");
     for (i, lib) in f.vendor_public_libs.iter().enumerate() {
         if i > 0 {
@@ -536,7 +559,7 @@ pub fn fastrpc_md_values(f: &FastRpcProbeInfo) -> (String, String) {
         if nodes_str.is_empty() { "none" } else { &nodes_str },
     );
     let libs_row = if f.vendor_public_libs.is_empty() {
-        "none".to_string()
+        format!("none (status={})", f.public_libs_status)
     } else {
         f.vendor_public_libs.join(", ")
     };
@@ -1011,11 +1034,12 @@ fn probe_soc_info() -> SocProbeInfo {
 
 /// Bounded KleidiAI Q4 GEMV (`M=1`) & TinyGEMM (`M=4`) microbenchmark (`N=2048, K=2048`).
 ///
-/// Total wall-clock time including weight generation and packing is bounded to `budget_ms`
-/// (default 2000 ms). Uses real runtime `HWCAP` dispatch via `DeviceProfile::probe()`.
+/// Enforces a single absolute wall-clock deadline (`<= 2000 ms`) across weight prep, warmup,
+/// M=1, and M=4 loops; returns `"partial"` or `"timeout"` if the budget expires early.
 pub fn probe_kleidiai_microbench(budget_ms: u64) -> KleidiBenchReport {
     let t_start = Instant::now();
-    let budget = Duration::from_millis(budget_ms.clamp(200, 5000));
+    let budget = Duration::from_millis(budget_ms.clamp(200, 2000));
+    let deadline = t_start + budget;
 
     let profile = DeviceProfile::probe();
     let backend = KleidiCpuBackend::new(profile.isa_tier);
@@ -1035,8 +1059,34 @@ pub fn probe_kleidiai_microbench(budget_ms: u64) -> KleidiBenchReport {
         let u = ((state >> 16) as f32) * (1.0 / 32768.0) - 1.0;
         *v = u * 0.25;
     }
+    if Instant::now() >= deadline {
+        return KleidiBenchReport {
+            status: "timeout".to_string(),
+            isa_tier: profile.isa_tier.cache_tag().to_string(),
+            has_arm_kernels: crate::kleidiai::has_arm_kleidiai_kernels(),
+            threads,
+            n: N,
+            k: K,
+            duration_ms: t_start.elapsed().as_millis() as u64,
+            ..KleidiBenchReport::skipped()
+        };
+    }
+
     let q4 = CanonicalQ4G32::quantize_from_f32(&fp32_weights, N, K, BL);
     drop(fp32_weights);
+    if Instant::now() >= deadline {
+        return KleidiBenchReport {
+            status: "timeout".to_string(),
+            isa_tier: profile.isa_tier.cache_tag().to_string(),
+            has_arm_kernels: crate::kleidiai::has_arm_kleidiai_kernels(),
+            threads,
+            n: N,
+            k: K,
+            duration_ms: t_start.elapsed().as_millis() as u64,
+            ..KleidiBenchReport::skipped()
+        };
+    }
+
     let Ok(packed) = RepackedQ4Matrix::from_canonical(profile.isa_tier, &q4, None) else {
         return KleidiBenchReport::failed("repack_failed");
     };
@@ -1047,35 +1097,46 @@ pub fn probe_kleidiai_microbench(budget_ms: u64) -> KleidiBenchReport {
     let mut dst_m1 = vec![0.0f32; N];
     let mut dst_m4 = vec![0.0f32; 4 * N];
 
-    // Warmup 1 iteration each if budget permits.
-    if t_start.elapsed() < budget {
-        backend.matmul_q4_g32(&pool, &arena, 1, &lhs_m1, packed.as_view(), &mut dst_m1);
-    }
-    if t_start.elapsed() < budget {
-        backend.matmul_q4_g32(&pool, &arena, 4, &lhs_m4, packed.as_view(), &mut dst_m4);
-    }
-
-    let rem_ms = budget
-        .saturating_sub(t_start.elapsed())
-        .as_millis() as u64;
-    let half_budget = Duration::from_millis((rem_ms / 2).max(50));
-
-    let m1_ms = run_timed_loop(half_budget, 8, 500, || {
+    // Warmup 1 iteration each only while strictly inside absolute deadline.
+    if Instant::now() < deadline {
         backend.matmul_q4_g32(&pool, &arena, 1, &lhs_m1, packed.as_view(), &mut dst_m1);
         std::hint::black_box(dst_m1[0]);
-    });
-    let m4_ms = run_timed_loop(half_budget, 8, 500, || {
+    }
+    if Instant::now() < deadline {
         backend.matmul_q4_g32(&pool, &arena, 4, &lhs_m4, packed.as_view(), &mut dst_m4);
         std::hint::black_box(dst_m4[0]);
-    });
+    }
+
+    let now = Instant::now();
+    let (m1_ms, m4_ms) = if now >= deadline {
+        (None, None)
+    } else {
+        let rem = deadline.saturating_duration_since(now);
+        let m1_deadline = now + rem / 2;
+        let m1 = run_timed_until(m1_deadline, 500, || {
+            backend.matmul_q4_g32(&pool, &arena, 1, &lhs_m1, packed.as_view(), &mut dst_m1);
+            std::hint::black_box(dst_m1[0]);
+        });
+        let m4 = run_timed_until(deadline, 500, || {
+            backend.matmul_q4_g32(&pool, &arena, 4, &lhs_m4, packed.as_view(), &mut dst_m4);
+            std::hint::black_box(dst_m4[0]);
+        });
+        (m1, m4)
+    };
 
     let flops_m1 = 2.0 * (N as f64) * (K as f64);
     let flops_m4 = 2.0 * 4.0 * (N as f64) * (K as f64);
     let m1_gflops = m1_ms.filter(|&ms| ms > 0.0).map(|ms| flops_m1 / (ms * 1e6));
     let m4_gflops = m4_ms.filter(|&ms| ms > 0.0).map(|ms| flops_m4 / (ms * 1e6));
+    let status = match (m1_ms.is_some(), m4_ms.is_some()) {
+        (true, true) => "ok",
+        (true, false) | (false, true) => "partial",
+        (false, false) => "timeout",
+    }
+    .to_string();
 
     KleidiBenchReport {
-        status: "ok".to_string(),
+        status,
         isa_tier: profile.isa_tier.cache_tag().to_string(),
         has_arm_kernels: crate::kleidiai::has_arm_kleidiai_kernels(),
         threads,
@@ -1089,18 +1150,16 @@ pub fn probe_kleidiai_microbench(budget_ms: u64) -> KleidiBenchReport {
     }
 }
 
-fn run_timed_loop<F: FnMut()>(
-    budget: Duration,
-    min_iters: usize,
-    max_iters: usize,
-    mut f: F,
-) -> Option<f64> {
+fn run_timed_until<F: FnMut()>(deadline: Instant, max_iters: usize, mut f: F) -> Option<f64> {
     let t0 = Instant::now();
+    if t0 >= deadline {
+        return None;
+    }
     let mut iters = 0usize;
     while iters < max_iters {
         f();
         iters += 1;
-        if iters >= min_iters && t0.elapsed() >= budget {
+        if Instant::now() >= deadline {
             break;
         }
     }
@@ -1111,8 +1170,9 @@ fn run_timed_loop<F: FnMut()>(
     avg_ms.is_finite().then_some(avg_ms)
 }
 
-/// Layered probe for Qualcomm FastRPC device nodes, `dlopen("libcdsprpc.so")`, and vendor public libs.
-pub fn probe_qualcomm_fastrpc() -> FastRpcProbeInfo {
+/// Safe read-only FastRPC layers (nodes, `/vendor/lib64/libcdsprpc.so` stat, and public libs).
+/// Never invokes `dlopen`, so these results survive even if `dlopen("libcdsprpc.so")` crashes.
+pub fn probe_qualcomm_fastrpc_safe() -> FastRpcProbeInfo {
     let node_paths = [
         "/dev/adsprpc-smd",
         "/dev/fastrpc-cdsp",
@@ -1124,17 +1184,29 @@ pub fn probe_qualcomm_fastrpc() -> FastRpcProbeInfo {
         .map(|&p| (p.to_string(), check_path_access(p)))
         .collect();
     let vendor_libcdsprpc_stat = check_path_access("/vendor/lib64/libcdsprpc.so");
-    let (dlopen_libcdsprpc_status, dlopen_error_code) = probe_dlopen_sanitized("libcdsprpc.so");
-    let vendor_public_libs = scan_vendor_public_libraries();
+    let (public_libs_status, vendor_public_libs) = scan_vendor_public_libraries();
 
     FastRpcProbeInfo {
         status: "ok".to_string(),
         nodes,
         vendor_libcdsprpc_stat,
-        dlopen_libcdsprpc_status,
-        dlopen_error_code,
+        dlopen_libcdsprpc_status: "pending".to_string(),
+        dlopen_error_code: None,
+        public_libs_status,
         vendor_public_libs,
     }
+}
+
+/// Separate risky `dlopen("libcdsprpc.so")` sandbox check (run inside `:probe` in APK).
+pub fn probe_qualcomm_fastrpc_dlopen() -> (String, Option<String>) {
+    probe_dlopen_sanitized("libcdsprpc.so")
+}
+
+/// Full 4-layer Qualcomm FastRPC probe (safe layers + `dlopen("libcdsprpc.so")`).
+pub fn probe_qualcomm_fastrpc() -> FastRpcProbeInfo {
+    let safe = probe_qualcomm_fastrpc_safe();
+    let (dl_status, dl_err) = probe_qualcomm_fastrpc_dlopen();
+    safe.with_dlopen_result(&dl_status, dl_err.as_deref())
 }
 
 fn check_path_access(path: &str) -> PathAccessStatus {
@@ -1194,7 +1266,7 @@ fn probe_dlopen_sanitized(soname: &str) -> (String, Option<String>) {
                 .to_string_lossy()
                 .to_ascii_lowercase()
         };
-        if err_msg.contains("not accessible for the namespace") || err_msg.contains("namespace") {
+        if err_msg.contains("not accessible for the namespace") {
             ("denied".to_string(), Some("linker_namespace_denied".to_string()))
         } else if err_msg.contains("permission denied") || err_msg.contains("eacces") {
             ("denied".to_string(), Some("permission_denied".to_string()))
@@ -1252,28 +1324,79 @@ pub fn filter_vendor_public_lib_lines(content: &str) -> Vec<String> {
     out
 }
 
-fn scan_vendor_public_libraries() -> Vec<String> {
+fn scan_vendor_public_libraries() -> (String, Vec<String>) {
     let mut combined = String::new();
-    if let Ok(entries) = std::fs::read_dir("/vendor/etc") {
-        let mut paths = Vec::new();
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let s = name.to_string_lossy();
-            if s == "public.libraries.txt"
-                || (s.starts_with("public.libraries-") && s.ends_with(".txt"))
-            {
-                paths.push(entry.path());
+    let mut read_ok = 0usize;
+    let mut read_err = 0usize;
+    let mut dir_denied = false;
+
+    match std::fs::read_dir("/vendor/etc") {
+        Ok(entries) => {
+            let mut paths = Vec::new();
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let s = name.to_string_lossy();
+                if s == "public.libraries.txt"
+                    || (s.starts_with("public.libraries-") && s.ends_with(".txt"))
+                {
+                    paths.push(entry.path());
+                }
+            }
+            paths.sort();
+            for p in paths {
+                match std::fs::read_to_string(&p) {
+                    Ok(text) => {
+                        combined.push_str(&text);
+                        combined.push('\n');
+                        read_ok += 1;
+                    }
+                    Err(_) => read_err += 1,
+                }
             }
         }
-        paths.sort();
-        for p in paths {
-            if let Ok(text) = std::fs::read_to_string(&p) {
-                combined.push_str(&text);
-                combined.push('\n');
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                dir_denied = true;
+            }
+            // Even if `/vendor/etc` directory listing is denied by SELinux, directly reading
+            // `/vendor/etc/public.libraries.txt` often succeeds in `untrusted_app`.
+            match std::fs::read_to_string("/vendor/etc/public.libraries.txt") {
+                Ok(text) => {
+                    combined.push_str(&text);
+                    combined.push('\n');
+                    read_ok += 1;
+                }
+                Err(fe) if fe.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => read_err += 1,
             }
         }
     }
-    filter_vendor_public_lib_lines(&combined)
+
+    let status = if read_ok > 0 && read_err == 0 && !dir_denied {
+        "ok"
+    } else if read_ok > 0 {
+        "partial"
+    } else if dir_denied {
+        "dir_denied"
+    } else if read_err > 0 {
+        "read_error"
+    } else {
+        "not_found"
+    };
+    (status.to_string(), filter_vendor_public_lib_lines(&combined))
+}
+
+#[cfg(unix)]
+unsafe fn read_bounded_cstr(ptr: *const c_char, max_bytes: usize) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    let len = libc::strnlen(ptr, max_bytes);
+    if len == max_bytes {
+        return Some("unterminated".to_string());
+    }
+    let bytes = std::slice::from_raw_parts(ptr as *const u8, len);
+    Some(String::from_utf8_lossy(bytes).into_owned())
 }
 
 /// Dynamic Android `ANeuralNetworks` device enumeration via `dlopen("libneuralnetworks.so")`.
@@ -1350,10 +1473,8 @@ pub fn probe_nnapi(sdk_int: Option<u32>) -> NnapiProbeInfo {
                 .and_then(|f| {
                     let mut p: *const c_char = std::ptr::null();
                     if unsafe { f(dev, &mut p) } == 0 && !p.is_null() {
-                        Some(sanitize_display(
-                            &unsafe { CStr::from_ptr(p) }.to_string_lossy(),
-                            64,
-                        ))
+                        let raw = unsafe { read_bounded_cstr(p, 256) }?;
+                        Some(sanitize_display(&raw, 64))
                     } else {
                         None
                     }
@@ -1363,10 +1484,8 @@ pub fn probe_nnapi(sdk_int: Option<u32>) -> NnapiProbeInfo {
                 .and_then(|f| {
                     let mut p: *const c_char = std::ptr::null();
                     if unsafe { f(dev, &mut p) } == 0 && !p.is_null() {
-                        Some(sanitize_display(
-                            &unsafe { CStr::from_ptr(p) }.to_string_lossy(),
-                            48,
-                        ))
+                        let raw = unsafe { read_bounded_cstr(p, 256) }?;
+                        Some(sanitize_display(&raw, 48))
                     } else {
                         None
                     }
@@ -1441,6 +1560,7 @@ fn probe_vulkan_compute_unix() -> VulkanProbeInfo {
     const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES: u32 = 1_000_094_000;
     const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: u32 = 51;
     const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES: u32 = 1_000_083_000;
+    const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES: u32 = 1_000_177_000;
     const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES: u32 = 1_000_082_000;
     const VK_QUEUE_COMPUTE_BIT: u32 = 0x0000_0002;
     const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: u32 = 0x0000_0001;
@@ -1565,6 +1685,21 @@ fn probe_vulkan_compute_unix() -> VulkanProbeInfo {
     }
 
     #[repr(C)]
+    struct VkPhysicalDevice8BitStorageFeatures {
+        s_type: u32,
+        p_next: *mut c_void,
+        storage_buffer_8bit_access: u32,
+        uniform_and_storage_buffer_8bit_access: u32,
+        storage_push_constant_8: u32,
+    }
+
+    #[repr(C)]
+    struct VkExtensionProperties {
+        extension_name: [c_char; 256],
+        spec_version: u32,
+    }
+
+    #[repr(C)]
     struct VkPhysicalDeviceShaderFloat16Int8Features {
         s_type: u32,
         p_next: *mut c_void,
@@ -1611,6 +1746,12 @@ fn probe_vulkan_compute_unix() -> VulkanProbeInfo {
         unsafe extern "C" fn(*mut c_void, *mut VkPhysicalDeviceMemoryProperties);
     type FnGetQueueProps =
         unsafe extern "C" fn(*mut c_void, *mut u32, *mut VkQueueFamilyProperties);
+    type FnEnumDevExts = unsafe extern "C" fn(
+        *mut c_void,
+        *const c_char,
+        *mut u32,
+        *mut VkExtensionProperties,
+    ) -> i32;
     type FnGetPhysProps2 = unsafe extern "C" fn(*mut c_void, *mut VkPhysicalDeviceProperties2);
     type FnGetPhysFeats2 = unsafe extern "C" fn(*mut c_void, *mut VkPhysicalDeviceFeatures2);
 
@@ -1648,20 +1789,28 @@ fn probe_vulkan_compute_unix() -> VulkanProbeInfo {
     let Some(get_proc) = (unsafe { dlsym_opt::<FnGetInstanceProcAddr>(_dl_guard.0, "vkGetInstanceProcAddr") }) else {
         return VulkanProbeInfo::failed("symbols_missing");
     };
+    // Verify a reliable loader `vkDestroyInstance` BEFORE creating any VkInstance so an
+    // allocated instance can never leak across `dlclose`.
+    let loader_destroy = unsafe { dlsym_opt::<FnDestroyInstance>(_dl_guard.0, "vkDestroyInstance") };
 
     let resolve_vk = |inst: *mut c_void, name: &CStr| -> *mut c_void {
         unsafe { get_proc(inst, name.as_ptr()) }
     };
 
     let create_ptr = resolve_vk(std::ptr::null_mut(), c"vkCreateInstance");
-    if create_ptr.is_null() {
+    if create_ptr.is_null() || loader_destroy.is_none() {
         return VulkanProbeInfo::failed("symbols_missing");
     }
     let fn_create: FnCreateInstance = unsafe { std::mem::transmute(create_ptr) };
 
-    // Request Vulkan 1.1 first (supported on Android 9+ Vulkan 1.1+ devices); fallback to 1.0.
+    // Request Vulkan 1.2 -> 1.1 -> 1.0 in descending order; record negotiated instance API level.
     let mut instance: *mut c_void = std::ptr::null_mut();
-    for api_ver in [(1u32 << 22) | (2u32 << 12), (1u32 << 22) | (1u32 << 12), 1u32 << 22] {
+    let mut negotiated_minor: u32 = 0;
+    for (minor_ver, api_ver) in [
+        (2u32, (1u32 << 22) | (2u32 << 12)),
+        (1u32, (1u32 << 22) | (1u32 << 12)),
+        (0u32, 1u32 << 22),
+    ] {
         let app_info = VkApplicationInfo {
             s_type: VK_STRUCTURE_TYPE_APPLICATION_INFO,
             p_next: std::ptr::null(),
@@ -1683,6 +1832,7 @@ fn probe_vulkan_compute_unix() -> VulkanProbeInfo {
         };
         let rc = unsafe { fn_create(&create_info, std::ptr::null(), &mut instance) };
         if rc == VK_SUCCESS && !instance.is_null() {
+            negotiated_minor = minor_ver;
             break;
         }
         instance = std::ptr::null_mut();
@@ -1691,11 +1841,13 @@ fn probe_vulkan_compute_unix() -> VulkanProbeInfo {
         return VulkanProbeInfo::failed("create_instance_failed");
     }
 
+    // Immediately wrap in RAII guard using instance-resolved destroy (falling back to loader).
     let destroy_ptr = resolve_vk(instance, c"vkDestroyInstance");
-    if destroy_ptr.is_null() {
-        return VulkanProbeInfo::failed("symbols_missing");
-    }
-    let fn_destroy: FnDestroyInstance = unsafe { std::mem::transmute(destroy_ptr) };
+    let fn_destroy: FnDestroyInstance = if !destroy_ptr.is_null() {
+        unsafe { std::mem::transmute::<*mut c_void, FnDestroyInstance>(destroy_ptr) }
+    } else {
+        loader_destroy.unwrap()
+    };
     let vk_guard = VkInstanceGuard {
         instance,
         destroy: fn_destroy,
@@ -1705,6 +1857,7 @@ fn probe_vulkan_compute_unix() -> VulkanProbeInfo {
     let props_ptr = resolve_vk(vk_guard.instance, c"vkGetPhysicalDeviceProperties");
     let mem_ptr = resolve_vk(vk_guard.instance, c"vkGetPhysicalDeviceMemoryProperties");
     let queue_ptr = resolve_vk(vk_guard.instance, c"vkGetPhysicalDeviceQueueFamilyProperties");
+    let dev_ext_ptr = resolve_vk(vk_guard.instance, c"vkEnumerateDeviceExtensionProperties");
     if enum_ptr.is_null() || props_ptr.is_null() || mem_ptr.is_null() || queue_ptr.is_null() {
         return VulkanProbeInfo::failed("symbols_missing");
     }
@@ -1713,6 +1866,11 @@ fn probe_vulkan_compute_unix() -> VulkanProbeInfo {
     let fn_props: FnGetPhysProps = unsafe { std::mem::transmute(props_ptr) };
     let fn_mem: FnGetPhysMemProps = unsafe { std::mem::transmute(mem_ptr) };
     let fn_queues: FnGetQueueProps = unsafe { std::mem::transmute(queue_ptr) };
+    let fn_dev_exts: Option<FnEnumDevExts> = if !dev_ext_ptr.is_null() {
+        Some(unsafe { std::mem::transmute::<*mut c_void, FnEnumDevExts>(dev_ext_ptr) })
+    } else {
+        None
+    };
 
     let props2_ptr = resolve_vk(vk_guard.instance, c"vkGetPhysicalDeviceProperties2");
     let feats2_ptr = resolve_vk(vk_guard.instance, c"vkGetPhysicalDeviceFeatures2");
@@ -1729,19 +1887,29 @@ fn probe_vulkan_compute_unix() -> VulkanProbeInfo {
 
     let mut dev_count: u32 = 0;
     let rc = unsafe { fn_enum(vk_guard.instance, &mut dev_count, std::ptr::null_mut()) };
-    if (rc != VK_SUCCESS && rc != VK_INCOMPLETE) || dev_count == 0 {
+    if rc != VK_SUCCESS && rc != VK_INCOMPLETE {
+        return VulkanProbeInfo::failed("enumerate_failed");
+    }
+    if dev_count == 0 {
         return VulkanProbeInfo {
             status: "no_devices".to_string(),
             devices: Vec::new(),
         };
     }
+    let mut partial = rc == VK_INCOMPLETE;
     let mut cap = dev_count.min(8);
+    if dev_count > 8 {
+        partial = true;
+    }
     let mut phys_devs = vec![std::ptr::null_mut(); cap as usize];
     let rc2 = unsafe { fn_enum(vk_guard.instance, &mut cap, phys_devs.as_mut_ptr()) };
     if rc2 != VK_SUCCESS && rc2 != VK_INCOMPLETE {
         return VulkanProbeInfo::failed("enumerate_failed");
     }
-    phys_devs.truncate(cap as usize);
+    if rc2 == VK_INCOMPLETE {
+        partial = true;
+    }
+    phys_devs.truncate((cap as usize).min(phys_devs.len()));
 
     let mut devices = Vec::with_capacity(phys_devs.len());
     for pdev in phys_devs {
@@ -1789,7 +1957,8 @@ fn probe_vulkan_compute_unix() -> VulkanProbeInfo {
         if q_got > 0 {
             unsafe { fn_queues(pdev, &mut q_got, q_props.as_mut_ptr()) };
         }
-        let compute_queue_count: u32 = q_props[..(q_got as usize)]
+        let q_valid = (q_got as usize).min(q_props.len());
+        let compute_queue_count: u32 = q_props[..q_valid]
             .iter()
             .filter(|q| (q.queue_flags & VK_QUEUE_COMPUTE_BIT) != 0)
             .map(|q| q.queue_count)
@@ -1830,7 +1999,11 @@ fn probe_vulkan_compute_unix() -> VulkanProbeInfo {
         let mut storage_16bit = None;
         let mut storage_8bit = None;
 
-        if major > 1 || (major == 1 && minor >= 1) {
+        // Effective API level is min(negotiated instance version, physical device version).
+        let eff_v12 = (major > 1 || (major == 1 && minor >= 2)) && negotiated_minor >= 2;
+        let eff_v11 = (major > 1 || (major == 1 && minor >= 1)) && negotiated_minor >= 1;
+
+        if eff_v11 {
             if let Some(f2) = fn_props2 {
                 let mut sg = VkPhysicalDeviceSubgroupProperties {
                     s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
@@ -1860,7 +2033,7 @@ fn probe_vulkan_compute_unix() -> VulkanProbeInfo {
                     storage_push_constant_16: 0,
                     storage_input_output_16: 0,
                 };
-                if major > 1 || (major == 1 && minor >= 2) {
+                if eff_v12 {
                     let mut v12 = VkPhysicalDeviceVulkan12Features {
                         s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
                         p_next: (&mut s16 as *mut VkPhysicalDevice16BitStorageFeatures).cast(),
@@ -1877,22 +2050,80 @@ fn probe_vulkan_compute_unix() -> VulkanProbeInfo {
                     shader_int8 = Some(v12.bools[8] != 0);
                     storage_16bit = Some(s16.storage_buffer_16bit_access != 0);
                 } else {
+                    // On Vulkan 1.1, enumerate device extensions BEFORE chaining extension structs!
+                    let mut has_fp16_i8_ext = false;
+                    let mut has_8bit_ext = false;
+                    if let Some(enum_ext) = fn_dev_exts {
+                        let mut ext_count: u32 = 0;
+                        let erc = unsafe {
+                            enum_ext(pdev, std::ptr::null(), &mut ext_count, std::ptr::null_mut())
+                        };
+                        if (erc == VK_SUCCESS || erc == VK_INCOMPLETE) && ext_count > 0 {
+                            let mut cap_e = ext_count.min(512);
+                            let mut exts: Vec<VkExtensionProperties> = (0..cap_e)
+                                .map(|_| unsafe { std::mem::zeroed() })
+                                .collect();
+                            let erc2 = unsafe {
+                                enum_ext(pdev, std::ptr::null(), &mut cap_e, exts.as_mut_ptr())
+                            };
+                            if erc2 == VK_SUCCESS || erc2 == VK_INCOMPLETE {
+                                let n = (cap_e as usize).min(exts.len());
+                                for e in &exts[..n] {
+                                    let nul = e
+                                        .extension_name
+                                        .iter()
+                                        .position(|&c| c == 0)
+                                        .unwrap_or(e.extension_name.len());
+                                    let bytes: Vec<u8> =
+                                        e.extension_name[..nul].iter().map(|&c| c as u8).collect();
+                                    if bytes.as_slice() == b"VK_KHR_shader_float16_int8" {
+                                        has_fp16_i8_ext = true;
+                                    } else if bytes.as_slice() == b"VK_KHR_8bit_storage" {
+                                        has_8bit_ext = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 16-bit storage is core in Vulkan 1.1; chain KHR structs only if advertised.
+                    let mut head: *mut c_void =
+                        (&mut s16 as *mut VkPhysicalDevice16BitStorageFeatures).cast();
                     let mut fp16_i8 = VkPhysicalDeviceShaderFloat16Int8Features {
                         s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,
-                        p_next: (&mut s16 as *mut VkPhysicalDevice16BitStorageFeatures).cast(),
+                        p_next: head,
                         shader_float16: 0,
                         shader_int8: 0,
                     };
+                    if has_fp16_i8_ext {
+                        head = (&mut fp16_i8 as *mut VkPhysicalDeviceShaderFloat16Int8Features)
+                            .cast();
+                    }
+                    let mut s8 = VkPhysicalDevice8BitStorageFeatures {
+                        s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES,
+                        p_next: head,
+                        storage_buffer_8bit_access: 0,
+                        uniform_and_storage_buffer_8bit_access: 0,
+                        storage_push_constant_8: 0,
+                    };
+                    if has_8bit_ext {
+                        head = (&mut s8 as *mut VkPhysicalDevice8BitStorageFeatures).cast();
+                    }
+
                     let mut feat2 = VkPhysicalDeviceFeatures2 {
                         s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-                        p_next: (&mut fp16_i8 as *mut VkPhysicalDeviceShaderFloat16Int8Features)
-                            .cast(),
+                        p_next: head,
                         features: [0; 55],
                     };
                     unsafe { f2(pdev, &mut feat2) };
-                    shader_float16 = Some(fp16_i8.shader_float16 != 0);
-                    shader_int8 = Some(fp16_i8.shader_int8 != 0);
                     storage_16bit = Some(s16.storage_buffer_16bit_access != 0);
+                    if has_fp16_i8_ext {
+                        shader_float16 = Some(fp16_i8.shader_float16 != 0);
+                        shader_int8 = Some(fp16_i8.shader_int8 != 0);
+                    }
+                    if has_8bit_ext {
+                        storage_8bit = Some(s8.storage_buffer_8bit_access != 0);
+                    }
                 }
             }
         }
@@ -1917,7 +2148,7 @@ fn probe_vulkan_compute_unix() -> VulkanProbeInfo {
 
     drop(vk_guard);
     VulkanProbeInfo {
-        status: "ok".to_string(),
+        status: if partial { "partial" } else { "ok" }.to_string(),
         devices,
     }
 }
@@ -1954,22 +2185,63 @@ fn read_total_ram_mb() -> Option<u64> {
     None
 }
 
-/// Sanitize a display string: printable ASCII/UTF-8 safe, no control chars, no paths, bounded length.
-pub fn sanitize_display(raw: &str, max_chars: usize) -> String {
-    let mut out = String::with_capacity(raw.len().min(max_chars));
-    for ch in raw.trim().chars() {
-        if out.chars().count() >= max_chars {
-            break;
-        }
-        if ch.is_control() || ch == '\\' {
-            continue;
-        }
-        out.push(ch);
+fn looks_like_mac_address(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 17 {
+        return false;
     }
-    if out.contains("/data/") || out.contains("/home/") || out.contains("/storage/") {
+    for win in bytes.windows(17) {
+        let sep = win[2];
+        if (sep == b':' || sep == b'-')
+            && win[5] == sep
+            && win[8] == sep
+            && win[11] == sep
+            && win[14] == sep
+            && [0, 1, 3, 4, 6, 7, 9, 10, 12, 13, 15, 16]
+                .iter()
+                .all(|&i| win[i].is_ascii_hexdigit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn looks_like_path_or_serial(s: &str) -> bool {
+    // Reject filesystem path segments (e.g. `/sdcard/`, `/data/`, `/home/`, `/mnt/`, `C:\`)
+    if s.contains(":/") || s.contains(":\\") || s.starts_with('/') || s.contains("/../") {
+        return true;
+    }
+    // Any slash-separated path with >= 2 slashes (e.g. `a/b/c`)
+    if s.bytes().filter(|&b| b == b'/').count() >= 2 {
+        return true;
+    }
+    // Reject long opaque hex/numeric serial-like tokens (>= 15 digits or >= 16 hex chars)
+    for tok in s.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if tok.len() >= 15 && tok.bytes().all(|b| b.is_ascii_digit()) {
+            return true;
+        }
+        if tok.len() >= 16 && tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return true;
+        }
+    }
+    looks_like_mac_address(s)
+}
+
+/// Sanitize a display string BEFORE truncation: strip control chars, redact paths/MACs/serials.
+pub fn sanitize_display(raw: &str, max_chars: usize) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|&ch| !ch.is_control())
+        .collect();
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    if looks_like_path_or_serial(&cleaned) {
         return "[redacted]".to_string();
     }
-    out
+    cleaned.chars().take(max_chars).collect()
 }
 
 /// Sanitize a strict identifier/token string (ASCII safe, no path separators, bounded length).
@@ -2052,7 +2324,10 @@ pub fn md_escape(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         match ch {
-            '|' => out.push_str("\\|"),
+            '\\' | '|' | '[' | ']' | '(' | ')' | '<' | '>' | '*' | '_' | '#' | '!' => {
+                out.push('\\');
+                out.push(ch);
+            }
             '`' => out.push('\''),
             '\n' | '\r' => out.push(' '),
             c => out.push(c),
@@ -2102,8 +2377,17 @@ mod tests {
         assert_eq!(json_opt_f64(Some(f64::NAN)), "null");
         assert_eq!(json_opt_f64(Some(f64::INFINITY)), "null");
         assert_eq!(json_opt_f64(Some(12.3456)), "12.346");
-        assert_eq!(md_escape("Adreno|830`test\nline"), "Adreno\\|830'test line");
+        assert_eq!(
+            md_escape("![img](https://x) <b>Adreno|830`test\nline</b>"),
+            "\\!\\[img\\]\\(https://x\\) \\<b\\>Adreno\\|830'test line\\</b\\>"
+        );
+        // Redacts paths, MACs, IMEI/serials BEFORE truncating.
         assert_eq!(sanitize_display("/data/user/0/secret", 64), "[redacted]");
+        assert_eq!(sanitize_display("/sdcard/Download/foo", 64), "[redacted]");
+        assert_eq!(sanitize_display("aa:bb:cc:dd:ee:ff", 64), "[redacted]");
+        assert_eq!(sanitize_display("dev 861234567890123", 10), "[redacted]");
+        assert_eq!(sanitize_display("0123456789abcdef", 64), "[redacted]");
+        assert_eq!(sanitize_display("小米 15 Pro", 64), "小米 15 Pro");
     }
 
     #[test]

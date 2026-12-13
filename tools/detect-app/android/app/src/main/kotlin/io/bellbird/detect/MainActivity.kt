@@ -28,22 +28,29 @@ class MainActivity : Activity() {
     companion object {
         private const val REQ_EXPORT_JSON = 4201
         private const val APP_VERSION = "0.1.0"
-        private const val STAGE_WATCHDOG_BENCH_MS = 6000L
-        private const val STAGE_WATCHDOG_DRIVER_MS = 4500L
+        private const val BENCH_BUDGET_MS = 2000
+        // Client watchdog slightly exceeds `:probe` in-process kill timer so `:probe` terminates first.
+        private const val WORKER_WATCHDOG_BENCH_MS = 3000L
+        private const val CLIENT_WATCHDOG_BENCH_MS = 4000L
+        private const val WORKER_WATCHDOG_DRIVER_MS = 3000L
+        private const val CLIENT_WATCHDOG_DRIVER_MS = 4000L
     }
 
     private val stageOrder = listOf(
         NativeProbe.STAGE_BENCH to "KleidiAI 2s Bench",
-        NativeProbe.STAGE_FASTRPC to "Qualcomm FastRPC & Public Libs",
+        NativeProbe.STAGE_FASTRPC_DLOPEN to "Qualcomm FastRPC dlopen",
         NativeProbe.STAGE_NNAPI to "ANeuralNetworks",
         NativeProbe.STAGE_VULKAN to "Vulkan Compute",
     )
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val stageResults = mutableMapOf<Int, StagePayload>()
+    private var runId = 0
+    private var stageToken = 0
     private var currentStageIdx = -1
     private var running = false
-    private var bound = false
+    private var bindRequested = false
+    private var serviceConnected = false
     private var serviceMessenger: Messenger? = null
     private var watchdogRunnable: Runnable? = null
 
@@ -62,8 +69,12 @@ class MainActivity : Activity() {
     private val replyMessenger = Messenger(object : Handler(Looper.getMainLooper()) {
         override fun handleMessage(msg: Message) {
             if (msg.what != ProbeWorkerService.MSG_STAGE_RESULT || !running) return
+            val msgRunId = msg.data.getInt(ProbeWorkerService.KEY_RUN_ID, -1)
+            val msgToken = msg.data.getInt(ProbeWorkerService.KEY_STAGE_TOKEN, -1)
             val expected = stageOrder.getOrNull(currentStageIdx)?.first ?: return
-            if (msg.arg1 != expected) return
+            if (msgRunId != runId || msgToken != stageToken || msg.arg1 != expected) {
+                return
+            }
             cancelWatchdog()
             val payloadStr = msg.data.getString(ProbeWorkerService.KEY_PAYLOAD)
                 ?: NativeProbe.fallbackStage(expected, "empty_reply")
@@ -74,24 +85,35 @@ class MainActivity : Activity() {
 
     private val serviceConn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            serviceConnected = true
             serviceMessenger = Messenger(service)
-            bound = true
             if (running && currentStageIdx in stageOrder.indices) {
                 dispatchCurrentStage()
             }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
+            serviceConnected = false
             serviceMessenger = null
-            bound = false
             if (running && currentStageIdx in stageOrder.indices) {
-                // Worker process died (e.g. OEM driver SIGSEGV/SIGABRT): record crash, do not retry.
-                cancelWatchdog()
-                val failedStage = stageOrder[currentStageIdx].first
-                stageResults[failedStage] = NativeProbe.unpackStage(
-                    NativeProbe.fallbackStage(failedStage, "crashed"),
-                )
-                advanceStage()
+                // `:probe` died (driver SIGSEGV/SIGABRT or in-process hang kill): record once, do not retry.
+                failCurrentStageAndAdvance("crashed")
+            }
+        }
+
+        override fun onBindingDied(name: ComponentName?) {
+            serviceConnected = false
+            serviceMessenger = null
+            if (running && currentStageIdx in stageOrder.indices) {
+                failCurrentStageAndAdvance("binding_died")
+            }
+        }
+
+        override fun onNullBinding(name: ComponentName?) {
+            serviceConnected = false
+            serviceMessenger = null
+            if (running && currentStageIdx in stageOrder.indices) {
+                failCurrentStageAndAdvance("null_binding")
             }
         }
     }
@@ -102,6 +124,9 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        runId += 1
+        stageToken += 1
+        running = false
         cancelWatchdog()
         unbindWorker()
         super.onDestroy()
@@ -208,6 +233,8 @@ class MainActivity : Activity() {
 
     private fun startDetection() {
         if (running) return
+        runId += 1
+        stageToken += 1
         running = true
         stageResults.clear()
         reportJson = null
@@ -216,67 +243,78 @@ class MainActivity : Activity() {
         setActionButtonsEnabled(false)
         detectBtn.isEnabled = false
         previewText.text = ""
-        updateProgressLabel()
-        bindAndRunStage()
+        startCurrentStage()
     }
 
-    private fun bindAndRunStage() {
-        if (bound && serviceMessenger != null) {
+    private fun startCurrentStage() {
+        val (stageId, _) = stageOrder[currentStageIdx]
+        stageToken += 1
+        val expectedRun = runId
+        val expectedToken = stageToken
+        updateProgressLabel()
+
+        // Arm client watchdog BEFORE bindService so bind hangs / silent drops never wedge UI.
+        cancelWatchdog()
+        val clientTimeoutMs = if (stageId == NativeProbe.STAGE_BENCH) {
+            CLIENT_WATCHDOG_BENCH_MS
+        } else {
+            CLIENT_WATCHDOG_DRIVER_MS
+        }
+        val wd = Runnable {
+            if (!running || runId != expectedRun || stageToken != expectedToken) return@Runnable
+            failCurrentStageAndAdvance("timeout")
+        }
+        watchdogRunnable = wd
+        mainHandler.postDelayed(wd, clientTimeoutMs)
+
+        if (serviceConnected && serviceMessenger != null) {
             dispatchCurrentStage()
             return
         }
+        if (bindRequested) {
+            unbindWorker()
+        }
         val intent = Intent(this, ProbeWorkerService::class.java)
+        bindRequested = true
         val ok = bindService(intent, serviceConn, Context.BIND_AUTO_CREATE)
         if (!ok) {
-            val stageId = stageOrder[currentStageIdx].first
-            stageResults[stageId] = NativeProbe.unpackStage(
-                NativeProbe.fallbackStage(stageId, "bind_failed"),
-            )
-            advanceStage()
+            bindRequested = false
+            failCurrentStageAndAdvance("bind_failed")
         }
     }
 
     private fun dispatchCurrentStage() {
-        val (stageId, _) = stageOrder[currentStageIdx]
-        val target = serviceMessenger
-        if (target == null) {
-            bindAndRunStage()
-            return
-        }
-        updateProgressLabel()
-        val timeoutMs = if (stageId == NativeProbe.STAGE_BENCH) {
-            STAGE_WATCHDOG_BENCH_MS
+        val (stageId, _) = stageOrder.getOrNull(currentStageIdx) ?: return
+        val target = serviceMessenger ?: return
+        val workerTimeoutMs = if (stageId == NativeProbe.STAGE_BENCH) {
+            WORKER_WATCHDOG_BENCH_MS
         } else {
-            STAGE_WATCHDOG_DRIVER_MS
+            WORKER_WATCHDOG_DRIVER_MS
         }
-        val wd = Runnable {
-            if (!running) return@Runnable
-            if (stageOrder.getOrNull(currentStageIdx)?.first != stageId) return@Runnable
-            unbindWorker()
-            stageResults[stageId] = NativeProbe.unpackStage(
-                NativeProbe.fallbackStage(stageId, "timeout"),
-            )
-            advanceStage()
-        }
-        watchdogRunnable = wd
-        mainHandler.postDelayed(wd, timeoutMs)
-
         val msg = Message.obtain(null, ProbeWorkerService.MSG_RUN_STAGE, stageId, 0).apply {
             replyTo = replyMessenger
             data = Bundle().apply {
-                putInt(ProbeWorkerService.KEY_BENCH_MS, 2000)
+                putInt(ProbeWorkerService.KEY_RUN_ID, runId)
+                putInt(ProbeWorkerService.KEY_STAGE_TOKEN, stageToken)
+                putInt(ProbeWorkerService.KEY_BENCH_MS, BENCH_BUDGET_MS)
+                putLong(ProbeWorkerService.KEY_WATCHDOG_MS, workerTimeoutMs)
             }
         }
         try {
             target.send(msg)
         } catch (_: RemoteException) {
-            cancelWatchdog()
-            unbindWorker()
-            stageResults[stageId] = NativeProbe.unpackStage(
-                NativeProbe.fallbackStage(stageId, "ipc_error"),
-            )
-            advanceStage()
+            failCurrentStageAndAdvance("ipc_error")
         }
+    }
+
+    private fun failCurrentStageAndAdvance(status: String) {
+        cancelWatchdog()
+        unbindWorker()
+        val failedStage = stageOrder.getOrNull(currentStageIdx)?.first ?: return
+        stageResults[failedStage] = NativeProbe.unpackStage(
+            NativeProbe.fallbackStage(failedStage, status),
+        )
+        advanceStage()
     }
 
     private fun advanceStage() {
@@ -284,7 +322,7 @@ class MainActivity : Activity() {
         if (currentStageIdx >= stageOrder.size) {
             finishDetection()
         } else {
-            bindAndRunStage()
+            startCurrentStage()
         }
     }
 
@@ -295,8 +333,8 @@ class MainActivity : Activity() {
 
         val bench = stageResults[NativeProbe.STAGE_BENCH]
             ?: NativeProbe.unpackStage(NativeProbe.fallbackStage(NativeProbe.STAGE_BENCH, "skipped"))
-        val fastrpc = stageResults[NativeProbe.STAGE_FASTRPC]
-            ?: NativeProbe.unpackStage(NativeProbe.fallbackStage(NativeProbe.STAGE_FASTRPC, "skipped"))
+        val fastrpcDl = stageResults[NativeProbe.STAGE_FASTRPC_DLOPEN]
+            ?: StagePayload("skipped", "")
         val nnapi = stageResults[NativeProbe.STAGE_NNAPI]
             ?: NativeProbe.unpackStage(NativeProbe.fallbackStage(NativeProbe.STAGE_NNAPI, "skipped"))
         val vulkan = stageResults[NativeProbe.STAGE_VULKAN]
@@ -304,15 +342,14 @@ class MainActivity : Activity() {
 
         val assembled = NativeProbe.assembleReport(
             APP_VERSION,
-            bench.json,
-            bench.mdPrimary,
-            fastrpc.json,
-            fastrpc.mdPrimary,
-            fastrpc.mdSecondary,
-            nnapi.json,
-            nnapi.mdPrimary,
-            vulkan.json,
-            vulkan.mdPrimary,
+            bench.first,
+            bench.second,
+            fastrpcDl.first,
+            fastrpcDl.second,
+            nnapi.first,
+            nnapi.second,
+            vulkan.first,
+            vulkan.second,
         )
         val (json, md) = NativeProbe.unpackReport(assembled)
         reportJson = json
@@ -350,14 +387,15 @@ class MainActivity : Activity() {
     }
 
     private fun unbindWorker() {
-        if (bound) {
+        if (bindRequested) {
             try {
                 unbindService(serviceConn)
             } catch (_: IllegalArgumentException) {
                 // Already unbound.
             }
-            bound = false
+            bindRequested = false
         }
+        serviceConnected = false
         serviceMessenger = null
     }
 

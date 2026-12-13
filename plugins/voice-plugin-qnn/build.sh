@@ -111,7 +111,11 @@ done
 
 echo ""
 echo "[verify] Dynamic dependencies (NEEDED / SONAME / RUNPATH):"
-"${READELF}" -d "${OUT_SO}" | grep -E "NEEDED|SONAME|RUNPATH|RPATH" || true
+DYN_OUT=$("${READELF}" -d "${OUT_SO}")
+echo "${DYN_OUT}" | grep -E "NEEDED|SONAME|RUNPATH|RPATH" || {
+    echo "ERROR: Expected NEEDED/SONAME entries not found in ${OUT_SO}" >&2
+    exit 1
+}
 
 echo ""
 echo "[verify] Program headers (16KB / 0x4000 LOAD alignment check):"

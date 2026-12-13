@@ -201,50 +201,88 @@ enum VendorEvidence {
     Conflict,
 }
 
+fn has_word_prefix_token(raw: &str, prefix: &str) -> bool {
+    raw.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .any(|w| {
+            w.len() > prefix.len()
+                && w[..prefix.len()].eq_ignore_ascii_case(prefix)
+                && w.as_bytes()[prefix.len()].is_ascii_digit()
+        })
+}
+
 fn classify_vendor_string(raw: &str) -> Option<VendorEvidence> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    let is_qcom = matches_model_token(trimmed, "QCOM")
-        || matches_model_token(trimmed, "QTI")
-        || lower.contains("qualcomm")
-        || lower.contains("snapdragon");
-    let non_qcom: Option<&'static str> = if lower.contains("mediatek")
-        || matches_model_token(trimmed, "MTK")
-        || lower.starts_with("mt6")
-        || lower.starts_with("mt8")
-    {
-        Some("mediatek")
-    } else if lower.contains("samsung")
-        || lower.contains("exynos")
-        || lower.starts_with("s5e")
-    {
-        Some("samsung")
-    } else if lower.contains("google")
-        || lower.contains("tensor")
-        || matches_model_token(trimmed, "GS101")
-        || matches_model_token(trimmed, "GS201")
-        || lower.contains("zuma")
-    {
-        Some("google")
-    } else if lower.contains("hisilicon") || lower.contains("kirin") {
-        Some("hisilicon")
-    } else if lower.contains("unisoc") || lower.contains("spreadtrum") || lower.starts_with("ums") {
-        Some("unisoc")
-    } else if lower.contains("rockchip") || lower.starts_with("rk35") {
-        Some("rockchip")
-    } else {
-        None
+
+    let mut matched: Option<VendorEvidence> = None;
+    let mut record = |ev: VendorEvidence| -> bool {
+        if let Some(prev) = matched {
+            if prev != ev {
+                matched = Some(VendorEvidence::Conflict);
+                return false;
+            }
+        } else {
+            matched = Some(ev);
+        }
+        true
     };
 
-    match (is_qcom, non_qcom) {
-        (true, Some(_)) => Some(VendorEvidence::Conflict),
-        (true, None) => Some(VendorEvidence::Qualcomm),
-        (false, Some(v)) => Some(VendorEvidence::NonQualcomm(v)),
-        (false, None) => None,
+    let checks: [(bool, VendorEvidence); 7] = [
+        (
+            matches_model_token(trimmed, "QCOM")
+                || matches_model_token(trimmed, "QTI")
+                || matches_model_token(trimmed, "QUALCOMM")
+                || matches_model_token(trimmed, "SNAPDRAGON"),
+            VendorEvidence::Qualcomm,
+        ),
+        (
+            matches_model_token(trimmed, "MEDIATEK")
+                || matches_model_token(trimmed, "MTK")
+                || matches_model_token(trimmed, "DIMENSITY")
+                || has_word_prefix_token(trimmed, "MT6")
+                || has_word_prefix_token(trimmed, "MT8"),
+            VendorEvidence::NonQualcomm("mediatek"),
+        ),
+        (
+            matches_model_token(trimmed, "SAMSUNG")
+                || matches_model_token(trimmed, "EXYNOS")
+                || has_word_prefix_token(trimmed, "S5E"),
+            VendorEvidence::NonQualcomm("samsung"),
+        ),
+        (
+            matches_model_token(trimmed, "GOOGLE")
+                || matches_model_token(trimmed, "TENSOR")
+                || matches_model_token(trimmed, "GS101")
+                || matches_model_token(trimmed, "GS201")
+                || matches_model_token(trimmed, "ZUMA"),
+            VendorEvidence::NonQualcomm("google"),
+        ),
+        (
+            matches_model_token(trimmed, "HISILICON") || matches_model_token(trimmed, "KIRIN"),
+            VendorEvidence::NonQualcomm("hisilicon"),
+        ),
+        (
+            matches_model_token(trimmed, "UNISOC")
+                || matches_model_token(trimmed, "SPREADTRUM")
+                || has_word_prefix_token(trimmed, "UMS"),
+            VendorEvidence::NonQualcomm("unisoc"),
+        ),
+        (
+            matches_model_token(trimmed, "ROCKCHIP") || has_word_prefix_token(trimmed, "RK35"),
+            VendorEvidence::NonQualcomm("rockchip"),
+        ),
+    ];
+
+    for (hit, ev) in checks {
+        if hit && !record(ev) {
+            return matched;
+        }
     }
+
+    matched
 }
 
 fn infer_vendor_evidence(signals: &SocSignals<'_>) -> VendorEvidence {
@@ -595,6 +633,51 @@ mod tests {
                 reason: "unclassified_soc"
             }
         );
+    }
+
+    #[test]
+    fn fake_vendor_substring_and_multi_vendor_conflict_are_rejected() {
+        // "NotQualcomm" MUST NOT count as positive Qualcomm vendor proof.
+        let fake = resolve_soc_identity(&SocSignals {
+            soc_manufacturer: Some("NotQualcomm"),
+            soc_id: Some("618"),
+            ..Default::default()
+        });
+        assert!(matches!(fake, SocIdentityResolution::NumericCandidateOnly(_)));
+        assert_eq!(
+            authorize_accel(&fake),
+            AccelAuthPolicy::Denied {
+                reason: "missing_qualcomm_vendor_evidence"
+            }
+        );
+
+        // Two non-Qualcomm vendors in one field must conflict rather than picking the first.
+        let multi = resolve_soc_identity(&SocSignals {
+            soc_manufacturer: Some("MediaTek Samsung"),
+            ..Default::default()
+        });
+        assert_eq!(
+            multi,
+            SocIdentityResolution::Conflict {
+                reason: "vendor_signal_conflict"
+            }
+        );
+        assert!(matches!(authorize_accel(&multi), AccelAuthPolicy::Denied { .. }));
+
+        // SM8750 model + SM7635 (detect_only, soc_id=636) -> canonical soc.id conflict!
+        let cross = resolve_soc_identity(&SocSignals {
+            soc_manufacturer: Some("Qualcomm"),
+            soc_model: Some("SM8750"),
+            soc_id: Some("636"),
+            ..Default::default()
+        });
+        assert_eq!(
+            cross,
+            SocIdentityResolution::Conflict {
+                reason: "soc_id_model_conflict"
+            }
+        );
+        assert!(matches!(authorize_accel(&cross), AccelAuthPolicy::Denied { .. }));
     }
 
     #[test]

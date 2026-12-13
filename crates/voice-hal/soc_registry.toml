@@ -67,7 +67,8 @@ example_socs = "SM8850 (Snapdragon 8 Elite Gen 5)"
 id = "sm8750"
 vendor = "qualcomm"
 marketing_name = "Snapdragon 8 Elite"
-# soc_id 618 verified on Xiaomi 15 (dada / SM8750-AB); 639 is SM8750P variant in Linux qcom,ids.h.
+# soc_id 618 verified on Xiaomi 15 (dada / SM8750-AB) & Linux qcom,ids.h;
+# 639 is real-device SM8750P variant (not in mainline qcom,ids.h).
 model_tokens = ["SM8750"]
 soc_ids = [618, 639]
 qnn_soc_model = 69
@@ -95,7 +96,7 @@ status = "verified"
 id = "sm8450"
 vendor = "qualcomm"
 marketing_name = "Snapdragon 8 Gen 1"
-# Preserved in compat list (Linux qcom,ids.h: 457=SM8450, 482=SM8450_2); pending real-device verify.
+# Preserved in compat list (Linux qcom,ids.h: 457=SM8450, 482=SM8450_3); pending real-device verify.
 model_tokens = ["SM8450"]
 soc_ids = [457, 482]
 qnn_soc_model = 36
@@ -108,6 +109,7 @@ status = "compat"
 id = "sm8550"
 vendor = "qualcomm"
 marketing_name = "Snapdragon 8 Gen 2"
+# Linux qcom,ids.h: 519=SM8550, 536=SM8550P (QRD/variant).
 model_tokens = ["SM8550"]
 soc_ids = [519, 536]
 qnn_soc_model = 43
@@ -120,6 +122,7 @@ status = "compat"
 id = "sm8650"
 vendor = "qualcomm"
 marketing_name = "Snapdragon 8 Gen 3"
+# Linux qcom,ids.h: 557=SM8650, 577=SM8650P.
 model_tokens = ["SM8650"]
 soc_ids = [557, 577]
 qnn_soc_model = 57
@@ -206,8 +209,9 @@ status = "detect_only"
 id = "sm7635"
 vendor = "qualcomm"
 marketing_name = "Snapdragon 7s Gen 3"
+# Linux qcom,ids.h: 636=SM7635 (detect_only; enables cross-signal conflict detection against flagship tokens).
 model_tokens = ["SM7635"]
-soc_ids = []
+soc_ids = [636]
 qnn_soc_model = 0
 backend = "qnn"
 target_tag = "qnn:v69"

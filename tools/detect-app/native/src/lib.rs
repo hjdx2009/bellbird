@@ -1,78 +1,129 @@
 //! Minimal zero-dependency JNI bridge for `Bellbird-Detect.apk` (`io.bellbird.detect`).
 //!
 //! Uses ONLY `voice_hal::probe_report` (shared 1:1 with `voice-cli probe-device`),
-//! zero vendor SDK static linking, and staged execution so the Android `:probe` service
-//! can isolate driver crashes/timeouts while preserving partial results.
+//! exact UTF-16 JNI string APIs (`NewString`/`GetStringChars`/`ExceptionCheck`) to handle
+//! full Unicode safely, and splits risky `dlopen("libcdsprpc.so")` from safe FastRPC layers
+//! so all 3 safe layers survive even if `:probe` crashes on `dlopen`.
 
-use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::ffi::{c_int, c_void};
 
 use voice_hal::probe_report::{
     assemble_staged_report_json, assemble_staged_report_markdown, fastrpc_md_values,
     fastrpc_to_json, kleidi_bench_md_value, kleidi_bench_to_json, nnapi_md_value, nnapi_to_json,
-    probe_base_info, probe_kleidiai_microbench, probe_nnapi, probe_qualcomm_fastrpc,
-    probe_vulkan_compute, vulkan_md_value, vulkan_to_json, FastRpcProbeInfo, KleidiBenchReport,
-    NnapiProbeInfo, ProbeCollectorInfo, VulkanProbeInfo,
+    probe_base_info, probe_kleidiai_microbench, probe_nnapi, probe_qualcomm_fastrpc_dlopen,
+    probe_qualcomm_fastrpc_safe, probe_vulkan_compute, vulkan_md_value, vulkan_to_json,
+    KleidiBenchReport, NnapiProbeInfo, ProbeCollectorInfo, VulkanProbeInfo,
 };
 
-// Minimal JNI C-ABI table subset needed for `NewStringUTF` / `GetStringUTFChars` / `ReleaseStringUTFChars`.
-// Offsets verified against standard Android NDK `<jni.h>` `JNINativeInterface`.
+// Exact JNINativeInterface slot layout verified against Android NDK r29 `<jni.h>`:
+//   17  = ExceptionClear
+//   163 = NewString(JNIEnv*, const jchar*, jsize)
+//   164 = GetStringLength(JNIEnv*, jstring)
+//   165 = GetStringChars(JNIEnv*, jstring, jboolean*)
+//   166 = ReleaseStringChars(JNIEnv*, jstring, const jchar*)
+//   228 = ExceptionCheck(JNIEnv*)
 #[repr(C)]
 pub struct JniNativeInterface {
-    _reserved: [*const c_void; 4],
-    _fns_4_to_166: [*const c_void; 163],
-    // Index 167: NewStringUTF
-    new_string_utf: unsafe extern "C" fn(*mut *const JniNativeInterface, *const c_char) -> *mut c_void,
-    _fn_168: *const c_void,
-    // Index 169: GetStringUTFChars
-    get_string_utf_chars:
-        unsafe extern "C" fn(*mut *const JniNativeInterface, *mut c_void, *mut u8) -> *const c_char,
-    // Index 170: ReleaseStringUTFChars
-    release_string_utf_chars:
-        unsafe extern "C" fn(*mut *const JniNativeInterface, *mut c_void, *const c_char),
+    _fns_0_to_16: [*const c_void; 17],
+    exception_clear: unsafe extern "C" fn(*mut *const JniNativeInterface),
+    _fns_18_to_162: [*const c_void; 145],
+    new_string:
+        unsafe extern "C" fn(*mut *const JniNativeInterface, *const u16, c_int) -> *mut c_void,
+    get_string_length: unsafe extern "C" fn(*mut *const JniNativeInterface, *mut c_void) -> c_int,
+    get_string_chars:
+        unsafe extern "C" fn(*mut *const JniNativeInterface, *mut c_void, *mut u8) -> *const u16,
+    release_string_chars:
+        unsafe extern "C" fn(*mut *const JniNativeInterface, *mut c_void, *const u16),
+    _fns_167_to_227: [*const c_void; 61],
+    exception_check: unsafe extern "C" fn(*mut *const JniNativeInterface) -> u8,
 }
+
+const _: () = assert!(
+    std::mem::offset_of!(JniNativeInterface, exception_clear) == 17 * std::mem::size_of::<*const c_void>()
+);
+const _: () = assert!(
+    std::mem::offset_of!(JniNativeInterface, new_string) == 163 * std::mem::size_of::<*const c_void>()
+);
+const _: () = assert!(
+    std::mem::offset_of!(JniNativeInterface, get_string_length) == 164 * std::mem::size_of::<*const c_void>()
+);
+const _: () = assert!(
+    std::mem::offset_of!(JniNativeInterface, get_string_chars) == 165 * std::mem::size_of::<*const c_void>()
+);
+const _: () = assert!(
+    std::mem::offset_of!(JniNativeInterface, release_string_chars) == 166 * std::mem::size_of::<*const c_void>()
+);
+const _: () = assert!(
+    std::mem::offset_of!(JniNativeInterface, exception_check) == 228 * std::mem::size_of::<*const c_void>()
+);
 
 type JniEnv = *mut *const JniNativeInterface;
 type JObject = *mut c_void;
 type JString = *mut c_void;
 
-unsafe fn read_jstring(env: JniEnv, jstr: JString) -> String {
-    if env.is_null() || jstr.is_null() {
-        return String::new();
+unsafe fn has_pending_exception(env: JniEnv) -> bool {
+    if env.is_null() {
+        return true;
     }
     let funcs = &**env;
-    let ptr = (funcs.get_string_utf_chars)(env, jstr, std::ptr::null_mut());
-    if ptr.is_null() {
-        return String::new();
-    }
-    let s = CStr::from_ptr(ptr).to_string_lossy().into_owned();
-    (funcs.release_string_utf_chars)(env, jstr, ptr);
-    s
+    (funcs.exception_check)(env) != 0
 }
 
-unsafe fn to_jstring(env: JniEnv, s: &str) -> JString {
-    if env.is_null() {
+unsafe fn read_jstring_utf16(env: JniEnv, jstr: JString) -> Result<String, ()> {
+    if env.is_null() || has_pending_exception(env) {
+        return Err(());
+    }
+    if jstr.is_null() {
+        return Ok(String::new());
+    }
+    let funcs = &**env;
+    let len = (funcs.get_string_length)(env, jstr);
+    if has_pending_exception(env) || len < 0 {
+        return Err(());
+    }
+    if len == 0 {
+        return Ok(String::new());
+    }
+    let chars = (funcs.get_string_chars)(env, jstr, std::ptr::null_mut());
+    if chars.is_null() || has_pending_exception(env) {
+        if !chars.is_null() {
+            (funcs.release_string_chars)(env, jstr, chars);
+        }
+        return Err(());
+    }
+    let slice = std::slice::from_raw_parts(chars, len as usize);
+    let out = String::from_utf16_lossy(slice);
+    (funcs.release_string_chars)(env, jstr, chars);
+    Ok(out)
+}
+
+unsafe fn to_jstring_utf16(env: JniEnv, s: &str) -> JString {
+    if env.is_null() || has_pending_exception(env) {
         return std::ptr::null_mut();
     }
-    let funcs = &**env;
-    // Strip interior NULs defensively before passing to JNI NewStringUTF.
-    let clean = if s.as_bytes().contains(&0) {
-        s.replace('\0', "")
-    } else {
-        s.to_string()
+    let utf16: Vec<u16> = s.encode_utf16().collect();
+    let Ok(len) = c_int::try_from(utf16.len()) else {
+        return std::ptr::null_mut();
     };
-    let cstr = CString::new(clean).unwrap_or_else(|_| CString::new("").unwrap());
-    (funcs.new_string_utf)(env, cstr.as_ptr())
+    let funcs = &**env;
+    let ptr = if utf16.is_empty() {
+        std::ptr::null()
+    } else {
+        utf16.as_ptr()
+    };
+    let res = (funcs.new_string)(env, ptr, len);
+    if has_pending_exception(env) {
+        (funcs.exception_clear)(env);
+        return std::ptr::null_mut();
+    }
+    res
 }
 
-/// Encode `(json_fragment, md_value_a, md_value_b)` with ASCII Unit Separator (`\x1f`) so
-/// Kotlin passes fragments cleanly across the `:probe` IPC boundary without re-parsing JSON.
-fn pack_stage(json: &str, md_a: &str, md_b: &str) -> String {
-    let mut out = String::with_capacity(json.len() + md_a.len() + md_b.len() + 2);
-    out.push_str(json);
+fn pack_stage(a: &str, b: &str) -> String {
+    let mut out = String::with_capacity(a.len() + b.len() + 1);
+    out.push_str(a);
     out.push('\x1f');
-    out.push_str(md_a);
-    out.push('\x1f');
-    out.push_str(md_b);
+    out.push_str(b);
     out
 }
 
@@ -84,19 +135,21 @@ pub unsafe extern "C" fn Java_io_bellbird_detect_NativeProbe_probeKleidiBench(
 ) -> JString {
     let ms = if budget_ms > 0 { budget_ms as u64 } else { 2000 };
     let bench = probe_kleidiai_microbench(ms);
-    let packed = pack_stage(&kleidi_bench_to_json(&bench), &kleidi_bench_md_value(&bench), "");
-    to_jstring(env, &packed)
+    let packed = pack_stage(&kleidi_bench_to_json(&bench), &kleidi_bench_md_value(&bench));
+    to_jstring_utf16(env, &packed)
 }
 
+/// Risky `dlopen("libcdsprpc.so")` step ONLY (run inside isolated `:probe` process).
+/// The 3 safe FastRPC layers are collected separately in `assembleReport` so a driver crash
+/// or timeout never loses node/stat/public-lib diagnostics.
 #[no_mangle]
-pub unsafe extern "C" fn Java_io_bellbird_detect_NativeProbe_probeFastRpc(
+pub unsafe extern "C" fn Java_io_bellbird_detect_NativeProbe_probeFastRpcDlopen(
     env: JniEnv,
     _cls: JObject,
 ) -> JString {
-    let fastrpc = probe_qualcomm_fastrpc();
-    let (md_rpc, md_libs) = fastrpc_md_values(&fastrpc);
-    let packed = pack_stage(&fastrpc_to_json(&fastrpc), &md_rpc, &md_libs);
-    to_jstring(env, &packed)
+    let (status, err_code) = probe_qualcomm_fastrpc_dlopen();
+    let packed = pack_stage(&status, err_code.as_deref().unwrap_or(""));
+    to_jstring_utf16(env, &packed)
 }
 
 #[no_mangle]
@@ -107,8 +160,8 @@ pub unsafe extern "C" fn Java_io_bellbird_detect_NativeProbe_probeNnapi(
 ) -> JString {
     let sdk = (sdk_int > 0).then_some(sdk_int as u32);
     let nnapi = probe_nnapi(sdk);
-    let packed = pack_stage(&nnapi_to_json(&nnapi), &nnapi_md_value(&nnapi), "");
-    to_jstring(env, &packed)
+    let packed = pack_stage(&nnapi_to_json(&nnapi), &nnapi_md_value(&nnapi));
+    to_jstring_utf16(env, &packed)
 }
 
 #[no_mangle]
@@ -117,8 +170,8 @@ pub unsafe extern "C" fn Java_io_bellbird_detect_NativeProbe_probeVulkan(
     _cls: JObject,
 ) -> JString {
     let vk = probe_vulkan_compute();
-    let packed = pack_stage(&vulkan_to_json(&vk), &vulkan_md_value(&vk), "");
-    to_jstring(env, &packed)
+    let packed = pack_stage(&vulkan_to_json(&vk), &vulkan_md_value(&vk));
+    to_jstring_utf16(env, &packed)
 }
 
 #[no_mangle]
@@ -128,32 +181,28 @@ pub unsafe extern "C" fn Java_io_bellbird_detect_NativeProbe_fallbackStage(
     stage_id: c_int,
     status: JString,
 ) -> JString {
-    let st = read_jstring(env, status);
+    let Ok(st) = read_jstring_utf16(env, status) else {
+        return std::ptr::null_mut();
+    };
     let packed = match stage_id {
         1 => {
             let b = KleidiBenchReport::failed(&st);
-            pack_stage(&kleidi_bench_to_json(&b), &kleidi_bench_md_value(&b), "")
+            pack_stage(&kleidi_bench_to_json(&b), &kleidi_bench_md_value(&b))
         }
-        2 => {
-            let f = FastRpcProbeInfo::failed(&st);
-            let (a, b) = fastrpc_md_values(&f);
-            pack_stage(&fastrpc_to_json(&f), &a, &b)
-        }
+        2 => pack_stage(&st, &st),
         3 => {
             let n = NnapiProbeInfo::failed(&st);
-            pack_stage(&nnapi_to_json(&n), &nnapi_md_value(&n), "")
+            pack_stage(&nnapi_to_json(&n), &nnapi_md_value(&n))
         }
         4 => {
             let v = VulkanProbeInfo::failed(&st);
-            pack_stage(&vulkan_to_json(&v), &vulkan_md_value(&v), "")
+            pack_stage(&vulkan_to_json(&v), &vulkan_md_value(&v))
         }
-        _ => pack_stage("{\"status\": \"unknown\"}", "unknown", ""),
+        _ => pack_stage("{\"status\": \"unknown\"}", "unknown"),
     };
-    to_jstring(env, &packed)
+    to_jstring_utf16(env, &packed)
 }
 
-/// Assemble the final `(json, markdown)` pair inside the UI process using safe base info
-/// (`probe_base_info`) plus the 4 staged fragments returned from `:probe` (or failure fallbacks).
 #[no_mangle]
 pub unsafe extern "C" fn Java_io_bellbird_detect_NativeProbe_assembleReport(
     env: JniEnv,
@@ -161,27 +210,55 @@ pub unsafe extern "C" fn Java_io_bellbird_detect_NativeProbe_assembleReport(
     app_version: JString,
     bench_json: JString,
     bench_md: JString,
-    fastrpc_json: JString,
-    fastrpc_md: JString,
-    libs_md: JString,
+    dlopen_status: JString,
+    dlopen_err: JString,
     nnapi_json: JString,
     nnapi_md: JString,
     vulkan_json: JString,
     vulkan_md: JString,
 ) -> JString {
-    let ver = read_jstring(env, app_version);
+    let Ok(ver) = read_jstring_utf16(env, app_version) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(b_json) = read_jstring_utf16(env, bench_json) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(b_md) = read_jstring_utf16(env, bench_md) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(dl_status) = read_jstring_utf16(env, dlopen_status) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(dl_err) = read_jstring_utf16(env, dlopen_err) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(n_json) = read_jstring_utf16(env, nnapi_json) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(n_md) = read_jstring_utf16(env, nnapi_md) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(v_json) = read_jstring_utf16(env, vulkan_json) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(v_md) = read_jstring_utf16(env, vulkan_md) else {
+        return std::ptr::null_mut();
+    };
+
     let collector = ProbeCollectorInfo::detect_apk(if ver.is_empty() { "0.1.0" } else { &ver });
     let (device, soc, cpu) = probe_base_info();
-
-    let b_json = read_jstring(env, bench_json);
-    let b_md = read_jstring(env, bench_md);
-    let f_json = read_jstring(env, fastrpc_json);
-    let f_md = read_jstring(env, fastrpc_md);
-    let l_md = read_jstring(env, libs_md);
-    let n_json = read_jstring(env, nnapi_json);
-    let n_md = read_jstring(env, nnapi_md);
-    let v_json = read_jstring(env, vulkan_json);
-    let v_md = read_jstring(env, vulkan_md);
+    // Safe 3 layers (nodes, /vendor/lib64 stat, public.libraries*.txt) are ALWAYS collected here
+    // and combined with `:probe`'s isolated `dlopen("libcdsprpc.so")` result.
+    let fastrpc = probe_qualcomm_fastrpc_safe().with_dlopen_result(
+        if dl_status.is_empty() {
+            "skipped"
+        } else {
+            &dl_status
+        },
+        (!dl_err.is_empty()).then_some(dl_err.as_str()),
+    );
+    let f_json = fastrpc_to_json(&fastrpc);
+    let (f_md, l_md) = fastrpc_md_values(&fastrpc);
 
     let full_json = assemble_staged_report_json(
         &collector, &device, &soc, &cpu, &b_json, &f_json, &n_json, &v_json,
@@ -194,5 +271,5 @@ pub unsafe extern "C" fn Java_io_bellbird_detect_NativeProbe_assembleReport(
     out.push_str(&full_json);
     out.push('\x1f');
     out.push_str(&full_md);
-    to_jstring(env, &out)
+    to_jstring_utf16(env, &out)
 }

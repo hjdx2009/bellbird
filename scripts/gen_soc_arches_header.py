@@ -33,14 +33,22 @@ def render_header(registry_path: Path) -> str:
     for item in arches:
         arch = item["arch"]
         target_tag = item["target_tag"]
-        native_w4a16 = 1 if item["native_w4a16"] else 0
+        raw_w4 = item["native_w4a16"]
         pref_bits = item["preferred_weight_bits"]
-        if not isinstance(arch, int) or not (68 <= arch <= 99):
+        default_model = item["default_qnn_soc_model"]
+        if type(arch) is not int or not (68 <= arch <= 99):
             raise ValueError(f"Invalid Hexagon arch: {arch!r}")
+        if type(raw_w4) is not bool:
+            raise ValueError(f"native_w4a16 must be bool for v{arch}: {raw_w4!r}")
+        if type(pref_bits) is not int or pref_bits != (4 if raw_w4 else 8):
+            raise ValueError(f"Inconsistent preferred_weight_bits={pref_bits!r} for v{arch}")
+        if type(default_model) is not int or default_model <= 0:
+            raise ValueError(f"Invalid default_qnn_soc_model={default_model!r} for v{arch}")
         if arch in seen:
             raise ValueError(f"Duplicate Hexagon arch: {arch}")
-        if target_tag != f"qnn:v{arch}":
+        if type(target_tag) is not str or target_tag != f"qnn:v{arch}":
             raise ValueError(f"Mismatched target_tag {target_tag!r} for arch {arch}")
+        native_w4a16 = 1 if raw_w4 else 0
         seen.add(arch)
         entries.append((arch, target_tag, native_w4a16, pref_bits))
 

@@ -52,14 +52,27 @@ def _load_hexagon_targets_from_registry() -> Dict[str, HexagonTarget]:
         raise RuntimeError(f"Unsupported soc_registry.toml schema_version: {data.get('schema_version')!r}")
     targets: Dict[str, HexagonTarget] = {}
     for entry in data.get("hexagon_arch", ()):
-        arch = int(entry["arch"])
+        arch = entry["arch"]
+        soc_model = entry["default_qnn_soc_model"]
+        native_w4a16 = entry["native_w4a16"]
+        example_socs = entry["example_socs"]
+        if type(arch) is not int or not (68 <= arch <= 99):
+            raise RuntimeError(f"Invalid Hexagon arch in soc_registry.toml: {arch!r}")
+        if type(soc_model) is not int or soc_model <= 0:
+            raise RuntimeError(f"Invalid default_qnn_soc_model for v{arch}: {soc_model!r}")
+        if type(native_w4a16) is not bool:
+            raise RuntimeError(f"native_w4a16 must be bool for v{arch}: {native_w4a16!r}")
+        if type(example_socs) is not str or not example_socs:
+            raise RuntimeError(f"example_socs must be non-empty str for v{arch}")
         name = f"v{arch}"
+        if name in targets:
+            raise RuntimeError(f"Duplicate hexagon_arch {name} in soc_registry.toml")
         targets[name] = HexagonTarget(
             name=name,
             htp_arch=str(arch),
-            soc_model=str(int(entry["default_qnn_soc_model"])),
-            native_w4a16=bool(entry["native_w4a16"]),
-            example_socs=str(entry["example_socs"]),
+            soc_model=str(soc_model),
+            native_w4a16=native_w4a16,
+            example_socs=example_socs,
         )
     if not targets:
         raise RuntimeError(f"No [[hexagon_arch]] entries found in {registry_path}")
