@@ -47,7 +47,7 @@ jobs:
         run: |
           python3 -m pip install --upgrade pip
           python3 -m pip install --extra-index-url https://download.pytorch.org/whl/cpu \
-            "numpy>=1.26" "pytest>=8.0" torch
+            "numpy>=1.26" "pytest>=8.0" torch onnx
           PYTHONPATH=tools/qtts-packer pytest -q \
             tools/qtts-packer/tests \
             tools/qnn-locdit-export/test_compile_htp_offline.py \

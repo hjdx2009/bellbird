@@ -8,10 +8,7 @@ fn concurrent_prompt_publication_is_voice_local_and_first_writer_wins() {
         br#"{"model":{"type":"BPE","vocab":{"<unk>":0},"merges":[]}}"#,
     )
     .unwrap();
-    let cache = VoxCpmSharedCache {
-        tokenizer: Arc::new(tok),
-        prompts: Mutex::new(HashMap::new()),
-    };
+    let cache = VoxCpmSharedCache::with_tokenizer(tok);
     let candidate = |id: &str| VoxCpmVoicePrompt {
         prompt_text: id.into(),
         prompt_patches: vec![vec![1.0]],
@@ -21,14 +18,15 @@ fn concurrent_prompt_publication_is_voice_local_and_first_writer_wins() {
         let a = scope.spawn(|| cache.publish_prompt("voice1", candidate("a")));
         let b = scope.spawn(|| cache.publish_prompt("voice1", candidate("b")));
         assert_eq!(
-            a.join().unwrap().unwrap().prompt_text,
-            b.join().unwrap().unwrap().prompt_text
+            a.join().unwrap().unwrap().1.prompt_text,
+            b.join().unwrap().unwrap().1.prompt_text
         );
     });
     assert_eq!(
         cache
             .publish_prompt("voice2", candidate("other"))
             .unwrap()
+            .1
             .prompt_text,
         "other"
     );

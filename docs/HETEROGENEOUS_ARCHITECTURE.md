@@ -1,6 +1,6 @@
 # Bellbird 端侧异构推理架构设计文档（ABI v3）
 
-> **当前主线基线**：`main`（已落地 `voice_accel_plugin.h` ABI v3、封闭式 `ExecutionProfile::{CpuOnly, HybridAccel, FullAccel}`、`PatchDiffusionSolver` / `PatchEncoder` / `LmBackbone` Stage Trait、Rust 侧统一 CFM 扩散循环，以及可选 INT8 `Code2Wav` / `AudioVAE` 回退）
+> **当前主线基线**：`main`（已落地 `voice_accel_plugin.h` ABI v3、封闭式 `ExecutionProfile::{CpuOnly, HybridAccel, FullAccel}`、`PatchDiffusionSolver` / `PatchEncoder` / `LmBackboneAccel` / `LmBackboneSession` Stage Trait、Rust 侧统一 CFM 扩散循环，以及可选 INT8 `Code2Wav` / `AudioVAE` 回退）
 > **实证基础**：红米 K60（`SM8475` / Hexagon `v69`）与小米 15（`SM8750` / Hexagon `v79`）真机 CPU / Vulkan / QNN HTP 实测（见 Track Report 第 24、32、33、36、38–41、61–67、76–84 节）
 > **设计目标**：在不破坏 `~1.7 MB` 极简纯 CPU 核心与冻结 `voice-contract` 6-API 的前提下，以**最小复杂度**打开 **CPU + NPU（5×–10× 速度、超低功耗息屏听书）** 演进空间。
 
@@ -14,7 +14,7 @@ Bellbird 的业务极其聚焦——离线长听 TTS。我们在 `main` 里其�
 
 本设计只是把这一种模式干净地往前推一步，**整个异构底座只有 3 个小构件**：
 
-1. **粗粒度 Stage Trait**：已有的 `StreamingDecoder<I>` + `runtime/subgraph.rs` 中的 `PatchDiffusionSolver` / `PatchEncoder` / `LmBackbone`（代表整块扩散求解、特征编码或 LM 分片，而不是单个矩阵乘；Sway / CFG-Zero* / Euler 扩散数学统一由 Rust 持有，插件只做纯单步静态张量图执行）；
+1. **粗粒度 Stage Trait**：已有的 `StreamingDecoder<I>` + `runtime/subgraph.rs` 中的 `PatchDiffusionSolver` / `PatchEncoder` / `LmBackboneAccel`（及其每流独占会话 `LmBackboneSession`）（代表整块扩散求解、特征编码或 LM 分片，而不是单个矩阵乘；Sway / CFG-Zero* / Euler 扩散数学统一由 Rust 持有，插件只做纯单步静态张量图执行）；
 2. **加载前封闭式档位决议 `ExecutionProfile`**：在 `Engine::load` 之前决定每个 Stage 跑 CPU 还是外置加速器（`CpuOnly` | `HybridAccel(AccelTarget)` | `FullAccel(AccelTarget)`），并让 CPU **跳过**已划归加速器子图的权重绑定（仅保留轻量词表嵌入 `base_lm.embed_tokens` 与标量胶水层，避免重复常驻大权重页）；
 3. **6 函数纯 C-ABI 动态插件接口（`crates/voice-hal/include/voice_accel_plugin.h` ABI v3）**：通过 `dlopen` 按需加载独立 `.so`（如 `libvoice_plugin_qnn.so`），核心 `libvoice_engine.so` 永远保持零厂商 SDK 依赖、100% 纯 CPU 兜底。
 
@@ -28,7 +28,7 @@ Bellbird 的业务极其聚焦——离线长听 TTS。我们在 `main` 里其�
 | :--- | :--- | :--- |
 | **1. `LocDiT` 占绝对大头，且 100% 静态无状态** | 小米 15 占生成时间 `80.5%`（`156.4 ms/patch`）；红米 K60 占 `~77%`（`~305 ms/patch`）；输入永远固定 `[m, 1024]`、无动态 KV Cache | 它是 NPU 接管的**第一优先级 Stage**，不需要在 NPU 上折腾变长 KV Cache |
 | **2. 粗粒度跨界 I/O 极低，算子级跨界必死** | ABI v3 由 Rust 持有扩散循环、每步调用一次静态子图：`LocDiT B=1` 单步 float32 描述符 I/O 为 `x_in(1 KiB) + mu_in(8 KiB) + cond_in(1 KiB) + sin_t(4 KiB) + sin_dt(4 KiB) + vel_out(2 KiB) ≈ 20 KiB/步`（5 步整块约 `100 KiB`），相对单步 `200+ MB` 权重流可忽略；单次 FastRPC 延迟 ~0.5–1 ms | 必须以**整张子图单步前向**作为插件边界，绝不做逐层/逐算子跨界 |
-| **3. HTP 跑 `B=1` 受权重带宽墙约束，`B=4` 触发 10× 乘数** | 红米 K60 Hexagon `v69` 严格全 NPU 实测：`12L B=1 (m=22)` 6 步 **`43–49 ms/patch`（`6.2×–7.1×` 于 CPU）**；`12L B=4 (m=88)` 4× 算力仅耗时 `2.44×`，均摊 **`27.6–29.9 ms/patch/句`（`10.2×–11.0×`）**，且全程 **`23.9°C → 23.9°C`（+0.0°C）**、**0% 掉电** | 接口必须原生支持 **`batch >= 1`**，把 NPU 过剩算力通过听书跨句预读榨出来 |
+| **3. HTP 算力/带宽形态随代际与精度分化，`batch >= 1` 按代际按需释放吞吐乘数** | **代理外推 vs 真实权重实测需严格区分**：红米 K60 Hexagon `v69` 随机权重 `W8A8` 代理图单步 ×5 粗估（Report §39/§43）为 `B=1` `43–49 ms/patch`、`B=4` 均摊 `27.6–29.9 ms/patch`（总吞吐约 `1.64×`）；**真实权重保音质 `W8A16` 实测**（Report §47/§61）中，K60 `v69` 6 步 `B=1` `sustained` **`79.6 ms/patch`**、`balanced` **`114.7 ms/patch`**（端到端 `2.37–2.92 RTF`），且 `v69` `W8A16` 在 `B=1` 已撞算力墙（`B=4` 均摊 `81.0 ms/patch`，零摊薄）；而小米 15 `v79` 真实权重 `W8A16` 6 步实测 `B=1` `sustained` **`32.6 ms/patch`**、`balanced` **`47.4 ms/patch`**（端到端 `0.47 RTF`），`Hybrid B=4` 进一步降至 `22.4–25.6 ms/patch`（端到端 `0.35–0.38 RTF`，Report §62/§80） | 接口原生支持 **`batch >= 1`**，按代际与精度特性决定走 `B=1` 或 `Hybrid B=4` |
 
 ---
 
@@ -122,7 +122,7 @@ pub struct NpuCapability {
 - 上层模型仅调用整块求解意图 `solve_patches`（支持 `batch >= 1`、`steps`、未来 1–2 步 MeanFlow/CFG 蒸馏零改动）；
 - 扩散调度数学（Sway 时间表、`CFG-Zero*` 缩放、Euler 积分）**全部由 Rust 持有**（见 `PluginLocDiTSolver`），C++ 插件仅作为纯单步静态张量图执行器，彻底杜绝 Rust/C++ 双写数学漂移；
 - 统一使用安全的宿主 `&[f32]` / `&mut [f32]` 切片传参（经 `TensorIn` / `TensorOut` 边界长度校验），不保留无调用方的空设备句柄枚举；
-- 暴露 `PerfHint` 直连现有 `runtime/thermal.rs` 与播放缓冲水位。
+- 暴露 `PerfHint`，由 `runtime/thermal.rs` 的 `ThermalLevel`（`Moderate+` 自动降为 `Eco`）与 `HtpOffloadConfig::initial_perf_hint` 驱动（不按播放缓冲水位动态切档）。
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -306,8 +306,8 @@ int32_t voice_accel_prepare_cache_v3(
 
 ```text
 <cache_dir>/
-  ├── <fp>_repack_arm_i8mm_v2.repack                     # CPU KleidiAI 2D Q4 权重缓存（只读 mmap，按需缺页）
-  ├── <fp>_c2wi8_*.bin                                   # CPU INT8 声码器缓存（可选）
+  ├── <fp>_arm_i8mm_v2.repack                            # CPU KleidiAI 2D Q4 权重缓存（<fp>_<isa>_v2.repack，只读 mmap 按需缺页）
+  ├── <fp>_c2w_i8p_v1.bin                                # CPU INT8 声码器缓存（<fp>_c2w_<key>_v1.bin，可选）
   └── accel/qnn/gen_<stamp>/                             # Android 预编译加速资产（fail-closed 隔离目录）
         ├── accel_bundle_manifest.json                   # model_fp + target_tag + runtime_abi=3 + 全文件 SHA-256
         ├── voxcpm2.*.ctx.onnx                           # 离线预编译 QNN Context 壳（ir_version <= 10）
@@ -332,7 +332,7 @@ int32_t voice_accel_prepare_cache_v3(
 | 故障场景 | 处理策略 | 用户感知 |
 | :--- | :--- | :--- |
 | 非高通设备 / 缺插件 `.so` / SELinux 拒绝 / 未通过清单同步 | `resolve_voxcpm_accel_bundle` 启动期判为 `CpuOnly`，加载全量 CPU 权重 | 零感知，走纯 CPU 路径 |
-| 预编译图清单或 SHA-256 校验失败 / 截断 / 损坏 | Android 端 **fail-closed 直接降级 `CpuOnly`**（若仅可选 LM 分片失败则保持 `HybridAccel`；不在线重建缓存）；非 Android CLI 仅在 `VOICE_QNN_ALLOW_ONLINE_COMPILE=1` 时走源图缓存构建 | 零崩溃 |
+| 预编译图清单或 SHA-256 校验失败 / 截断 / 损坏 | Android 端 `EngineBridge.kt` **fail-closed 切至独立空 `cpu_fallback` 目录使原生层降级 `CpuOnly`**（若原生层仅可选 LM 分片打开失败则保持 `HybridAccel`；不在线重建缓存）；**若 `cpu_fallback` 隔离目录自身也无法安全创建/清理，则中止初始化（返回 `false` 并记录 `lastInitError`）而非带着脏目录冒险运行**；非 Android CLI 仅在 `VOICE_QNN_ALLOW_ONLINE_COMPILE=1` 时走源图缓存构建 | 零崩溃 / 绝不误用脏图 |
 | 推理中途 `CancelToken` 触发 | `LocDiT` 块边界或步边界检查取消，立即中止释放 | 毫秒级响应切章/暂停 |
 | NPU 返回错误 / 超时 / `NaN` 输出 | **当前流明确报错终止**（对齐 `STAGE_RUNTIME.md` 原则，不在有状态流半途脏切换），同时毒化 `AccelBackendHealth`，下次请求自动重建回 CPU | 不出爆音、不卡死 |
 | 息屏长听与发热（`ThermalLevel >= Moderate`） | VoxCPM2 HTP 稳态默认采用 `PerfHint::Balanced`（可由 `HtpOffloadConfig::initial_perf_hint` 覆盖）；温控进入 `Moderate+` 时由 `PerfHint::from_thermal` 自动降至 `PerfHint::Eco` | K60 实测 `Balanced` 30/30 轮 **0 尖峰**、`+0.0°C` |
@@ -361,7 +361,7 @@ int32_t voice_accel_prepare_cache_v3(
 
 | 阶段 | 核心交付 | 当前状态与说明 |
 | :--- | :--- | :--- |
-| **Phase A · 最小抽象底座** | 新增 `runtime/subgraph.rs`（`ExecutionProfile` / `PatchDiffusionSolver` / `PatchEncoder` / `LmBackbone`）、`hal/plugin_abi.rs`（现已演进至 ABI v3）+ `NpuCapability`，并合入干净版 `VoxCPM2` | **✅ 已落地主线**（早期草稿中的 `runtime/planner.rs` / `runtime/cache.rs` 未单独建文件，决议逻辑收敛于 `runtime/subgraph.rs`） |
+| **Phase A · 最小抽象底座** | 新增 `runtime/subgraph.rs`（`ExecutionProfile` / `PatchDiffusionSolver` / `PatchEncoder` / `LmBackboneAccel` / `LmBackboneSession`）、`hal/plugin_abi.rs`（现已演进至 ABI v3）+ `NpuCapability`，并合入干净版 `VoxCPM2` | **✅ 已落地主线**（早期草稿中的 `runtime/planner.rs` / `runtime/cache.rs` 未单独建文件，决议逻辑收敛于 `runtime/subgraph.rs`） |
 | **Phase B · 真权重端到端与 Full-NPU** | 真权重校准导出 `LocDiT` / `LocEnc` / `LM` 分片，完成 K60（`v69` `HybridAccel`）与小米 15（`v79` `FullAccel` + 权重共享 `m=16` Prefill）端到端实听与 SenseVoice 盲测 | **✅ 已落地主线**（最终选定 `W8A16` 守住 `LocDiT` 音质、离线按架构桶预编译 + `accel_bundle_manifest.json` 校验交付） |
 | **Phase C · 去 ORT 纯 QNN C API（远期可选）** | 如需进一步压缩运行库体积与 RSS，可在不改 ABI v3 的前提下将插件内部由 ORT-QNN 切换为纯 QNN C API | **⏳ 留待后续按需评估** |
 
