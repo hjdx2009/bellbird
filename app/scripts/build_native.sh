@@ -56,6 +56,7 @@ AR_aarch64_linux_android="$AR" \
 RANLIB_aarch64_linux_android="$RANLIB" \
 ANDROID_NDK_HOME="$NDK" \
 ANDROID_API="$ANDROID_API" \
+CC_SHELL_ESCAPED_FLAGS=1 \
 CARGO_ENCODED_RUSTFLAGS="$ENCODED_RUSTFLAGS" \
 cargo build --release --target aarch64-linux-android -p voice-service --no-default-features --features "$VOICE_BACKEND"
 
