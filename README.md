@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>English</strong> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <a href="https://keanji-x.github.io/bellbird/en.html"><strong>Live Listening Demo ↗</strong></a>
+  <strong>English</strong> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文（独立页）</a> &nbsp;|&nbsp; <a href="https://keanji-x.github.io/bellbird/en.html"><strong>Live Listening Demo ↗</strong></a>
 </p>
 
 <p align="center">
@@ -15,13 +15,117 @@
   <img src="https://img.shields.io/badge/Android_15%2B-16KB_Ready-4F6B84.svg?style=flat-square" alt="Android 15+ 16KB Ready">
 </p>
 
+<details>
+<summary><strong>🇨🇳 简体中文 — 点击直接在当前页下方展开阅读（无需跳转文件目录）</strong></summary>
+
+<br>
+
+<p align="center">
+  <img src="docs/assets/bellbird_hero_zh.png" alt="Bellbird — 端侧神经语音引擎与极简离线安卓系统 TTS" width="100%">
+</p>
+
+# Bellbird · 雏凤清于老凤声
+
+> **让每一本书，都娓娓道来。**
+
+Bellbird 是免费开源的安卓离线 AI 听书引擎，基于 **2.0B [VoxCPM2](https://github.com/OpenBMB/VoxCPM)（48 kHz）** 与可选 **0.6B 情感导演模型**深度打磨手机端侧 NPU 体验。无需联网、零 `INTERNET` 权限，直接接入阅读（Legado）、静读天下、微信读书等支持系统朗读的阅读器。
+
+**[先听《秋风旧信》](https://keanji-x.github.io/bellbird/)** · **[🗺️ 设备与芯片支持地图](#设备与芯片支持地图)** · **[⬇️ 下载 Bellbird-Detect.apk (v0.2.0)](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)** · [独立页打开简体中文 ↗](README.zh-CN.md)
+
+零权限硬件检测工具 `Bellbird-Detect.apk` 已正式发布；VoxCPM2 2.0B NPU 主应用已在骁龙真机进入 beta 实测阶段。
+
+---
+
+## 核心亮点
+
+- **极致自然的声音（2.0B 朗读 + 0.6B 情感导演）。** 告别机械电子音——`2.0B` 语音大模型端侧直出 48 kHz 广播级人声，搭配可选的 `0.6B` 轻量情感导演实时读懂剧情上下文，自动拿捏旁白与对话的语气、气口和停顿，听长篇小说久听不累。
+- **随心克隆与创建角色。** 导入几秒钟参考音频即可在手机本地克隆任意声音，也可以直接用文字描述“捏”出新声线并保存到专属角色库，给不同的书配上最贴合的播讲声音。
+- **低功耗、长时间后台稳播。** 专为手机 NPU 深度优化续航与温控——实测整机功耗低至 `2.50 W`、边播边降温；后台静默接管安卓系统朗读，息屏揣兜里也能安心连听数小时，且全程 **100% 离线、零网络权限**。
+
+## 关键真机数据（小米 15 · VoxCPM2 2.0B · 48 kHz）
+
+| 指标 | 拔电真机实测结果 |
+| :--- | :--- |
+| **速度与首包** | Full-NPU `B=1` **`1.60×` 实时**（**`232 ms`** 首包）· `B=4` 合批 **`2.67×` 实时** |
+| **内存占用** | 完整 2.0B 模型峰值仅 **`717 MB` RSS**（Slim W4 + 原地 KV 前缀缓存） |
+| **语音质量** | SenseVoice 盲测 **`0.00%` CER / `0.00%` 拼音 SER**（0 吞字、0 欠载、48 kHz） |
+| **整机功耗** | `B=4` 突发深睡压至 **`2.50 W`**（`-40%`，**边播边降温 `-0.3°C`**） |
+
+> 完整各机型测试明细（含红米 K60 `v69` 与社区机型实测表）已独立维护于 **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)**，欢迎社区提交自己的设备数据！
+
+## 整体架构与快速构建
+
+```text
+app/  （极简深色莫兰迪 Flutter UI  +  纯原生 Kotlin BellbirdTtsService · 后台零唤醒 Flutter）
+  │
+  ▼  冻结 6-API C-ABI（crates/voice-contract/include/voice_engine.h）
+libvoice_engine.so  （~1.8 MB arm64-v8a · 仅依赖 Bionic · Android 15+ 16KB 页对齐）
+  ├── voice-service   常驻生命周期、系统温控联动、并发取消保护、C-ABI 导出
+  ├── voice-models    VoxCPM2 2.0B .qtts 加载器、48 kHz AudioVAE、纯 Rust 扩散调度、
+  │                   原地 KV 前缀缓存、零样本音色克隆与预置风格控制
+  └── voice-hal       soc_registry.toml 单源注册表、Arm KleidiAI（SME2/i8mm/DotProd）、
+                      ADPF / core_ctl 调度、ABI v3 多插件发现（libvoice_plugin_<backend>.so）
+```
+
+```bash
+# 1. 运行打包器和 Rust 测试，并交叉编译 arm64 libvoice_engine.so（KleidiAI）
+VOICE_BACKEND=kleidiai-backend ./scripts/verify-all.sh
+
+# 2. 打包官方 VoxCPM2 (2.0B) 权重为标准 .qtts 文件
+PYTHONPATH=tools/qtts-packer python3 -m qtts_packer.cli pack \
+  --input /path/to/VoxCPM2 \
+  --output target/models/voxcpm2.qtts
+
+# 3. 配置化一键打包 Full-NPU 精简 APK（可选 --bundle-prosody 内嵌导演模型；详见 docs/BUILD_APK.zh-CN.md）
+python3 scripts/build-apk.py --doctor
+python3 scripts/build-apk.py --profile voxcpm2-npu-v79 [--bundle-prosody]
+
+# 4. 编译零权限 Bellbird-Detect.apk 或验收独立 ABI v3 NPU 插件
+./tools/detect-app/build.sh
+cargo run -p voice-cli -- verify-plugin target/plugins/host/libvoice_plugin_template.so --execute
+```
+
+## 设备与芯片支持地图
+
+> **所有 64 位（`arm64-v8a`）安卓手机均已支持离线 CPU 朗读（Arm KleidiAI 加速）。**
+> 下表记录各芯片的 **NPU 硬件加速** 适配与社区点亮进度（真源同步自 [`soc_registry.toml`](crates/voice-hal/soc_registry.toml)）：
+
+**图例**：🟢 `已实机验证` · 🟡 `已内置兼容（急需真机点亮）` · 🔍 `仅识别（待实测解锁）` · ⚪ `欢迎点亮`
+
+| 芯片阵营 / 型号 | 芯片代号 | 加速目标 | 当前状态 | 实测机型 / 点亮进度 |
+| :--- | :--- | :--- | :---: | :--- |
+| **高通 骁龙 8 至尊版** | `SM8750` | `qnn:v79` | 🟢 已验证 | 小米 15（VoxCPM2 2.0B Full-NPU + Detect） |
+| **高通 骁龙 8+ Gen 1** | `SM8475` | `qnn:v69` | 🟢 已验证 | 红米 K60（VoxCPM2 2.0B Hybrid HTP + Detect 沙箱） |
+| **高通 骁龙 8 Elite Gen 5** | `SM8850` | `qnn:v81` | 🟡 待点亮 | 兼容配置已内置，等待首台真机提交报告 |
+| **高通 骁龙 8 Gen 3** | `SM8650` | `qnn:v75` | 🟡 待点亮 | 兼容配置已内置，等待首台真机提交报告 |
+| **高通 骁龙 8 Gen 2** | `SM8550` | `qnn:v73` | 🟡 待点亮 | 兼容配置已内置，等待首台真机提交报告 |
+| **高通 骁龙 8 Gen 1** | `SM8450` | `qnn:v69` | 🟡 待点亮 | 兼容配置已内置，等待首台真机提交报告 |
+| **高通 骁龙 8s Gen 4 / 8s Gen 3** | `SM8735` / `SM8635` | `qnn:v73` | 🔍 仅识别 | CPU 离线可用；等待社区实测与 `soc_id` 补录 |
+| **高通 骁龙 7+ Gen 3 / 7+ Gen 2** | `SM7675` / `SM7475` | `qnn:v73` / `v69` | 🔍 仅识别 | CPU 离线可用；等待社区实测与 `soc_id` 补录 |
+| **高通 骁龙 7 Gen 3 / 7s Gen 3 / 7 Gen 1** | `SM7550` / `SM7635` / `SM7450` | `qnn:v69` | 🔍 仅识别 | CPU 离线可用；等待社区实测与 `soc_id` 补录 |
+| **联发科 天玑 / Helio** | `MT*` | 独立插件通道 | ⚪ 欢迎点亮 | 已测 Detect：Redmi Note 11 Pro (`MT6781`)、三星 Galaxy A12；开放跨厂商插件 |
+| **三星 Exynos / Google Tensor / 华为麒麟** | — | 独立插件通道 | ⚪ 欢迎点亮 | CPU 离线可用；欢迎提交 `Bellbird-Detect` 硬件档案与跨厂商插件 |
+| **旧款骁龙（如 骁龙 865 等）** | `SM8250` 等 | CPU 回退 | ⚪ CPU 可用 | 已测 Detect：小米 10；自动安全回退 CPU 离线朗读 |
+
+## 帮我们适配你的手机（1 分钟 / 扔给 AI 自动搞定）
+
+- **方式一（扔给 AI 自动搞定）：** 把下面这句话发给任意 AI（豆包 / DeepSeek / ChatGPT / Claude / Cursor / Claude Code / Codex / Antigravity 等）：
+  ```text
+  请阅读这份 Bellbird AI 领航手册并一步步帮我完成我手机的硬件检测与适配：
+  https://raw.githubusercontent.com/keanji-x/bellbird/main/docs/AI_ONBOARDING.zh-CN.md
+  ```
+- **方式二（纯手机 1 分钟手动完成）：** 直接下载安装 **[`Bellbird-Detect.apk` (v0.2.0)](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)**（[SHA-256 校验](https://github.com/keanji-x/bellbird/releases/tag/detect-v0.2.0)）→ 点 **运行硬件检测** → 点 **复制报告** → 粘贴到 **[设备硬件报告表单](https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml)**。
+- **开发者通道：** [NPU 贡献与插件指南](docs/CONTRIBUTING_NPU.zh-CN.md) · [单一芯片注册表](crates/voice-hal/soc_registry.toml) · [开发导航](docs/README.md) · [AI Agent 规范](AGENTS.md)
+
+</details>
+
 ---
 
 # Bellbird
 
 > **Give every book a voice.**
 
-Bellbird is an open-source, fully offline Android text-to-speech engine **focused exclusively on on-device NPU optimization for the 2.0B [VoxCPM2](https://github.com/OpenBMB/VoxCPM) (48 kHz) speech model** (no multi-model sprawl). It works with reading apps that support Android system TTS, requires **zero `INTERNET` permission**, and keeps its `~1.8 MB` core engine strictly free of vendor NPU SDKs.
+Bellbird is an open-source, fully offline Android AI reading engine powered by **2.0B [VoxCPM2](https://github.com/OpenBMB/VoxCPM) (48 kHz)** and an optional **0.6B Emotion Director**, deeply tuned for on-device NPU playback. It requires **zero `INTERNET` permission** and works seamlessly with Moon+ Reader, ReadEra, Librera, and any app that supports Android system TTS.
 
 **[Listen to online samples](https://keanji-x.github.io/bellbird/en.html)** · [中文试听](https://keanji-x.github.io/bellbird/) · **[🗺️ Device Support Map](#device-support-map)** · **[⬇️ Download Bellbird-Detect.apk (v0.2.0)](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)**
 
@@ -31,9 +135,9 @@ Bellbird is an open-source, fully offline Android text-to-speech engine **focuse
 
 ## Why Bellbird
 
-- **Deep single-model NPU focus on VoxCPM2 2.0B (48 kHz).** Instead of spreading across multiple TTS families, Bellbird puts all quantization, graph, and kernel optimization into VoxCPM2 2.0B: Slim W4A16 LM/LocEnc quantization, in-place 36-layer HTP LM KV prefix cache, native zero-shot voice cloning (`.bbvoice`), and preset style/pace control without WSOLA stacking.
-- **Zero-SDK-pollution plugin architecture (ABI v3).** Core `libvoice_engine.so` (`~1.8 MB`, 16 KB page-aligned, Bionic-only `DT_NEEDED`) lazily loads optional standalone vendor NPU plugins (`libvoice_plugin_<backend>.so`) via ABI v3 and fails closed cleanly to Arm KleidiAI CPU.
-- **Native background reading.** Pure Kotlin `BellbirdTtsService` handles Android system TTS & audiobook requests without waking Flutter.
+- **Remarkably natural voices (2.0B Voice + 0.6B Emotion Director).** Leave robotic TTS behind — a `2.0B` speech model renders crisp 48 kHz narration right on your phone, paired with an optional `0.6B` on-device Director that reads story context in real time to shape tone, breath, pauses, and pacing across dialogue and narration.
+- **Clone & create character voices effortlessly.** Drop in a few seconds of audio to clone a voice locally on-device, or design new character voices with plain text prompts and save them to your own voice library for every book.
+- **Low-power, all-day background reading.** Tuned for on-device NPU efficiency (`2.50 W` whole-device power — stays cool while playing) with native Android system TTS in the background, so you can lock your screen and listen for hours in Moon+ Reader, ReadEra, Librera, or any reader app — **100% offline, zero `INTERNET` permission**.
 
 ---
 
