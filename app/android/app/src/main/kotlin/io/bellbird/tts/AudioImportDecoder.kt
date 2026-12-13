@@ -16,6 +16,8 @@ import kotlin.math.roundToInt
 data class DecodedPcm(
     val samples: ShortArray,
     val sampleRate: Int,
+    val offsetMs: Long = 0,
+    val totalMs: Long = 0,
 ) {
     val durationMs: Long
         get() = if (sampleRate > 0) (samples.size.toLong() * 1_000L) / sampleRate.toLong() else 0L
@@ -37,11 +39,12 @@ object AudioImportDecoder {
         context: Context,
         uri: Uri,
         isCancelled: () -> Boolean = { false },
+        offsetMs: Long = 0,
     ): DecodedPcm {
         val extractor = MediaExtractor()
         try {
             extractor.setDataSource(context.applicationContext, uri, null)
-            return decodeFromExtractor(extractor, isCancelled)
+            return decodeFromExtractor(extractor, isCancelled, offsetMs)
         } finally {
             try {
                 extractor.release()
@@ -75,6 +78,7 @@ object AudioImportDecoder {
     private fun decodeFromExtractor(
         extractor: MediaExtractor,
         isCancelled: () -> Boolean,
+        offsetMs: Long = 0,
     ): DecodedPcm {
         var audioTrackIndex = -1
         var inputFormat: MediaFormat? = null
@@ -93,6 +97,11 @@ object AudioImportDecoder {
             throw IllegalArgumentException("No supported audio track found in file")
         }
         extractor.selectTrack(audioTrackIndex)
+        val totalMs = if (inputFormat.containsKey(MediaFormat.KEY_DURATION)) {
+            inputFormat.getLong(MediaFormat.KEY_DURATION) / 1000
+        } else 0L
+        if (offsetMs > 0) extractor.seekTo(offsetMs * 1000, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+        val actualMs = extractor.sampleTime.coerceAtLeast(0) / 1000
 
         var sampleRate = if (inputFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
             inputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
@@ -303,7 +312,7 @@ object AudioImportDecoder {
             if (outLen == 0) {
                 throw IllegalArgumentException("Decoded audio contains no samples")
             }
-            return DecodedPcm(samples = outBuf.copyOf(outLen), sampleRate = sampleRate)
+            return DecodedPcm(outBuf.copyOf(outLen), sampleRate, actualMs, totalMs)
         } finally {
             if (codec != null) {
                 if (codecStarted) {

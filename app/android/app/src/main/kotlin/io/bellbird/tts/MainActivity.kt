@@ -32,6 +32,7 @@ class MainActivity : FlutterActivity() {
 
     private var eventSink: EventChannel.EventSink? = null
     private var recordingEventSink: EventChannel.EventSink? = null
+    private val roleMedia by lazy { RoleMedia(this) }
     private lateinit var previewPlayer: PreviewPlayer
     private lateinit var voiceRecorder: VoiceRecorder
     private var pendingRecordStartResult: MethodChannel.Result? = null
@@ -42,6 +43,7 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        roleMedia.register(flutterEngine.dartExecutor.binaryMessenger)
         // Warm up native .qtts mmap + first-launch KleidiAI repack off the Android UI thread.
         Thread({ EngineBridge.ensureInitialized(applicationContext) }, "BellbirdInit").start()
 
@@ -127,6 +129,7 @@ class MainActivity : FlutterActivity() {
                                 val payload = mapOf(
                                     "supported" to supported,
                                     "activePresetId" to activeId,
+                                    "canImport" to (supported && EngineBridge.supportsVoiceCloning(applicationContext)),
                                     "presets" to all.map { it.toMap() },
                                 )
                                 runOnUiThread { result.success(payload) }
@@ -173,6 +176,7 @@ class MainActivity : FlutterActivity() {
                             displayName = displayName,
                             controlPrompt = controlPrompt,
                             builtinIds = builtinIds,
+                            sourceId = call.argument<String>("sourceId").orEmpty().trim(),
                             description = description,
                             id = id,
                             setAsDefault = setAsDefault,
@@ -527,6 +531,7 @@ class MainActivity : FlutterActivity() {
 
     @Suppress("DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (roleMedia.onResult(requestCode, resultCode, data)) return
         if (requestCode == REQUEST_CODE_PICK_AUDIO) {
             val pending = pendingAudioPick
             pendingAudioPick = null
@@ -554,6 +559,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onPause() {
         super.onPause()
+        roleMedia.stop()
         if (::previewPlayer.isInitialized) {
             previewPlayer.stop(emitIdle = true)
         }
@@ -569,6 +575,7 @@ class MainActivity : FlutterActivity() {
                 EngineBridge.nativeCancel(tok)
             }
         }
+        roleMedia.destroy()
         pendingRecordStartResult?.error("CANCELLED", "Activity destroyed", null)
         pendingRecordStartResult = null
         pendingAudioPick?.result?.error("CANCELLED", "Activity destroyed", null)

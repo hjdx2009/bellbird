@@ -17,6 +17,7 @@ object VoicePreferences {
     private const val KEY_CUSTOM_STYLE_PRESETS_JSON = "custom_style_presets_json"
     private const val FALLBACK_VOICE_ID = "zh_story_warm"
 
+    private const val BASE_VOX_VOICE = "voxcpm_default"
     const val DEFAULT_STYLE_PRESET_ID = "natural"
     const val MAX_CONTROL_PROMPT_CHARS = 32
     const val MAX_CUSTOM_PRESETS = 24
@@ -136,12 +137,17 @@ object VoicePreferences {
         val clean = presetId.trim()
         if (clean.isEmpty()) return false
         return synchronized(stylePrefsLock) {
-            val exists = listAllStylePresetsLocked(context, builtins).any { it.id == clean }
-            if (!exists) return@synchronized false
-            prefs(context).edit().putString(KEY_DEFAULT_STYLE_PRESET_ID, clean).apply()
+            val item = listAllStylePresetsLocked(context, builtins).firstOrNull { it.id == clean }
+                ?: return@synchronized false
+            prefs(context).edit().select(item).apply()
             true
         }
     }
+
+    // Commit the source and its delivery together for background TTS.
+    private fun android.content.SharedPreferences.Editor.select(item: StylePresetEntry) =
+        putString(KEY_DEFAULT_STYLE_PRESET_ID, item.id)
+            .putString(KEY_DEFAULT_VOICE_ID, item.sourceId.ifEmpty { BASE_VOX_VOICE })
 
     fun parseCustomStylePresetsJson(raw: String?): List<StylePresetEntry> {
         if (raw.isNullOrBlank()) return emptyList()
@@ -152,7 +158,8 @@ object VoicePreferences {
                 val obj = arr.optJSONObject(i) ?: continue
                 val id = obj.optString("id").trim()
                 val prompt = sanitizeControlPrompt(obj.optString("controlPrompt"))
-                if (id.isEmpty() || prompt.isEmpty()) continue
+                val source = obj.optString("sourceId").trim()
+                if (id.isEmpty() || (prompt.isEmpty() && source.isEmpty())) continue
                 val displayName = truncateCodePoints(obj.optString("displayName").trim(), MAX_DISPLAY_NAME_CHARS)
                     .ifEmpty { truncateCodePoints(prompt, 12) }
                 val description = truncateCodePoints(obj.optString("description").trim(), MAX_DESCRIPTION_CHARS)
@@ -161,6 +168,7 @@ object VoicePreferences {
                         id = id,
                         displayName = displayName,
                         controlPrompt = prompt,
+                        sourceId = source,
                         description = description,
                         isCustom = true,
                     )
@@ -180,6 +188,7 @@ object VoicePreferences {
             obj.put("displayName", p.displayName)
             obj.put("controlPrompt", p.controlPrompt)
             obj.put("description", p.description)
+            obj.put("sourceId", p.sourceId)
             arr.put(obj)
         }
         return arr.toString()
@@ -191,12 +200,7 @@ object VoicePreferences {
     fun getCustomStylePresets(context: Context): List<StylePresetEntry> =
         synchronized(stylePrefsLock) { getCustomStylePresetsLocked(context) }
 
-    /**
-     * Atomically create or update a user-defined style preset. Returns `null` if [controlPrompt]
-     * sanitizes to empty or if [id] collides with a built-in preset ID (including `"natural"`).
-     * When evicting at [MAX_CUSTOM_PRESETS], preserves the currently active custom preset so the
-     * active default ID never becomes dangling.
-     */
+    /** A cloned voice may use neutral delivery. Never evict a user-created role. */
     fun saveCustomStylePreset(
         context: Context,
         displayName: String,
@@ -205,9 +209,10 @@ object VoicePreferences {
         description: String = "",
         id: String? = null,
         setAsDefault: Boolean = false,
+        sourceId: String = "",
     ): StylePresetEntry? {
         val cleanPrompt = sanitizeControlPrompt(controlPrompt)
-        if (cleanPrompt.isEmpty()) return null
+        if (cleanPrompt.isEmpty() && sourceId.isBlank()) return null
         val cleanId = id?.trim()?.takeIf { it.isNotEmpty() }
             ?: "custom_${UUID.randomUUID().toString().replace("-", "").take(12)}"
         if (cleanId == DEFAULT_STYLE_PRESET_ID || cleanId in builtinIds) return null
@@ -222,33 +227,20 @@ object VoicePreferences {
                 id = cleanId,
                 displayName = cleanName,
                 controlPrompt = cleanPrompt,
+                sourceId = sourceId,
                 description = cleanDesc,
                 isCustom = true,
             )
-            var activeEvicted = false
-            val existingIdx = current.indexOfFirst { it.id == cleanId }
-            if (existingIdx >= 0) {
-                current[existingIdx] = entry
-            } else {
-                while (current.size >= MAX_CUSTOM_PRESETS) {
-                    val evictIdx = current.indexOfFirst { it.id != activeId }
-                    if (evictIdx >= 0) {
-                        current.removeAt(evictIdx)
-                    } else {
-                        val removed = current.removeAt(0)
-                        if (removed.id == activeId) activeEvicted = true
-                    }
-                }
+            val index = current.indexOfFirst { it.id == cleanId }
+            if (index < 0) {
+                if (current.size >= MAX_CUSTOM_PRESETS) return@synchronized null
                 current.add(entry)
+            } else {
+                current[index] = entry
             }
-
             val editor = prefs(context).edit()
                 .putString(KEY_CUSTOM_STYLE_PRESETS_JSON, serializeCustomStylePresetsJson(current))
-            if (setAsDefault) {
-                editor.putString(KEY_DEFAULT_STYLE_PRESET_ID, cleanId)
-            } else if (activeEvicted) {
-                editor.putString(KEY_DEFAULT_STYLE_PRESET_ID, DEFAULT_STYLE_PRESET_ID)
-            }
+            if (setAsDefault || activeId == cleanId) editor.select(entry)
             editor.apply()
             entry
         }
@@ -268,6 +260,7 @@ object VoicePreferences {
                 .putString(KEY_CUSTOM_STYLE_PRESETS_JSON, serializeCustomStylePresetsJson(updated))
             if (getDefaultStylePresetIdLocked(context) == presetId) {
                 editor.putString(KEY_DEFAULT_STYLE_PRESET_ID, DEFAULT_STYLE_PRESET_ID)
+                    .putString(KEY_DEFAULT_VOICE_ID, BASE_VOX_VOICE)
             }
             editor.apply()
             true

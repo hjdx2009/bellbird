@@ -12,6 +12,7 @@ import 'package:qwen_voice/models/voice_models.dart';
 import 'package:qwen_voice/screens/braun_voice_home.dart';
 
 import 'fake_voice_platform_bridge.dart';
+import 'fake_roles.dart';
 
 Future<void> _loadRealFonts() async {
   final regularFile = File(
@@ -388,5 +389,106 @@ void main() {
     await snapshot('08_single_playing');
     single.emit(completed: true);
     await tester.pumpAndSettle();
+  });
+  testWidgets('Role editor, source trimming and role selection screenshots', (
+    tester,
+  ) async {
+    await _loadRealFonts();
+    tester.view.physicalSize = const Size(784, 1744);
+    tester.view.devicePixelRatio = 2;
+    addTearDown(tester.view.reset);
+    final boundary = GlobalKey();
+    final roles = FakeRoles();
+    final bridge = FakeVoicePlatformBridge(systemDefaultTts: true);
+    await tester.pumpWidget(
+      RepaintBoundary(
+        key: boundary,
+        child: MaterialApp(
+          debugShowCheckedModeBanner: false,
+          theme: ThemeData(
+            useMaterial3: true,
+            brightness: Brightness.dark,
+            fontFamily: 'NotoSansCJK',
+          ),
+          builder: _phone,
+          home: BraunVoiceHome(bridge: bridge, roleApi: roles),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    Future<void> snap(String file) =>
+        _saveRepaintBoundary(tester, boundary, 'roles/$file.png');
+    Future<void> tap(String key) async {
+      final finder = find.byKey(Key(key));
+      await tester.ensureVisible(finder);
+      await tester.tap(finder);
+      await tester.pumpAndSettle();
+    }
+
+    await snap('01-home');
+    expect(find.text('夜航'), findsOneWidget);
+    expect(find.byKey(const Key('speed_cycle_btn')), findsNothing);
+    await tap('voice_list_btn');
+    await snap('02-list');
+    await tap('create_role');
+    await snap('03-blank');
+    await tester.enterText(find.byKey(const Key('role_name')), '松间');
+    await tester.enterText(
+      find.byKey(const Key('role_prompt')),
+      '声音清亮，语气松弛，\n像在给老朋友讲故事。',
+    );
+    FocusManager.instance.primaryFocus?.unfocus();
+    await tester.pumpAndSettle();
+    await snap('04-note');
+    await tap('role_sentence');
+    await snap('12-sentence');
+    await tester.tap(find.text('完成'));
+    await tester.pumpAndSettle();
+    await tap('role_wave');
+    expect(bridge.lastPrompt, contains('声音清亮'));
+    expect(roles.active, 'night0');
+    await snap('05-playing');
+    await tap('role_wave');
+    await tap('role_import');
+    await snap('06-trim');
+    await tap('voice_consent');
+    await snap('07-consent');
+    await tap('use_clip');
+    expect(roles.enrolled?.duration, 10000);
+    await snap('08-attached');
+    await tap('role_attachment');
+    await snap('13-replace');
+    await tester.tapAt(const Offset(12, 80));
+    await tester.pumpAndSettle();
+    await tap('role_wave');
+    expect(bridge.lastPreviewVoiceId, 'clone123');
+    expect(bridge.lastPrompt, contains('声音清亮'));
+    await tap('role_save');
+    expect(roles.active, 'role1');
+    expect(find.text('松间'), findsOneWidget);
+    await snap('09-saved');
+    await tap('voice_list_btn');
+    await tap('manage_role1');
+    await snap('10-manage');
+    await tester.tap(find.text('删除角色'));
+    await tester.pumpAndSettle();
+    await snap('11-delete');
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    await tap('voice_list_btn');
+    await tap('manage_role1');
+    await tester.tap(find.text('编辑角色'));
+    await tester.pumpAndSettle();
+    await snap('14-warm');
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await tap('voice_list_btn');
+    await tap('manage_role1');
+    await tester.tap(find.text('删除角色'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('删除'));
+    await tester.pumpAndSettle();
+    expect(roles.active, 'natural');
+    expect(find.text('标准自然'), findsOneWidget);
   });
 }
