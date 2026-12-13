@@ -307,6 +307,9 @@ pub fn cfm_sway_t_span(n_timesteps: usize, sway_coef: f32) -> Vec<f32> {
         .collect()
 }
 
+/// Maximum supported Euler/CFM diffusion steps (bounds schedule allocation & runtime).
+pub const MAX_DIFFUSION_STEPS: usize = 100;
+
 /// Official CFG-Zero* optimized scale `st_star = dot(pos, neg) / (dot(neg, neg) + 1e-8)`.
 #[inline]
 pub fn cfg_zero_star_scale(pos: &[f32], neg: &[f32]) -> f32 {
@@ -318,6 +321,135 @@ pub fn cfg_zero_star_scale(pos: &[f32], neg: &[f32]) -> f32 {
         norm2 += (n as f64) * (n as f64);
     }
     (dot / (norm2 + 1e-8)) as f32
+}
+
+/// Shared pure-Rust Sway + CFG-Zero* + Euler diffusion solver used by BOTH CPU `VoxCpmLocDiT`
+/// and external NPU `PluginLocDiTSolver` backends (single source of truth for diffusion math).
+///
+/// `eval_velocity(t, dt, x_curr, vel_out)` evaluates one single-step velocity prediction for
+/// `batch_size` active lanes, writing per-lane `[pos(patch_elems), neg(patch_elems)]` into
+/// `vel_out` (length `batch_size * 2 * patch_elems`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_cfm_euler_cfg<F>(
+    batch_size: usize,
+    patch_elems: usize,
+    init_noise: &[f32],
+    n_timesteps: usize,
+    cfg_value: f32,
+    use_cfg_zero_star: bool,
+    vel_buf: &mut [f32],
+    out_patches: &mut [f32],
+    cancel: &CancelToken,
+    mut eval_velocity: F,
+) -> Result<(), TtsError>
+where
+    F: FnMut(f32, f32, &[f32], &mut [f32]) -> Result<(), TtsError>,
+{
+    if batch_size == 0 || patch_elems == 0 {
+        return Err(TtsError::InvalidArgument(
+            "CFM solver batch_size and patch_elems must be >= 1".into(),
+        ));
+    }
+    if n_timesteps == 0 || n_timesteps > MAX_DIFFUSION_STEPS {
+        return Err(TtsError::InvalidArgument(format!(
+            "CFM solver steps={n_timesteps} out of allowed range 1..={MAX_DIFFUSION_STEPS}"
+        )));
+    }
+    if !cfg_value.is_finite() {
+        return Err(TtsError::InvalidArgument(
+            "CFM solver cfg_value must be finite".into(),
+        ));
+    }
+    let active_patch = batch_size
+        .checked_mul(patch_elems)
+        .ok_or_else(|| TtsError::InvalidArgument("CFM solver patch size overflow".into()))?;
+    let active_vel = active_patch
+        .checked_mul(2)
+        .ok_or_else(|| TtsError::InvalidArgument("CFM solver velocity size overflow".into()))?;
+    if init_noise.len() != active_patch
+        || out_patches.len() != active_patch
+        || vel_buf.len() < active_vel
+    {
+        return Err(TtsError::InvalidArgument(
+            "CFM solver buffer length mismatch".into(),
+        ));
+    }
+    if cancel.is_cancelled() {
+        return Err(TtsError::Cancelled);
+    }
+
+    // 1. Initialize noisy patches deterministically from host `init_noise`.
+    out_patches.copy_from_slice(init_noise);
+
+    // 2. Official Sway schedule (`sway_sampling_coef = 1.0`).
+    let t_span = cfm_sway_t_span(n_timesteps, 1.0);
+    let zero_init_steps = if use_cfg_zero_star {
+        (((t_span.len() as f32) * 0.04) as usize).max(1)
+    } else {
+        0
+    };
+
+    let vel_active = &mut vel_buf[..active_vel];
+    let mut t = t_span[0];
+    let mut dt = t_span[0] - t_span[1];
+
+    for step in 1..t_span.len() {
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+
+        if !(use_cfg_zero_star && step <= zero_init_steps) {
+            eval_velocity(t, dt, out_patches, vel_active)?;
+            if cancel.is_cancelled() {
+                return Err(TtsError::Cancelled);
+            }
+            if !vel_active.iter().all(|v| v.is_finite()) {
+                return Err(TtsError::Internal(
+                    "CFM velocity predictor produced non-finite output".into(),
+                ));
+            }
+
+            // Per-lane independent CFG-Zero* scaling & Euler step.
+            for b in 0..batch_size {
+                let v_base = b * 2 * patch_elems;
+                let pos = &vel_active[v_base..v_base + patch_elems];
+                let neg = &vel_active[v_base + patch_elems..v_base + 2 * patch_elems];
+                let x_lane = &mut out_patches[b * patch_elems..(b + 1) * patch_elems];
+
+                let st_star = if use_cfg_zero_star {
+                    cfg_zero_star_scale(pos, neg)
+                } else {
+                    1.0f32
+                };
+                if !st_star.is_finite() {
+                    return Err(TtsError::Internal(
+                        "CFM CFG-Zero* produced non-finite scale".into(),
+                    ));
+                }
+
+                for j in 0..patch_elems {
+                    let neg_s = neg[j] * st_star;
+                    let dphi = neg_s + cfg_value * (pos[j] - neg_s);
+                    x_lane[j] -= dt * dphi;
+                }
+            }
+            if !out_patches.iter().all(|v| v.is_finite()) {
+                return Err(TtsError::Internal(
+                    "CFM Euler update produced non-finite patch state".into(),
+                ));
+            }
+        }
+
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        t -= dt;
+        if step < t_span.len() - 1 {
+            dt = t - t_span[step + 1];
+        }
+    }
+
+    Ok(())
 }
 
 struct TimestepMlp<'a> {
@@ -465,58 +597,53 @@ impl<'a> VoxCpmLocDiT<'a> {
             ));
         }
 
-        // 1. Copy deterministic host-generated initial Gaussian noise into `out_patch`
-        out_patch.copy_from_slice(init_noise);
-
-        // 2. Precompute `cond_emb = cond_proj(prefix_cond)` ONCE for all Euler steps!
+        // 1. Precompute `cond_emb = cond_proj(prefix_cond)` ONCE for all Euler steps!
         self.cond_proj
             .forward(backend, pool, arena, p, prefix_cond, &mut dit_bufs.cond_emb);
 
-        // 3. Sway time schedule
-        let t_span = cfm_sway_t_span(n_timesteps, 1.0);
-        let zero_init_steps = (((t_span.len() as f32) * 0.04) as usize).max(1);
+        // 2. Delegate Sway / CFG-Zero* / Euler loop to the single-source-of-truth Rust solver.
+        let LocDiTBuffers {
+            sin_buf,
+            time_tmp,
+            t_emb,
+            dt_emb,
+            cond_emb,
+            x_emb,
+            seq,
+            tail_hidden,
+            vel,
+        } = dit_bufs;
 
-        let mut t = t_span[0];
-        let mut dt = t_span[0] - t_span[1];
-
-        for step in 1..t_span.len() {
-            if cancel.is_cancelled() {
-                return Err(TtsError::Cancelled);
-            }
-
-            if !(use_cfg_zero_star && step <= zero_init_steps) {
+        solve_cfm_euler_cfg(
+            1,
+            pd,
+            init_noise,
+            n_timesteps,
+            cfg_value,
+            use_cfg_zero_star,
+            vel,
+            out_patch,
+            cancel,
+            |t, dt, x_curr, vel_out| {
                 // Time embedding `t_e = time_mlp(sin(t)) + delta_time_mlp(sin(dt_in))`
-                sinusoidal_pos_emb(t, h, 1000.0, &mut dit_bufs.sin_buf);
-                self.time_mlp.forward_one(
-                    backend,
-                    pool,
-                    arena,
-                    &dit_bufs.sin_buf,
-                    &mut dit_bufs.time_tmp,
-                    &mut dit_bufs.t_emb,
-                );
+                sinusoidal_pos_emb(t, h, 1000.0, sin_buf);
+                self.time_mlp
+                    .forward_one(backend, pool, arena, sin_buf, time_tmp, t_emb);
                 if self.dit_mean_mode {
-                    sinusoidal_pos_emb(dt, h, 1000.0, &mut dit_bufs.sin_buf);
-                    self.delta_time_mlp.forward_one(
-                        backend,
-                        pool,
-                        arena,
-                        &dit_bufs.sin_buf,
-                        &mut dit_bufs.time_tmp,
-                        &mut dit_bufs.dt_emb,
-                    );
+                    sinusoidal_pos_emb(dt, h, 1000.0, sin_buf);
+                    self.delta_time_mlp
+                        .forward_one(backend, pool, arena, sin_buf, time_tmp, dt_emb);
                     for i in 0..h {
-                        dit_bufs.t_emb[i] += dit_bufs.dt_emb[i];
+                        t_emb[i] += dt_emb[i];
                     }
                 } else {
                     for i in 0..h {
-                        dit_bufs.t_emb[i] += self.dt0_emb[i];
+                        t_emb[i] += self.dt0_emb[i];
                     }
                 }
 
                 // Project noisy patch ONCE (shared across cond & uncond branches!)
-                self.in_proj
-                    .forward(backend, pool, arena, p, out_patch, &mut dit_bufs.x_emb);
+                self.in_proj.forward(backend, pool, arena, p, x_curr, x_emb);
 
                 let b0 = 0;
                 let b1 = seq_len * h;
@@ -524,76 +651,41 @@ impl<'a> VoxCpmLocDiT<'a> {
                     // VoxCPM2 local_dit_v2.py:
                     // Branch 0 (cond):   [mu_0(H), mu_1(H), t_e(H), cond_emb(P*H), x_emb(P*H)]
                     // Branch 1 (uncond): [0(2*H),           t_e(H), cond_emb(P*H), x_emb(P*H)]
-                    dit_bufs.seq[b0..b0 + 2 * h].copy_from_slice(&mu[..2 * h]);
-                    dit_bufs.seq[b0 + 2 * h..b0 + 3 * h].copy_from_slice(&dit_bufs.t_emb);
-                    dit_bufs.seq[b1..b1 + 2 * h].fill(0.0);
-                    dit_bufs.seq[b1 + 2 * h..b1 + 3 * h].copy_from_slice(&dit_bufs.t_emb);
+                    seq[b0..b0 + 2 * h].copy_from_slice(&mu[..2 * h]);
+                    seq[b0 + 2 * h..b0 + 3 * h].copy_from_slice(t_emb);
+                    seq[b1..b1 + 2 * h].fill(0.0);
+                    seq[b1 + 2 * h..b1 + 3 * h].copy_from_slice(t_emb);
                 } else {
                     // VoxCPM 1.5:
                     // Branch 0 (cond):   [mu + t_e, cond_emb(4), x_emb(4)]
                     // Branch 1 (uncond): [0  + t_e, cond_emb(4), x_emb(4)]
                     for i in 0..h {
-                        dit_bufs.seq[b0 + i] = mu[i] + dit_bufs.t_emb[i];
-                        dit_bufs.seq[b1 + i] = dit_bufs.t_emb[i];
+                        seq[b0 + i] = mu[i] + t_emb[i];
+                        seq[b1 + i] = t_emb[i];
                     }
                 }
                 let cond_off = prefix_tokens * h;
                 let x_off = (prefix_tokens + p) * h;
-                dit_bufs.seq[b0 + cond_off..b0 + x_off].copy_from_slice(&dit_bufs.cond_emb);
-                dit_bufs.seq[b0 + x_off..b0 + seq_len * h].copy_from_slice(&dit_bufs.x_emb);
-                dit_bufs.seq[b1 + cond_off..b1 + x_off].copy_from_slice(&dit_bufs.cond_emb);
-                dit_bufs.seq[b1 + x_off..b1 + seq_len * h].copy_from_slice(&dit_bufs.x_emb);
+                seq[b0 + cond_off..b0 + x_off].copy_from_slice(cond_emb);
+                seq[b0 + x_off..b0 + seq_len * h].copy_from_slice(x_emb);
+                seq[b1 + cond_off..b1 + x_off].copy_from_slice(cond_emb);
+                seq[b1 + x_off..b1 + seq_len * h].copy_from_slice(x_emb);
 
                 // Run bidirectional MiniCPM-4 DiT with m = 2 * seq_len (18 or 22)!
                 self.decoder.forward_bidirectional(
-                    backend,
-                    pool,
-                    arena,
-                    rope,
-                    &mut dit_bufs.seq,
-                    2,
-                    seq_len,
-                    scratch,
-                    cancel,
+                    backend, pool, arena, rope, seq, 2, seq_len, scratch, cancel,
                 )?;
 
                 let tail_off = x_off;
-                dit_bufs.tail_hidden[..p * h]
-                    .copy_from_slice(&dit_bufs.seq[b0 + tail_off..b0 + seq_len * h]);
-                dit_bufs.tail_hidden[p * h..2 * p * h]
-                    .copy_from_slice(&dit_bufs.seq[b1 + tail_off..b1 + seq_len * h]);
+                tail_hidden[..p * h].copy_from_slice(&seq[b0 + tail_off..b0 + seq_len * h]);
+                tail_hidden[p * h..2 * p * h]
+                    .copy_from_slice(&seq[b1 + tail_off..b1 + seq_len * h]);
 
-                self.out_proj.forward(
-                    backend,
-                    pool,
-                    arena,
-                    2 * p,
-                    &dit_bufs.tail_hidden,
-                    &mut dit_bufs.vel,
-                );
-
-                let pos = &dit_bufs.vel[..pd];
-                let neg = &dit_bufs.vel[pd..2 * pd];
-                let st_star = if use_cfg_zero_star {
-                    cfg_zero_star_scale(pos, neg)
-                } else {
-                    1.0f32
-                };
-
-                for j in 0..pd {
-                    let neg_s = neg[j] * st_star;
-                    let dphi = neg_s + cfg_value * (pos[j] - neg_s);
-                    out_patch[j] -= dt * dphi;
-                }
-            }
-
-            t -= dt;
-            if step < t_span.len() - 1 {
-                dt = t - t_span[step + 1];
-            }
-        }
-
-        Ok(())
+                self.out_proj
+                    .forward(backend, pool, arena, 2 * p, tail_hidden, vel_out);
+                Ok(())
+            },
+        )
     }
 }
 

@@ -1,10 +1,10 @@
-// Native Qualcomm QNN HTP Accelerator Plugin for Bellbird Voice Engine.
-// Implements the frozen 6-function C-ABI declared in `voice_accel_plugin.h`
+// Native Qualcomm QNN HTP Accelerator Plugin for Bellbird Voice Engine (ABI v3).
+// Implements the 6-function versioned C-ABI declared in `voice_accel_plugin.h`
 // using ONNX Runtime QNN EP with strict `session.disable_cpu_ep_fallback = 1`.
 //
-// Supported subgraphs (max_batch = 4):
-//   1. "voxcpm2.locdit.b1"  (batch_size == 1)
-//   2. "voxcpm2.locdit.b4"  (batch_size in 1..=4, zero-padded unused lanes, per-lane CFG-Zero* & Euler)
+// Supported subgraphs (max_batch = 4; pure single-step static tensor execution):
+//   1. "voxcpm2.locdit.b1"  (batch_size == 1, 5-in/1-out single-step denoiser)
+//   2. "voxcpm2.locdit.b4"  (batch_size in 1..=4, 5-in/1-out single-step denoiser)
 //   3. "voxcpm2.locenc.b1"  (batch_size == 1)
 //   4. "voxcpm2.locenc.b4"  (batch_size in 1..=4, zero-padded unused lanes)
 //   5. "voxcpm2.base_lm.p0" (batch_size == 1, 14L W4A16 RoPE static KV-256 shard)
@@ -64,7 +64,6 @@ constexpr float  kLmMaskNeg = -100.0f;
 constexpr size_t kMuElems = 2 * kHiddenDim;            // 2048
 constexpr size_t kVelElems = 2 * kPatchElems;          // 512 (pos[256], neg[256])
 constexpr uint32_t kMaxBatch = 4u;
-constexpr double kPi = 3.14159265358979323846;
 
 constexpr const char* kLocDiTInputNames[5] = {
     "x_in",
@@ -219,16 +218,34 @@ bool has_htp_arch_libs(const std::string& runtime_dir, uint16_t arch) {
 }
 
 // Hardware identification is owned exclusively by Rust HAL (`voice-hal`), which passes the
-// authoritative Hexagon arch explicitly via ABI v2 (`target_arch`). Never infer or upgrade
+// authoritative target_tag ("qnn:vNN") explicitly via ABI v3. Never infer or upgrade
 // to a newer chip from packaged Stub/Skel filenames or environment variables.
+bool parse_qnn_target_tag(const char* target_tag, uint16_t* out_arch) {
+    if (target_tag == nullptr) return false;
+    const size_t len = ::strnlen(target_tag, 32);
+    if (len < 6 || len >= 32) return false;
+    if (std::strncmp(target_tag, "qnn:v", 5) != 0) return false;
+    if (target_tag[5] < '1' || target_tag[5] > '9') return false;
+    uint32_t val = 0;
+    for (size_t i = 5; i < len; ++i) {
+        const char ch = target_tag[i];
+        if (ch < '0' || ch > '9') return false;
+        val = val * 10u + static_cast<uint32_t>(ch - '0');
+        if (val > 65535u) return false;
+    }
+    *out_arch = static_cast<uint16_t>(val);
+    return true;
+}
+
 uint16_t validate_requested_htp_arch(
     const std::string& runtime_dir,
-    uint16_t target_arch,
+    const char* requested_target_tag,
     std::string* err_out
 ) {
-    if (target_arch == 0) {
+    uint16_t target_arch = 0;
+    if (!parse_qnn_target_tag(requested_target_tag, &target_arch)) {
         if (err_out) {
-            *err_out = "target_arch=0 is not allowed; refusing to guess Hexagon arch from bundled libraries";
+            *err_out = "requested_target_tag must be an authoritative 'qnn:vNN' tag; refusing self-probe";
         }
         return 0;
     }
@@ -279,16 +296,11 @@ Ort::Env& get_ort_env() {
     return env;
 }
 
-// Matches local_dit_v2.py SinusoidalPosEmb & Rust voxcpm15.rs sinusoidal_pos_emb to <1e-6.
-void sinusoidal_pos_emb(float t, size_t dim, float scale, float* out) {
-    const size_t half = dim / 2;
-    const double step = std::log(10000.0) / static_cast<double>(half - 1);
-    const double st = static_cast<double>(scale) * static_cast<double>(t);
-    for (size_t i = 0; i < half; ++i) {
-        const double arg = st * std::exp(-static_cast<double>(i) * step);
-        out[i] = static_cast<float>(std::sin(arg));
-        out[half + i] = static_cast<float>(std::cos(arg));
+bool all_finite(const float* data, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(data[i])) return false;
     }
+    return true;
 }
 
 size_t tensor_numel(uint32_t rank, const uint32_t dims[4]) {
@@ -392,12 +404,12 @@ int32_t set_handle_error(QnnPluginHandle* h, int32_t code, const std::string& ms
 
 int32_t probe_internal(
     const char*     runtime_dir,
-    uint16_t        target_arch,
+    const char*     requested_target_tag,
     VoiceAccelInfo* out_info,
     std::string*    err_out
 ) {
     if (runtime_dir == nullptr || runtime_dir[0] == '\0' || out_info == nullptr) {
-        if (err_out) *err_out = "voice_accel_probe: invalid NULL/empty argument";
+        if (err_out) *err_out = "voice_accel_probe_v3: invalid NULL/empty argument";
         return VOICE_ACCEL_ERR_INVALID;
     }
 
@@ -413,7 +425,7 @@ int32_t probe_internal(
         return VOICE_ACCEL_ERR_UNSUP;
     }
 
-    const uint16_t arch = validate_requested_htp_arch(rdir, target_arch, err_out);
+    const uint16_t arch = validate_requested_htp_arch(rdir, requested_target_tag, err_out);
     if (arch == 0) {
         return VOICE_ACCEL_ERR_UNSUP;
     }
@@ -430,12 +442,17 @@ int32_t probe_internal(
     if (file_readable(join_path(rdir, "libQnnHtpPrepare.so"))) {
         flags |= VOICE_ACCEL_FLAG_PREPARE;
     }
+    if (voice_qnn_arch_supports_native_w4a16(arch)) {
+        flags |= VOICE_ACCEL_FLAG_NATIVE_W4A16;
+    }
 
     out_info->abi_version = VOICE_ACCEL_ABI_VERSION;
     out_info->max_batch = kMaxBatch;
     out_info->flags = flags;
-    out_info->hexagon_arch = arch;
     out_info->reserved = 0u;
+    std::snprintf(out_info->backend_id, sizeof(out_info->backend_id), "qnn");
+    std::snprintf(out_info->target_tag, sizeof(out_info->target_tag),
+                  "qnn:v%u", static_cast<unsigned>(arch));
     std::snprintf(out_info->backend_name, sizeof(out_info->backend_name),
                   "qnn-htp-v%u", static_cast<unsigned>(arch));
     return VOICE_ACCEL_OK;
@@ -456,138 +473,126 @@ int32_t run_locdit(
     const VoiceTensorIn*       inputs,  uint32_t n_in,
     const VoiceTensorOut*      outputs, uint32_t n_out
 ) {
+    if (params->seq_pos != 0u) {
+        return set_handle_error(
+            h, VOICE_ACCEL_ERR_INVALID,
+            "voice_accel_run_v3(" + h->subgraph_id + "): stateless LocDiT requires seq_pos=0");
+    }
     const uint32_t B = params->batch_size;
     if (B == 0u || B > h->static_batch) {
         return set_handle_error(
             h, VOICE_ACCEL_ERR_UNSUP,
-            "voice_accel_run(" + h->subgraph_id + "): batch_size=" + std::to_string(B) +
+            "voice_accel_run_v3(" + h->subgraph_id + "): batch_size=" + std::to_string(B) +
                 " unsupported (allowed 1.." + std::to_string(h->static_batch) + ")");
     }
-    if (params->steps == 0u || params->steps > 100u) {
-        return set_handle_error(h, VOICE_ACCEL_ERR_INVALID,
-                                "voice_accel_run: steps must be in [1, 100]");
-    }
 
+    const VoiceTensorIn* t_x = nullptr;
     const VoiceTensorIn* t_mu = nullptr;
     const VoiceTensorIn* t_cond = nullptr;
-    const VoiceTensorIn* t_noise = nullptr;
+    const VoiceTensorIn* t_sin_t = nullptr;
+    const VoiceTensorIn* t_sin_dt = nullptr;
     for (uint32_t i = 0; i < n_in; ++i) {
         if (inputs[i].name == nullptr || inputs[i].data == nullptr) continue;
-        if (std::strcmp(inputs[i].name, "mu") == 0) t_mu = &inputs[i];
-        else if (std::strcmp(inputs[i].name, "prefix_cond") == 0) t_cond = &inputs[i];
-        else if (std::strcmp(inputs[i].name, "init_noise") == 0) t_noise = &inputs[i];
+        if (std::strcmp(inputs[i].name, "x_in") == 0) t_x = &inputs[i];
+        else if (std::strcmp(inputs[i].name, "mu_in") == 0) t_mu = &inputs[i];
+        else if (std::strcmp(inputs[i].name, "cond_in") == 0) t_cond = &inputs[i];
+        else if (std::strcmp(inputs[i].name, "sin_t") == 0) t_sin_t = &inputs[i];
+        else if (std::strcmp(inputs[i].name, "sin_dt") == 0) t_sin_dt = &inputs[i];
     }
 
-    const VoiceTensorOut* t_out = nullptr;
+    const VoiceTensorOut* t_vel = nullptr;
     for (uint32_t i = 0; i < n_out; ++i) {
         if (outputs[i].name == nullptr || outputs[i].data == nullptr) continue;
-        if (std::strcmp(outputs[i].name, "out_patch") == 0) t_out = &outputs[i];
+        if (std::strcmp(outputs[i].name, "vel_out") == 0) t_vel = &outputs[i];
     }
 
-    if (t_mu == nullptr || t_cond == nullptr || t_noise == nullptr || t_out == nullptr) {
-        return set_handle_error(h, VOICE_ACCEL_ERR_INVALID,
-                                "voice_accel_run: missing required LocDiT tensor (need mu, prefix_cond, init_noise, out_patch)");
-    }
-
-    const size_t active_mu = static_cast<size_t>(B) * kMuElems;
-    const size_t active_patch = static_cast<size_t>(B) * kPatchElems;
-    if (tensor_numel(t_mu->rank, t_mu->dims) != active_mu ||
-        tensor_numel(t_cond->rank, t_cond->dims) != active_patch ||
-        tensor_numel(t_noise->rank, t_noise->dims) != active_patch ||
-        tensor_numel(t_out->rank, t_out->dims) != active_patch) {
+    if (t_x == nullptr || t_mu == nullptr || t_cond == nullptr ||
+        t_sin_t == nullptr || t_sin_dt == nullptr || t_vel == nullptr) {
         return set_handle_error(
             h, VOICE_ACCEL_ERR_INVALID,
-            "voice_accel_run(" + h->subgraph_id + "): tensor shape mismatch for batch_size=" +
-                std::to_string(B));
+            "voice_accel_run_v3: missing required single-step LocDiT tensor "
+            "(need x_in, mu_in, cond_in, sin_t, sin_dt, vel_out)");
+    }
+
+    // Validate exact native ONNX/QNN tensor ranks & dimensions:
+    //   B1: x_in/cond_in=[4,64], mu_in=[2,1024], sin_t/sin_dt=[1,1024], vel_out=[8,64]
+    //   B4: x_in/cond_in=[N,4,64], mu_in=[N,2,1024], sin_t/sin_dt=[1,1024], vel_out=[N,8,64]
+    //       where N is either `h->static_batch` (pre-padded) or active `B`.
+    if (t_sin_t->rank != 2u || t_sin_t->dims[0] != 1u || t_sin_t->dims[1] != kHiddenDim ||
+        t_sin_dt->rank != 2u || t_sin_dt->dims[0] != 1u || t_sin_dt->dims[1] != kHiddenDim) {
+        return set_handle_error(
+            h, VOICE_ACCEL_ERR_INVALID,
+            "voice_accel_run_v3(" + h->subgraph_id + "): sin_t/sin_dt must be rank-2 [1, 1024]");
+    }
+
+    uint32_t copy_lanes = B;
+    if (h->static_batch == 1u) {
+        if (t_x->rank != 2u || t_x->dims[0] != kPatchSize || t_x->dims[1] != kFeatDim ||
+            t_cond->rank != 2u || t_cond->dims[0] != kPatchSize || t_cond->dims[1] != kFeatDim ||
+            t_mu->rank != 2u || t_mu->dims[0] != 2u || t_mu->dims[1] != kHiddenDim ||
+            t_vel->rank != 2u || t_vel->dims[0] != 2u * kPatchSize || t_vel->dims[1] != kFeatDim) {
+            return set_handle_error(
+                h, VOICE_ACCEL_ERR_INVALID,
+                "voice_accel_run_v3(" + h->subgraph_id + "): B1 single-step tensor shape mismatch");
+        }
+    } else {
+        const uint32_t n_lanes = t_x->dims[0];
+        if ((n_lanes != B && n_lanes != h->static_batch) ||
+            t_x->rank != 3u || t_x->dims[1] != kPatchSize || t_x->dims[2] != kFeatDim ||
+            t_cond->rank != 3u || t_cond->dims[0] != n_lanes || t_cond->dims[1] != kPatchSize || t_cond->dims[2] != kFeatDim ||
+            t_mu->rank != 3u || t_mu->dims[0] != n_lanes || t_mu->dims[1] != 2u || t_mu->dims[2] != kHiddenDim ||
+            t_vel->rank != 3u || t_vel->dims[0] != n_lanes || t_vel->dims[1] != 2u * kPatchSize || t_vel->dims[2] != kFeatDim) {
+            return set_handle_error(
+                h, VOICE_ACCEL_ERR_INVALID,
+                "voice_accel_run_v3(" + h->subgraph_id + "): B4 single-step tensor shape mismatch");
+        }
+        copy_lanes = n_lanes;
+    }
+
+    const size_t copy_x = static_cast<size_t>(copy_lanes) * kPatchElems;
+    const size_t copy_mu = static_cast<size_t>(copy_lanes) * kMuElems;
+    const size_t copy_vel = static_cast<size_t>(copy_lanes) * kVelElems;
+    if (!all_finite(t_x->data, copy_x) || !all_finite(t_mu->data, copy_mu) ||
+        !all_finite(t_cond->data, copy_x) || !all_finite(t_sin_t->data, kHiddenDim) ||
+        !all_finite(t_sin_dt->data, kHiddenDim)) {
+        return set_handle_error(
+            h, VOICE_ACCEL_ERR_INVALID,
+            "voice_accel_run_v3(" + h->subgraph_id + "): non-finite input tensor element");
     }
 
     std::lock_guard<std::mutex> lock(h->run_mu);
 
-    // Copy active lanes [0..B) and cleanly zero-pad unused lanes [B..static_batch).
-    std::memcpy(h->mu_buf.data(), t_mu->data, active_mu * sizeof(float));
-    std::memcpy(h->cond_buf.data(), t_cond->data, active_patch * sizeof(float));
-    std::memcpy(h->x_buf.data(), t_noise->data, active_patch * sizeof(float));
-    if (B < h->static_batch) {
-        std::fill(h->mu_buf.begin() + static_cast<std::ptrdiff_t>(active_mu), h->mu_buf.end(), 0.0f);
-        std::fill(h->cond_buf.begin() + static_cast<std::ptrdiff_t>(active_patch), h->cond_buf.end(), 0.0f);
-        std::fill(h->x_buf.begin() + static_cast<std::ptrdiff_t>(active_patch), h->x_buf.end(), 0.0f);
+    std::memcpy(h->x_buf.data(), t_x->data, copy_x * sizeof(float));
+    std::memcpy(h->mu_buf.data(), t_mu->data, copy_mu * sizeof(float));
+    std::memcpy(h->cond_buf.data(), t_cond->data, copy_x * sizeof(float));
+    std::memcpy(h->sin_t_buf.data(), t_sin_t->data, kHiddenDim * sizeof(float));
+    std::memcpy(h->sin_dt_buf.data(), t_sin_dt->data, kHiddenDim * sizeof(float));
+    if (copy_lanes < h->static_batch) {
+        std::fill(h->x_buf.begin() + static_cast<std::ptrdiff_t>(copy_x), h->x_buf.end(), 0.0f);
+        std::fill(h->mu_buf.begin() + static_cast<std::ptrdiff_t>(copy_mu), h->mu_buf.end(), 0.0f);
+        std::fill(h->cond_buf.begin() + static_cast<std::ptrdiff_t>(copy_x), h->cond_buf.end(), 0.0f);
     }
-
-    const uint32_t steps = params->steps;
-    const bool use_cfg_zero = (params->use_cfg_zero_star != 0u);
-    const float cfg_scale = params->cfg_scale;
-
-    // Exact VoxCPM2 Sway time schedule matching crates/voice-models/src/voxcpm15.rs:cfm_sway_t_span
-    float t_span[101];
-    for (uint32_t k = 0; k <= steps; ++k) {
-        const float u = 1.0f - static_cast<float>(k) / static_cast<float>(steps);
-        t_span[k] = u + 1.0f * (std::cos(static_cast<float>(kPi * 0.5) * u) - 1.0f + u);
-    }
-    const uint32_t zero_init_steps = std::max<uint32_t>(
-        1u, static_cast<uint32_t>(static_cast<float>(steps + 1u) * 0.04f));
 
     try {
         Ort::RunOptions run_opts;
         const char* perf_mode = resolve_perf_mode(params->perf_hint);
         run_opts.AddConfigEntry(kOrtRunOptionsConfigQnnPerfMode, perf_mode);
 
-        float t = t_span[0];
-        float dt = t_span[0] - t_span[1];
+        h->session->Run(
+            run_opts,
+            kLocDiTInputNames,
+            h->dit_in_tensors.data(),
+            5,
+            kLocDiTOutputNames,
+            &h->out_tensor,
+            1);
 
-        for (uint32_t step = 1; step <= steps; ++step) {
-            if (!(use_cfg_zero && step <= zero_init_steps)) {
-                sinusoidal_pos_emb(t, kHiddenDim, 1000.0f, h->sin_t_buf.data());
-
-                h->session->Run(
-                    run_opts,
-                    kLocDiTInputNames,
-                    h->dit_in_tensors.data(),
-                    5,
-                    kLocDiTOutputNames,
-                    &h->out_tensor,
-                    1);
-
-                // Per-lane independent CFG-Zero* scaling & Euler step:
-                // vel_buf layout is [B_static, 8, 64] -> lane b has pos=[b*512..+256), neg=[b*512+256..+256).
-                for (uint32_t b = 0; b < B; ++b) {
-                    const float* pos = h->vel_buf.data() + static_cast<size_t>(b) * kVelElems;
-                    const float* neg = pos + kPatchElems;
-                    float* x_lane = h->x_buf.data() + static_cast<size_t>(b) * kPatchElems;
-
-                    float st_star = 1.0f;
-                    if (use_cfg_zero) {
-                        double dot = 0.0;
-                        double norm2 = 0.0;
-                        for (size_t j = 0; j < kPatchElems; ++j) {
-                            const double p = static_cast<double>(pos[j]);
-                            const double n = static_cast<double>(neg[j]);
-                            dot += p * n;
-                            norm2 += n * n;
-                        }
-                        st_star = static_cast<float>(dot / (norm2 + 1e-8));
-                    }
-
-                    for (size_t j = 0; j < kPatchElems; ++j) {
-                        const float neg_s = neg[j] * st_star;
-                        const float dphi = neg_s + cfg_scale * (pos[j] - neg_s);
-                        x_lane[j] -= dt * dphi;
-                    }
-                }
-            }
-
-            t -= dt;
-            if (step < steps) {
-                dt = t - t_span[step + 1];
-            }
-        }
-
-        // Copy back only active lanes [0..B).
-        std::memcpy(t_out->data, h->x_buf.data(), active_patch * sizeof(float));
+        std::memcpy(t_vel->data, h->vel_buf.data(), copy_vel * sizeof(float));
         h->last_error.clear();
         return VOICE_ACCEL_OK;
     } catch (const std::exception& e) {
         return set_handle_error(h, VOICE_ACCEL_ERR_RUNTIME,
-                                std::string("voice_accel_run(") + h->subgraph_id + "): " + e.what());
+                                std::string("voice_accel_run_v3(") + h->subgraph_id + "): " + e.what());
     }
 }
 
@@ -597,6 +602,11 @@ int32_t run_locenc(
     const VoiceTensorIn*       inputs,  uint32_t n_in,
     const VoiceTensorOut*      outputs, uint32_t n_out
 ) {
+    if (params->seq_pos != 0u) {
+        return set_handle_error(
+            h, VOICE_ACCEL_ERR_INVALID,
+            "voice_accel_run_v3(" + h->subgraph_id + "): stateless LocEnc requires seq_pos=0");
+    }
     const uint32_t B = params->batch_size;
     if (B == 0u || B > h->static_batch) {
         return set_handle_error(
@@ -884,23 +894,31 @@ int32_t run_lm_shard(
 
 extern "C" {
 
-VOICE_PLUGIN_EXPORT int32_t voice_accel_probe_v2(
+VOICE_PLUGIN_EXPORT int32_t voice_accel_probe_v3(
     const char*     runtime_dir,
-    uint16_t        target_arch,
+    const char*     requested_target_tag,
     VoiceAccelInfo* out_info
 ) {
-    std::string err;
-    int32_t rc = probe_internal(runtime_dir, target_arch, out_info, &err);
-    if (rc != VOICE_ACCEL_OK) {
-        VOICE_QNN_LOGW("probe failed: %s", err.c_str());
-        set_global_error(err);
-    } else {
-        set_global_error("");
+    try {
+        std::string err;
+        int32_t rc = probe_internal(runtime_dir, requested_target_tag, out_info, &err);
+        if (rc != VOICE_ACCEL_OK) {
+            VOICE_QNN_LOGW("probe_v3 failed: %s", err.c_str());
+            set_global_error(err);
+        } else {
+            set_global_error("");
+        }
+        return rc;
+    } catch (const std::exception& e) {
+        set_global_error(std::string("voice_accel_probe_v3: ") + e.what());
+        return VOICE_ACCEL_ERR_RUNTIME;
+    } catch (...) {
+        set_global_error("voice_accel_probe_v3: unknown C++ exception");
+        return VOICE_ACCEL_ERR_RUNTIME;
     }
-    return rc;
 }
 
-VOICE_PLUGIN_EXPORT int32_t voice_accel_prepare_cache(
+VOICE_PLUGIN_EXPORT int32_t voice_accel_prepare_cache_v3(
     const char* runtime_dir,
     const char* source_path,
     const char* out_ctx_path,
@@ -977,12 +995,16 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_prepare_cache(
         return VOICE_ACCEL_OK;
     } catch (const std::exception& e) {
         ::unlink(tmp_path.c_str());
-        set_global_error(std::string("voice_accel_prepare_cache: ") + e.what());
+        set_global_error(std::string("voice_accel_prepare_cache_v3: ") + e.what());
+        return VOICE_ACCEL_ERR_RUNTIME;
+    } catch (...) {
+        ::unlink(tmp_path.c_str());
+        set_global_error("voice_accel_prepare_cache_v3: unknown C++ exception");
         return VOICE_ACCEL_ERR_RUNTIME;
     }
 }
 
-VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v2(
+VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
     const char*                 runtime_dir,
     const char*                 cache_dir,
     const uint8_t               model_fp[16],
@@ -990,30 +1012,35 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v2(
     const VoiceAccelOpenConfig* config,
     void**                      out_handle
 ) {
+    if (out_handle != nullptr) {
+        *out_handle = nullptr;
+    }
     if (runtime_dir == nullptr || runtime_dir[0] == '\0' ||
         model_fp == nullptr ||
         subgraph_id == nullptr || subgraph_id[0] == '\0' ||
         config == nullptr ||
         out_handle == nullptr) {
-        set_global_error("voice_accel_open_v2: invalid NULL/empty argument");
+        set_global_error("voice_accel_open_v3: invalid NULL/empty argument");
         return VOICE_ACCEL_ERR_INVALID;
     }
-    *out_handle = nullptr;
 
     if (config->abi_version != VOICE_ACCEL_ABI_VERSION) {
-        set_global_error("voice_accel_open_v2: unsupported config abi_version=" +
+        set_global_error("voice_accel_open_v3: unsupported config abi_version=" +
                          std::to_string(config->abi_version) + " (expected " +
                          std::to_string(VOICE_ACCEL_ABI_VERSION) + ")");
         return VOICE_ACCEL_ERR_UNSUP;
     }
-    if (config->reserved != 0u) {
-        set_global_error("voice_accel_open_v2: non-zero config.reserved=" +
-                         std::to_string(config->reserved));
+    if (config->flags != 0u || config->reserved != 0u) {
+        set_global_error("voice_accel_open_v3: non-zero config.flags/reserved");
+        return VOICE_ACCEL_ERR_INVALID;
+    }
+    if (::strnlen(config->target_tag, sizeof(config->target_tag)) == sizeof(config->target_tag)) {
+        set_global_error("voice_accel_open_v3: config.target_tag missing NUL terminator");
         return VOICE_ACCEL_ERR_INVALID;
     }
     const char* init_perf = resolve_perf_mode(config->initial_perf_hint);
     if (init_perf == nullptr) {
-        set_global_error("voice_accel_open_v2: invalid initial_perf_hint=" +
+        set_global_error("voice_accel_open_v3: invalid initial_perf_hint=" +
                          std::to_string(config->initial_perf_hint));
         return VOICE_ACCEL_ERR_INVALID;
     }
@@ -1021,16 +1048,21 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v2(
     const std::string sg(subgraph_id);
     SubgraphKind kind = SubgraphKind::LocDiTB1;
     if (!parse_subgraph_kind(sg, &kind)) {
-        set_global_error("voice_accel_open_v2: unsupported subgraph_id '" + sg + "'");
+        set_global_error("voice_accel_open_v3: unsupported subgraph_id '" + sg + "'");
         return VOICE_ACCEL_ERR_UNSUP;
     }
 
     VoiceAccelInfo info{};
     std::string probe_err;
-    int32_t prc = probe_internal(runtime_dir, config->target_arch, &info, &probe_err);
+    int32_t prc = probe_internal(runtime_dir, config->target_tag, &info, &probe_err);
     if (prc != VOICE_ACCEL_OK) {
         set_global_error(probe_err);
         return prc;
+    }
+    uint16_t probed_arch = 0;
+    if (!parse_qnn_target_tag(info.target_tag, &probed_arch)) {
+        set_global_error("voice_accel_open_v3: invalid probed target_tag");
+        return VOICE_ACCEL_ERR_RUNTIME;
     }
 
     const std::string rdir(runtime_dir);
@@ -1060,25 +1092,25 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v2(
     std::string load_path;
     if (!src_onnx.empty()) {
         const std::string graph_id = voice_qnn::compute_graph_export_identity(
-            rdir, model_fp, sg, info.hexagon_arch, static_cast<uint32_t>(ORT_API_VERSION), src_onnx);
+            rdir, model_fp, sg, probed_arch, static_cast<uint32_t>(ORT_API_VERSION), src_onnx);
         if (graph_id.empty()) {
-            set_global_error("voice_accel_open: failed to hash source ONNX graph: " + src_onnx);
+            set_global_error("voice_accel_open_v3: failed to hash source ONNX graph: " + src_onnx);
             return VOICE_ACCEL_ERR_IO;
         }
 
         if (!cdir.empty()) {
             const std::string fname =
-                voice_qnn::build_qnn_cache_filename(model_fp, sg, info.hexagon_arch, graph_id);
+                voice_qnn::build_qnn_cache_filename(model_fp, sg, probed_arch, graph_id);
             const std::string ctx_cache_path = join_path(cdir, fname);
             if (file_nonempty(ctx_cache_path)) {
                 load_path = ctx_cache_path;
             } else {
                 if ((info.flags & VOICE_ACCEL_FLAG_PREPARE) == 0u) {
-                    set_global_error("voice_accel_open: cache miss for graph identity " + graph_id +
+                    set_global_error("voice_accel_open_v3: cache miss for graph identity " + graph_id +
                                      " (" + src_onnx + ") and libQnnHtpPrepare.so is missing in " + rdir);
                     return VOICE_ACCEL_ERR_UNSUP;
                 }
-                int32_t crc = voice_accel_prepare_cache(rdir.c_str(), src_onnx.c_str(), ctx_cache_path.c_str(), 3u);
+                int32_t crc = voice_accel_prepare_cache_v3(rdir.c_str(), src_onnx.c_str(), ctx_cache_path.c_str(), 3u);
                 if (crc != VOICE_ACCEL_OK) {
                     return crc;
                 }
@@ -1109,7 +1141,7 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v2(
         h->subgraph_id = sg;
         h->runtime_dir = rdir;
         h->model_path = load_path;
-        h->hexagon_arch = info.hexagon_arch;
+        h->hexagon_arch = probed_arch;
 
         // Optional weight-shared m=16 prefill sibling context (`<sg>.pf16.ctx.onnx`) in the same directory.
         std::string pf16_path;
@@ -1180,9 +1212,6 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v2(
             h->sin_t_buf.assign(kHiddenDim, 0.0f);
             h->sin_dt_buf.assign(kHiddenDim, 0.0f);
             h->vel_buf.assign(B * kVelElems, 0.0f);
-
-            // Precompute sin_dt once for dt = 0.0 (mean_mode = false).
-            sinusoidal_pos_emb(0.0f, kHiddenDim, 1000.0f, h->sin_dt_buf.data());
 
             const std::array<int64_t, 2> shape_sin{1, 1024};
             if (kind == SubgraphKind::LocDiTB1) {
@@ -1498,58 +1527,73 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v2(
         }
 
         const bool has_pf16 = (h->lm_pf16_session != nullptr);
+        (void)has_pf16;
         *out_handle = h.release();
         set_global_error("");
         VOICE_QNN_LOGI("opened %s on qnn-htp-v%u (batch=%u, pf16=%s, graph=%s)",
                        sg.c_str(),
-                       static_cast<unsigned>(info.hexagon_arch),
+                       static_cast<unsigned>(probed_arch),
                        static_cast<unsigned>(B),
                        has_pf16 ? "on" : "off",
                        load_path.c_str());
         return VOICE_ACCEL_OK;
     } catch (const std::exception& e) {
-        const std::string msg = std::string("voice_accel_open(") + sg + "): " + e.what();
+        const std::string msg = std::string("voice_accel_open_v3(") + sg + "): " + e.what();
+        VOICE_QNN_LOGW("%s", msg.c_str());
+        set_global_error(msg);
+        return VOICE_ACCEL_ERR_RUNTIME;
+    } catch (...) {
+        const std::string msg = std::string("voice_accel_open_v3(") + sg + "): unknown C++ exception";
         VOICE_QNN_LOGW("%s", msg.c_str());
         set_global_error(msg);
         return VOICE_ACCEL_ERR_RUNTIME;
     }
 }
 
-VOICE_PLUGIN_EXPORT int32_t voice_accel_run(
+VOICE_PLUGIN_EXPORT int32_t voice_accel_run_v3(
     void*                      handle,
     const VoiceAccelRunParams* params,
     const VoiceTensorIn*       inputs,  uint32_t n_in,
     const VoiceTensorOut*      outputs, uint32_t n_out
 ) {
     if (handle == nullptr || params == nullptr || inputs == nullptr || outputs == nullptr) {
-        set_global_error("voice_accel_run: NULL argument");
+        set_global_error("voice_accel_run_v3: NULL argument");
         return VOICE_ACCEL_ERR_INVALID;
     }
     auto* h = static_cast<QnnPluginHandle*>(handle);
-    if (params->reserved[0] != 0u || params->reserved[1] != 0u) {
-        return set_handle_error(h, VOICE_ACCEL_ERR_INVALID, "voice_accel_run: non-zero params.reserved");
+    if (params->flags != 0u ||
+        params->reserved[0] != 0u || params->reserved[1] != 0u ||
+        params->reserved[2] != 0u || params->reserved[3] != 0u) {
+        return set_handle_error(h, VOICE_ACCEL_ERR_INVALID, "voice_accel_run_v3: non-zero params.flags/reserved");
     }
     if (resolve_perf_mode(params->perf_hint) == nullptr) {
         return set_handle_error(
             h, VOICE_ACCEL_ERR_INVALID,
-            "voice_accel_run: invalid perf_hint=" + std::to_string(params->perf_hint));
+            "voice_accel_run_v3: invalid perf_hint=" + std::to_string(params->perf_hint));
     }
-    if (is_locdit_kind(h->kind)) {
-        return run_locdit(h, params, inputs, n_in, outputs, n_out);
+    try {
+        if (is_locdit_kind(h->kind)) {
+            return run_locdit(h, params, inputs, n_in, outputs, n_out);
+        }
+        if (is_lm_kind(h->kind)) {
+            return run_lm_shard(h, params, inputs, n_in, outputs, n_out);
+        }
+        return run_locenc(h, params, inputs, n_in, outputs, n_out);
+    } catch (const std::exception& e) {
+        return set_handle_error(h, VOICE_ACCEL_ERR_RUNTIME,
+                                std::string("voice_accel_run_v3: ") + e.what());
+    } catch (...) {
+        return set_handle_error(h, VOICE_ACCEL_ERR_RUNTIME, "voice_accel_run_v3: unknown C++ exception");
     }
-    if (is_lm_kind(h->kind)) {
-        return run_lm_shard(h, params, inputs, n_in, outputs, n_out);
-    }
-    return run_locenc(h, params, inputs, n_in, outputs, n_out);
 }
 
-VOICE_PLUGIN_EXPORT void voice_accel_close(void* handle) {
+VOICE_PLUGIN_EXPORT void voice_accel_close_v3(void* handle) {
     if (handle == nullptr) return;
     auto* h = static_cast<QnnPluginHandle*>(handle);
     delete h;
 }
 
-VOICE_PLUGIN_EXPORT const char* voice_accel_last_error(void* handle) {
+VOICE_PLUGIN_EXPORT const char* voice_accel_last_error_v3(void* handle) {
     if (handle != nullptr) {
         auto* h = static_cast<QnnPluginHandle*>(handle);
         return h->last_error.c_str();

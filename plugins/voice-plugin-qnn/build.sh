@@ -102,7 +102,7 @@ echo ""
 echo "[verify] Exported dynamic symbols (nm -D --defined-only):"
 EXPORTED=$("${NM}" -D --defined-only "${OUT_SO}" | awk '{print $3}')
 echo "${EXPORTED}"
-for req in voice_accel_probe_v2 voice_accel_open_v2 voice_accel_run voice_accel_close voice_accel_last_error; do
+for req in voice_accel_probe_v3 voice_accel_open_v3 voice_accel_run_v3 voice_accel_close_v3 voice_accel_last_error_v3; do
     if ! grep -qx "${req}" <<< "${EXPORTED}"; then
         echo "ERROR: Missing required plugin symbol: ${req}" >&2
         exit 1

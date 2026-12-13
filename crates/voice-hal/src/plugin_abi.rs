@@ -1,14 +1,16 @@
-//! Safe Rust FFI bindings and lazy `dlopen` loader for `voice_accel_plugin.h` (`v2`).
+//! Safe Rust FFI bindings and lazy `dlopen` loader for `voice_accel_plugin.h` (`v3`).
 //!
 //! Core `libvoice_engine.so` never links vendor NPU SDKs directly; optional accelerator
-//! plugins (e.g. `libvoice_plugin_qnn.so`) are loaded lazily at runtime via this 6-function
-//! C-ABI and gracefully fall back to CPU whenever unavailable.
+//! plugins (`libvoice_plugin_<backend>.so`) are loaded lazily at runtime via this 6-function
+//! versioned C-ABI (`*_v3`) and gracefully fall back to CPU whenever unavailable.
 
+use std::collections::HashSet;
 use std::ffi::{c_char, c_void, CStr, CString};
+use std::mem::{offset_of, size_of};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-pub const VOICE_ACCEL_ABI_VERSION: u32 = 2;
+pub const VOICE_ACCEL_ABI_VERSION: u32 = 3;
 
 pub const VOICE_ACCEL_OK: i32 = 0;
 pub const VOICE_ACCEL_ERR_INVALID: i32 = -1;
@@ -19,11 +21,130 @@ pub const VOICE_ACCEL_ERR_RUNTIME: i32 = -4;
 pub const VOICE_ACCEL_FLAG_BALANCED: u32 = 1 << 0;
 pub const VOICE_ACCEL_FLAG_ZERO_COPY: u32 = 1 << 1;
 pub const VOICE_ACCEL_FLAG_PREPARE: u32 = 1 << 2;
+pub const VOICE_ACCEL_FLAG_NATIVE_W4A16: u32 = 1 << 3;
+pub const VOICE_ACCEL_KNOWN_FLAGS_MASK: u32 = VOICE_ACCEL_FLAG_BALANCED
+    | VOICE_ACCEL_FLAG_ZERO_COPY
+    | VOICE_ACCEL_FLAG_PREPARE
+    | VOICE_ACCEL_FLAG_NATIVE_W4A16;
+
+/// Hard upper bound on `max_batch` accepted from an external plugin before host scratch allocation.
+pub const MAX_PLUGIN_BATCH: u32 = 64;
 
 pub const QNN_PLUGIN_FILENAME: &str = "libvoice_plugin_qnn.so";
 
+/// Ordered backend discovery priority for co-located `libvoice_plugin_<backend>.so` binaries.
+pub const DEFAULT_PLUGIN_BACKENDS: &[&str] = &["qnn", "litert", "vulkan"];
+
+/// Build canonical shared library filename `libvoice_plugin_<backend_id>.so`.
+pub fn plugin_filename_for_backend(backend_id: &str) -> Result<String, String> {
+    if !is_valid_backend_id(backend_id) {
+        return Err(format!("invalid backend_id `{backend_id}`"));
+    }
+    Ok(format!("libvoice_plugin_{backend_id}.so"))
+}
+
+/// Validate a fixed-width ASCII `backend_id` (`[a-z0-9_]+`, 1..=23 bytes).
+pub fn is_valid_backend_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() < 24
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Validate a `target_tag` (`<backend_id>:<subtag>`, 3..=31 bytes, strict ASCII, no path separators).
+pub fn is_valid_target_tag(tag: &str) -> bool {
+    if tag.is_empty() || tag.len() >= 32 {
+        return false;
+    }
+    let Some((backend, subtag)) = tag.split_once(':') else {
+        return false;
+    };
+    if !is_valid_backend_id(backend) || subtag.is_empty() || subtag.contains("..") {
+        return false;
+    }
+    subtag.bytes().all(|b| {
+        b.is_ascii_lowercase()
+            || b.is_ascii_digit()
+            || matches!(b, b'_' | b'.' | b'-')
+    })
+}
+
+/// Validate a human-readable `backend_name` (1..=31 bytes, printable non-whitespace ASCII,
+/// no path separators or control characters).
+pub fn is_valid_backend_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() < 32
+        && !name.contains("..")
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':')
+        })
+}
+
+/// Parse Qualcomm Hexagon generation from a `"qnn:vNN"` target tag.
+pub fn parse_qnn_target_arch(target_tag: &str) -> Option<u16> {
+    let suffix = target_tag.strip_prefix("qnn:v")?;
+    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let arch = suffix.parse::<u16>().ok()?;
+    if arch > 0 {
+        Some(arch)
+    } else {
+        None
+    }
+}
+
+/// Discover candidate `(backend_id, so_path)` pairs inside `plugin_dir` in priority order.
+///
+/// Known backends in `priority_order` are checked first; any additional valid
+/// `libvoice_plugin_<backend>.so` files in `plugin_dir` are appended in deterministic lexical order.
+pub fn discover_plugin_candidates(
+    plugin_dir: &Path,
+    priority_order: &[&str],
+) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    for &backend in priority_order {
+        if !is_valid_backend_id(backend) || !seen.insert(backend.to_string()) {
+            continue;
+        }
+        let candidate = plugin_dir.join(format!("libvoice_plugin_{backend}.so"));
+        if candidate.is_file() {
+            out.push((backend.to_string(), candidate));
+        }
+    }
+
+    if let Ok(entries) = std::fs::read_dir(plugin_dir) {
+        let mut extras: Vec<(String, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(rest) = name.strip_prefix("libvoice_plugin_") else {
+                continue;
+            };
+            let Some(backend) = rest.strip_suffix(".so") else {
+                continue;
+            };
+            if is_valid_backend_id(backend) && seen.insert(backend.to_string()) {
+                extras.push((backend.to_string(), path));
+            }
+        }
+        extras.sort_by(|a, b| a.0.cmp(&b.0));
+        out.extend(extras);
+    }
+
+    out
+}
+
 /// Discover the directory containing the currently loaded `libvoice_engine.so` (Android's
-/// `nativeLibraryDir`) when a sibling `libvoice_plugin_qnn.so` is packaged alongside it.
+/// `nativeLibraryDir`) when at least one sibling `libvoice_plugin_<backend>.so` is packaged
+/// alongside it.
 ///
 /// Avoids mutating process-global environment variables (`Os.setenv`) from multithreaded Android
 /// apps. Returns `None` on non-Android targets (CLI and tests pass an explicit `plugin_dir`).
@@ -47,7 +168,7 @@ pub fn discover_sibling_plugin_dir() -> Option<PathBuf> {
     // Safety: `dli_fname` is a non-null, NUL-terminated path owned by the dynamic linker.
     let fname = unsafe { CStr::from_ptr(info.dli_fname) };
     let dir = Path::new(std::ffi::OsStr::from_bytes(fname.to_bytes())).parent()?;
-    if dir.join(QNN_PLUGIN_FILENAME).is_file() {
+    if !discover_plugin_candidates(dir, DEFAULT_PLUGIN_BACKENDS).is_empty() {
         Some(dir.to_path_buf())
     } else {
         None
@@ -87,30 +208,62 @@ impl AccelPerfHint {
     }
 }
 
-/// Raw C-ABI struct matching `VoiceAccelInfo` in `voice_accel_plugin.h`.
+/// Raw C-ABI struct matching `VoiceAccelInfo` in `voice_accel_plugin.h` (104 bytes).
 #[derive(Debug, Clone, Copy, Default)]
 #[repr(C)]
 pub struct RawVoiceAccelInfo {
     pub abi_version: u32,
     pub max_batch: u32,
     pub flags: u32,
-    pub hexagon_arch: u16,
-    pub reserved: u16,
+    pub reserved: u32,
+    pub backend_id: [c_char; 24],
+    pub target_tag: [c_char; 32],
     pub backend_name: [c_char; 32],
 }
 
-/// Safe validated accelerator capability metadata returned by `voice_accel_probe`.
+/// Safe validated accelerator capability metadata returned by `voice_accel_probe_v3`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccelInfo {
     pub abi_version: u32,
     pub max_batch: u32,
     pub flags: u32,
-    pub hexagon_arch: u16,
+    pub backend_id: String,
+    pub target_tag: String,
     pub backend_name: String,
 }
 
+fn decode_c_fixed_ascii<const N: usize>(field_name: &str, buf: &[c_char; N]) -> Result<String, String> {
+    let nul_pos = buf
+        .iter()
+        .position(|&c| c == 0)
+        .ok_or_else(|| format!("plugin `{field_name}` is missing NUL terminator"))?;
+    let bytes: Vec<u8> = buf[..nul_pos].iter().map(|&c| c as u8).collect();
+    if !bytes.is_ascii() {
+        return Err(format!("plugin `{field_name}` contains non-ASCII bytes"));
+    }
+    String::from_utf8(bytes).map_err(|_| format!("plugin `{field_name}` is not valid UTF-8"))
+}
+
+fn encode_c_fixed_ascii<const N: usize>(field_name: &str, s: &str) -> Result<[c_char; N], String> {
+    if !s.is_ascii() || s.as_bytes().contains(&0) {
+        return Err(format!("`{field_name}` must be NUL-free ASCII"));
+    }
+    if s.len() >= N {
+        return Err(format!(
+            "`{field_name}` length {} exceeds fixed buffer capacity {}",
+            s.len(),
+            N - 1
+        ));
+    }
+    let mut out = [0 as c_char; N];
+    for (dst, &b) in out.iter_mut().zip(s.as_bytes().iter()) {
+        *dst = b as c_char;
+    }
+    Ok(out)
+}
+
 impl AccelInfo {
-    /// Validate and convert a raw `VoiceAccelInfo` returned by a plugin.
+    /// Validate and convert a raw `VoiceAccelInfo` returned by `voice_accel_probe_v3`.
     pub fn validate_raw(raw: &RawVoiceAccelInfo) -> Result<Self, String> {
         if raw.abi_version != VOICE_ACCEL_ABI_VERSION {
             return Err(format!(
@@ -118,27 +271,50 @@ impl AccelInfo {
                 raw.abi_version, VOICE_ACCEL_ABI_VERSION
             ));
         }
-        if raw.max_batch == 0 {
-            return Err("plugin reported invalid max_batch=0".to_string());
+        if raw.reserved != 0 {
+            return Err(format!(
+                "plugin reported non-zero VoiceAccelInfo.reserved={}",
+                raw.reserved
+            ));
         }
-        let nul_pos = raw
-            .backend_name
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(raw.backend_name.len());
-        let bytes: Vec<u8> = raw.backend_name[..nul_pos]
-            .iter()
-            .map(|&c| c as u8)
-            .collect();
-        let backend_name = String::from_utf8_lossy(&bytes).trim().to_string();
-        if backend_name.is_empty() {
-            return Err("plugin reported empty backend_name".to_string());
+        if (raw.flags & !VOICE_ACCEL_KNOWN_FLAGS_MASK) != 0 {
+            return Err(format!(
+                "plugin reported unknown VoiceAccelInfo.flags=0x{:08x}",
+                raw.flags
+            ));
+        }
+        if raw.max_batch == 0 || raw.max_batch > MAX_PLUGIN_BATCH {
+            return Err(format!(
+                "plugin reported invalid max_batch={} (allowed 1..={MAX_PLUGIN_BATCH})",
+                raw.max_batch
+            ));
+        }
+        let backend_id = decode_c_fixed_ascii("backend_id", &raw.backend_id)?;
+        if !is_valid_backend_id(&backend_id) {
+            return Err(format!("plugin reported invalid backend_id `{backend_id}`"));
+        }
+        let target_tag = decode_c_fixed_ascii("target_tag", &raw.target_tag)?;
+        if !is_valid_target_tag(&target_tag) {
+            return Err(format!("plugin reported invalid target_tag `{target_tag}`"));
+        }
+        let tag_prefix = target_tag.split(':').next().unwrap_or("");
+        if tag_prefix != backend_id {
+            return Err(format!(
+                "plugin target_tag `{target_tag}` prefix `{tag_prefix}` does not match backend_id `{backend_id}`"
+            ));
+        }
+        let backend_name = decode_c_fixed_ascii("backend_name", &raw.backend_name)?;
+        if !is_valid_backend_name(&backend_name) {
+            return Err(format!(
+                "plugin reported invalid backend_name `{backend_name}`"
+            ));
         }
         Ok(Self {
             abi_version: raw.abi_version,
             max_batch: raw.max_batch,
             flags: raw.flags,
-            hexagon_arch: raw.hexagon_arch,
+            backend_id,
+            target_tag,
             backend_name,
         })
     }
@@ -149,6 +325,15 @@ impl AccelInfo {
 
     pub const fn supports_prepare(&self) -> bool {
         (self.flags & VOICE_ACCEL_FLAG_PREPARE) != 0
+    }
+
+    pub const fn supports_native_w4a16(&self) -> bool {
+        (self.flags & VOICE_ACCEL_FLAG_NATIVE_W4A16) != 0
+    }
+
+    /// Extract numeric Hexagon arch when `target_tag` is `"qnn:vNN"`.
+    pub fn hexagon_arch(&self) -> Option<u16> {
+        parse_qnn_target_arch(&self.target_tag)
     }
 }
 
@@ -218,74 +403,94 @@ pub struct AccelTensorOut {
     pub dims: [u32; 4],
 }
 
-/// Raw C-ABI struct matching `VoiceAccelOpenConfig` in `voice_accel_plugin.h`.
+/// Raw C-ABI struct matching `VoiceAccelOpenConfig` in `voice_accel_plugin.h` (48 bytes).
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
 pub struct AccelOpenConfig {
     pub abi_version: u32,
-    pub target_arch: u16,
-    pub reserved: u16,
     pub initial_perf_hint: u32,
+    pub flags: u32,
+    pub reserved: u32,
+    pub target_tag: [c_char; 32],
 }
 
 impl AccelOpenConfig {
-    pub const fn new(target_arch: u16, initial_perf_hint: AccelPerfHint) -> Self {
-        Self {
-            abi_version: VOICE_ACCEL_ABI_VERSION,
-            target_arch,
-            reserved: 0,
-            initial_perf_hint: initial_perf_hint.as_u32(),
+    pub fn new(target_tag: &str, initial_perf_hint: AccelPerfHint) -> Result<Self, String> {
+        if !is_valid_target_tag(target_tag) {
+            return Err(format!("invalid open target_tag `{target_tag}`"));
         }
+        Ok(Self {
+            abi_version: VOICE_ACCEL_ABI_VERSION,
+            initial_perf_hint: initial_perf_hint.as_u32(),
+            flags: 0,
+            reserved: 0,
+            target_tag: encode_c_fixed_ascii("target_tag", target_tag)?,
+        })
     }
 }
 
-/// Raw C-ABI struct matching `VoiceAccelRunParams` in `voice_accel_plugin.h`.
+/// Raw C-ABI struct matching `VoiceAccelRunParams` in `voice_accel_plugin.h` (32 bytes).
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
 pub struct AccelRunParams {
     pub batch_size: u32,
-    pub steps: u32,
-    pub cfg_scale: f32,
-    pub use_cfg_zero_star: u32,
     pub perf_hint: u32,
     pub seq_pos: u32,
-    pub reserved: [u32; 2],
+    pub flags: u32,
+    pub reserved: [u32; 4],
 }
 
 impl AccelRunParams {
-    pub const fn new(
-        batch_size: u32,
-        steps: u32,
-        cfg_scale: f32,
-        use_cfg_zero_star: bool,
-        perf_hint: AccelPerfHint,
-    ) -> Self {
+    pub const fn new(batch_size: u32, perf_hint: AccelPerfHint) -> Self {
         Self {
             batch_size,
-            steps,
-            cfg_scale,
-            use_cfg_zero_star: if use_cfg_zero_star { 1 } else { 0 },
             perf_hint: perf_hint.as_u32(),
             seq_pos: 0,
-            reserved: [0; 2],
+            flags: 0,
+            reserved: [0; 4],
         }
     }
 
     pub const fn for_lm_step(seq_pos: u32, perf_hint: AccelPerfHint) -> Self {
         Self {
             batch_size: 1,
-            steps: 0,
-            cfg_scale: 1.0,
-            use_cfg_zero_star: 0,
             perf_hint: perf_hint.as_u32(),
             seq_pos,
-            reserved: [0; 2],
+            flags: 0,
+            reserved: [0; 4],
         }
     }
 }
 
-type FnProbe = unsafe extern "C" fn(*const c_char, u16, *mut RawVoiceAccelInfo) -> i32;
-type FnOpen = unsafe extern "C" fn(
+// Compile-time layout assertions mirroring `voice_accel_plugin.h` `static_assert`s.
+const _: () = {
+    assert!(size_of::<RawVoiceAccelInfo>() == 104);
+    assert!(offset_of!(RawVoiceAccelInfo, abi_version) == 0);
+    assert!(offset_of!(RawVoiceAccelInfo, max_batch) == 4);
+    assert!(offset_of!(RawVoiceAccelInfo, flags) == 8);
+    assert!(offset_of!(RawVoiceAccelInfo, reserved) == 12);
+    assert!(offset_of!(RawVoiceAccelInfo, backend_id) == 16);
+    assert!(offset_of!(RawVoiceAccelInfo, target_tag) == 40);
+    assert!(offset_of!(RawVoiceAccelInfo, backend_name) == 72);
+
+    assert!(size_of::<AccelOpenConfig>() == 48);
+    assert!(offset_of!(AccelOpenConfig, abi_version) == 0);
+    assert!(offset_of!(AccelOpenConfig, initial_perf_hint) == 4);
+    assert!(offset_of!(AccelOpenConfig, flags) == 8);
+    assert!(offset_of!(AccelOpenConfig, reserved) == 12);
+    assert!(offset_of!(AccelOpenConfig, target_tag) == 16);
+
+    assert!(size_of::<AccelRunParams>() == 32);
+    assert!(offset_of!(AccelRunParams, batch_size) == 0);
+    assert!(offset_of!(AccelRunParams, perf_hint) == 4);
+    assert!(offset_of!(AccelRunParams, seq_pos) == 8);
+    assert!(offset_of!(AccelRunParams, flags) == 12);
+    assert!(offset_of!(AccelRunParams, reserved) == 16);
+};
+
+type FnProbeV3 =
+    unsafe extern "C" fn(*const c_char, *const c_char, *mut RawVoiceAccelInfo) -> i32;
+type FnOpenV3 = unsafe extern "C" fn(
     *const c_char,
     *const c_char,
     *const u8,
@@ -293,7 +498,7 @@ type FnOpen = unsafe extern "C" fn(
     *const AccelOpenConfig,
     *mut *mut c_void,
 ) -> i32;
-type FnRun = unsafe extern "C" fn(
+type FnRunV3 = unsafe extern "C" fn(
     *mut c_void,
     *const AccelRunParams,
     *const AccelTensorIn,
@@ -301,21 +506,22 @@ type FnRun = unsafe extern "C" fn(
     *const AccelTensorOut,
     u32,
 ) -> i32;
-type FnClose = unsafe extern "C" fn(*mut c_void);
-type FnLastError = unsafe extern "C" fn(*mut c_void) -> *const c_char;
-type FnPrepareCache =
+type FnCloseV3 = unsafe extern "C" fn(*mut c_void);
+type FnLastErrorV3 = unsafe extern "C" fn(*mut c_void) -> *const c_char;
+type FnPrepareCacheV3 =
     unsafe extern "C" fn(*const c_char, *const c_char, *const c_char, u32) -> i32;
 
-/// Dynamically loaded accelerator plugin library (`libvoice_plugin_qnn.so`).
+/// Dynamically loaded ABI v3 accelerator plugin library (`libvoice_plugin_<backend>.so`).
 pub struct AccelPluginLibrary {
     dl_handle: *mut c_void,
     plugin_dir: PathBuf,
+    so_path: PathBuf,
     info: AccelInfo,
-    fn_open: FnOpen,
-    fn_run: FnRun,
-    fn_close: FnClose,
-    fn_last_error: FnLastError,
-    fn_prepare_cache: Option<FnPrepareCache>,
+    fn_open: FnOpenV3,
+    fn_run: FnRunV3,
+    fn_close: FnCloseV3,
+    fn_last_error: FnLastErrorV3,
+    fn_prepare_cache: Option<FnPrepareCacheV3>,
 }
 
 // Safety: Function pointers and `dlopen` handles remain valid for the lifetime of
@@ -336,36 +542,67 @@ impl Drop for AccelPluginLibrary {
 }
 
 impl AccelPluginLibrary {
-    /// Lazily `dlopen` `libvoice_plugin_qnn.so` inside `plugin_dir`, resolve the 6 ABI v2 C-ABI
-    /// entry points, and verify `voice_accel_probe_v2` + `VOICE_ACCEL_ABI_VERSION == 2`.
-    pub fn load(plugin_dir: &Path) -> Result<Self, String> {
-        Self::load_for_arch(plugin_dir, None)
+    /// Load `libvoice_plugin_<backend_id>.so` inside `plugin_dir`, verifying ABI v3 symbols,
+    /// same-DSO provenance (`dladdr`), `backend_id` identity, and optional HAL `requested_target_tag`.
+    pub fn load_backend(
+        plugin_dir: &Path,
+        expected_backend_id: &str,
+        requested_target_tag: Option<&str>,
+    ) -> Result<Self, String> {
+        let filename = plugin_filename_for_backend(expected_backend_id)?;
+        let so_path = plugin_dir.join(&filename);
+        let lib = Self::load_plugin_file(
+            &so_path,
+            plugin_dir,
+            Some(expected_backend_id),
+            requested_target_tag,
+        )?;
+        Ok(lib)
     }
 
-    /// Load `libvoice_plugin_qnn.so` targeting a HAL-authoritative Hexagon `expected_arch`.
-    ///
-    /// Passes `expected_arch` directly into `voice_accel_probe_v2` via ABI v2 (zero process-global
-    /// `setenv` mutation) so the plugin only validates that exact runtime pair and rejects any
-    /// conflicting arch reported by the plugin. Old v1 plugins lack `voice_accel_probe_v2` and are
-    /// rejected safely at `dlsym` time before any plugin code is called.
-    pub fn load_for_arch(plugin_dir: &Path, expected_arch: Option<u16>) -> Result<Self, String> {
-        let so_path = plugin_dir.join(QNN_PLUGIN_FILENAME);
+    /// Convenience helper for loading `libvoice_plugin_qnn.so` for a HAL-authoritative Hexagon arch.
+    pub fn load_qnn_for_arch(plugin_dir: &Path, expected_arch: u16) -> Result<Self, String> {
+        let tag = format!("qnn:v{expected_arch}");
+        Self::load_backend(plugin_dir, "qnn", Some(&tag))
+    }
+
+    /// Lazily `dlopen` an explicit ABI v3 plugin `.so` file, verify all 5+1 `_v3` entry points
+    /// belong to the candidate DSO itself (`dladdr` `dli_fbase` match), run `voice_accel_probe_v3`,
+    /// and enforce `expected_backend_id` / `requested_target_tag` / `FLAG_PREPARE` consistency.
+    pub fn load_plugin_file(
+        so_path: &Path,
+        runtime_dir: &Path,
+        expected_backend_id: Option<&str>,
+        requested_target_tag: Option<&str>,
+    ) -> Result<Self, String> {
         if !so_path.is_file() {
             return Err(format!(
                 "accelerator plugin not found at {}",
                 so_path.display()
             ));
         }
+        if let Some(req_tag) = requested_target_tag {
+            if !req_tag.is_empty() && !is_valid_target_tag(req_tag) {
+                return Err(format!("invalid requested target_tag `{req_tag}`"));
+            }
+        }
         #[cfg(not(unix))]
         {
-            let _ = (so_path, expected_arch);
+            let _ = (runtime_dir, expected_backend_id, requested_target_tag);
             return Err("dynamic accelerator plugins are only supported on Unix targets".to_string());
         }
         #[cfg(unix)]
         {
-            let target_arch = expected_arch.unwrap_or(0);
-            let c_so = path_to_cstring(&so_path)?;
-            let c_runtime_dir = path_to_cstring(plugin_dir)?;
+            let c_so = path_to_cstring(so_path)?;
+            let c_runtime_dir = path_to_cstring(runtime_dir)?;
+            let c_req_tag = match requested_target_tag {
+                Some(t) if !t.is_empty() => Some(
+                    CString::new(t)
+                        .map_err(|_| format!("requested target_tag contains NUL: `{t}`"))?,
+                ),
+                _ => None,
+            };
+
             // Safety: `c_so` is a NUL-terminated path to an existing shared object.
             let raw_dl = unsafe { libc::dlopen(c_so.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
             if raw_dl.is_null() {
@@ -377,42 +614,92 @@ impl AccelPluginLibrary {
             }
             let mut dl_guard = DlGuard(raw_dl);
 
-            // Safety: `dl_guard.0` is a valid `dlopen` handle and every `Fn*` type matches the
-            // ABI v2 signature in `voice_accel_plugin.h`. Resolving the versioned `_v2` symbols
-            // ensures a legacy v1 plugin `.so` is rejected cleanly before invocation.
-            let (fn_probe, fn_open, fn_run, fn_close, fn_last_error, fn_prepare_cache) = unsafe {
+            // Resolve `voice_accel_probe_v3` first and confirm via `dladdr` that it is defined by
+            // `so_path` itself (not a transitive dependency or host process), then require every
+            // other `_v3` symbol to share the exact same `dli_fbase`.
+            let (fn_probe, candidate_fbase) =
+                unsafe { resolve_symbol_with_fbase::<FnProbeV3>(dl_guard.0, so_path, "voice_accel_probe_v3")? };
+            verify_dso_matches_candidate_path(candidate_fbase, so_path, "voice_accel_probe_v3")?;
+
+            let (fn_open, fn_run, fn_close, fn_last_error, fn_prepare_cache) = unsafe {
                 (
-                    resolve_symbol::<FnProbe>(dl_guard.0, &so_path, "voice_accel_probe_v2")?,
-                    resolve_symbol::<FnOpen>(dl_guard.0, &so_path, "voice_accel_open_v2")?,
-                    resolve_symbol::<FnRun>(dl_guard.0, &so_path, "voice_accel_run")?,
-                    resolve_symbol::<FnClose>(dl_guard.0, &so_path, "voice_accel_close")?,
-                    resolve_symbol::<FnLastError>(dl_guard.0, &so_path, "voice_accel_last_error")?,
-                    resolve_optional_symbol::<FnPrepareCache>(
+                    resolve_symbol_same_dso::<FnOpenV3>(
                         dl_guard.0,
-                        "voice_accel_prepare_cache",
+                        so_path,
+                        candidate_fbase,
+                        "voice_accel_open_v3",
+                    )?,
+                    resolve_symbol_same_dso::<FnRunV3>(
+                        dl_guard.0,
+                        so_path,
+                        candidate_fbase,
+                        "voice_accel_run_v3",
+                    )?,
+                    resolve_symbol_same_dso::<FnCloseV3>(
+                        dl_guard.0,
+                        so_path,
+                        candidate_fbase,
+                        "voice_accel_close_v3",
+                    )?,
+                    resolve_symbol_same_dso::<FnLastErrorV3>(
+                        dl_guard.0,
+                        so_path,
+                        candidate_fbase,
+                        "voice_accel_last_error_v3",
+                    )?,
+                    resolve_optional_symbol_same_dso::<FnPrepareCacheV3>(
+                        dl_guard.0,
+                        so_path,
+                        candidate_fbase,
+                        "voice_accel_prepare_cache_v3",
                     )?,
                 )
             };
 
+            let req_ptr = c_req_tag
+                .as_ref()
+                .map_or(std::ptr::null(), |s| s.as_ptr());
             let mut raw_info = RawVoiceAccelInfo::default();
-            let rc = unsafe { fn_probe(c_runtime_dir.as_ptr(), target_arch, &mut raw_info) };
+            let rc = unsafe { fn_probe(c_runtime_dir.as_ptr(), req_ptr, &mut raw_info) };
             if rc != VOICE_ACCEL_OK {
                 let detail = read_last_error(fn_last_error, std::ptr::null_mut());
-                return Err(format!("voice_accel_probe_v2 failed (rc={rc}): {detail}"));
+                return Err(format!("voice_accel_probe_v3 failed (rc={rc}): {detail}"));
             }
             let info = AccelInfo::validate_raw(&raw_info)?;
-            if let Some(req_arch) = expected_arch {
-                if info.hexagon_arch != req_arch {
+
+            if info.supports_prepare() && fn_prepare_cache.is_none() {
+                return Err(format!(
+                    "plugin `{}` advertised VOICE_ACCEL_FLAG_PREPARE without exporting voice_accel_prepare_cache_v3",
+                    info.backend_name
+                ));
+            }
+            if let Some(exp_backend) = expected_backend_id {
+                if info.backend_id != exp_backend {
                     return Err(format!(
-                        "plugin `{}` reported hexagon_arch=v{} which conflicts with HAL device arch v{req_arch}",
-                        info.backend_name, info.hexagon_arch
+                        "plugin `{}` reported backend_id `{}` (expected `{exp_backend}`)",
+                        so_path.display(),
+                        info.backend_id
                     ));
                 }
+            }
+            if let Some(req_tag) = requested_target_tag.filter(|t| !t.is_empty()) {
+                if info.target_tag != req_tag {
+                    return Err(format!(
+                        "plugin `{}` reported target_tag `{}` which conflicts with requested `{req_tag}`",
+                        info.backend_name, info.target_tag
+                    ));
+                }
+            } else if info.backend_id == "qnn" {
+                return Err(
+                    "QNN plugin requires HAL-authoritative requested_target_tag (self-probe disallowed)"
+                        .to_string(),
+                );
             }
 
             Ok(Self {
                 dl_handle: dl_guard.take(),
-                plugin_dir: plugin_dir.to_path_buf(),
+                plugin_dir: runtime_dir.to_path_buf(),
+                so_path: so_path.to_path_buf(),
                 info,
                 fn_open,
                 fn_run,
@@ -431,7 +718,11 @@ impl AccelPluginLibrary {
         &self.plugin_dir
     }
 
-    /// Optional on-device cache preparation (`voice_accel_prepare_cache`).
+    pub fn so_path(&self) -> &Path {
+        &self.so_path
+    }
+
+    /// Optional on-device cache preparation (`voice_accel_prepare_cache_v3`).
     pub fn prepare_cache(
         &self,
         runtime_dir: &Path,
@@ -440,7 +731,7 @@ impl AccelPluginLibrary {
         opt_level: u32,
     ) -> Result<(), String> {
         let Some(fn_prepare) = self.fn_prepare_cache else {
-            return Err("plugin does not export voice_accel_prepare_cache".to_string());
+            return Err("plugin does not export voice_accel_prepare_cache_v3".to_string());
         };
         let c_runtime = path_to_cstring(runtime_dir)?;
         let c_src = path_to_cstring(source_path)?;
@@ -456,7 +747,7 @@ impl AccelPluginLibrary {
         if rc != VOICE_ACCEL_OK {
             let detail = read_last_error(self.fn_last_error, std::ptr::null_mut());
             return Err(format!(
-                "voice_accel_prepare_cache failed (rc={rc}): {detail}"
+                "voice_accel_prepare_cache_v3 failed (rc={rc}): {detail}"
             ));
         }
         Ok(())
@@ -507,7 +798,7 @@ impl AccelSubgraphHandle {
     }
 
     /// Open a static subgraph bound to `model_fp` + `subgraph_id` with an explicit initial
-    /// performance hint and HAL-verified target arch.
+    /// performance hint and HAL/probe-verified `target_tag`.
     pub fn open_with_perf(
         lib: Arc<AccelPluginLibrary>,
         runtime_dir: &Path,
@@ -523,7 +814,7 @@ impl AccelSubgraphHandle {
         let c_cache = path_to_cstring(cache_dir)?;
         let c_subgraph = CString::new(subgraph_id)
             .map_err(|_| format!("subgraph_id contains interior NUL: {subgraph_id}"))?;
-        let open_cfg = AccelOpenConfig::new(lib.info().hexagon_arch, initial_perf_hint);
+        let open_cfg = AccelOpenConfig::new(&lib.info().target_tag, initial_perf_hint)?;
         let mut raw: *mut c_void = std::ptr::null_mut();
         let rc = unsafe {
             (lib.fn_open)(
@@ -543,12 +834,12 @@ impl AccelSubgraphHandle {
                 }
             }
             return Err(format!(
-                "voice_accel_open({subgraph_id}) failed (rc={rc}): {detail}"
+                "voice_accel_open_v3({subgraph_id}) failed (rc={rc}): {detail}"
             ));
         }
         if raw.is_null() {
             return Err(format!(
-                "voice_accel_open({subgraph_id}) returned OK with NULL handle"
+                "voice_accel_open_v3({subgraph_id}) returned OK with NULL handle"
             ));
         }
         Ok(Self {
@@ -562,11 +853,7 @@ impl AccelSubgraphHandle {
         self.lib.info()
     }
 
-    /// Execute the static subgraph synchronously using safe borrowed tensor slices.
-    ///
-    /// Validates every tensor rank, shape overflow, and exact slice length against its shape
-    /// before constructing raw C-ABI descriptors internally for the duration of the synchronous
-    /// plugin call.
+    /// Execute one single-step static subgraph synchronously using safe borrowed tensor slices.
     pub fn run(
         &self,
         params: &AccelRunParams,
@@ -576,7 +863,7 @@ impl AccelSubgraphHandle {
         let (raw_in, raw_out) = build_checked_raw_descriptors(params, inputs, outputs)?;
         // Safety: `raw_in` and `raw_out` borrow exclusively from `inputs` and `outputs`, whose
         // NUL-terminated `CStr` names and exact-length slices remain live and non-aliasing for
-        // the entire synchronous `voice_accel_run` call.
+        // the entire synchronous `voice_accel_run_v3` call.
         unsafe { self.run_raw(params, &raw_in, &raw_out) }
     }
 
@@ -609,7 +896,7 @@ impl AccelSubgraphHandle {
         );
         if rc != VOICE_ACCEL_OK {
             let detail = read_last_error(self.lib.fn_last_error, self.raw);
-            return Err(format!("voice_accel_run failed (rc={rc}): {detail}"));
+            return Err(format!("voice_accel_run_v3 failed (rc={rc}): {detail}"));
         }
         Ok(())
     }
@@ -627,24 +914,49 @@ impl AccelSubgraphHandle {
     }
 }
 
+fn validate_run_params(params: &AccelRunParams) -> Result<(), String> {
+    if params.batch_size == 0 || params.batch_size > MAX_PLUGIN_BATCH {
+        return Err(format!(
+            "AccelRunParams.batch_size={} out of allowed range 1..={MAX_PLUGIN_BATCH}",
+            params.batch_size
+        ));
+    }
+    if params.flags != 0 {
+        return Err(format!("AccelRunParams.flags={} must be 0", params.flags));
+    }
+    if params.reserved != [0; 4] {
+        return Err(format!(
+            "AccelRunParams.reserved={:?} must be all zero",
+            params.reserved
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn build_checked_raw_descriptors(
     params: &AccelRunParams,
     inputs: &[TensorIn<'_>],
     outputs: &mut [TensorOut<'_>],
 ) -> Result<(Vec<AccelTensorIn>, Vec<AccelTensorOut>), String> {
-    if params.batch_size == 0 {
-        return Err("AccelRunParams.batch_size must be >= 1".to_string());
-    }
+    validate_run_params(params)?;
     if inputs.is_empty() {
-        return Err("voice_accel_run requires at least one input tensor".to_string());
+        return Err("voice_accel_run_v3 requires at least one input tensor".to_string());
     }
     if outputs.is_empty() {
-        return Err("voice_accel_run requires at least one output tensor".to_string());
+        return Err("voice_accel_run_v3 requires at least one output tensor".to_string());
     }
+    let mut in_names = HashSet::with_capacity(inputs.len());
     let mut raw_in = Vec::with_capacity(inputs.len());
     for (idx, t) in inputs.iter().enumerate() {
-        if t.name.to_bytes().is_empty() {
+        let name_bytes = t.name.to_bytes();
+        if name_bytes.is_empty() {
             return Err(format!("input tensor [{idx}] has empty name"));
+        }
+        if !in_names.insert(name_bytes) {
+            return Err(format!(
+                "duplicate input tensor name `{}`",
+                t.name.to_string_lossy()
+            ));
         }
         if t.rank == 0 || t.rank > 4 {
             return Err(format!("input tensor [{idx}] has invalid rank {}", t.rank));
@@ -663,10 +975,18 @@ pub(crate) fn build_checked_raw_descriptors(
             dims: t.dims,
         });
     }
+    let mut out_names = HashSet::with_capacity(outputs.len());
     let mut raw_out = Vec::with_capacity(outputs.len());
     for (idx, t) in outputs.iter_mut().enumerate() {
-        if t.name.to_bytes().is_empty() {
+        let name_bytes = t.name.to_bytes();
+        if name_bytes.is_empty() {
             return Err(format!("output tensor [{idx}] has empty name"));
+        }
+        if !out_names.insert(name_bytes) {
+            return Err(format!(
+                "duplicate output tensor name `{}`",
+                t.name.to_string_lossy()
+            ));
         }
         if t.rank == 0 || t.rank > 4 {
             return Err(format!("output tensor [{idx}] has invalid rank {}", t.rank));
@@ -693,14 +1013,12 @@ pub(crate) fn validate_run_descriptors(
     inputs: &[AccelTensorIn],
     outputs: &[AccelTensorOut],
 ) -> Result<(), String> {
-    if params.batch_size == 0 {
-        return Err("AccelRunParams.batch_size must be >= 1".to_string());
-    }
+    validate_run_params(params)?;
     if inputs.is_empty() {
-        return Err("voice_accel_run requires at least one input tensor".to_string());
+        return Err("voice_accel_run_v3 requires at least one input tensor".to_string());
     }
     if outputs.is_empty() {
-        return Err("voice_accel_run requires at least one output tensor".to_string());
+        return Err("voice_accel_run_v3 requires at least one output tensor".to_string());
     }
     for (idx, t) in inputs.iter().enumerate() {
         if t.name.is_null() {
@@ -732,10 +1050,16 @@ pub(crate) fn validate_run_descriptors(
 fn checked_tensor_elems(rank: u32, dims: &[u32; 4]) -> Result<usize, String> {
     let mut elems: usize = 1;
     for &d in &dims[..rank as usize] {
+        if d == 0 {
+            return Err(format!("tensor dims must be non-zero: {dims:?}"));
+        }
         elems = elems
             .checked_mul(d as usize)
             .ok_or_else(|| format!("tensor dims overflow usize: {dims:?}"))?;
     }
+    elems
+        .checked_mul(size_of::<f32>())
+        .ok_or_else(|| format!("tensor byte size overflows usize: {dims:?}"))?;
     Ok(elems)
 }
 
@@ -746,15 +1070,23 @@ fn path_to_cstring(path: &Path) -> Result<CString, String> {
     CString::new(s).map_err(|_| format!("path contains interior NUL: {}", path.display()))
 }
 
-fn read_last_error(fn_last_error: FnLastError, handle: *mut c_void) -> String {
+fn read_last_error(fn_last_error: FnLastErrorV3, handle: *mut c_void) -> String {
     let ptr = unsafe { fn_last_error(handle) };
     if ptr.is_null() {
         return "no diagnostic message".to_string();
     }
-    unsafe { CStr::from_ptr(ptr) }
-        .to_string_lossy()
-        .trim()
-        .to_string()
+    let raw = unsafe { CStr::from_ptr(ptr) }.to_string_lossy();
+    let trimmed = raw.trim();
+    const MAX_ERR_BYTES: usize = 512;
+    if trimmed.len() <= MAX_ERR_BYTES {
+        trimmed.to_string()
+    } else {
+        let mut end = MAX_ERR_BYTES;
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &trimmed[..end])
+    }
 }
 
 #[cfg(unix)]
@@ -779,46 +1111,128 @@ impl Drop for DlGuard {
     }
 }
 
-/// Resolve a required symbol from `dl_handle` and reinterpret it as function pointer `T`.
-///
-/// # Safety
-/// - `dl_handle` must be a valid non-null handle returned by `libc::dlopen`.
-/// - `T` must be a `Copy` function pointer type of size `size_of::<*mut c_void>()` matching
-///   the exact C-ABI signature exported by `name`.
 #[cfg(unix)]
-unsafe fn resolve_symbol<T: Copy>(
+unsafe fn symbol_dso_info(ptr: *mut c_void, sym_name: &str) -> Result<(*mut c_void, Option<PathBuf>), String> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut info = std::mem::MaybeUninit::<libc::Dl_info>::zeroed();
+    if libc::dladdr(ptr as *const c_void, info.as_mut_ptr()) == 0 {
+        return Err(format!("dladdr failed for symbol `{sym_name}`"));
+    }
+    let info = info.assume_init();
+    if info.dli_fbase.is_null() {
+        return Err(format!("dladdr returned null dli_fbase for `{sym_name}`"));
+    }
+    let fname = if info.dli_fname.is_null() {
+        None
+    } else {
+        let cstr = CStr::from_ptr(info.dli_fname);
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(cstr.to_bytes())))
+    };
+    Ok((info.dli_fbase, fname))
+}
+
+#[cfg(unix)]
+fn verify_dso_matches_candidate_path(
+    dli_fbase: *mut c_void,
+    so_path: &Path,
+    sym_name: &str,
+) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+
+    // Re-query path via `dladdr` on `dli_fbase` or compare canonical path / (dev, ino).
+    let (_, resolved_fname) = unsafe { symbol_dso_info(dli_fbase, sym_name)? };
+    let Some(resolved_path) = resolved_fname else {
+        return Err(format!(
+            "symbol `{sym_name}` resolved without DSO filename (refusing transitive/process symbol)"
+        ));
+    };
+    let cand_meta = std::fs::metadata(so_path)
+        .map_err(|e| format!("failed to stat candidate plugin {}: {e}", so_path.display()))?;
+    if let Ok(res_meta) = std::fs::metadata(&resolved_path) {
+        if res_meta.dev() == cand_meta.dev() && res_meta.ino() == cand_meta.ino() {
+            return Ok(());
+        }
+        return Err(format!(
+            "symbol `{sym_name}` resolved to `{}` instead of candidate DSO `{}`",
+            resolved_path.display(),
+            so_path.display()
+        ));
+    }
+    // Fallback when `dli_fname` is a basename/SONAME: compare filename strictly.
+    if resolved_path.file_name() == so_path.file_name() {
+        Ok(())
+    } else {
+        Err(format!(
+            "symbol `{sym_name}` resolved to `{}` instead of candidate DSO `{}`",
+            resolved_path.display(),
+            so_path.display()
+        ))
+    }
+}
+
+#[cfg(unix)]
+unsafe fn resolve_symbol_with_fbase<T: Copy>(
     dl_handle: *mut c_void,
     so_path: &Path,
     name: &str,
-) -> Result<T, String> {
-    resolve_optional_symbol(dl_handle, name)?.ok_or_else(|| {
-        format!(
-            "missing required symbol `{name}` in {}: {}",
-            so_path.display(),
-            dlerror_string()
-        )
-    })
-}
-
-/// Resolve an optional symbol from `dl_handle`, returning `Ok(None)` when absent.
-///
-/// # Safety
-/// Same requirements as [`resolve_symbol`].
-#[cfg(unix)]
-unsafe fn resolve_optional_symbol<T: Copy>(
-    dl_handle: *mut c_void,
-    name: &str,
-) -> Result<Option<T>, String> {
+) -> Result<(T, *mut c_void), String> {
     const {
-        assert!(std::mem::size_of::<T>() == std::mem::size_of::<*mut c_void>());
+        assert!(size_of::<T>() == size_of::<*mut c_void>());
     }
     let c_sym = CString::new(name).map_err(|_| format!("invalid symbol name {name}"))?;
     let ptr = libc::dlsym(dl_handle, c_sym.as_ptr());
     if ptr.is_null() {
-        Ok(None)
-    } else {
-        Ok(Some(std::mem::transmute_copy(&ptr)))
+        return Err(format!(
+            "missing required symbol `{name}` in {}: {}",
+            so_path.display(),
+            dlerror_string()
+        ));
     }
+    let (fbase, _) = symbol_dso_info(ptr, name)?;
+    Ok((std::mem::transmute_copy(&ptr), fbase))
+}
+
+#[cfg(unix)]
+unsafe fn resolve_symbol_same_dso<T: Copy>(
+    dl_handle: *mut c_void,
+    so_path: &Path,
+    expected_fbase: *mut c_void,
+    name: &str,
+) -> Result<T, String> {
+    let (func, fbase) = resolve_symbol_with_fbase::<T>(dl_handle, so_path, name)?;
+    if fbase != expected_fbase {
+        return Err(format!(
+            "symbol `{name}` in {} belongs to a different DSO (mixed/transitive export rejected)",
+            so_path.display()
+        ));
+    }
+    Ok(func)
+}
+
+#[cfg(unix)]
+unsafe fn resolve_optional_symbol_same_dso<T: Copy>(
+    dl_handle: *mut c_void,
+    so_path: &Path,
+    expected_fbase: *mut c_void,
+    name: &str,
+) -> Result<Option<T>, String> {
+    const {
+        assert!(size_of::<T>() == size_of::<*mut c_void>());
+    }
+    let c_sym = CString::new(name).map_err(|_| format!("invalid symbol name {name}"))?;
+    let ptr = libc::dlsym(dl_handle, c_sym.as_ptr());
+    if ptr.is_null() {
+        return Ok(None);
+    }
+    let (fbase, _) = symbol_dso_info(ptr, name)?;
+    if fbase != expected_fbase {
+        return Err(format!(
+            "optional symbol `{name}` in {} belongs to a different DSO (transitive export rejected)",
+            so_path.display()
+        ));
+    }
+    Ok(Some(std::mem::transmute_copy(&ptr)))
 }
 
 #[cfg(unix)]
@@ -839,28 +1253,50 @@ mod tests {
     use crate::topology::{NpuCapability, NpuVendor};
     use std::ffi::CString;
 
+    fn write_c_field<const N: usize>(dst: &mut [c_char; N], s: &str) {
+        dst.fill(0);
+        for (i, &b) in s.as_bytes().iter().enumerate() {
+            dst[i] = b as c_char;
+        }
+    }
+
     #[test]
-    fn c_abi_struct_sizes_match_header_contract() {
-        assert_eq!(std::mem::size_of::<RawVoiceAccelInfo>(), 48);
-        assert_eq!(std::mem::size_of::<AccelOpenConfig>(), 12);
-        assert_eq!(std::mem::size_of::<AccelRunParams>(), 32);
+    fn c_abi_struct_sizes_and_offsets_match_v3_header_contract() {
+        assert_eq!(size_of::<RawVoiceAccelInfo>(), 104);
+        assert_eq!(size_of::<AccelOpenConfig>(), 48);
+        assert_eq!(size_of::<AccelRunParams>(), 32);
         assert_eq!(AccelPerfHint::Burst.as_u32(), 0);
         assert_eq!(AccelPerfHint::Sustained.as_u32(), 1);
         assert_eq!(AccelPerfHint::Balanced.as_u32(), 2);
         assert_eq!(AccelPerfHint::Eco.as_u32(), 3);
-        assert_eq!(AccelPerfHint::from_str_name("Balanced"), Some(AccelPerfHint::Balanced));
+        assert_eq!(
+            AccelPerfHint::from_str_name("Balanced"),
+            Some(AccelPerfHint::Balanced)
+        );
         assert_eq!(AccelPerfHint::from_str_name("unknown"), None);
+
         let lm_params = AccelRunParams::for_lm_step(42, AccelPerfHint::Balanced);
         assert_eq!(lm_params.batch_size, 1);
-        assert_eq!(lm_params.steps, 0);
         assert_eq!(lm_params.seq_pos, 42);
         assert_eq!(lm_params.perf_hint, AccelPerfHint::Balanced.as_u32());
+        assert_eq!(lm_params.flags, 0);
+        assert_eq!(lm_params.reserved, [0; 4]);
+
+        let cfg = AccelOpenConfig::new("qnn:v79", AccelPerfHint::Sustained).unwrap();
+        assert_eq!(cfg.abi_version, VOICE_ACCEL_ABI_VERSION);
+        assert_eq!(cfg.initial_perf_hint, AccelPerfHint::Sustained.as_u32());
+        assert_eq!(cfg.flags, 0);
+        assert_eq!(cfg.reserved, 0);
+        assert_eq!(
+            decode_c_fixed_ascii("target_tag", &cfg.target_tag).unwrap(),
+            "qnn:v79"
+        );
     }
 
     #[test]
     fn missing_plugin_returns_graceful_err() {
         let missing = Path::new("/tmp/voice-hal-nonexistent-plugin-dir-9999");
-        let err = match AccelPluginLibrary::load(missing) {
+        let err = match AccelPluginLibrary::load_qnn_for_arch(missing, 79) {
             Ok(_) => panic!("missing plugin dir must fail gracefully"),
             Err(e) => e,
         };
@@ -868,34 +1304,62 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_abi_and_null_descriptors() {
+    fn rejects_invalid_abi_v3_fields_and_null_or_duplicate_descriptors() {
         let mut raw = RawVoiceAccelInfo {
-            abi_version: 1,
+            abi_version: 2,
             max_batch: 4,
-            flags: VOICE_ACCEL_FLAG_BALANCED,
-            hexagon_arch: 69,
+            flags: VOICE_ACCEL_FLAG_BALANCED | VOICE_ACCEL_FLAG_NATIVE_W4A16,
             reserved: 0,
+            backend_id: [0; 24],
+            target_tag: [0; 32],
             backend_name: [0; 32],
         };
-        for (i, b) in b"qnn-htp-v69".iter().enumerate() {
-            raw.backend_name[i] = *b as c_char;
-        }
-        let err = AccelInfo::validate_raw(&raw).unwrap_err();
-        assert!(err.contains("ABI version"));
+        write_c_field(&mut raw.backend_id, "qnn");
+        write_c_field(&mut raw.target_tag, "qnn:v79");
+        write_c_field(&mut raw.backend_name, "qnn-htp-v79");
+
+        assert!(AccelInfo::validate_raw(&raw)
+            .unwrap_err()
+            .contains("ABI version"));
 
         raw.abi_version = VOICE_ACCEL_ABI_VERSION;
+        raw.reserved = 1;
+        assert!(AccelInfo::validate_raw(&raw).is_err());
+        raw.reserved = 0;
+
+        raw.flags = 1u32 << 31;
+        assert!(AccelInfo::validate_raw(&raw).is_err());
+        raw.flags = VOICE_ACCEL_FLAG_BALANCED | VOICE_ACCEL_FLAG_NATIVE_W4A16;
+
         raw.max_batch = 0;
         assert!(AccelInfo::validate_raw(&raw).is_err());
-
+        raw.max_batch = MAX_PLUGIN_BATCH + 1;
+        assert!(AccelInfo::validate_raw(&raw).is_err());
         raw.max_batch = 4;
+
+        // Prefix mismatch between backend_id and target_tag
+        write_c_field(&mut raw.target_tag, "vulkan:adreno");
+        assert!(AccelInfo::validate_raw(&raw).is_err());
+        write_c_field(&mut raw.target_tag, "qnn:v79");
+
+        // Unterminated string
+        raw.backend_name.fill(b'a' as c_char);
+        assert!(AccelInfo::validate_raw(&raw).is_err());
+        write_c_field(&mut raw.backend_name, "qnn-htp-v79/evil");
+        assert!(AccelInfo::validate_raw(&raw).is_err());
+        write_c_field(&mut raw.backend_name, "qnn-htp-v79");
+
         let info = AccelInfo::validate_raw(&raw).unwrap();
-        assert_eq!(info.backend_name, "qnn-htp-v69");
-        assert_eq!(info.hexagon_arch, 69);
+        assert_eq!(info.backend_id, "qnn");
+        assert_eq!(info.target_tag, "qnn:v79");
+        assert_eq!(info.backend_name, "qnn-htp-v79");
+        assert_eq!(info.hexagon_arch(), Some(79));
         assert!(info.supports_balanced());
+        assert!(info.supports_native_w4a16());
         assert!(!info.supports_prepare());
 
-        // Null pointer & invalid batch checks on run descriptors
-        let cname = CString::new("mu").unwrap();
+        // Null pointer, invalid params, and duplicate tensor name checks
+        let cname = CString::new("x_in").unwrap();
         let mut out_buf = [0.0f32; 4];
         let good_in = AccelTensorIn {
             name: cname.as_ptr(),
@@ -909,23 +1373,29 @@ mod tests {
             rank: 2,
             dims: [1, 4, 0, 0],
         };
-        let bad_params = AccelRunParams::new(0, 6, 2.0, true, AccelPerfHint::Balanced);
+        let bad_params = AccelRunParams::new(0, AccelPerfHint::Balanced);
         assert!(validate_run_descriptors(&bad_params, &[good_in], &[good_out]).is_err());
 
-        let good_params = AccelRunParams::new(1, 6, 2.0, true, AccelPerfHint::Balanced);
+        let mut bad_reserved = AccelRunParams::new(1, AccelPerfHint::Balanced);
+        bad_reserved.reserved[3] = 7;
+        assert!(validate_run_descriptors(&bad_reserved, &[good_in], &[good_out]).is_err());
+
+        let good_params = AccelRunParams::new(1, AccelPerfHint::Balanced);
         assert!(validate_run_descriptors(&good_params, &[good_in], &[good_out]).is_ok());
 
-        let null_name_in = AccelTensorIn {
-            name: std::ptr::null(),
-            ..good_in
-        };
-        assert!(validate_run_descriptors(&good_params, &[null_name_in], &[good_out]).is_err());
-
-        let null_data_out = AccelTensorOut {
-            data: std::ptr::null_mut(),
-            ..good_out
-        };
-        assert!(validate_run_descriptors(&good_params, &[good_in], &[null_data_out]).is_err());
+        // Duplicate input tensor name rejected in safe wrapper
+        let in_data = [1.0f32; 4];
+        let mut out_data = [0.0f32; 4];
+        let dup_err = build_checked_raw_descriptors(
+            &good_params,
+            &[
+                TensorIn::new(&cname, &in_data, 2, [1, 4, 0, 0]),
+                TensorIn::new(&cname, &in_data, 2, [1, 4, 0, 0]),
+            ],
+            &mut [TensorOut::new(&cname, &mut out_data, 2, [1, 4, 0, 0])],
+        )
+        .unwrap_err();
+        assert!(dup_err.contains("duplicate input tensor name"));
     }
 
     #[test]
@@ -941,10 +1411,22 @@ mod tests {
         assert_eq!(NpuCapability::parse_qualcomm_soc_id("618"), Some(79));
         assert_eq!(NpuCapability::parse_qualcomm_soc_id("999999"), None);
 
-        assert_eq!(NpuCapability::parse_htp_stub_filename("libSnpeHtpV69Stub.so"), Some(69));
-        assert_eq!(NpuCapability::parse_htp_stub_filename("libSnpeHtpV79Stub.so"), Some(79));
-        assert_eq!(NpuCapability::parse_htp_stub_filename("libQnnHtpV75Stub.so"), Some(75));
-        assert_eq!(NpuCapability::parse_htp_stub_filename("libcdsprpc.so"), None);
+        assert_eq!(
+            NpuCapability::parse_htp_stub_filename("libSnpeHtpV69Stub.so"),
+            Some(69)
+        );
+        assert_eq!(
+            NpuCapability::parse_htp_stub_filename("libSnpeHtpV79Stub.so"),
+            Some(79)
+        );
+        assert_eq!(
+            NpuCapability::parse_htp_stub_filename("libQnnHtpV75Stub.so"),
+            Some(75)
+        );
+        assert_eq!(
+            NpuCapability::parse_htp_stub_filename("libcdsprpc.so"),
+            None
+        );
 
         let cap = NpuCapability {
             vendor: NpuVendor::QualcommHexagon { arch: 69 },
@@ -953,7 +1435,6 @@ mod tests {
         assert_eq!(cap.qualcomm_arch(), Some(69));
         assert_eq!(NpuCapability::default().qualcomm_arch(), None);
 
-        // Single-source-of-truth arch resolution rules
         assert_eq!(
             NpuCapability::resolve_qualcomm_arch(Some("SM8475"), None, None),
             Some(69)
@@ -962,16 +1443,22 @@ mod tests {
             NpuCapability::resolve_qualcomm_arch(Some("SM8475"), None, Some("530")),
             Some(69)
         );
-        // Conflicting signals (e.g. model=SM8475 vs soc_id=618) must return None (stay on CPU)
         assert_eq!(
             NpuCapability::resolve_qualcomm_arch(Some("SM8475"), None, Some("618")),
             None
         );
-        // Unknown / non-Qualcomm SoC or unverified ID 603 must return None
-        assert_eq!(NpuCapability::resolve_qualcomm_arch(Some("MT6989"), None, None), None);
-        assert_eq!(NpuCapability::resolve_qualcomm_arch(None, None, Some("603")), None);
-        // Numeric soc_id alone without positive Qualcomm vendor evidence is fail-closed (candidate only).
-        assert_eq!(NpuCapability::resolve_qualcomm_arch(None, None, Some("639")), None);
+        assert_eq!(
+            NpuCapability::resolve_qualcomm_arch(Some("MT6989"), None, None),
+            None
+        );
+        assert_eq!(
+            NpuCapability::resolve_qualcomm_arch(None, None, Some("603")),
+            None
+        );
+        assert_eq!(
+            NpuCapability::resolve_qualcomm_arch(None, None, Some("639")),
+            None
+        );
         assert_eq!(
             NpuCapability::resolve_qualcomm_arch_with_signals(&crate::soc_registry::SocSignals {
                 soc_manufacturer: Some("Qualcomm"),
@@ -984,14 +1471,13 @@ mod tests {
 
     #[test]
     fn safe_tensor_wrapper_validates_exact_slice_lengths() {
-        let name_in = CString::new("mu").unwrap();
-        let name_out = CString::new("out_patch").unwrap();
-        let params = AccelRunParams::new(1, 6, 2.0, true, AccelPerfHint::Sustained);
+        let name_in = CString::new("x_in").unwrap();
+        let name_out = CString::new("vel_out").unwrap();
+        let params = AccelRunParams::new(1, AccelPerfHint::Sustained);
 
         let in_data = [1.0f32; 4];
         let mut out_data = [0.0f32; 4];
 
-        // Exact length matches shape [1, 4]
         let ok = build_checked_raw_descriptors(
             &params,
             &[TensorIn::new(&name_in, &in_data, 2, [1, 4, 0, 0])],
@@ -999,22 +1485,51 @@ mod tests {
         );
         assert!(ok.is_ok());
 
-        // Short input slice must fail safely before crossing FFI
         let bad_in = build_checked_raw_descriptors(
             &params,
             &[TensorIn::new(&name_in, &in_data[..3], 2, [1, 4, 0, 0])],
             &mut [TensorOut::new(&name_out, &mut out_data, 2, [1, 4, 0, 0])],
         );
-        assert!(bad_in.unwrap_err().contains("slice len 3 != shape product 4"));
+        assert!(bad_in
+            .unwrap_err()
+            .contains("slice len 3 != shape product 4"));
 
-        // Short output slice must fail safely before crossing FFI
         let mut short_out = [0.0f32; 2];
         let bad_out = build_checked_raw_descriptors(
             &params,
             &[TensorIn::new(&name_in, &in_data, 2, [1, 4, 0, 0])],
             &mut [TensorOut::new(&name_out, &mut short_out, 2, [1, 4, 0, 0])],
         );
-        assert!(bad_out.unwrap_err().contains("slice len 2 != shape product 4"));
+        assert!(bad_out
+            .unwrap_err()
+            .contains("slice len 2 != shape product 4"));
+    }
+
+    #[test]
+    fn discovers_multiple_plugins_in_priority_order_plus_sorted_extras() {
+        let dir = std::env::temp_dir().join(format!(
+            "voice_hal_multi_plugin_discover_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for name in [
+            "libvoice_plugin_vulkan.so",
+            "libvoice_plugin_qnn.so",
+            "libvoice_plugin_custom_b.so",
+            "libvoice_plugin_custom_a.so",
+            "libvoice_plugin_BAD!.so",
+            "libunrelated.so",
+        ] {
+            std::fs::write(dir.join(name), b"stub").unwrap();
+        }
+
+        let found = discover_plugin_candidates(&dir, DEFAULT_PLUGIN_BACKENDS);
+        let ids: Vec<&str> = found.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, vec!["qnn", "vulkan", "custom_a", "custom_b"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(not(target_os = "android"))]
@@ -1025,53 +1540,161 @@ mod tests {
 
     #[cfg(all(unix, not(target_os = "android")))]
     #[test]
-    fn rejects_legacy_v1_plugin_so_safely_before_invoking_v1_probe() {
+    fn rejects_legacy_v1_v2_mixed_transitive_and_missing_prepare_plugins() {
         use std::process::Command;
 
         let dir = std::env::temp_dir().join(format!(
-            "voice_hal_v1_plugin_reject_{}",
+            "voice_hal_v3_plugin_reject_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        let src = dir.join("v1_dummy.c");
-        let so = dir.join(QNN_PLUGIN_FILENAME);
-        std::fs::write(
-            &src,
+        let compile = |src_name: &str, so_name: &str, code: &str, extra_args: &[&str]| -> PathBuf {
+            let src = dir.join(src_name);
+            let so = dir.join(so_name);
+            std::fs::write(&src, code).unwrap();
+            let mut cmd = Command::new("cc");
+            cmd.args(["-shared", "-fPIC", "-I"])
+                .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("include"))
+                .arg(&src)
+                .args(extra_args)
+                .arg("-o")
+                .arg(&so);
+            let status = cmd.status().expect("invoke cc");
+            assert!(status.success(), "failed to compile {src_name}");
+            so
+        };
+
+        // 1. Legacy v1 plugin (must be rejected before calling v1 probe)
+        let v1_so = compile(
+            "v1.c",
+            "libvoice_plugin_v1.so",
             r#"
             #include <stdlib.h>
             #include <stdint.h>
             int32_t voice_accel_probe(const char* d, void* out) { (void)d; (void)out; abort(); }
-            int32_t voice_accel_open(const char* a, const char* b, const uint8_t* c, const char* d, void** e) {
-                (void)a; (void)b; (void)c; (void)d; (void)e; abort();
+            "#,
+            &[],
+        );
+        let err = AccelPluginLibrary::load_plugin_file(&v1_so, &dir, None, Some("qnn:v79"))
+            .err()
+            .expect("v1 must fail");
+        assert!(err.contains("voice_accel_probe_v3"), "got: {err}");
+
+        // 2. Legacy v2 plugin (must be rejected before calling v2 probe)
+        let v2_so = compile(
+            "v2.c",
+            "libvoice_plugin_v2.so",
+            r#"
+            #include <stdlib.h>
+            #include <stdint.h>
+            int32_t voice_accel_probe_v2(const char* d, uint16_t a, void* o) { (void)d; (void)a; (void)o; abort(); }
+            int32_t voice_accel_open_v2(const char* a, const char* b, const uint8_t* c, const char* d, const void* e, void** f) {
+                (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; abort();
             }
             int32_t voice_accel_run(void* h, const void* p, const void* i, uint32_t ni, const void* o, uint32_t no) {
-                (void)h; (void)p; (void)i; (void)ni; (void)o; (void)no; return -1;
+                (void)h; (void)p; (void)i; (void)ni; (void)o; (void)no; abort();
             }
             void voice_accel_close(void* h) { (void)h; }
-            const char* voice_accel_last_error(void* h) { (void)h; return "v1"; }
+            const char* voice_accel_last_error(void* h) { (void)h; return "v2"; }
             "#,
-        )
-        .unwrap();
-
-        let cc_status = Command::new("cc")
-            .args(["-shared", "-fPIC"])
-            .arg(&src)
-            .arg("-o")
-            .arg(&so)
-            .status()
-            .expect("invoke system C compiler for v1 rejection test");
-        assert!(cc_status.success(), "failed to compile dummy v1 plugin .so");
-
-        let err = match AccelPluginLibrary::load_for_arch(&dir, Some(79)) {
-            Ok(_) => panic!("legacy v1 plugin must be rejected by v2 loader"),
-            Err(e) => e,
-        };
-        assert!(
-            err.contains("voice_accel_probe_v2"),
-            "expected missing v2 probe symbol error, got: {err}"
+            &[],
         );
+        let err = AccelPluginLibrary::load_plugin_file(&v2_so, &dir, None, Some("qnn:v79"))
+            .err()
+            .expect("v2 must fail");
+        assert!(err.contains("voice_accel_probe_v3"), "got: {err}");
+
+        // 3. Mixed v3 plugin missing voice_accel_run_v3
+        let mixed_so = compile(
+            "mixed.c",
+            "libvoice_plugin_mixed.so",
+            r#"
+            #include "voice_accel_plugin.h"
+            #include <stdlib.h>
+            int32_t voice_accel_probe_v3(const char* d, const char* t, VoiceAccelInfo* o) { (void)d; (void)t; (void)o; abort(); }
+            int32_t voice_accel_open_v3(const char* a, const char* b, const uint8_t c[16], const char* d, const VoiceAccelOpenConfig* e, void** f) {
+                (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; abort();
+            }
+            void voice_accel_close_v3(void* h) { (void)h; }
+            const char* voice_accel_last_error_v3(void* h) { (void)h; return "mixed"; }
+            "#,
+            &[],
+        );
+        let err = AccelPluginLibrary::load_plugin_file(&mixed_so, &dir, None, None)
+            .err()
+            .expect("mixed must fail");
+        assert!(err.contains("voice_accel_run_v3"), "got: {err}");
+
+        // 4. Transitive dependency providing voice_accel_run_v3 must be rejected by dladdr dli_fbase check
+        let _dep_so = compile(
+            "dep.c",
+            "libvoice_dep_helper.so",
+            r#"
+            #include "voice_accel_plugin.h"
+            int32_t voice_accel_run_v3(void* h, const VoiceAccelRunParams* p, const VoiceTensorIn* i, uint32_t ni, const VoiceTensorOut* o, uint32_t no) {
+                (void)h; (void)p; (void)i; (void)ni; (void)o; (void)no; return VOICE_ACCEL_ERR_UNSUP;
+            }
+            "#,
+            &[],
+        );
+        let rpath_arg = format!("-Wl,-rpath,{}", dir.display());
+        let ldir_arg = format!("-L{}", dir.display());
+        let trans_so = compile(
+            "trans.c",
+            "libvoice_plugin_trans.so",
+            r#"
+            #include "voice_accel_plugin.h"
+            #include <string.h>
+            int32_t voice_accel_probe_v3(const char* d, const char* t, VoiceAccelInfo* o) {
+                (void)d; (void)t; memset(o, 0, sizeof(*o));
+                o->abi_version = VOICE_ACCEL_ABI_VERSION; o->max_batch = 1;
+                strcpy(o->backend_id, "trans"); strcpy(o->target_tag, "trans:v1"); strcpy(o->backend_name, "trans-v1");
+                return VOICE_ACCEL_OK;
+            }
+            int32_t voice_accel_open_v3(const char* a, const char* b, const uint8_t c[16], const char* d, const VoiceAccelOpenConfig* e, void** f) {
+                (void)a; (void)b; (void)c; (void)d; (void)e; *f = NULL; return VOICE_ACCEL_ERR_UNSUP;
+            }
+            void voice_accel_close_v3(void* h) { (void)h; }
+            const char* voice_accel_last_error_v3(void* h) { (void)h; return ""; }
+            "#,
+            &["-Wl,--no-as-needed", &ldir_arg, "-lvoice_dep_helper", &rpath_arg],
+        );
+        let err = AccelPluginLibrary::load_plugin_file(&trans_so, &dir, Some("trans"), None)
+            .err()
+            .expect("transitive symbol must fail");
+        assert!(err.contains("different DSO"), "got: {err}");
+
+        // 5. Advertising VOICE_ACCEL_FLAG_PREPARE without exporting voice_accel_prepare_cache_v3
+        let noprep_so = compile(
+            "noprep.c",
+            "libvoice_plugin_noprep.so",
+            r#"
+            #include "voice_accel_plugin.h"
+            #include <string.h>
+            int32_t voice_accel_probe_v3(const char* d, const char* t, VoiceAccelInfo* o) {
+                (void)d; (void)t; memset(o, 0, sizeof(*o));
+                o->abi_version = VOICE_ACCEL_ABI_VERSION; o->max_batch = 1;
+                o->flags = VOICE_ACCEL_FLAG_PREPARE;
+                strcpy(o->backend_id, "noprep"); strcpy(o->target_tag, "noprep:v1"); strcpy(o->backend_name, "noprep-v1");
+                return VOICE_ACCEL_OK;
+            }
+            int32_t voice_accel_open_v3(const char* a, const char* b, const uint8_t c[16], const char* d, const VoiceAccelOpenConfig* e, void** f) {
+                (void)a; (void)b; (void)c; (void)d; (void)e; *f = NULL; return VOICE_ACCEL_ERR_UNSUP;
+            }
+            int32_t voice_accel_run_v3(void* h, const VoiceAccelRunParams* p, const VoiceTensorIn* i, uint32_t ni, const VoiceTensorOut* o, uint32_t no) {
+                (void)h; (void)p; (void)i; (void)ni; (void)o; (void)no; return VOICE_ACCEL_ERR_UNSUP;
+            }
+            void voice_accel_close_v3(void* h) { (void)h; }
+            const char* voice_accel_last_error_v3(void* h) { (void)h; return ""; }
+            "#,
+            &[],
+        );
+        let err = AccelPluginLibrary::load_plugin_file(&noprep_so, &dir, Some("noprep"), None)
+            .err()
+            .expect("missing prepare_cache_v3 must fail");
+        assert!(err.contains("voice_accel_prepare_cache_v3"), "got: {err}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,14 +1,16 @@
-//! Concrete `voice_accel_v2` C-ABI plugin adapters and Qualcomm Hexagon HTP bundle resolver.
+//! Concrete `voice_accel_v3` C-ABI plugin adapters and accelerator bundle resolver.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use voice_contract::{CancelToken, TtsError};
 use voice_hal::plugin_abi::{
     AccelInfo, AccelPluginLibrary, AccelRunParams, AccelSubgraphHandle, TensorIn, TensorOut,
 };
 use voice_hal::{ClusterThreadPool, DeviceProfile};
+
+use crate::voxcpm15::{sinusoidal_pos_emb, solve_cfm_euler_cfg};
 
 use super::{
     select_execution_profile, validate_patch_encode_io, validate_patch_solve_io,
@@ -17,13 +19,72 @@ use super::{
     VoxCpmHtpBundle,
 };
 
-/// Accelerator plugin-backed `PatchDiffusionSolver` (`voice_accel_v2` C-ABI).
+const DIT_TIME_EMB_DIM: usize = 1024;
+const DIT_MU_TOKENS: usize = 2;
+
+struct LocDiTStepScratch {
+    sin_t: Vec<f32>,
+    sin_dt: Vec<f32>,
+    sin_dt0: Vec<f32>,
+    x_pad: Vec<f32>,
+    mu_pad: Vec<f32>,
+    cond_pad: Vec<f32>,
+    vel_pad: Vec<f32>,
+    vel_active: Vec<f32>,
+}
+
+impl LocDiTStepScratch {
+    fn new(static_batch: usize) -> Self {
+        let mut sin_dt0 = vec![0.0f32; DIT_TIME_EMB_DIM];
+        sinusoidal_pos_emb(0.0, DIT_TIME_EMB_DIM, 1000.0, &mut sin_dt0);
+        Self {
+            sin_t: vec![0.0f32; DIT_TIME_EMB_DIM],
+            sin_dt: vec![0.0f32; DIT_TIME_EMB_DIM],
+            sin_dt0,
+            x_pad: vec![0.0f32; static_batch * 4 * 64],
+            mu_pad: vec![0.0f32; static_batch * DIT_MU_TOKENS * DIT_TIME_EMB_DIM],
+            cond_pad: vec![0.0f32; static_batch * 4 * 64],
+            vel_pad: vec![0.0f32; static_batch * 8 * 64],
+            vel_active: vec![0.0f32; static_batch * 8 * 64],
+        }
+    }
+
+    fn ensure_capacity(&mut self, static_batch: usize, patch_elems: usize, mu_dim: usize) {
+        let need_x = static_batch * patch_elems;
+        let need_mu = static_batch * mu_dim;
+        let need_vel = static_batch * 2 * patch_elems;
+        if self.x_pad.len() < need_x {
+            self.x_pad.resize(need_x, 0.0);
+        }
+        if self.mu_pad.len() < need_mu {
+            self.mu_pad.resize(need_mu, 0.0);
+        }
+        if self.cond_pad.len() < need_x {
+            self.cond_pad.resize(need_x, 0.0);
+        }
+        if self.vel_pad.len() < need_vel {
+            self.vel_pad.resize(need_vel, 0.0);
+        }
+        if self.vel_active.len() < need_vel {
+            self.vel_active.resize(need_vel, 0.0);
+        }
+    }
+}
+
+/// Accelerator plugin-backed `PatchDiffusionSolver` (`voice_accel_v3` single-step C-ABI).
+///
+/// Runs the exact shared pure-Rust Sway + CFG-Zero* + Euler diffusion loop (`solve_cfm_euler_cfg`)
+/// on the host and invokes the external NPU plugin strictly as a stateless 1-step tensor graph
+/// executor (`x_in`, `mu_in`, `cond_in`, `sin_t`, `sin_dt` -> `vel_out`).
 pub struct PluginLocDiTSolver {
     handle: AccelSubgraphHandle,
     info: AccelInfo,
     model_fp: [u8; 16],
+    static_batch: usize,
     supported_batches: Vec<usize>,
+    dit_mean_mode: bool,
     health: Arc<AccelBackendHealth>,
+    scratch: Mutex<LocDiTStepScratch>,
 }
 
 impl PluginLocDiTSolver {
@@ -51,6 +112,16 @@ impl PluginLocDiTSolver {
         max_batch: usize,
         health: Arc<AccelBackendHealth>,
     ) -> Self {
+        Self::with_options(handle, model_fp, max_batch, false, health)
+    }
+
+    pub fn with_options(
+        handle: AccelSubgraphHandle,
+        model_fp: [u8; 16],
+        max_batch: usize,
+        dit_mean_mode: bool,
+        health: Arc<AccelBackendHealth>,
+    ) -> Self {
         let info = handle.info().clone();
         let max_b = max_batch.max(1);
         let supported_batches = (1..=max_b).collect();
@@ -58,8 +129,11 @@ impl PluginLocDiTSolver {
             handle,
             info,
             model_fp,
+            static_batch: max_b,
             supported_batches,
+            dit_mean_mode,
             health,
+            scratch: Mutex::new(LocDiTStepScratch::new(max_b)),
         }
     }
 
@@ -96,51 +170,186 @@ impl PatchDiffusionSolver for PluginLocDiTSolver {
             return Err(TtsError::Cancelled);
         }
         let mu_dim = validate_patch_solve_io(&self.supported_batches, input, out_patches)?;
+        if mu_dim != DIT_MU_TOKENS * DIT_TIME_EMB_DIM {
+            return Err(TtsError::InvalidArgument(format!(
+                "PluginLocDiTSolver expects VoxCPM2 mu_dim={} (got {mu_dim})",
+                DIT_MU_TOKENS * DIT_TIME_EMB_DIM
+            )));
+        }
 
-        let b_u32 = u32::try_from(input.batch_size)
+        let b = input.batch_size;
+        let static_b = self.static_batch;
+        let p = input.patch_size;
+        let d = input.feat_dim;
+        let pd = p * d;
+        let active_x = b * pd;
+        let active_mu = b * mu_dim;
+        let active_vel = b * 2 * pd;
+
+        let b_u32 = u32::try_from(b)
             .map_err(|_| TtsError::InvalidArgument("batch_size exceeds u32".into()))?;
-        let mu_dim_u32 = u32::try_from(mu_dim)
-            .map_err(|_| TtsError::InvalidArgument("mu_dim exceeds u32".into()))?;
-        let p_u32 = u32::try_from(input.patch_size)
+        let static_b_u32 = u32::try_from(static_b)
+            .map_err(|_| TtsError::InvalidArgument("static_batch exceeds u32".into()))?;
+        let p_u32 = u32::try_from(p)
             .map_err(|_| TtsError::InvalidArgument("patch_size exceeds u32".into()))?;
-        let d_u32 = u32::try_from(input.feat_dim)
+        let d_u32 = u32::try_from(d)
             .map_err(|_| TtsError::InvalidArgument("feat_dim exceeds u32".into()))?;
-        let steps_u32 = u32::try_from(input.steps)
-            .map_err(|_| TtsError::InvalidArgument("steps exceeds u32".into()))?;
+        let vel_p_u32 = u32::try_from(2 * p)
+            .map_err(|_| TtsError::InvalidArgument("2*patch_size exceeds u32".into()))?;
+        let params = AccelRunParams::new(b_u32, input.perf_hint.to_abi());
 
-        let params = AccelRunParams::new(
-            b_u32,
-            steps_u32,
+        let mut sc = self
+            .scratch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        sc.ensure_capacity(static_b, pd, mu_dim);
+
+        let LocDiTStepScratch {
+            sin_t,
+            sin_dt,
+            sin_dt0,
+            x_pad,
+            mu_pad,
+            cond_pad,
+            vel_pad,
+            vel_active,
+        } = &mut *sc;
+
+        // Prepare padded `mu_in` and `cond_in` once per patch solve (constant across Euler steps).
+        // Inactive lanes [B..static_b) are explicitly zeroed every call so no state leaks across calls.
+        let total_x = static_b * pd;
+        let total_mu = static_b * mu_dim;
+        let total_vel = static_b * 2 * pd;
+        mu_pad[..active_mu].copy_from_slice(input.mu);
+        mu_pad[active_mu..total_mu].fill(0.0);
+        cond_pad[..active_x].copy_from_slice(input.prefix_cond);
+        cond_pad[active_x..total_x].fill(0.0);
+
+        let name_x = c"x_in";
+        let name_mu = c"mu_in";
+        let name_cond = c"cond_in";
+        let name_sin_t = c"sin_t";
+        let name_sin_dt = c"sin_dt";
+        let name_vel = c"vel_out";
+
+        let res = solve_cfm_euler_cfg(
+            b,
+            pd,
+            input.init_noise,
+            input.steps,
             input.cfg_scale,
             input.use_cfg_zero_star,
-            input.perf_hint.to_abi(),
+            vel_active,
+            out_patches,
+            cancel,
+            |t, dt, x_curr, vel_out| {
+                sinusoidal_pos_emb(t, DIT_TIME_EMB_DIM, 1000.0, sin_t);
+                let sin_dt_slice: &[f32] = if self.dit_mean_mode {
+                    sinusoidal_pos_emb(dt, DIT_TIME_EMB_DIM, 1000.0, sin_dt);
+                    sin_dt.as_slice()
+                } else {
+                    sin_dt0.as_slice()
+                };
+
+                self.health
+                    .execute_guarded("LocDiT", &self.info.backend_name, cancel, || {
+                        if static_b == 1 {
+                            let inputs = [
+                                TensorIn::new(name_x, x_curr, 2, [p_u32, d_u32, 0, 0]),
+                                TensorIn::new(
+                                    name_mu,
+                                    &mu_pad[..total_mu],
+                                    2,
+                                    [DIT_MU_TOKENS as u32, DIT_TIME_EMB_DIM as u32, 0, 0],
+                                ),
+                                TensorIn::new(
+                                    name_cond,
+                                    &cond_pad[..total_x],
+                                    2,
+                                    [p_u32, d_u32, 0, 0],
+                                ),
+                                TensorIn::new(
+                                    name_sin_t,
+                                    sin_t.as_slice(),
+                                    2,
+                                    [1, DIT_TIME_EMB_DIM as u32, 0, 0],
+                                ),
+                                TensorIn::new(
+                                    name_sin_dt,
+                                    sin_dt_slice,
+                                    2,
+                                    [1, DIT_TIME_EMB_DIM as u32, 0, 0],
+                                ),
+                            ];
+                            let mut outputs = [TensorOut::new(
+                                name_vel,
+                                vel_out,
+                                2,
+                                [vel_p_u32, d_u32, 0, 0],
+                            )];
+                            self.handle
+                                .run(&params, &inputs, &mut outputs)
+                                .map_err(|e| e.to_string())?;
+                        } else {
+                            x_pad[..active_x].copy_from_slice(x_curr);
+                            x_pad[active_x..total_x].fill(0.0);
+                            let inputs = [
+                                TensorIn::new(
+                                    name_x,
+                                    &x_pad[..total_x],
+                                    3,
+                                    [static_b_u32, p_u32, d_u32, 0],
+                                ),
+                                TensorIn::new(
+                                    name_mu,
+                                    &mu_pad[..total_mu],
+                                    3,
+                                    [
+                                        static_b_u32,
+                                        DIT_MU_TOKENS as u32,
+                                        DIT_TIME_EMB_DIM as u32,
+                                        0,
+                                    ],
+                                ),
+                                TensorIn::new(
+                                    name_cond,
+                                    &cond_pad[..total_x],
+                                    3,
+                                    [static_b_u32, p_u32, d_u32, 0],
+                                ),
+                                TensorIn::new(
+                                    name_sin_t,
+                                    sin_t.as_slice(),
+                                    2,
+                                    [1, DIT_TIME_EMB_DIM as u32, 0, 0],
+                                ),
+                                TensorIn::new(
+                                    name_sin_dt,
+                                    sin_dt_slice,
+                                    2,
+                                    [1, DIT_TIME_EMB_DIM as u32, 0, 0],
+                                ),
+                            ];
+                            let mut outputs = [TensorOut::new(
+                                name_vel,
+                                &mut vel_pad[..total_vel],
+                                3,
+                                [static_b_u32, vel_p_u32, d_u32, 0],
+                            )];
+                            self.handle
+                                .run(&params, &inputs, &mut outputs)
+                                .map_err(|e| e.to_string())?;
+                            vel_out.copy_from_slice(&vel_pad[..active_vel]);
+                        }
+                        Ok(vel_out.iter().all(|v| v.is_finite()))
+                    })
+            },
         );
-
-        let name_mu = c"mu";
-        let name_cond = c"prefix_cond";
-        let name_noise = c"init_noise";
-        let name_out = c"out_patch";
-
-        let inputs = [
-            TensorIn::new(name_mu, input.mu, 2, [b_u32, mu_dim_u32, 0, 0]),
-            TensorIn::new(name_cond, input.prefix_cond, 3, [b_u32, p_u32, d_u32, 0]),
-            TensorIn::new(name_noise, input.init_noise, 3, [b_u32, p_u32, d_u32, 0]),
-        ];
-        self.health
-            .execute_guarded("LocDiT", &self.info.backend_name, cancel, || {
-                {
-                    let mut outputs = [TensorOut::new(
-                        name_out,
-                        out_patches,
-                        3,
-                        [b_u32, p_u32, d_u32, 0],
-                    )];
-                    self.handle
-                        .run(&params, &inputs, &mut outputs)
-                        .map_err(|e| e.to_string())?;
-                }
-                Ok(out_patches.iter().all(|v| v.is_finite()))
-            })
+        if let Err(TtsError::Internal(_)) = &res {
+            // Ensure post-Euler non-finite state also poisons the accelerator backend cleanly.
+            self.health.poison();
+        }
+        res
     }
 }
 
@@ -236,7 +445,7 @@ impl PatchEncoder for PluginPatchEncoder {
         let name_in = c"patch_feat";
         let name_out = c"lm_embed";
 
-        let params = AccelRunParams::new(b_u32, 0, 1.0, false, input.perf_hint.to_abi());
+        let params = AccelRunParams::new(b_u32, input.perf_hint.to_abi());
         let inputs = [TensorIn::new(
             name_in,
             input.patch_feat,
@@ -427,6 +636,9 @@ impl LmBackboneSession for PluginLmSession<'_> {
                         .run(&params, &in0, &mut out0)
                         .map_err(|e| e.to_string())?;
                 }
+                if !h_mid.iter().all(|v| v.is_finite()) {
+                    return Ok(false);
+                }
                 {
                     let in1 = [
                         TensorIn::new(c"x_in", &h_mid, 3, [1, 1, h_dim, 0]),
@@ -564,6 +776,9 @@ impl LmBackboneSession for PluginLmSession<'_> {
                             .run(&params, &in0, &mut out0)
                             .map_err(|e| e.to_string())?;
                     }
+                    if !mid_slice.iter().all(|v| v.is_finite()) {
+                        return Ok(false);
+                    }
                     {
                         let in1 = [
                             TensorIn::new(c"x_in", mid_slice, 3, [1, c_u32, h_dim, 0]),
@@ -682,7 +897,7 @@ pub fn resolve_voxcpm_htp_bundle(
         return VoxCpmHtpBundle::cpu_only();
     }
 
-    let lib = match AccelPluginLibrary::load_for_arch(dir, Some(hal_arch)) {
+    let lib = match AccelPluginLibrary::load_qnn_for_arch(dir, hal_arch) {
         Ok(lib) => Arc::new(lib),
         Err(err) => {
             crate::diagnostics::log(|| {
@@ -694,7 +909,9 @@ pub fn resolve_voxcpm_htp_bundle(
 
     let (ep, reason) = select_execution_profile(
         profile.npu,
-        Ok(lib.info().hexagon_arch),
+        lib.info()
+            .hexagon_arch()
+            .ok_or("plugin reported non-Hexagon target_tag"),
         true,
         false,
     );

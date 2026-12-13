@@ -719,3 +719,416 @@ fn lm_backbone_default_prefill_validates_bounds_slices_and_partitions_tokens() {
     );
     assert!(sess.base_calls.is_empty() && sess.res_calls.is_empty());
 }
+
+#[test]
+fn shared_cfm_euler_cfg_solver_step_boundaries_lane_isolation_and_cancel() {
+    use crate::voxcpm15::solve_cfm_euler_cfg;
+
+    let cancel = CancelToken::new();
+    let patch_elems = 8;
+    let init = vec![0.25f32; patch_elems];
+    let mut vel = vec![0.0f32; 2 * patch_elems];
+    let mut out = vec![0.0f32; patch_elems];
+
+    // 1. Out-of-range steps rejected upfront.
+    assert!(matches!(
+        solve_cfm_euler_cfg(1, patch_elems, &init, 0, 2.0, true, &mut vel, &mut out, &cancel, |_, _, _, _| Ok(())),
+        Err(TtsError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        solve_cfm_euler_cfg(1, patch_elems, &init, 101, 2.0, true, &mut vel, &mut out, &cancel, |_, _, _, _| Ok(())),
+        Err(TtsError::InvalidArgument(_))
+    ));
+
+    // 2. Exact zero_init_steps boundaries for steps in {1, 2, 6, 48, 49, 100}.
+    for &(steps, expected_zero_skip) in &[(1, 1), (2, 1), (6, 1), (48, 1), (49, 2), (100, 4)] {
+        let mut calls_zero = 0usize;
+        solve_cfm_euler_cfg(
+            1,
+            patch_elems,
+            &init,
+            steps,
+            2.0,
+            true,
+            &mut vel,
+            &mut out,
+            &cancel,
+            |_t, _dt, x, v| {
+                calls_zero += 1;
+                for i in 0..patch_elems {
+                    v[i] = x[i] * 0.5 + 0.1;
+                    v[patch_elems + i] = x[i] * 0.25 - 0.05;
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(calls_zero, steps - expected_zero_skip, "steps={steps} cfg_zero_star=true");
+
+        let mut calls_plain = 0usize;
+        solve_cfm_euler_cfg(
+            1,
+            patch_elems,
+            &init,
+            steps,
+            2.0,
+            false,
+            &mut vel,
+            &mut out,
+            &cancel,
+            |_t, _dt, x, v| {
+                calls_plain += 1;
+                for i in 0..patch_elems {
+                    v[i] = x[i] * 0.5 + 0.1;
+                    v[patch_elems + i] = x[i] * 0.25 - 0.05;
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(calls_plain, steps, "steps={steps} cfg_zero_star=false must never skip");
+    }
+
+    // 3. Per-lane B4 isolation: lane 0 matches B=1 bit-for-bit regardless of distinct lane 1..3 inputs.
+    let mut b1_out = vec![0.0f32; patch_elems];
+    let mut b1_vel = vec![0.0f32; 2 * patch_elems];
+    let b1_init: Vec<f32> = (0..patch_elems).map(|i| 0.1 * (i as f32 + 1.0)).collect();
+    solve_cfm_euler_cfg(
+        1,
+        patch_elems,
+        &b1_init,
+        6,
+        2.0,
+        true,
+        &mut b1_vel,
+        &mut b1_out,
+        &cancel,
+        |t, _dt, x, v| {
+            for i in 0..patch_elems {
+                v[i] = x[i] * 0.3 + t;
+                v[patch_elems + i] = x[i] * 0.1 - 0.2 * t;
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    let mut b4_init = vec![0.0f32; 4 * patch_elems];
+    b4_init[..patch_elems].copy_from_slice(&b1_init);
+    for lane in 1..4 {
+        for i in 0..patch_elems {
+            b4_init[lane * patch_elems + i] = -3.0 * (lane as f32) + 0.07 * (i as f32);
+        }
+    }
+    let mut b4_vel = vec![0.0f32; 4 * 2 * patch_elems];
+    let mut b4_out = vec![0.0f32; 4 * patch_elems];
+    solve_cfm_euler_cfg(
+        4,
+        patch_elems,
+        &b4_init,
+        6,
+        2.0,
+        true,
+        &mut b4_vel,
+        &mut b4_out,
+        &cancel,
+        |t, _dt, x, v| {
+            for lane in 0..4 {
+                for i in 0..patch_elems {
+                    let xv = x[lane * patch_elems + i];
+                    v[lane * 2 * patch_elems + i] = xv * 0.3 + t;
+                    v[lane * 2 * patch_elems + patch_elems + i] = xv * 0.1 - 0.2 * t;
+                }
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(&b4_out[..patch_elems], b1_out.as_slice());
+
+    // 4. Mid-loop cancellation stops subsequent steps cleanly without erroring as Internal.
+    let cancel_mid = CancelToken::new();
+    let mut executed = 0usize;
+    let err = solve_cfm_euler_cfg(
+        1,
+        patch_elems,
+        &b1_init,
+        6,
+        2.0,
+        false,
+        &mut b1_vel,
+        &mut b1_out,
+        &cancel_mid,
+        |_t, _dt, _x, v| {
+            executed += 1;
+            v.fill(0.1);
+            if executed == 2 {
+                cancel_mid.cancel();
+            }
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, TtsError::Cancelled);
+    assert_eq!(executed, 2);
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
+#[test]
+fn plugin_locdit_v3_single_step_matches_rust_math_handles_b4_padding_cancel_and_poison() {
+    use std::process::Command;
+    use voice_hal::plugin_abi::{AccelPluginLibrary, AccelSubgraphHandle};
+
+    let dir = std::env::temp_dir().join(format!(
+        "voice_models_locdit_v3_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let src = dir.join("mock_v3.c");
+    let so = dir.join("libvoice_plugin_mock.so");
+    std::fs::write(
+        &src,
+        r#"
+        #include "voice_accel_plugin.h"
+        #include <math.h>
+        #include <stdlib.h>
+        #include <string.h>
+
+        typedef struct {
+            uint32_t static_batch;
+            int inject_nan_on_step;
+            int calls;
+        } MockHandle;
+
+        int32_t voice_accel_probe_v3(const char* rdir, const char* req, VoiceAccelInfo* out) {
+            (void)rdir; (void)req;
+            if (!out) return VOICE_ACCEL_ERR_INVALID;
+            memset(out, 0, sizeof(*out));
+            out->abi_version = VOICE_ACCEL_ABI_VERSION;
+            out->max_batch = 4;
+            out->flags = VOICE_ACCEL_FLAG_BALANCED;
+            strcpy(out->backend_id, "mock");
+            strcpy(out->target_tag, "mock:v1");
+            strcpy(out->backend_name, "mock-v1");
+            return VOICE_ACCEL_OK;
+        }
+
+        int32_t voice_accel_open_v3(
+            const char* rdir, const char* cdir, const uint8_t fp[16],
+            const char* sg, const VoiceAccelOpenConfig* cfg, void** out_h
+        ) {
+            (void)rdir; (void)cdir; (void)fp; (void)cfg;
+            if (!sg || !out_h) return VOICE_ACCEL_ERR_INVALID;
+            MockHandle* h = (MockHandle*)calloc(1, sizeof(MockHandle));
+            if (strcmp(sg, "voxcpm2.locdit.b1") == 0) {
+                h->static_batch = 1;
+            } else if (strcmp(sg, "voxcpm2.locdit.b4") == 0) {
+                h->static_batch = 4;
+            } else if (strcmp(sg, "voxcpm2.locdit.nan") == 0) {
+                h->static_batch = 1;
+                h->inject_nan_on_step = 1;
+            } else {
+                free(h);
+                *out_h = NULL;
+                return VOICE_ACCEL_ERR_UNSUP;
+            }
+            *out_h = h;
+            return VOICE_ACCEL_OK;
+        }
+
+        int32_t voice_accel_run_v3(
+            void* handle, const VoiceAccelRunParams* params,
+            const VoiceTensorIn* ins, uint32_t n_in,
+            const VoiceTensorOut* outs, uint32_t n_out
+        ) {
+            MockHandle* h = (MockHandle*)handle;
+            if (!h || !params || n_in != 5 || n_out != 1) return VOICE_ACCEL_ERR_INVALID;
+            if (params->seq_pos != 0 || params->flags != 0) return VOICE_ACCEL_ERR_INVALID;
+            const float* x = ins[0].data;
+            const float* mu = ins[1].data;
+            const float* cond = ins[2].data;
+            const float* sin_t = ins[3].data;
+            const float* sin_dt = ins[4].data;
+            float* vel = outs[0].data;
+            h->calls += 1;
+
+            // Verify native rank layout!
+            if (h->static_batch == 1) {
+                if (ins[0].rank != 2 || ins[0].dims[0] != 4 || ins[0].dims[1] != 64) return VOICE_ACCEL_ERR_INVALID;
+                if (ins[1].rank != 2 || ins[1].dims[0] != 2 || ins[1].dims[1] != 1024) return VOICE_ACCEL_ERR_INVALID;
+                if (outs[0].rank != 2 || outs[0].dims[0] != 8 || outs[0].dims[1] != 64) return VOICE_ACCEL_ERR_INVALID;
+            } else {
+                if (ins[0].rank != 3 || ins[0].dims[0] != 4 || ins[0].dims[1] != 4 || ins[0].dims[2] != 64) return VOICE_ACCEL_ERR_INVALID;
+                if (ins[1].rank != 3 || ins[1].dims[0] != 4 || ins[1].dims[1] != 2 || ins[1].dims[2] != 1024) return VOICE_ACCEL_ERR_INVALID;
+                if (outs[0].rank != 3 || outs[0].dims[0] != 4 || outs[0].dims[1] != 8 || outs[0].dims[2] != 64) return VOICE_ACCEL_ERR_INVALID;
+                // Verify inactive lanes [batch_size..4) are cleanly zero-padded!
+                for (uint32_t b = params->batch_size; b < 4; ++b) {
+                    for (uint32_t j = 0; j < 256; ++j) {
+                        if (x[b * 256 + j] != 0.0f || cond[b * 256 + j] != 0.0f) return VOICE_ACCEL_ERR_INVALID;
+                    }
+                    for (uint32_t j = 0; j < 2048; ++j) {
+                        if (mu[b * 2048 + j] != 0.0f) return VOICE_ACCEL_ERR_INVALID;
+                    }
+                }
+            }
+            if (ins[3].rank != 2 || ins[3].dims[0] != 1 || ins[3].dims[1] != 1024) return VOICE_ACCEL_ERR_INVALID;
+            if (ins[4].rank != 2 || ins[4].dims[0] != 1 || ins[4].dims[1] != 1024) return VOICE_ACCEL_ERR_INVALID;
+
+            if (h->inject_nan_on_step && h->calls == 1) {
+                vel[0] = NAN;
+                return VOICE_ACCEL_OK;
+            }
+
+            const float t_bias = 0.05f * sin_t[0] + 0.02f * sin_dt[512];
+            for (uint32_t b = 0; b < h->static_batch; ++b) {
+                for (uint32_t j = 0; j < 256; ++j) {
+                    const float xv = x[b * 256 + j];
+                    const float cv = cond[b * 256 + j];
+                    const float mv = mu[b * 2048 + j];
+                    vel[b * 512 + j] = 0.25f * xv + 0.1f * cv + 0.05f * mv + t_bias;
+                    vel[b * 512 + 256 + j] = 0.15f * xv + 0.1f * cv + t_bias;
+                }
+            }
+            return VOICE_ACCEL_OK;
+        }
+
+        void voice_accel_close_v3(void* handle) { free(handle); }
+        const char* voice_accel_last_error_v3(void* handle) { (void)handle; return "mock_err"; }
+        "#,
+    )
+    .unwrap();
+
+    let include_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("voice-hal")
+        .join("include");
+    let status = Command::new("cc")
+        .args(["-shared", "-fPIC", "-I"])
+        .arg(&include_dir)
+        .arg(&src)
+        .arg("-o")
+        .arg(&so)
+        .status()
+        .expect("compile mock v3 plugin");
+    assert!(status.success());
+
+    let lib = Arc::new(AccelPluginLibrary::load_backend(&dir, "mock", None).unwrap());
+    let fp = [0x42u8; 16];
+    let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0]);
+    let cancel = CancelToken::new();
+
+    // 1. B1 and B4 (with batch_size=2 padded to 4) must agree bit-for-bit on active lane 0!
+    let h_b1 = AccelSubgraphHandle::open(Arc::clone(&lib), &dir, &dir, fp, "voxcpm2.locdit.b1").unwrap();
+    let h_b4 = AccelSubgraphHandle::open(Arc::clone(&lib), &dir, &dir, fp, "voxcpm2.locdit.b4").unwrap();
+    let solver_b1 = PluginLocDiTSolver::with_max_batch(h_b1, fp, 1);
+    let solver_b4 = PluginLocDiTSolver::with_max_batch(h_b4, fp, 4);
+
+    let mu1: Vec<f32> = (0..2048).map(|i| (i as f32) * 1e-4).collect();
+    let cond1: Vec<f32> = (0..256).map(|i| (i as f32) * 1e-3).collect();
+    let noise1: Vec<f32> = (0..256).map(|i| ((i as f32) - 128.0) * 1e-2).collect();
+    let mut out1 = vec![0.0f32; 256];
+    solver_b1
+        .solve_patches(
+            &PatchSolveInput {
+                batch_size: 1,
+                patch_size: 4,
+                feat_dim: 64,
+                mu: &mu1,
+                prefix_cond: &cond1,
+                init_noise: &noise1,
+                steps: 6,
+                cfg_scale: 2.0,
+                use_cfg_zero_star: true,
+                perf_hint: PerfHint::Sustained,
+            },
+            &mut out1,
+            &pool,
+            &cancel,
+        )
+        .unwrap();
+
+    let mut mu2 = vec![0.0f32; 2 * 2048];
+    mu2[..2048].copy_from_slice(&mu1);
+    mu2[2048..].fill(0.5);
+    let mut cond2 = vec![0.0f32; 2 * 256];
+    cond2[..256].copy_from_slice(&cond1);
+    cond2[256..].fill(-0.3);
+    let mut noise2 = vec![0.0f32; 2 * 256];
+    noise2[..256].copy_from_slice(&noise1);
+    noise2[256..].fill(0.7);
+    let mut out2 = vec![0.0f32; 2 * 256];
+    solver_b4
+        .solve_patches(
+            &PatchSolveInput {
+                batch_size: 2,
+                patch_size: 4,
+                feat_dim: 64,
+                mu: &mu2,
+                prefix_cond: &cond2,
+                init_noise: &noise2,
+                steps: 6,
+                cfg_scale: 2.0,
+                use_cfg_zero_star: true,
+                perf_hint: PerfHint::Sustained,
+            },
+            &mut out2,
+            &pool,
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(&out2[..256], out1.as_slice());
+
+    // 2. Cancellation returns Cancelled WITHOUT poisoning `health`.
+    let cancelled = CancelToken::new();
+    cancelled.cancel();
+    let err = solver_b1
+        .solve_patches(
+            &PatchSolveInput {
+                batch_size: 1,
+                patch_size: 4,
+                feat_dim: 64,
+                mu: &mu1,
+                prefix_cond: &cond1,
+                init_noise: &noise1,
+                steps: 6,
+                cfg_scale: 2.0,
+                use_cfg_zero_star: true,
+                perf_hint: PerfHint::Sustained,
+            },
+            &mut out1,
+            &pool,
+            &cancelled,
+        )
+        .unwrap_err();
+    assert_eq!(err, TtsError::Cancelled);
+    assert!(!solver_b1.is_poisoned());
+
+    // 3. NaN from plugin poisons `health` permanently.
+    let h_nan = AccelSubgraphHandle::open(Arc::clone(&lib), &dir, &dir, fp, "voxcpm2.locdit.nan").unwrap();
+    let solver_nan = PluginLocDiTSolver::with_max_batch(h_nan, fp, 1);
+    let err = solver_nan
+        .solve_patches(
+            &PatchSolveInput {
+                batch_size: 1,
+                patch_size: 4,
+                feat_dim: 64,
+                mu: &mu1,
+                prefix_cond: &cond1,
+                init_noise: &noise1,
+                steps: 6,
+                cfg_scale: 2.0,
+                use_cfg_zero_star: true,
+                perf_hint: PerfHint::Sustained,
+            },
+            &mut out1,
+            &pool,
+            &cancel,
+        )
+        .unwrap_err();
+    assert!(matches!(err, TtsError::Internal(_)));
+    assert!(solver_nan.is_poisoned());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

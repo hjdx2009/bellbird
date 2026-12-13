@@ -59,7 +59,7 @@ public:
     void update(const uint8_t* data, size_t len) {
         total_bytes_ += len;
         size_t off = 0;
-        if (buf_len_ > 0) {
+        if (buf_len_ > 0 && buf_len_ < 64) {
             const size_t take = std::min(len, static_cast<size_t>(64) - buf_len_);
             std::memcpy(buf_ + buf_len_, data, take);
             buf_len_ += take;
@@ -90,14 +90,25 @@ public:
     }
 
     bool update_file(const std::string& path) {
+        struct stat st {};
+        if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
         std::ifstream f(path, std::ios::binary);
         if (!f) return false;
         std::vector<uint8_t> chunk(1u << 20);  // 1 MiB streaming buffer
-        while (f) {
+        while (true) {
             f.read(reinterpret_cast<char*>(chunk.data()), static_cast<std::streamsize>(chunk.size()));
             const std::streamsize got = f.gcount();
             if (got > 0) {
                 update(chunk.data(), static_cast<size_t>(got));
+            }
+            if (f.bad()) {
+                return false;
+            }
+            if (f.eof()) {
+                break;
+            }
+            if (!f) {
+                return false;
             }
         }
         return true;
@@ -114,12 +125,18 @@ public:
         if (!f) return false;
         uint8_t sample[4096];
         f.read(reinterpret_cast<char*>(sample), sizeof(sample));
-        if (f.gcount() > 0) update(sample, static_cast<size_t>(f.gcount()));
+        if (f.bad()) return false;
+        const std::streamsize first_got = f.gcount();
+        if (first_got > 0) update(sample, static_cast<size_t>(first_got));
         if (st.st_size > static_cast<off_t>(sizeof(sample))) {
             f.clear();
             f.seekg(st.st_size - static_cast<off_t>(sizeof(sample)), std::ios::beg);
+            if (!f) return false;
             f.read(reinterpret_cast<char*>(sample), sizeof(sample));
-            if (f.gcount() > 0) update(sample, static_cast<size_t>(f.gcount()));
+            if (f.bad()) return false;
+            const std::streamsize tail_got = f.gcount();
+            if (tail_got != static_cast<std::streamsize>(sizeof(sample))) return false;
+            update(sample, static_cast<size_t>(tail_got));
         }
         return true;
     }
@@ -205,19 +222,23 @@ inline std::string compute_graph_export_identity(
     const std::string& source_onnx_path
 ) {
     Sha256 h;
-    h.update_str("VOICE_QNN_GRAPH_ID_V2");
+    h.update_str("VOICE_QNN_GRAPH_ID_V3");
     h.update(model_fp, 16);
     h.update_str(subgraph_id);
     h.update_str("v" + std::to_string(static_cast<unsigned>(hexagon_arch)));
     h.update_str("ort_api_" + std::to_string(ort_api_version));
-    h.update_file_fingerprint(join_path_simple(runtime_dir, "libQnnHtp.so"));
+    if (!h.update_file_fingerprint(join_path_simple(runtime_dir, "libQnnHtp.so"))) {
+        return std::string();
+    }
     if (!h.update_file(source_onnx_path)) {
         return std::string();
     }
     const std::string ext_data = source_onnx_path + ".data";
     if (file_readable_regular(ext_data)) {
         h.update_str("ext_data");
-        h.update_file(ext_data);
+        if (!h.update_file(ext_data)) {
+            return std::string();
+        }
     }
     return h.final_hex(16);
 }
@@ -229,7 +250,7 @@ inline std::string build_qnn_cache_filename(
     const std::string& graph_id16
 ) {
     char fname[256];
-    std::snprintf(fname, sizeof(fname), "%s_%s_v%u_%s_v2.qnnctx",
+    std::snprintf(fname, sizeof(fname), "%s_%s_v%u_%s_v3.qnnctx",
                   hex_fingerprint16(model_fp).c_str(), subgraph_id.c_str(),
                   static_cast<unsigned>(hexagon_arch), graph_id16.c_str());
     return std::string(fname);
