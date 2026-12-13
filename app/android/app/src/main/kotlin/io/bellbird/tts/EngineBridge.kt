@@ -10,6 +10,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class VoiceEntry(
     val voiceId: String,
@@ -91,6 +92,8 @@ object EngineBridge {
     @Volatile
     private var initialized = false
 
+    private val asyncInitStarted = AtomicBoolean(false)
+
     @Volatile
     private var thermalRegistered = false
 
@@ -99,6 +102,9 @@ object EngineBridge {
 
     @Volatile
     private var lastInitError: String? = null
+
+    @Volatile
+    private var cachedVoices: List<VoiceEntry> = emptyList()
 
     @Volatile
     private var cachedBuiltinStylePresets: List<StylePresetEntry>? = null
@@ -154,6 +160,32 @@ object EngineBridge {
         displayName: String,
         outStatus: IntArray,
     ): String?
+
+    @JvmStatic
+    external fun nativeIsHtpActive(): Boolean
+
+    @JvmStatic
+    external fun nativeSupportsBatch4(): Boolean
+
+    @JvmStatic
+    external fun nativeSynthesizeBatchStream(
+        sentences: Array<String>,
+        voiceId: String,
+        speechRate: Float,
+        controlPrompt: String?,
+        cancelTokenPtr: Long,
+        outStatus: IntArray,
+    ): Long
+
+    @JvmStatic
+    external fun nativeBatchReadPcmInto(
+        batchStreamPtr: Long,
+        directBuffer: ByteBuffer,
+        outMeta: IntArray,
+    ): Int
+
+    @JvmStatic
+    external fun nativeBatchStreamFree(batchStreamPtr: Long)
 
     @JvmStatic
     external fun nativeCancelTokenNew(): Long
@@ -412,6 +444,7 @@ object EngineBridge {
                         initialized = true
                         activeModelName = assetName
                         lastInitError = null
+                        cachedVoices = parseVoicesJson(nativeListVoicesJson())
                         registerThermalObserver(appCtx)
                         Log.i(TAG, "Bellbird native engine initialized from APK asset: $assetName")
                         return true
@@ -444,6 +477,7 @@ object EngineBridge {
                     initialized = true
                     activeModelName = modelFile.name
                     lastInitError = null
+                    cachedVoices = parseVoicesJson(nativeListVoicesJson())
                     registerThermalObserver(appCtx)
                     Log.i(TAG, "Bellbird native engine initialized from external storage: ${modelFile.absolutePath}")
                     return true
@@ -463,6 +497,43 @@ object EngineBridge {
 
     fun voicesDirectory(context: Context): File =
         File(context.applicationContext.filesDir, "voices")
+
+    fun isInitialized(): Boolean = initialized
+
+    /** Triggers background native initialization once without blocking the calling thread. */
+    fun triggerAsyncInit(context: Context) {
+        if (initialized) return
+        if (!asyncInitStarted.compareAndSet(false, true)) return
+        val appCtx = context.applicationContext
+        Thread({
+            try {
+                ensureInitialized(appCtx)
+            } finally {
+                if (!initialized) {
+                    asyncInitStarted.set(false)
+                }
+            }
+        }, "BellbirdAsyncInit").start()
+    }
+
+    /** Non-blocking status snapshot safe for Binder/UI threads (never triggers model load). */
+    fun getCachedEngineStatus(): Map<String, Any?> = hashMapOf(
+        "ready" to initialized,
+        "modelName" to activeModelName,
+        "error" to lastInitError,
+        "htpActive" to (initialized && nativeIsHtpActive()),
+        "supportsBatch4" to (initialized && nativeSupportsBatch4()),
+        "supportsStyleControl" to (initialized && nativeSupportsStyleControl()),
+    )
+
+    /** Non-blocking voice list snapshot safe for Binder threads. */
+    fun listCachedVoices(): List<VoiceEntry> = cachedVoices
+
+    /** Non-blocking HTP active check reflecting actual runtime execution profile & poison state. */
+    fun isHtpActiveIfInitialized(): Boolean = initialized && nativeIsHtpActive()
+
+    /** Non-blocking Batch=4 capability check. */
+    fun supportsBatch4IfInitialized(): Boolean = initialized && nativeSupportsBatch4()
 
     fun getEngineStatus(context: Context): Map<String, Any?> {
         ensureInitialized(context)
@@ -791,8 +862,7 @@ object EngineBridge {
         return nativeListVoicesJson()
     }
 
-    fun listVoices(context: Context): List<VoiceEntry> {
-        val raw = listVoicesJson(context)
+    private fun parseVoicesJson(raw: String): List<VoiceEntry> {
         val result = mutableListOf<VoiceEntry>()
         try {
             val arr = JSONArray(raw)
@@ -810,7 +880,16 @@ object EngineBridge {
         } catch (e: Exception) {
             Log.w(TAG, "Failed to parse voices JSON: ${e.message}")
         }
-        return result
+        return result.toList()
+    }
+
+    fun listVoices(context: Context): List<VoiceEntry> {
+        val raw = listVoicesJson(context)
+        val parsed = parseVoicesJson(raw)
+        if (parsed.isNotEmpty()) {
+            cachedVoices = parsed
+        }
+        return parsed
     }
 
     private fun registerThermalObserver(context: Context) {

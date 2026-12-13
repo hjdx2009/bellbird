@@ -37,6 +37,26 @@ pub trait PcmStream: Send {
     fn read_pcm_into(&mut self, out_buf: &mut [u8]) -> Result<Option<ChunkMeta>, TtsError>;
 }
 
+/// Metadata for one pulled PCM chunk from a batched multi-sentence stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchChunkMeta {
+    /// Number of valid PCM16 bytes written into caller's buffer (even, 2 bytes per sample).
+    pub bytes_written: u32,
+    /// Zero-based index into the caller-supplied sentence list for this chunk.
+    pub sentence_index: u32,
+    /// True if this chunk completes `sentence_index`.
+    pub sentence_done: bool,
+    /// True if this chunk completes the entire batch stream (or stream was cancelled cleanly).
+    pub is_final: bool,
+}
+
+/// Pull-mode multi-sentence PCM stream returned by batched pipelines (e.g. VoxCPM2 Hybrid B=4).
+///
+/// Guarantees a single `read_pcm_into` call never mixes audio from two different sentences.
+pub trait BatchPcmStream: Send {
+    fn read_pcm_into(&mut self, out_buf: &mut [u8]) -> Result<Option<BatchChunkMeta>, TtsError>;
+}
+
 /// Model-agnostic Voice synthesis pipeline trait.
 pub trait VoicePipeline: Send + Sync {
     fn pipeline_name(&self) -> &'static str;
@@ -95,6 +115,17 @@ pub trait VoicePipeline: Send + Sync {
         Err(TtsError::UnknownVoice(voice_id.to_owned()))
     }
 
+    /// Whether this pipeline currently has an active, non-poisoned HTP accelerator backend.
+    fn is_htp_active(&self) -> bool {
+        false
+    }
+
+    /// Whether this pipeline has an active multi-sentence `Batch=4` execution path
+    /// (e.g. VoxCPM2 Hybrid CPU LM `decode_step_batch` + HTP `locdit.b4`/`locenc.b4`).
+    fn supports_batch4(&self) -> bool {
+        false
+    }
+
     fn synthesize_stream(
         &self,
         req: SynthesisRequest,
@@ -130,5 +161,21 @@ pub trait VoicePipeline: Send + Sync {
             ProsodyControlIntent::FollowSettings { fallback_control } => fallback_control,
         };
         self.synthesize_stream_with_control(req, fallback, cancel, thermal)
+    }
+
+    /// Open a pull-based multi-sentence batched synthesis stream (`batch_size = 4` waves).
+    /// Yields exact per-sentence PCM boundaries in strict input order.
+    fn synthesize_batch_stream(
+        &self,
+        _sentences: Vec<String>,
+        _voice_id: String,
+        _speech_rate: f32,
+        _control_prompt: Option<String>,
+        _cancel: CancelToken,
+        _thermal: ThermalLevel,
+    ) -> Result<Box<dyn BatchPcmStream>, TtsError> {
+        Err(TtsError::InvalidArgument(
+            "batch4 synthesis not supported by active pipeline".into(),
+        ))
     }
 }

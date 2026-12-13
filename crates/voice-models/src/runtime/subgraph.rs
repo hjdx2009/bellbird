@@ -9,7 +9,7 @@
 //!   is unavailable.
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -737,6 +737,41 @@ impl VoxCpmHtpBundle {
     }
 }
 
+/// Resolve whether Hybrid `B=4` subgraphs should be attempted for a VoxCPM model.
+///
+/// - `Some(true)` -> explicitly enabled.
+/// - `Some(false)` -> explicitly disabled (NEVER overridden by staged files on disk).
+/// - `None` -> auto-detect staged `voxcpm2.locdit.b4(.ctx).onnx` inside `cache_dir` for VoxCPM2.
+pub fn resolve_batch4_intent(
+    enable_batch4: Option<bool>,
+    cache_dir: &Path,
+    is_v2: bool,
+) -> bool {
+    match enable_batch4 {
+        Some(explicit) => explicit,
+        None => {
+            is_v2
+                && (cache_dir.join("voxcpm2.locdit.b4.ctx.onnx").is_file()
+                    || cache_dir.join("voxcpm2.locdit.b4.onnx").is_file())
+        }
+    }
+}
+
+/// Decide whether Full-Accel `base_lm` + `res_lm` offload should be attempted.
+///
+/// Full-Accel LM offload is suppressed ONLY when `locdit.b4` actually opened (`has_loc_dit_b4`).
+/// If `B=4` was requested or auto-detected but opening `locdit.b4` failed, Full-Accel LM remains
+/// eligible so the engine falls back cleanly to Full-Accel B=1 instead of stranding LM on CPU.
+pub const fn should_enable_full_htp_lm(
+    is_v2: bool,
+    has_loc_dit_b4: bool,
+    has_loc_enc_b1: bool,
+    native_w4a16: bool,
+    enable_lm: bool,
+) -> bool {
+    is_v2 && !has_loc_dit_b4 && has_loc_enc_b1 && native_w4a16 && enable_lm
+}
+
 /// Explicit configuration for resolving optional external accelerator subgraphs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HtpOffloadConfig {
@@ -750,8 +785,11 @@ pub struct HtpOffloadConfig {
     pub graph_dir: Option<PathBuf>,
     /// Offload 12-layer `LocEnc` (`feat_encoder` + `enc_to_lm_proj`) when available.
     pub enable_locenc: bool,
-    /// Also open `B=4` batched subgraphs (used by batched CLI benchmarks).
-    pub enable_batch4: bool,
+    /// Policy for `B=4` batched accelerator subgraphs:
+    /// - `None`: auto-detect staged `locdit.b4` assets on disk (falls back to Full-Accel LM if open fails).
+    /// - `Some(true)`: explicitly attempt `B=4` subgraphs.
+    /// - `Some(false)`: explicitly disable `B=4` (never overridden by disk assets).
+    pub enable_batch4: Option<bool>,
     /// Offload Full-Accel `base_lm` + `res_lm` shards when hardware + plugin support native W4A16.
     pub enable_lm: bool,
     /// Initial accelerator performance hint used when opening plugin sessions.
@@ -767,7 +805,7 @@ impl Default for HtpOffloadConfig {
             plugin_dir: None,
             graph_dir: None,
             enable_locenc: true,
-            enable_batch4: false,
+            enable_batch4: None,
             enable_lm: true,
             initial_perf_hint: PerfHint::Balanced,
         }

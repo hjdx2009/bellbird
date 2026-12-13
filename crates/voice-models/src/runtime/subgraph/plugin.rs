@@ -1348,8 +1348,9 @@ pub fn resolve_voxcpm_accel_bundle(
         Arc::clone(&health),
     ));
 
+    let try_batch4 = super::resolve_batch4_intent(config.enable_batch4, cache_dir, is_v2);
     let loc_dit_b4: Option<Arc<dyn PatchDiffusionSolver>> = open_optional(
-        config.enable_batch4,
+        try_batch4,
         &format!("{prefix}.locdit.b4"),
         "B=4 will loop B=1",
     )
@@ -1379,7 +1380,7 @@ pub fn resolve_voxcpm_accel_bundle(
 
     // Iron law: `locenc.b4` requires `locenc.b1` (otherwise CPU encoder remains bound).
     let loc_enc_b4: Option<Arc<dyn PatchEncoder>> = open_optional(
-        config.enable_locenc && config.enable_batch4 && loc_enc_b1.is_some(),
+        config.enable_locenc && loc_dit_b4.is_some() && loc_enc_b1.is_some(),
         &format!("{prefix}.locenc.b4"),
         "B=4 LocEnc will fall back",
     )
@@ -1392,7 +1393,8 @@ pub fn resolve_voxcpm_accel_bundle(
         )) as Arc<dyn PatchEncoder>
     });
 
-    // Iron law: Full-Accel LM offload requires VoxCPM2 + pure B=1 + `locenc.b1` + `enable_lm`
+    // Iron law: Full-Accel LM offload requires VoxCPM2 + Hybrid B=4 NOT active
+    // (either disabled or B=4 graph open failed) + `locenc.b1` + `enable_lm`
     // + plugin `VOICE_ACCEL_FLAG_NATIVE_W4A16` intersected with HAL capability (for QNN)
     // + all 3 LM shards opening cleanly (any shard failure drops partial shards and stays Hybrid).
     let hal_allows_w4a16 = if lib.info().backend_id == "qnn" {
@@ -1405,12 +1407,13 @@ pub fn resolve_voxcpm_accel_bundle(
     };
     let native_w4a16 = lib.info().supports_native_w4a16() && hal_allows_w4a16;
 
-    let (ep, lm_backbone) = if is_v2
-        && !config.enable_batch4
-        && loc_enc_b1.is_some()
-        && native_w4a16
-        && config.enable_lm
-    {
+    let (ep, lm_backbone) = if super::should_enable_full_htp_lm(
+        is_v2,
+        loc_dit_b4.is_some(),
+        loc_enc_b1.is_some(),
+        native_w4a16,
+        config.enable_lm,
+    ) {
         let shards = open("voxcpm2.base_lm.p0").and_then(|p0| {
             open("voxcpm2.base_lm.p1")
                 .and_then(|p1| open("voxcpm2.res_lm").map(|res| (p0, p1, res)))

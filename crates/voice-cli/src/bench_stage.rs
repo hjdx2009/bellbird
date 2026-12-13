@@ -307,7 +307,7 @@ pub fn run(args: &[String]) -> Result<Value> {
                         plugin_dir: opts.plugin_dir.map(std::path::PathBuf::from),
                         graph_dir: None,
                         enable_locenc: false,
-                        enable_batch4: false,
+                        enable_batch4: Some(false),
                         enable_lm: false,
                         initial_perf_hint: opts.htp_perf,
                     };

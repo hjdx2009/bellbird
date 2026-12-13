@@ -1,0 +1,1164 @@
+package io.bellbird.tts
+
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.os.Binder
+import android.os.DeadObjectException
+import android.os.IBinder
+import android.os.ParcelFileDescriptor
+import android.os.PowerManager
+import android.os.RemoteException
+import android.util.Log
+import io.bellbird.tts.api.IBellbirdCallback
+import io.bellbird.tts.api.IBellbirdEngine
+import io.bellbird.tts.api.IBellbirdSession
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Pure-native exported AIDL Local Voice Engine Service (`io.bellbird.tts.action.ENGINE_SERVICE`).
+ *
+ * Key invariants:
+ * - Zero `INTERNET` permission, zero `FlutterEngine` startup overhead.
+ * - Single-copy `.qtts` model & Hexagon HTP NPU graph residency inside `io.bellbird.tts`.
+ * - Non-blocking Binder API (`getEngineInfoJson` reads cached snapshots; `warmupVoice` dispatches
+ *   asynchronously on the serialized engine executor).
+ * - Cross-UID isolation (`ERR_BUSY` when another UID owns an active session) and single-executor
+ *   serialization for same-UID replacements.
+ * - Adaptive B=1 / Hybrid B=4 wave scheduling gated by real playback runway from
+ *   `IBellbirdSession.reportPlaybackProgress` and per-item style boundaries.
+ */
+class BellbirdEngineService : Service() {
+    companion object {
+        private const val TAG = "BellbirdEngineService"
+        const val API_VERSION = BatchStreamLimits.API_VERSION
+        const val MAX_BATCH_ITEMS = BatchStreamLimits.MAX_BATCH_ITEMS
+        const val MAX_ITEM_CHARS = BatchStreamLimits.MAX_ITEM_CHARS
+        const val MAX_TOTAL_CHARS = BatchStreamLimits.MAX_TOTAL_CHARS
+
+        const val ERR_INVALID_REQUEST = IBellbirdCallback.ERR_INVALID_REQUEST
+        const val ERR_TOO_MANY_ITEMS = IBellbirdCallback.ERR_TOO_MANY_ITEMS
+        const val ERR_ENGINE_NOT_READY = IBellbirdCallback.ERR_ENGINE_NOT_READY
+        const val ERR_SYNTHESIS_FAILED = IBellbirdCallback.ERR_SYNTHESIS_FAILED
+        const val ERR_STREAM_READ_FAILED = IBellbirdCallback.ERR_STREAM_READ_FAILED
+        const val ERR_UNAUTHORIZED = IBellbirdCallback.ERR_UNAUTHORIZED
+        const val ERR_BUSY = IBellbirdCallback.ERR_BUSY
+        const val ERR_INTERNAL = IBellbirdCallback.ERR_INTERNAL
+
+        private const val FRAME_BYTES = 2 // 16-bit signed LE PCM mono
+        private const val DEFAULT_WARMUP_REFERENCE_TEXT =
+            "夜色如墨，风穿过青石长街，远处的灯笼在雨雾里轻轻摇晃。"
+        private const val WAVE_WAKE_LOCK_TIMEOUT_MS = 5 * 60 * 1000L
+        private const val TEARDOWN_TIMEOUT_MS = 5_000L
+        private const val WORKER_PERMIT_RETRY_COUNT = 3
+        private const val WORKER_PERMIT_RETRY_DELAY_MS = 100L
+    }
+
+    private val warmedVoices: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    private val engineExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "BellbirdAidlEngine").apply { isDaemon = true }
+    }
+    private val teardownWatchdog = Executors.newSingleThreadScheduledExecutor { runnable ->
+        Thread(runnable, "BellbirdAidlWatchdog").apply { isDaemon = true }
+    }
+
+    private val sessionLock = Any()
+    private val generation = AtomicInteger(0)
+
+    @Volatile
+    private var activeSession: ActiveBatchSession? = null
+
+    @Volatile
+    private var activeWarmup: WarmupTask? = null
+
+    private inner class WarmupTask(
+        val voiceId: String,
+    ) {
+        val cancelToken = SafeCancelToken(
+            cancelFn = { tok ->
+                try {
+                    EngineBridge.nativeCancel(tok)
+                } catch (_: Exception) {
+                }
+            },
+            freeFn = { tok ->
+                try {
+                    EngineBridge.nativeCancelTokenFree(tok)
+                } catch (_: Exception) {
+                }
+            },
+        )
+
+        fun cancel() {
+            cancelToken.cancel()
+        }
+    }
+
+    private inner class ActiveBatchSession(
+        val gen: Int,
+        val ownerUid: Int,
+        val sessionId: String,
+        val pipe: ParcelFileDescriptor,
+        val runway: PlaybackRunwayTracker,
+    ) : IBellbirdSession.Stub() {
+        val startedRunning = AtomicBoolean(false)
+        val cancelToken = SafeCancelToken(
+            cancelFn = { tok ->
+                try {
+                    EngineBridge.nativeCancel(tok)
+                } catch (_: Exception) {
+                }
+            },
+            freeFn = { tok ->
+                try {
+                    EngineBridge.nativeCancelTokenFree(tok)
+                } catch (_: Exception) {
+                }
+            },
+        )
+
+        @Volatile
+        var workerThread: Thread? = null
+
+        @Volatile
+        var watchdogFuture: ScheduledFuture<*>? = null
+
+        override fun cancel() {
+            watchdogFuture?.cancel(false)
+            if (!cancelToken.cancel()) return
+            closeQuietly(pipe)
+            workerThread?.interrupt()
+        }
+
+        override fun reportPlaybackProgress(consumedSamples: Long, playbackRate: Float) {
+            runway.reportProgress(consumedSamples, playbackRate)
+        }
+    }
+
+    private val binder = object : IBellbirdEngine.Stub() {
+        override fun getApiVersion(): Int = API_VERSION
+
+        override fun getEngineInfoJson(): String {
+            // Non-blocking on Binder threads: trigger background init if needed, then read cached state.
+            EngineBridge.triggerAsyncInit(applicationContext)
+            val ready = EngineBridge.isInitialized()
+            val statusMap = EngineBridge.getCachedEngineStatus()
+            val modelName = (statusMap["modelName"] as? String).orEmpty()
+            val error = statusMap["error"] as? String
+            val htpActive = (statusMap["htpActive"] as? Boolean) == true
+            val supportsBatch4 = (statusMap["supportsBatch4"] as? Boolean) == true
+            val supportsStyleControl = (statusMap["supportsStyleControl"] as? Boolean) == true
+            val voices = EngineBridge.listCachedVoices()
+
+            val voicesArr = JSONArray()
+            for (v in voices) {
+                voicesArr.put(
+                    JSONObject()
+                        .put("id", v.voiceId)
+                        .put("displayName", v.displayName)
+                        .put("locale", v.languageTag)
+                        .put("previewText", v.previewText)
+                )
+            }
+
+            val presetsArr = JSONArray()
+            val presets = listStylePresetsSafe()
+            for (p in presets) {
+                presetsArr.put(
+                    JSONObject()
+                        .put("id", p.id)
+                        .put("displayName", p.displayName)
+                        .put("controlPrompt", p.controlPrompt)
+                        .put("description", p.description)
+                        .put("isCustom", p.isCustom)
+                )
+            }
+
+            val warmedArr = JSONArray()
+            for (voiceId in warmedVoices.sorted()) {
+                warmedArr.put(voiceId)
+            }
+
+            return JSONObject()
+                .put("ok", ready)
+                .put("apiVersion", API_VERSION)
+                .put("modelName", modelName)
+                .put("htpActive", htpActive)
+                .put("sampleRate", EngineBridge.SAMPLE_RATE)
+                .put("channels", EngineBridge.CHANNELS)
+                .put("maxBatchItems", MAX_BATCH_ITEMS)
+                .put("maxItemChars", MAX_ITEM_CHARS)
+                .put("maxTotalChars", MAX_TOTAL_CHARS)
+                .put("supportsBatchSynthesis", true)
+                .put("supportsBatch4", supportsBatch4)
+                .put("supportsStyleControl", supportsStyleControl)
+                .put("warmedVoices", warmedArr)
+                .put("stylePresets", presetsArr)
+                .put("voices", voicesArr)
+                .put("error", error ?: JSONObject.NULL)
+                .toString()
+        }
+
+        override fun warmupVoice(voiceId: String?, optionsJson: String?): Boolean {
+            val callingUid = Binder.getCallingUid()
+            val requested = voiceId?.trim().orEmpty()
+            if (requested.isNotEmpty() && warmedVoices.contains(requested)) {
+                return true
+            }
+
+            val task = WarmupTask(requested)
+            val prevWarmup: WarmupTask?
+            synchronized(sessionLock) {
+                val active = activeSession
+                if (active != null && !active.cancelToken.isCancelled() && active.ownerUid != callingUid) {
+                    return false
+                }
+                prevWarmup = activeWarmup
+                activeWarmup = task
+            }
+            prevWarmup?.cancel()
+
+            return try {
+                engineExecutor.execute {
+                    runWarmupTask(task)
+                }
+                true
+            } catch (_: RejectedExecutionException) {
+                synchronized(sessionLock) {
+                    if (activeWarmup === task) activeWarmup = null
+                }
+                false
+            }
+        }
+
+        override fun openBatchStream(
+            requestJson: String?,
+            pcmWritePipe: ParcelFileDescriptor?,
+            callback: IBellbirdCallback?,
+        ): IBellbirdSession? {
+            if (callback == null || pcmWritePipe == null || requestJson.isNullOrBlank()) {
+                closeQuietly(pcmWritePipe)
+                safeCallback {
+                    callback?.onSessionError(
+                        "",
+                        ERR_INVALID_REQUEST,
+                        "Request JSON, output pipe, and callback are required",
+                    )
+                }
+                return null
+            }
+
+            val callingUid = Binder.getCallingUid()
+            val callerPkg = resolveCallerPackage(callingUid)
+
+            val rawRequest = parseRawBatchRequest(requestJson)
+            if (rawRequest == null) {
+                Log.w(TAG, "Invalid openBatchStream JSON from $callerPkg")
+                closeQuietly(pcmWritePipe)
+                safeCallback {
+                    callback.onSessionError("", ERR_INVALID_REQUEST, "Malformed request JSON")
+                }
+                return null
+            }
+
+            val presetPrompts = listStylePresetsSafe().associate { it.id to it.controlPrompt }
+            val validated = when (
+                val res = BatchStreamValidator.validate(
+                    raw = rawRequest,
+                    knownPresetPrompts = presetPrompts,
+                    extractSpokenText = { text -> spokenText(text) },
+                )
+            ) {
+                is BatchValidationResult.Invalid -> {
+                    Log.w(TAG, "Rejected ${rawRequest.sessionId} from $callerPkg: ${res.message}")
+                    closeQuietly(pcmWritePipe)
+                    safeCallback {
+                        callback.onSessionError(rawRequest.sessionId, res.errorCode, res.message)
+                    }
+                    return null
+                }
+                is BatchValidationResult.Valid -> res.request
+            }
+
+            // Fast cross-UID check before linking DeathRecipient.
+            synchronized(sessionLock) {
+                val existing = activeSession
+                if (existing != null && !existing.cancelToken.isCancelled() && existing.ownerUid != callingUid) {
+                    Log.i(
+                        TAG,
+                        "Rejecting ${validated.sessionId} ($callerPkg): busy with uid=${existing.ownerUid}",
+                    )
+                    closeQuietly(pcmWritePipe)
+                    safeCallback {
+                        callback.onSessionError(
+                            validated.sessionId,
+                            ERR_BUSY,
+                            "Engine is busy with another active client session",
+                        )
+                    }
+                    return null
+                }
+            }
+
+            val myGen = generation.incrementAndGet()
+            val runway = PlaybackRunwayTracker(
+                sampleRate = EngineBridge.SAMPLE_RATE,
+                requestedSpeechRate = validated.speechRate,
+            )
+            val session = ActiveBatchSession(
+                gen = myGen,
+                ownerUid = callingUid,
+                sessionId = validated.sessionId,
+                pipe = pcmWritePipe,
+                runway = runway,
+            )
+
+            val cbBinder = callback.asBinder()
+            val deathRecipient = IBinder.DeathRecipient {
+                Log.i(TAG, "Client binder died ($callerPkg); cancelling session ${validated.sessionId}")
+                session.cancel()
+            }
+            try {
+                cbBinder.linkToDeath(deathRecipient, 0)
+            } catch (e: DeadObjectException) {
+                Log.w(TAG, "Client already dead before session start ($callerPkg)")
+                closeQuietly(pcmWritePipe)
+                return null
+            } catch (e: RemoteException) {
+                Log.w(TAG, "Failed to link DeathRecipient ($callerPkg): ${e.message}")
+                closeQuietly(pcmWritePipe)
+                return null
+            }
+
+            val previous: ActiveBatchSession?
+            val priorWarmup: WarmupTask?
+            synchronized(sessionLock) {
+                val existing = activeSession
+                if (existing != null && !existing.cancelToken.isCancelled() && existing.ownerUid != callingUid) {
+                    unlinkDeathQuietly(cbBinder, deathRecipient)
+                    closeQuietly(pcmWritePipe)
+                    safeCallback {
+                        callback.onSessionError(
+                            validated.sessionId,
+                            ERR_BUSY,
+                            "Engine is busy with another active client session",
+                        )
+                    }
+                    return null
+                }
+                previous = existing
+                activeSession = session
+                priorWarmup = activeWarmup
+                activeWarmup = null
+            }
+            priorWarmup?.cancel()
+            previous?.cancel()
+
+            if (previous != null) {
+                session.watchdogFuture = try {
+                    teardownWatchdog.schedule({
+                        if (session.startedRunning.compareAndSet(false, true)) {
+                            Log.w(TAG, "Previous session teardown timed out for ${validated.sessionId}")
+                            session.cancel()
+                            unlinkDeathQuietly(cbBinder, deathRecipient)
+                            closeQuietly(session.pipe)
+                            synchronized(sessionLock) {
+                                if (activeSession === session) {
+                                    activeSession = null
+                                }
+                            }
+                            safeCallback {
+                                callback.onSessionError(
+                                    validated.sessionId,
+                                    ERR_BUSY,
+                                    "Timed out waiting for previous session teardown",
+                                )
+                            }
+                        }
+                    }, TEARDOWN_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                } catch (_: RejectedExecutionException) {
+                    null
+                }
+            }
+
+            try {
+                engineExecutor.execute {
+                    session.watchdogFuture?.cancel(false)
+                    if (!session.startedRunning.compareAndSet(false, true)) {
+                        return@execute
+                    }
+                    session.workerThread = Thread.currentThread()
+                    try {
+                        runBatchSession(
+                            session = session,
+                            request = validated,
+                            callback = callback,
+                            cbBinder = cbBinder,
+                            deathRecipient = deathRecipient,
+                        )
+                    } finally {
+                        session.workerThread = null
+                        // Clear any stray interrupt flag left from cancellation before executor reuse.
+                        Thread.interrupted()
+                    }
+                }
+            } catch (e: RejectedExecutionException) {
+                session.watchdogFuture?.cancel(false)
+                unlinkDeathQuietly(cbBinder, deathRecipient)
+                closeQuietly(pcmWritePipe)
+                synchronized(sessionLock) {
+                    if (activeSession === session) {
+                        activeSession = null
+                    }
+                }
+                safeCallback {
+                    callback.onSessionError(
+                        validated.sessionId,
+                        ERR_INTERNAL,
+                        "Engine executor unavailable",
+                    )
+                }
+                return null
+            }
+
+            return session
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        EngineBridge.triggerAsyncInit(applicationContext)
+    }
+
+    override fun onBind(intent: Intent?): IBinder = binder
+
+    override fun onDestroy() {
+        val current: ActiveBatchSession?
+        val warmup: WarmupTask?
+        synchronized(sessionLock) {
+            current = activeSession
+            activeSession = null
+            warmup = activeWarmup
+            activeWarmup = null
+        }
+        warmup?.cancel()
+        current?.cancel()
+        teardownWatchdog.shutdownNow()
+        engineExecutor.shutdownNow()
+        super.onDestroy()
+    }
+
+    private fun parseRawBatchRequest(requestJson: String): RawBatchRequest? {
+        val parsed = try {
+            JSONObject(requestJson)
+        } catch (_: Exception) {
+            return null
+        }
+        val sessionId = parsed.optString("sessionId", "").trim()
+            .ifEmpty { "s_${System.nanoTime()}" }
+        val voiceId = parsed.optString("voiceId", "").trim()
+        val speechRate = if (!parsed.has("speechRate") || parsed.isNull("speechRate")) {
+            1.0
+        } else {
+            try {
+                parsed.getDouble("speechRate")
+            } catch (_: Exception) {
+                Double.NaN
+            }
+        }
+        val stylePresetId = parsed.optString("stylePresetId", "").trim()
+        val controlPrompt = parsed.optString("controlPrompt", "").trim()
+        val interItemPauseMs = parsed.optInt("interItemPauseMs", 0)
+        val detectPauses = parsed.optBoolean("detectPauses", false)
+        val batchMode = parsed.optString("batchMode", "").trim()
+            .ifEmpty { parsed.optString("priority", "").trim() }
+        val legacyPreferBatch4 = if (parsed.has("preferBatch4") && !parsed.isNull("preferBatch4")) {
+            parsed.optBoolean("preferBatch4", true)
+        } else {
+            null
+        }
+        val warmupVoiceFirst = if (parsed.has("warmupVoiceFirst") && !parsed.isNull("warmupVoiceFirst")) {
+            parsed.optBoolean("warmupVoiceFirst", true)
+        } else {
+            parsed.optBoolean("lockVoiceFirst", true)
+        }
+
+        val itemsJson = parsed.optJSONArray("items") ?: return null
+        val items = ArrayList<RawBatchItem>(itemsJson.length())
+        for (i in 0 until itemsJson.length()) {
+            val obj = itemsJson.optJSONObject(i) ?: return null
+            val uttId = if (obj.has("id") && !obj.isNull("id")) {
+                obj.optInt("id", i + 1)
+            } else {
+                obj.optInt("utteranceId", i + 1)
+            }
+            val token = obj.optString("token", "")
+                .ifEmpty {
+                    val rawId = obj.opt("id")
+                    if (rawId is String) rawId else ""
+                }
+            val text = obj.optString("text", "")
+            val style = obj.optString("style", "")
+            items.add(RawBatchItem(utteranceId = uttId, token = token, text = text, style = style))
+        }
+
+        return RawBatchRequest(
+            sessionId = sessionId,
+            voiceId = voiceId,
+            speechRate = speechRate,
+            stylePresetId = stylePresetId,
+            controlPrompt = controlPrompt,
+            interItemPauseMs = interItemPauseMs,
+            detectPauses = detectPauses,
+            batchMode = batchMode,
+            legacyPreferBatch4 = legacyPreferBatch4,
+            warmupVoiceFirst = warmupVoiceFirst,
+            items = items,
+        )
+    }
+
+    private fun runWarmupTask(task: WarmupTask) {
+        try {
+            if (task.cancelToken.isCancelled()) return
+            if (!EngineBridge.ensureInitialized(applicationContext)) return
+            if (task.cancelToken.isCancelled()) return
+            val resolvedVoice = resolveVoiceId(task.voiceId)
+            warmupVoiceInternal(resolvedVoice, task.cancelToken)
+        } finally {
+            synchronized(sessionLock) {
+                if (activeWarmup === task) {
+                    activeWarmup = null
+                }
+            }
+        }
+    }
+
+    private fun runBatchSession(
+        session: ActiveBatchSession,
+        request: ValidatedBatchRequest,
+        callback: IBellbirdCallback,
+        cbBinder: IBinder,
+        deathRecipient: IBinder.DeathRecipient,
+    ) {
+        var wakeLock: PowerManager.WakeLock? = null
+        val directBuf = ByteBuffer.allocateDirect(EngineBridge.CHUNK_BYTES)
+        val pcmBytes = ByteArray(EngineBridge.CHUNK_BYTES)
+        val pauseSamples = (EngineBridge.SAMPLE_RATE.toLong() * request.interItemPauseMs) / 1000L
+        val interItemSilence = if (pauseSamples > 0L) {
+            ByteArray((pauseSamples * FRAME_BYTES).toInt())
+        } else {
+            null
+        }
+        val statusBuf = IntArray(1)
+        val metaBuf = IntArray(2)
+        val batchMetaBuf = IntArray(4)
+        var totalSamplesWritten = 0L
+
+        try {
+            if (isSessionStopped(session)) return
+            wakeLock = createWakeLock()
+            renewWakeLock(wakeLock)
+
+            if (!EngineBridge.ensureInitialized(applicationContext)) {
+                safeCallback {
+                    callback.onSessionError(
+                        session.sessionId,
+                        ERR_ENGINE_NOT_READY,
+                        "Voice engine is not initialized",
+                    )
+                }
+                return
+            }
+            if (isSessionStopped(session)) return
+
+            val resolvedVoice = resolveVoiceId(request.voiceId)
+            if (request.warmupVoiceFirst) {
+                val warmed = warmupVoiceInternal(resolvedVoice, session.cancelToken)
+                if (!warmed && !session.cancelToken.isCancelled()) {
+                    Log.w(TAG, "Voice warmup skipped or failed for $resolvedVoice; continuing")
+                }
+            }
+            if (isSessionStopped(session)) return
+
+            safeCallback {
+                callback.onSessionStarted(
+                    session.sessionId,
+                    EngineBridge.SAMPLE_RATE,
+                    EngineBridge.CHANNELS,
+                )
+            }
+
+            val batch4Supported = EngineBridge.nativeSupportsBatch4()
+            val supportsStyle = EngineBridge.nativeSupportsStyleControl()
+
+            ParcelFileDescriptor.AutoCloseOutputStream(session.pipe).use { pipeOut ->
+                var itemIdx = 0
+                while (itemIdx < request.items.size) {
+                    if (isSessionStopped(session)) return
+                    renewWakeLock(wakeLock)
+
+                    val currentItem = request.items[itemIdx]
+                    if (currentItem.spokenText.isEmpty()) {
+                        val startSample = totalSamplesWritten
+                        safeCallback {
+                            callback.onUtteranceStarted(
+                                session.sessionId,
+                                currentItem.utteranceId,
+                                currentItem.token,
+                                startSample,
+                            )
+                            callback.onUtteranceMapped(
+                                session.sessionId,
+                                currentItem.utteranceId,
+                                currentItem.token,
+                                startSample,
+                                0L,
+                                IntArray(0),
+                            )
+                        }
+                        itemIdx++
+                        continue
+                    }
+
+                    val allowBatch4Now = batch4Supported && when (request.batchMode) {
+                        BatchMode.LOW_LATENCY -> false
+                        BatchMode.BATCH4 -> true
+                        BatchMode.AUTO -> session.runway.hasRunwayForBatch4()
+                    }
+                    val waveRange = if (allowBatch4Now) {
+                        BatchStreamValidator.planNextBatch4Wave(request.items, itemIdx, 4)
+                    } else {
+                        IntRange.EMPTY
+                    }
+
+                    if (waveRange.count() >= 2) {
+                        val waveStart = waveRange.first
+                        val waveEndExclusive = waveRange.last + 1
+                        val waveItems = request.items.subList(waveStart, waveEndExclusive)
+                        val waveTexts = Array(waveItems.size) { i -> waveItems[i].spokenText }
+                        val waveControl = if (supportsStyle) waveItems[0].effectiveControl else null
+                        val waveRate = if (waveControl != null) 1.0f else request.speechRate
+
+                        Log.i(
+                            TAG,
+                            "Streaming ${session.sessionId} wave [$waveStart..${waveEndExclusive - 1}] via Hybrid B=4 " +
+                                "(runway=${"%.1f".format(session.runway.bufferedSeconds())}s)",
+                        )
+
+                        val rawToken = EngineBridge.nativeCancelTokenNew()
+                        if (!session.cancelToken.install(rawToken)) {
+                            return
+                        }
+                        var batchHandle = 0L
+                        try {
+                            val startedFlags = BooleanArray(waveItems.size)
+                            val mappedFlags = BooleanArray(waveItems.size)
+                            val uttStartSamples = LongArray(waveItems.size)
+                            val uttSampleCounts = LongArray(waveItems.size)
+                            val scanners = if (request.detectPauses) {
+                                Array(waveItems.size) { RmsPauseScanner(EngineBridge.SAMPLE_RATE) }
+                            } else {
+                                null
+                            }
+
+                            fun ensureStarted(localIdx: Int) {
+                                if (localIdx !in waveItems.indices || startedFlags[localIdx]) return
+                                startedFlags[localIdx] = true
+                                uttStartSamples[localIdx] = totalSamplesWritten
+                                val item = waveItems[localIdx]
+                                safeCallback {
+                                    callback.onUtteranceStarted(
+                                        session.sessionId,
+                                        item.utteranceId,
+                                        item.token,
+                                        uttStartSamples[localIdx],
+                                    )
+                                }
+                            }
+
+                            fun finishMapped(localIdx: Int): Boolean {
+                                if (localIdx !in waveItems.indices || mappedFlags[localIdx]) return true
+                                ensureStarted(localIdx)
+                                mappedFlags[localIdx] = true
+                                val item = waveItems[localIdx]
+                                val samples = uttSampleCounts[localIdx]
+                                val pauses = scanners?.get(localIdx)?.finish() ?: IntArray(0)
+                                safeCallback {
+                                    callback.onUtteranceMapped(
+                                        session.sessionId,
+                                        item.utteranceId,
+                                        item.token,
+                                        uttStartSamples[localIdx],
+                                        samples,
+                                        pauses,
+                                    )
+                                }
+                                val globalIdx = waveStart + localIdx
+                                if (interItemSilence != null && globalIdx < request.items.lastIndex && samples > 0L) {
+                                    try {
+                                        pipeOut.write(interItemSilence)
+                                        totalSamplesWritten += pauseSamples
+                                        session.runway.onSamplesProduced(pauseSamples)
+                                    } catch (_: IOException) {
+                                        return false
+                                    }
+                                }
+                                return true
+                            }
+
+                            if (isSessionStopped(session)) return
+                            batchHandle = openBatchWithPermitRetry(
+                                sentences = waveTexts,
+                                voiceId = resolvedVoice,
+                                speechRate = waveRate,
+                                controlPrompt = waveControl,
+                                cancelToken = rawToken,
+                                statusBuf = statusBuf,
+                                session = session,
+                            )
+                            if (statusBuf[0] == EngineBridge.STATUS_ERR_CANCELLED || isSessionStopped(session)) {
+                                return
+                            }
+                            if (batchHandle == 0L || statusBuf[0] != EngineBridge.STATUS_OK) {
+                                safeCallback {
+                                    callback.onSessionError(
+                                        session.sessionId,
+                                        ERR_SYNTHESIS_FAILED,
+                                        "Batch synthesis failed (native status ${statusBuf[0]})",
+                                    )
+                                }
+                                return
+                            }
+
+                            while (!isSessionStopped(session)) {
+                                val readStatus = EngineBridge.nativeBatchReadPcmInto(
+                                    batchHandle,
+                                    directBuf,
+                                    batchMetaBuf,
+                                )
+                                if (readStatus == EngineBridge.STATUS_ERR_CANCELLED || isSessionStopped(session)) {
+                                    return
+                                }
+                                if (readStatus != EngineBridge.STATUS_OK) {
+                                    safeCallback {
+                                        callback.onSessionError(
+                                            session.sessionId,
+                                            ERR_STREAM_READ_FAILED,
+                                            "Batch PCM read failed (native status $readStatus)",
+                                        )
+                                    }
+                                    return
+                                }
+
+                                val bytesWritten = batchMetaBuf[0]
+                                val localIdx = batchMetaBuf[1]
+                                val sentenceDone = batchMetaBuf[2] != 0
+                                val isFinal = batchMetaBuf[3] != 0
+
+                                if (localIdx in waveItems.indices) {
+                                    ensureStarted(localIdx)
+                                    if (bytesWritten > 0) {
+                                        directBuf.position(0)
+                                        directBuf.get(pcmBytes, 0, bytesWritten)
+                                        scanners?.get(localIdx)?.feed(pcmBytes, 0, bytesWritten)
+                                        try {
+                                            pipeOut.write(pcmBytes, 0, bytesWritten)
+                                        } catch (_: IOException) {
+                                            return
+                                        }
+                                        val chunkSamples = (bytesWritten / FRAME_BYTES).toLong()
+                                        uttSampleCounts[localIdx] += chunkSamples
+                                        totalSamplesWritten += chunkSamples
+                                        session.runway.onSamplesProduced(chunkSamples)
+                                    }
+                                    if (sentenceDone && !finishMapped(localIdx)) {
+                                        return
+                                    }
+                                }
+
+                                if (isFinal) {
+                                    for (k in waveItems.indices) {
+                                        if (!mappedFlags[k] && !finishMapped(k)) {
+                                            return
+                                        }
+                                    }
+                                    break
+                                }
+                            }
+                        } finally {
+                            if (batchHandle != 0L) EngineBridge.nativeBatchStreamFree(batchHandle)
+                            session.cancelToken.release(rawToken)
+                        }
+
+                        itemIdx = waveEndExclusive
+                        continue
+                    }
+
+                    // Low-latency B=1 single-item path (initial runway builder, low_latency mode, or style boundary).
+                    val itemControl = if (supportsStyle) currentItem.effectiveControl else null
+                    val itemRate = if (itemControl != null) 1.0f else request.speechRate
+                    val uttStartSample = totalSamplesWritten
+                    safeCallback {
+                        callback.onUtteranceStarted(
+                            session.sessionId,
+                            currentItem.utteranceId,
+                            currentItem.token,
+                            uttStartSample,
+                        )
+                    }
+
+                    val rawToken = EngineBridge.nativeCancelTokenNew()
+                    if (!session.cancelToken.install(rawToken)) {
+                        return
+                    }
+                    var streamHandle = 0L
+                    var uttSamples = 0L
+                    val scanner = if (request.detectPauses) RmsPauseScanner(EngineBridge.SAMPLE_RATE) else null
+
+                    try {
+                        if (isSessionStopped(session)) return
+                        streamHandle = openSingleWithPermitRetry(
+                            text = currentItem.spokenText,
+                            voiceId = resolvedVoice,
+                            speechRate = itemRate,
+                            controlPrompt = itemControl,
+                            cancelToken = rawToken,
+                            statusBuf = statusBuf,
+                            session = session,
+                        )
+                        if (statusBuf[0] == EngineBridge.STATUS_ERR_CANCELLED || isSessionStopped(session)) {
+                            return
+                        }
+                        if (streamHandle == 0L || statusBuf[0] != EngineBridge.STATUS_OK) {
+                            safeCallback {
+                                callback.onSessionError(
+                                    session.sessionId,
+                                    ERR_SYNTHESIS_FAILED,
+                                    "Synthesis failed (native status ${statusBuf[0]})",
+                                )
+                            }
+                            return
+                        }
+
+                        while (!isSessionStopped(session)) {
+                            val readStatus = EngineBridge.nativeReadPcmInto(streamHandle, directBuf, metaBuf)
+                            if (readStatus == EngineBridge.STATUS_ERR_CANCELLED || isSessionStopped(session)) {
+                                return
+                            }
+                            if (readStatus != EngineBridge.STATUS_OK) {
+                                safeCallback {
+                                    callback.onSessionError(
+                                        session.sessionId,
+                                        ERR_STREAM_READ_FAILED,
+                                        "PCM read failed (native status $readStatus)",
+                                    )
+                                }
+                                return
+                            }
+
+                            val bytesWritten = metaBuf[0]
+                            val isFinal = metaBuf[1] != 0
+                            if (bytesWritten > 0) {
+                                directBuf.position(0)
+                                directBuf.get(pcmBytes, 0, bytesWritten)
+                                scanner?.feed(pcmBytes, 0, bytesWritten)
+                                try {
+                                    pipeOut.write(pcmBytes, 0, bytesWritten)
+                                } catch (_: IOException) {
+                                    return
+                                }
+                                val chunkSamples = (bytesWritten / FRAME_BYTES).toLong()
+                                uttSamples += chunkSamples
+                                totalSamplesWritten += chunkSamples
+                                session.runway.onSamplesProduced(chunkSamples)
+                            }
+                            if (isFinal) break
+                        }
+                    } finally {
+                        if (streamHandle != 0L) EngineBridge.nativeStreamFree(streamHandle)
+                        session.cancelToken.release(rawToken)
+                    }
+
+                    if (isSessionStopped(session)) return
+
+                    val pauses = scanner?.finish() ?: IntArray(0)
+                    safeCallback {
+                        callback.onUtteranceMapped(
+                            session.sessionId,
+                            currentItem.utteranceId,
+                            currentItem.token,
+                            uttStartSample,
+                            uttSamples,
+                            pauses,
+                        )
+                    }
+
+                    if (interItemSilence != null && itemIdx < request.items.lastIndex && uttSamples > 0L) {
+                        try {
+                            pipeOut.write(interItemSilence)
+                            totalSamplesWritten += pauseSamples
+                            session.runway.onSamplesProduced(pauseSamples)
+                        } catch (_: IOException) {
+                            return
+                        }
+                    }
+                    itemIdx++
+                }
+
+                try {
+                    pipeOut.flush()
+                } catch (_: IOException) {
+                }
+            }
+
+            if (!isSessionStopped(session)) {
+                safeCallback { callback.onSessionCompleted(session.sessionId, totalSamplesWritten) }
+            }
+        } catch (e: Exception) {
+            if (!session.cancelToken.isCancelled()) {
+                Log.w(TAG, "Batch stream error (${session.sessionId}): ${e.message}")
+                safeCallback {
+                    callback.onSessionError(
+                        session.sessionId,
+                        ERR_INTERNAL,
+                        e.message ?: "Internal stream error",
+                    )
+                }
+            }
+        } finally {
+            unlinkDeathQuietly(cbBinder, deathRecipient)
+            closeQuietly(session.pipe)
+            synchronized(sessionLock) {
+                if (activeSession === session) {
+                    activeSession = null
+                }
+            }
+            releaseWakeLock(wakeLock)
+        }
+    }
+
+    private fun openBatchWithPermitRetry(
+        sentences: Array<String>,
+        voiceId: String,
+        speechRate: Float,
+        controlPrompt: String?,
+        cancelToken: Long,
+        statusBuf: IntArray,
+        session: ActiveBatchSession,
+    ): Long {
+        for (attempt in 0..WORKER_PERMIT_RETRY_COUNT) {
+            if (isSessionStopped(session)) {
+                statusBuf[0] = EngineBridge.STATUS_ERR_CANCELLED
+                return 0L
+            }
+            val handle = EngineBridge.nativeSynthesizeBatchStream(
+                sentences,
+                voiceId,
+                speechRate,
+                controlPrompt,
+                cancelToken,
+                statusBuf,
+            )
+            if (handle != 0L && statusBuf[0] == EngineBridge.STATUS_OK) return handle
+            if (statusBuf[0] != EngineBridge.STATUS_ERR_INTERNAL || attempt == WORKER_PERMIT_RETRY_COUNT) {
+                return 0L
+            }
+            try {
+                Thread.sleep(WORKER_PERMIT_RETRY_DELAY_MS)
+            } catch (_: InterruptedException) {
+                statusBuf[0] = EngineBridge.STATUS_ERR_CANCELLED
+                return 0L
+            }
+        }
+        return 0L
+    }
+
+    private fun openSingleWithPermitRetry(
+        text: String,
+        voiceId: String,
+        speechRate: Float,
+        controlPrompt: String?,
+        cancelToken: Long,
+        statusBuf: IntArray,
+        session: ActiveBatchSession,
+    ): Long {
+        for (attempt in 0..WORKER_PERMIT_RETRY_COUNT) {
+            if (isSessionStopped(session)) {
+                statusBuf[0] = EngineBridge.STATUS_ERR_CANCELLED
+                return 0L
+            }
+            val handle = if (controlPrompt != null) {
+                EngineBridge.nativeSynthesizeStreamWithControl(
+                    text,
+                    voiceId,
+                    speechRate,
+                    controlPrompt,
+                    cancelToken,
+                    statusBuf,
+                )
+            } else {
+                EngineBridge.nativeSynthesizeStream(
+                    text,
+                    voiceId,
+                    speechRate,
+                    cancelToken,
+                    statusBuf,
+                )
+            }
+            if (handle != 0L && statusBuf[0] == EngineBridge.STATUS_OK) return handle
+            if (statusBuf[0] != EngineBridge.STATUS_ERR_INTERNAL || attempt == WORKER_PERMIT_RETRY_COUNT) {
+                return 0L
+            }
+            try {
+                Thread.sleep(WORKER_PERMIT_RETRY_DELAY_MS)
+            } catch (_: InterruptedException) {
+                statusBuf[0] = EngineBridge.STATUS_ERR_CANCELLED
+                return 0L
+            }
+        }
+        return 0L
+    }
+
+    /**
+     * Synthesizes a voice's canonical reference sentence at `1.0x` silently ONCE on the serialized
+     * engine executor so zero-shot models lock a stable speaker timbre before short utterances.
+     */
+    private fun warmupVoiceInternal(
+        voiceId: String,
+        cancelToken: SafeCancelToken,
+    ): Boolean {
+        if (warmedVoices.contains(voiceId)) return true
+        if (cancelToken.isCancelled()) return false
+
+        val voices = EngineBridge.listVoices(applicationContext)
+        val previewText = voices
+            .firstOrNull { it.voiceId == voiceId }
+            ?.previewText
+            ?.takeIf { it.length >= 16 }
+            ?: DEFAULT_WARMUP_REFERENCE_TEXT
+
+        val rawToken = EngineBridge.nativeCancelTokenNew()
+        if (!cancelToken.install(rawToken)) {
+            return false
+        }
+        val statusBuf = IntArray(1)
+        val metaBuf = IntArray(2)
+        val directBuf = ByteBuffer.allocateDirect(EngineBridge.CHUNK_BYTES)
+        var streamHandle = 0L
+        return try {
+            streamHandle = EngineBridge.nativeSynthesizeStream(
+                previewText,
+                voiceId,
+                1.0f,
+                rawToken,
+                statusBuf,
+            )
+            if (streamHandle == 0L || statusBuf[0] != EngineBridge.STATUS_OK) {
+                return false
+            }
+            while (!cancelToken.isCancelled()) {
+                val readStatus = EngineBridge.nativeReadPcmInto(streamHandle, directBuf, metaBuf)
+                if (readStatus != EngineBridge.STATUS_OK) {
+                    return false
+                }
+                if (metaBuf[1] != 0) {
+                    warmedVoices.add(voiceId)
+                    Log.i(TAG, "Warmed canonical voice reference for voice=$voiceId")
+                    return true
+                }
+            }
+            false
+        } catch (e: Exception) {
+            Log.w(TAG, "Voice warmup failed: ${e.message}")
+            false
+        } finally {
+            if (streamHandle != 0L) EngineBridge.nativeStreamFree(streamHandle)
+            cancelToken.release(rawToken)
+        }
+    }
+
+    private fun isSessionStopped(session: ActiveBatchSession): Boolean =
+        session.cancelToken.isCancelled() || generation.get() != session.gen
+
+    private fun resolveVoiceId(requested: String?): String {
+        val voices = EngineBridge.listVoices(applicationContext)
+        if (voices.isEmpty()) return requested?.ifBlank { null } ?: "voxcpm_default"
+        if (!requested.isNullOrBlank()) {
+            val exact = voices.firstOrNull { it.voiceId == requested }
+            if (exact != null) return exact.voiceId
+        }
+        val preferred = VoicePreferences.getDefaultVoiceId(applicationContext)
+        return voices.firstOrNull { it.voiceId == preferred }?.voiceId ?: voices.first().voiceId
+    }
+
+    private fun listStylePresetsSafe(): List<StylePresetEntry> = try {
+        VoicePreferences.listAllStylePresets(
+            applicationContext,
+            EngineBridge.listBuiltinStylePresets(),
+        )
+    } catch (_: Exception) {
+        emptyList()
+    }
+
+    private fun resolveCallerPackage(callingUid: Int): String = try {
+        packageManager.getPackagesForUid(callingUid)?.firstOrNull() ?: "uid=$callingUid"
+    } catch (_: Exception) {
+        "uid=$callingUid"
+    }
+
+    private fun createWakeLock(): PowerManager.WakeLock? = try {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Bellbird:AidlBatchStream")?.apply {
+            setReferenceCounted(false)
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun renewWakeLock(wakeLock: PowerManager.WakeLock?) {
+        try {
+            wakeLock?.acquire(WAVE_WAKE_LOCK_TIMEOUT_MS)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun releaseWakeLock(wakeLock: PowerManager.WakeLock?) {
+        try {
+            if (wakeLock?.isHeld == true) wakeLock.release()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun closeQuietly(pfd: ParcelFileDescriptor?) {
+        try {
+            pfd?.close()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun unlinkDeathQuietly(binder: IBinder, recipient: IBinder.DeathRecipient) {
+        try {
+            binder.unlinkToDeath(recipient, 0)
+        } catch (_: Exception) {
+        }
+    }
+
+    private inline fun safeCallback(block: () -> Unit) {
+        try {
+            block()
+        } catch (_: Exception) {
+            // Client process may have unbound or died; ignore safely.
+        }
+    }
+}

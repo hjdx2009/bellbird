@@ -14,10 +14,11 @@ use voice_hal::DeviceProfile;
 
 use crate::prosody::{global_prosody, inspect_model_file, validate_model_file_streaming};
 use crate::{
-    cancel, create_voice_from_pcm, delete_custom_voice, init_engine, list_custom_voices,
-    list_style_presets, list_voices, notify_thermal_status, read_pcm_into, rename_custom_voice,
-    set_voices_dir, supports_style_control, supports_voice_cloning, synthesize_stream_with_intent,
-    StreamHandle,
+    batch_read_pcm_into, cancel, create_voice_from_pcm, delete_custom_voice, init_engine,
+    is_htp_active, list_custom_voices, list_style_presets, list_voices, notify_thermal_status,
+    read_pcm_into, rename_custom_voice, set_voices_dir, supports_batch4, supports_style_control,
+    supports_voice_cloning, synthesize_batch_stream, synthesize_stream_with_intent,
+    BatchStreamHandle, StreamHandle, MAX_BATCH_SENTENCES, MAX_BATCH_TOTAL_BYTES,
 };
 
 #[repr(C)]
@@ -333,6 +334,160 @@ pub extern "C" fn bellbird_list_style_presets_json() -> *mut c_char {
 #[no_mangle]
 pub extern "C" fn bellbird_supports_style_control() -> u8 {
     u8::from(supports_style_control())
+}
+
+/// Private adapter for the app bridge: returns `1` if the active model has an active,
+/// non-poisoned HTP accelerator backend, `0` otherwise.
+#[no_mangle]
+pub extern "C" fn bellbird_is_htp_active() -> u8 {
+    u8::from(is_htp_active())
+}
+
+/// Private adapter for the app bridge: returns `1` if the active model has an active
+/// `Batch=4` multi-sentence execution path (Hybrid CPU LM + HTP `locdit.b4`/`locenc.b4`).
+#[no_mangle]
+pub extern "C" fn bellbird_supports_batch4() -> u8 {
+    u8::from(supports_batch4())
+}
+
+/// Private FFI chunk metadata for batched multi-sentence pull streams.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BellbirdBatchChunkMeta {
+    pub bytes_written: u32,
+    pub sentence_index: u32,
+    pub sentence_done: u8,
+    pub is_final: u8,
+}
+
+/// Private adapter for the app bridge: open a pull-based multi-sentence `Batch=4` synthesis stream.
+///
+/// # Safety
+/// - `sentences` must point to `sentence_count` valid non-null NUL-terminated UTF-8 C strings.
+/// - `voice_id` must be a valid non-null NUL-terminated UTF-8 C string.
+/// - `control_prompt` must be null or a valid NUL-terminated UTF-8 C string.
+/// - `cancel_token` must be null or a live pointer from [`voice_cancel_token_new`].
+/// - `out_handle` must be a valid, writable, non-null pointer to `*mut BatchStreamHandle`.
+#[no_mangle]
+pub unsafe extern "C" fn bellbird_synthesize_batch_stream(
+    sentences: *const *const c_char,
+    sentence_count: usize,
+    voice_id: *const c_char,
+    speech_rate: c_float,
+    control_prompt: *const c_char,
+    cancel_token: *const CancelToken,
+    out_handle: *mut *mut BatchStreamHandle,
+) -> VoiceStatus {
+    if out_handle.is_null() {
+        return VoiceStatus::ErrInvalidArg;
+    }
+    *out_handle = ptr::null_mut();
+    if sentence_count == 0 || sentence_count > MAX_BATCH_SENTENCES || sentences.is_null() {
+        return VoiceStatus::ErrInvalidArg;
+    }
+    if !speech_rate.is_finite() {
+        return VoiceStatus::ErrInvalidArg;
+    }
+    let ptr_slice = std::slice::from_raw_parts(sentences, sentence_count);
+    let mut sentence_vec = Vec::with_capacity(sentence_count);
+    let mut total_bytes = 0usize;
+    for &p in ptr_slice {
+        match cstr_to_string(p) {
+            Ok(s) => {
+                total_bytes = total_bytes.saturating_add(s.len());
+                if total_bytes > MAX_BATCH_TOTAL_BYTES {
+                    return VoiceStatus::ErrInvalidArg;
+                }
+                sentence_vec.push(s);
+            }
+            Err(st) => return st,
+        }
+    }
+    let voice_id = match cstr_to_string(voice_id) {
+        Ok(s) => s,
+        Err(st) => return st,
+    };
+    let control_prompt = if control_prompt.is_null() {
+        None
+    } else {
+        match cstr_to_string(control_prompt) {
+            Ok(s) => Some(s),
+            Err(st) => return st,
+        }
+    };
+    let tok = match cancel_token.as_ref() {
+        Some(t) => t.clone(),
+        None => CancelToken::new(),
+    };
+    match synthesize_batch_stream(sentence_vec, voice_id, speech_rate, control_prompt, tok) {
+        Ok(handle) => {
+            *out_handle = Box::into_raw(Box::new(handle));
+            VoiceStatus::Ok
+        }
+        Err(e) => map_err(e),
+    }
+}
+
+/// Pull the next sentence-scoped PCM16 chunk from `handle` into caller-owned `out_buf`.
+///
+/// # Safety
+/// - `handle` must be a live, exclusively accessed pointer returned by [`bellbird_synthesize_batch_stream`].
+/// - `out_buf` must be writable for at least `out_buf_len` bytes.
+/// - `out_meta` must be a valid, writable, non-null pointer to [`BellbirdBatchChunkMeta`].
+#[no_mangle]
+pub unsafe extern "C" fn bellbird_batch_read_pcm_into(
+    handle: *mut BatchStreamHandle,
+    out_buf: *mut u8,
+    out_buf_len: usize,
+    out_meta: *mut BellbirdBatchChunkMeta,
+) -> VoiceStatus {
+    let Some(stream) = handle.as_mut() else {
+        return VoiceStatus::ErrInvalidArg;
+    };
+    if out_meta.is_null() {
+        return VoiceStatus::ErrInvalidArg;
+    }
+    *out_meta = BellbirdBatchChunkMeta::default();
+    if out_buf.is_null()
+        || out_buf_len < 2
+        || out_buf_len > isize::MAX as usize
+        || out_buf_len > u32::MAX as usize
+    {
+        return VoiceStatus::ErrInvalidArg;
+    }
+    let slice = std::slice::from_raw_parts_mut(out_buf, out_buf_len);
+    match batch_read_pcm_into(stream, slice) {
+        Ok(Some(meta)) => {
+            *out_meta = BellbirdBatchChunkMeta {
+                bytes_written: meta.bytes_written,
+                sentence_index: meta.sentence_index,
+                sentence_done: u8::from(meta.sentence_done),
+                is_final: u8::from(meta.is_final),
+            };
+            VoiceStatus::Ok
+        }
+        Ok(None) => {
+            *out_meta = BellbirdBatchChunkMeta {
+                bytes_written: 0,
+                sentence_index: 0,
+                sentence_done: 0,
+                is_final: 1,
+            };
+            VoiceStatus::Ok
+        }
+        Err(e) => map_err(e),
+    }
+}
+
+/// Free a [`BatchStreamHandle`] returned by [`bellbird_synthesize_batch_stream`].
+///
+/// # Safety
+/// `handle` must be either null or a live pointer not concurrently accessed and not yet freed.
+#[no_mangle]
+pub unsafe extern "C" fn bellbird_batch_stream_free(handle: *mut BatchStreamHandle) {
+    if !handle.is_null() {
+        drop(Box::from_raw(handle));
+    }
 }
 
 /// Private adapter for the app bridge: open a pull-based synthesis stream with an optional
@@ -1085,6 +1240,183 @@ mod tests {
                 VoiceStatus::ErrUnknownVoice
             );
             assert!(renamed_json.is_null());
+
+            // Runtime HTP active query (mock backend has no HTP)
+            assert_eq!(bellbird_is_htp_active(), 0);
+
+            // Batch FFI null/bounds/validation rejection
+            let valid_s1 = c"第一句话。".as_ptr();
+            let valid_s2 = c"...".as_ptr();
+            let valid_s3 = c"第三句话。".as_ptr();
+            let valid_arr = [valid_s1, valid_s2, valid_s3];
+            let mut bh = ptr::null_mut();
+
+            assert_eq!(
+                bellbird_synthesize_batch_stream(
+                    valid_arr.as_ptr(),
+                    valid_arr.len(),
+                    c"zh_story_warm".as_ptr(),
+                    1.0,
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null_mut()
+                ),
+                VoiceStatus::ErrInvalidArg
+            );
+            assert_eq!(
+                bellbird_synthesize_batch_stream(
+                    ptr::null(),
+                    1,
+                    c"zh_story_warm".as_ptr(),
+                    1.0,
+                    ptr::null(),
+                    ptr::null(),
+                    &mut bh
+                ),
+                VoiceStatus::ErrInvalidArg
+            );
+            assert_eq!(
+                bellbird_synthesize_batch_stream(
+                    valid_arr.as_ptr(),
+                    0,
+                    c"zh_story_warm".as_ptr(),
+                    1.0,
+                    ptr::null(),
+                    ptr::null(),
+                    &mut bh
+                ),
+                VoiceStatus::ErrInvalidArg
+            );
+            // Oversized sentence_count > MAX_BATCH_SENTENCES rejected cleanly
+            let oversized = vec![valid_s1; MAX_BATCH_SENTENCES + 1];
+            assert_eq!(
+                bellbird_synthesize_batch_stream(
+                    oversized.as_ptr(),
+                    oversized.len(),
+                    c"zh_story_warm".as_ptr(),
+                    1.0,
+                    ptr::null(),
+                    ptr::null(),
+                    &mut bh
+                ),
+                VoiceStatus::ErrInvalidArg
+            );
+            // Non-finite speech_rate rejected cleanly
+            for bad_rate in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                assert_eq!(
+                    bellbird_synthesize_batch_stream(
+                        valid_arr.as_ptr(),
+                        valid_arr.len(),
+                        c"zh_story_warm".as_ptr(),
+                        bad_rate,
+                        ptr::null(),
+                        ptr::null(),
+                        &mut bh
+                    ),
+                    VoiceStatus::ErrInvalidArg
+                );
+            }
+            // Unknown voice_id rejected cleanly
+            assert_eq!(
+                bellbird_synthesize_batch_stream(
+                    valid_arr.as_ptr(),
+                    valid_arr.len(),
+                    c"nonexistent_voice".as_ptr(),
+                    1.0,
+                    ptr::null(),
+                    ptr::null(),
+                    &mut bh
+                ),
+                VoiceStatus::ErrUnknownVoice
+            );
+            // Null item inside sentences array rejected cleanly
+            let with_null = [valid_s1, ptr::null()];
+            assert_eq!(
+                bellbird_synthesize_batch_stream(
+                    with_null.as_ptr(),
+                    with_null.len(),
+                    c"zh_story_warm".as_ptr(),
+                    1.0,
+                    ptr::null(),
+                    ptr::null(),
+                    &mut bh
+                ),
+                VoiceStatus::ErrInvalidArg
+            );
+
+            // Valid batch stream yields per-sentence boundaries (0 bytes for punctuation-only) and final marker
+            assert_eq!(
+                bellbird_synthesize_batch_stream(
+                    valid_arr.as_ptr(),
+                    valid_arr.len(),
+                    c"zh_story_warm".as_ptr(),
+                    1.0,
+                    ptr::null(),
+                    ptr::null(),
+                    &mut bh
+                ),
+                VoiceStatus::Ok
+            );
+            assert!(!bh.is_null());
+            let mut bmeta = BellbirdBatchChunkMeta::default();
+            let mut bbuf = [0u8; 4096];
+            // Null / tiny buffer rejection on batch read
+            assert_eq!(
+                bellbird_batch_read_pcm_into(ptr::null_mut(), bbuf.as_mut_ptr(), bbuf.len(), &mut bmeta),
+                VoiceStatus::ErrInvalidArg
+            );
+            assert_eq!(
+                bellbird_batch_read_pcm_into(bh, bbuf.as_mut_ptr(), 1, &mut bmeta),
+                VoiceStatus::ErrInvalidArg
+            );
+            let mut per_sentence_bytes = [0u64; 3];
+            let mut saw_done = [false; 3];
+            let mut chunks = 0usize;
+            loop {
+                assert_eq!(
+                    bellbird_batch_read_pcm_into(bh, bbuf.as_mut_ptr(), bbuf.len(), &mut bmeta),
+                    VoiceStatus::Ok
+                );
+                if bmeta.is_final != 0 {
+                    break;
+                }
+                chunks += 1;
+                let idx = bmeta.sentence_index as usize;
+                per_sentence_bytes[idx] += bmeta.bytes_written as u64;
+                if bmeta.sentence_done != 0 {
+                    saw_done[idx] = true;
+                }
+            }
+            assert!(chunks > 0);
+            assert!(saw_done.iter().all(|&d| d));
+            assert!(per_sentence_bytes[0] > 0);
+            assert_eq!(per_sentence_bytes[1], 0);
+            assert!(per_sentence_bytes[2] > 0);
+            bellbird_batch_stream_free(bh);
+
+            // Batch stream cancellation propagates ErrCancelled (never Ok(is_final=1))
+            let btok = voice_cancel_token_new();
+            let mut bh_cancel = ptr::null_mut();
+            assert_eq!(
+                bellbird_synthesize_batch_stream(
+                    valid_arr.as_ptr(),
+                    valid_arr.len(),
+                    c"zh_story_warm".as_ptr(),
+                    1.0,
+                    ptr::null(),
+                    btok,
+                    &mut bh_cancel
+                ),
+                VoiceStatus::Ok
+            );
+            voice_cancel(btok);
+            assert_eq!(
+                bellbird_batch_read_pcm_into(bh_cancel, bbuf.as_mut_ptr(), bbuf.len(), &mut bmeta),
+                VoiceStatus::ErrCancelled
+            );
+            bellbird_batch_stream_free(bh_cancel);
+            voice_cancel_token_free(btok);
+            bellbird_batch_stream_free(ptr::null_mut());
         }
     }
 }

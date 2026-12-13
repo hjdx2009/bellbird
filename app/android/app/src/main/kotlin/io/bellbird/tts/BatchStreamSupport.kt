@@ -1,0 +1,459 @@
+package io.bellbird.tts
+
+import kotlin.math.sqrt
+
+/**
+ * Pure-Kotlin concurrency, validation, runway-gating, and PCM analysis helpers for
+ * `BellbirdEngineService`. Kept free of Android framework dependencies so every invariant
+ * is directly testable under fast JVM unit tests (`testReleaseUnitTest`).
+ */
+internal object BatchStreamLimits {
+    const val API_VERSION = 1
+    const val MAX_BATCH_ITEMS = 256
+    const val MAX_ITEM_CHARS = 2_000
+    const val MAX_TOTAL_CHARS = 65_536
+    const val MIN_SPEECH_RATE = 0.5f
+    const val MAX_SPEECH_RATE = 2.0f
+    const val MAX_INTER_ITEM_PAUSE_MS = 2_000
+    const val MIN_B4_RUNWAY_SEC = 6.0
+
+    // Mirror IBellbirdCallback.ERR_* constants for pure-JVM validation tests.
+    const val ERR_INVALID_REQUEST = 1001
+    const val ERR_TOO_MANY_ITEMS = 1002
+    const val ERR_ENGINE_NOT_READY = 1003
+    const val ERR_SYNTHESIS_FAILED = 1004
+    const val ERR_STREAM_READ_FAILED = 1005
+    const val ERR_UNAUTHORIZED = 1006
+    const val ERR_BUSY = 1007
+    const val ERR_INTERNAL = 1099
+}
+
+internal enum class BatchMode {
+    AUTO,
+    LOW_LATENCY,
+    BATCH4,
+}
+
+/**
+ * Race-free lifecycle manager for a native `VoiceCancelToken` raw pointer (`jlong`), mirroring
+ * the proven `synchronized(cancelLock)` mutex pattern from `BellbirdTtsService`.
+ *
+ * Invariants:
+ * - `cancelFn(token)` is ONLY called while holding `lock` AND while `activeToken == token`.
+ * - `release(token)` clears `activeToken = 0L` under `lock` and ONLY calls `freeFn(token)`
+ *   AFTER releasing `lock`.
+ * - Therefore `cancelFn` and `freeFn` can NEVER race (zero UAF), and a `cancel()` arriving
+ *   before `install(token)` immediately rejects & frees the token (zero missed-cancel race).
+ */
+internal class SafeCancelToken(
+    private val cancelFn: (Long) -> Unit,
+    private val freeFn: (Long) -> Unit,
+) {
+    private val lock = Any()
+    private var cancelled = false
+    private var activeToken = 0L
+
+    fun isCancelled(): Boolean = synchronized(lock) { cancelled }
+
+    /**
+     * Installs [token] as the active native cancel handle. Returns `false` (and immediately frees
+     * [token] outside the lock) if this session has already been cancelled.
+     */
+    fun install(token: Long): Boolean {
+        if (token == 0L) return false
+        val alreadyCancelled = synchronized(lock) {
+            if (cancelled) {
+                true
+            } else {
+                activeToken = token
+                false
+            }
+        }
+        if (alreadyCancelled) {
+            freeFn(token)
+            return false
+        }
+        return true
+    }
+
+    /**
+     * Marks this token cancelled and invokes [cancelFn] inside the lock if a native handle is
+     * currently installed. Safe to call repeatedly from any Binder or worker thread.
+     */
+    fun cancel(): Boolean {
+        synchronized(lock) {
+            val firstCancel = !cancelled
+            cancelled = true
+            val tok = activeToken
+            if (tok != 0L) {
+                cancelFn(tok)
+            }
+            return firstCancel
+        }
+    }
+
+    /**
+     * Detaches [token] under the lock so no future `cancel()` can touch it, then frees [token]
+     * outside the lock.
+     */
+    fun release(token: Long) {
+        if (token == 0L) return
+        synchronized(lock) {
+            if (activeToken == token) {
+                activeToken = 0L
+            }
+        }
+        freeFn(token)
+    }
+}
+
+/**
+ * Computes real remaining playback runway in wall-clock seconds:
+ *   `bufferedSeconds = (producedSamples - consumedSamples) / (sampleRate * playbackRate)`
+ *
+ * Uses client-reported progress from `IBellbirdSession.reportPlaybackProgress` when available
+ * (extrapolated conservatively by elapsed wall time since the last report), or falls back to
+ * elapsed wall time since the first PCM sample was emitted.
+ */
+internal class PlaybackRunwayTracker(
+    private val sampleRate: Int = 24_000,
+    private val requestedSpeechRate: Float = 1.0f,
+    private val minB4RunwaySec: Double = BatchStreamLimits.MIN_B4_RUNWAY_SEC,
+    private val clockNs: () -> Long = { System.nanoTime() },
+) {
+    private val lock = Any()
+    private var producedSamples = 0L
+    private var firstAudioEmittedNs = 0L
+    private var hasClientReport = false
+    private var reportedConsumedSamples = 0L
+    private var reportedPlaybackRate = 1.0f
+    private var lastReportNs = 0L
+
+    fun onSamplesProduced(sampleCount: Long) {
+        if (sampleCount <= 0L) return
+        synchronized(lock) {
+            producedSamples += sampleCount
+            if (firstAudioEmittedNs == 0L && producedSamples > 0L) {
+                firstAudioEmittedNs = clockNs()
+            }
+        }
+    }
+
+    fun reportProgress(consumedSamples: Long, playbackRate: Float) {
+        if (consumedSamples < 0L || !playbackRate.isFinite()) return
+        synchronized(lock) {
+            hasClientReport = true
+            reportedConsumedSamples = consumedSamples
+            reportedPlaybackRate = playbackRate.coerceAtLeast(0f)
+            lastReportNs = clockNs()
+        }
+    }
+
+    fun producedSamples(): Long = synchronized(lock) { producedSamples }
+
+    fun bufferedSeconds(): Double = synchronized(lock) {
+        if (producedSamples <= 0L || sampleRate <= 0) return@synchronized 0.0
+        val now = clockNs()
+        if (hasClientReport) {
+            if (reportedPlaybackRate <= 0f) {
+                // Playback is paused: remaining unconsumed buffer will not drain while paused.
+                return@synchronized if (producedSamples > reportedConsumedSamples) {
+                    Double.POSITIVE_INFINITY
+                } else {
+                    0.0
+                }
+            }
+            val elapsedSec = ((now - lastReportNs).coerceAtLeast(0L)) / 1_000_000_000.0
+            val rate = reportedPlaybackRate.toDouble()
+            val estimatedConsumed = (reportedConsumedSamples + (elapsedSec * sampleRate * rate).toLong())
+                .coerceIn(0L, producedSamples)
+            val remainingSamples = (producedSamples - estimatedConsumed).coerceAtLeast(0L)
+            remainingSamples.toDouble() / (sampleRate.toDouble() * rate)
+        } else {
+            val rate = requestedSpeechRate.coerceAtLeast(1.0f).toDouble()
+            val elapsedSec = if (firstAudioEmittedNs == 0L) {
+                0.0
+            } else {
+                ((now - firstAudioEmittedNs).coerceAtLeast(0L)) / 1_000_000_000.0
+            }
+            val estimatedConsumed = (elapsedSec * sampleRate * rate).toLong()
+                .coerceIn(0L, producedSamples)
+            val remainingSamples = (producedSamples - estimatedConsumed).coerceAtLeast(0L)
+            remainingSamples.toDouble() / (sampleRate.toDouble() * rate)
+        }
+    }
+
+    fun hasRunwayForBatch4(): Boolean = bufferedSeconds() >= minB4RunwaySec
+}
+
+/**
+ * Stateful 20ms PCM16 RMS silence-valley detector with full cross-chunk remainder carryover so
+ * arbitrary chunk sizes never drop tail bytes or skew pause timestamps.
+ */
+internal class RmsPauseScanner(
+    private val sampleRate: Int = 24_000,
+) {
+    companion object {
+        const val FRAME_BYTES = 2 // 16-bit signed LE PCM mono
+        const val WINDOW_SAMPLES = 480 // 20ms @ 24kHz
+        const val WINDOW_BYTES = WINDOW_SAMPLES * FRAME_BYTES
+        const val SILENCE_RMS_THRESHOLD = 0.014
+        const val SPEECH_RMS_THRESHOLD = 0.024
+        const val MIN_PAUSE_WINDOWS = 4 // >= 80ms silence valley
+    }
+
+    private val remainder = ByteArray(WINDOW_BYTES)
+    private var remainderLen = 0
+    private var processedSamples = 0L
+    private var seenSpeech = false
+    private var quietRunWindows = 0
+    private var quietStartSample = 0L
+    private val pausesMs = ArrayList<Int>(8)
+
+    fun feed(pcm: ByteArray, offset: Int = 0, length: Int = pcm.size - offset) {
+        if (length <= 0) return
+        var pos = offset
+        val end = offset + length
+
+        // Complete any partial 20ms window carried over from the previous chunk.
+        if (remainderLen > 0) {
+            val need = WINDOW_BYTES - remainderLen
+            val take = minOf(need, end - pos)
+            System.arraycopy(pcm, pos, remainder, remainderLen, take)
+            remainderLen += take
+            pos += take
+            if (remainderLen == WINDOW_BYTES) {
+                analyzeWindow(remainder, 0)
+                remainderLen = 0
+            }
+        }
+
+        while (pos + WINDOW_BYTES <= end) {
+            analyzeWindow(pcm, pos)
+            pos += WINDOW_BYTES
+        }
+
+        // Save any trailing < 960B remainder for the next chunk.
+        val leftover = end - pos
+        if (leftover > 0) {
+            System.arraycopy(pcm, pos, remainder, 0, leftover)
+            remainderLen = leftover
+        }
+    }
+
+    private fun analyzeWindow(buf: ByteArray, offset: Int) {
+        val rms = computeNormalizedRms(buf, offset, WINDOW_BYTES)
+        val winSample = processedSamples
+        if (rms >= SPEECH_RMS_THRESHOLD) {
+            if (seenSpeech && quietRunWindows >= MIN_PAUSE_WINDOWS) {
+                val midSample = (quietStartSample + winSample) / 2L
+                pausesMs.add((midSample * 1000L / sampleRate).toInt())
+            }
+            seenSpeech = true
+            quietRunWindows = 0
+        } else if (seenSpeech && rms < SILENCE_RMS_THRESHOLD) {
+            if (quietRunWindows == 0) {
+                quietStartSample = winSample
+            }
+            quietRunWindows++
+        }
+        processedSamples += WINDOW_SAMPLES
+    }
+
+    fun finish(): IntArray = pausesMs.toIntArray()
+
+    private fun computeNormalizedRms(pcm: ByteArray, offset: Int, length: Int): Double {
+        if (length < 2) return 0.0
+        var sumSq = 0.0
+        val count = length / 2
+        var idx = offset
+        for (i in 0 until count) {
+            val lo = pcm[idx].toInt() and 0xFF
+            val hi = pcm[idx + 1].toInt()
+            val sample = ((hi shl 8) or lo).toDouble() / 32768.0
+            sumSq += sample * sample
+            idx += 2
+        }
+        return sqrt(sumSq / count)
+    }
+}
+
+internal data class RawBatchItem(
+    val utteranceId: Int,
+    val token: String,
+    val text: String,
+    val style: String,
+)
+
+internal data class RawBatchRequest(
+    val sessionId: String,
+    val voiceId: String,
+    val speechRate: Double,
+    val stylePresetId: String,
+    val controlPrompt: String,
+    val interItemPauseMs: Int,
+    val detectPauses: Boolean,
+    val batchMode: String,
+    val legacyPreferBatch4: Boolean?,
+    val warmupVoiceFirst: Boolean,
+    val items: List<RawBatchItem>,
+)
+
+internal data class ValidatedBatchItem(
+    val utteranceId: Int,
+    val token: String,
+    val rawText: String,
+    val spokenText: String,
+    val effectiveControl: String?,
+)
+
+internal data class ValidatedBatchRequest(
+    val sessionId: String,
+    val voiceId: String,
+    val speechRate: Float,
+    val interItemPauseMs: Int,
+    val detectPauses: Boolean,
+    val batchMode: BatchMode,
+    val warmupVoiceFirst: Boolean,
+    val items: List<ValidatedBatchItem>,
+)
+
+internal sealed class BatchValidationResult {
+    data class Valid(val request: ValidatedBatchRequest) : BatchValidationResult()
+    data class Invalid(val errorCode: Int, val message: String) : BatchValidationResult()
+}
+
+internal object BatchStreamValidator {
+    fun validate(
+        raw: RawBatchRequest,
+        knownPresetPrompts: Map<String, String>,
+        sanitizeControl: (String?) -> String = { VoicePreferences.sanitizeControlPrompt(it) },
+        extractSpokenText: (String) -> String,
+    ): BatchValidationResult {
+        if (raw.items.isEmpty()) {
+            return BatchValidationResult.Invalid(
+                BatchStreamLimits.ERR_INVALID_REQUEST,
+                "Batch items must not be empty",
+            )
+        }
+        if (raw.items.size > BatchStreamLimits.MAX_BATCH_ITEMS) {
+            return BatchValidationResult.Invalid(
+                BatchStreamLimits.ERR_TOO_MANY_ITEMS,
+                "Batch exceeds maximum of ${BatchStreamLimits.MAX_BATCH_ITEMS} items (got ${raw.items.size})",
+            )
+        }
+        if (!raw.speechRate.isFinite()) {
+            return BatchValidationResult.Invalid(
+                BatchStreamLimits.ERR_INVALID_REQUEST,
+                "speechRate must be a finite number",
+            )
+        }
+        val clampedRate = raw.speechRate.toFloat()
+            .coerceIn(BatchStreamLimits.MIN_SPEECH_RATE, BatchStreamLimits.MAX_SPEECH_RATE)
+
+        val batchMode = when (raw.batchMode.trim().lowercase()) {
+            "" -> if (raw.legacyPreferBatch4 == false) BatchMode.LOW_LATENCY else BatchMode.AUTO
+            "auto" -> BatchMode.AUTO
+            "low_latency", "low-latency", "realtime" -> BatchMode.LOW_LATENCY
+            "batch4", "throughput" -> BatchMode.BATCH4
+            else -> return BatchValidationResult.Invalid(
+                BatchStreamLimits.ERR_INVALID_REQUEST,
+                "Invalid batchMode: ${raw.batchMode}",
+            )
+        }
+
+        val presetId = raw.stylePresetId.trim()
+        val explicitControl = raw.controlPrompt.trim()
+        val sessionControl: String? = if (explicitControl.isNotEmpty()) {
+            sanitizeControl(explicitControl).ifEmpty { null }
+        } else if (presetId.isNotEmpty()) {
+            val presetPrompt = knownPresetPrompts[presetId]
+                ?: return BatchValidationResult.Invalid(
+                    BatchStreamLimits.ERR_INVALID_REQUEST,
+                    "Unknown stylePresetId: $presetId",
+                )
+            sanitizeControl(presetPrompt).ifEmpty { null }
+        } else {
+            null
+        }
+
+        var totalChars = 0
+        val validatedItems = ArrayList<ValidatedBatchItem>(raw.items.size)
+        for ((index, item) in raw.items.withIndex()) {
+            val len = item.text.length
+            if (len > BatchStreamLimits.MAX_ITEM_CHARS) {
+                return BatchValidationResult.Invalid(
+                    BatchStreamLimits.ERR_INVALID_REQUEST,
+                    "Item $index exceeds maximum length of ${BatchStreamLimits.MAX_ITEM_CHARS} characters",
+                )
+            }
+            totalChars += len
+            if (totalChars > BatchStreamLimits.MAX_TOTAL_CHARS) {
+                return BatchValidationResult.Invalid(
+                    BatchStreamLimits.ERR_INVALID_REQUEST,
+                    "Total batch text exceeds maximum of ${BatchStreamLimits.MAX_TOTAL_CHARS} characters",
+                )
+            }
+
+            val itemStyle = item.style.trim()
+            val effectiveControl: String? = if (itemStyle.isNotEmpty()) {
+                if (knownPresetPrompts.containsKey(itemStyle)) {
+                    sanitizeControl(knownPresetPrompts[itemStyle]).ifEmpty { null }
+                } else {
+                    sanitizeControl(itemStyle).ifEmpty { null }
+                }
+            } else {
+                sessionControl
+            }
+
+            validatedItems.add(
+                ValidatedBatchItem(
+                    utteranceId = item.utteranceId,
+                    token = item.token,
+                    rawText = item.text,
+                    spokenText = extractSpokenText(item.text),
+                    effectiveControl = effectiveControl,
+                )
+            )
+        }
+
+        return BatchValidationResult.Valid(
+            ValidatedBatchRequest(
+                sessionId = raw.sessionId,
+                voiceId = raw.voiceId,
+                speechRate = clampedRate,
+                interItemPauseMs = raw.interItemPauseMs.coerceIn(0, BatchStreamLimits.MAX_INTER_ITEM_PAUSE_MS),
+                detectPauses = raw.detectPauses,
+                batchMode = batchMode,
+                warmupVoiceFirst = raw.warmupVoiceFirst,
+                items = validatedItems,
+            )
+        )
+    }
+
+    /**
+     * Groups consecutive speakable items starting at [startIndex] (up to [maxWaveSize]) that
+     * share the exact same [ValidatedBatchItem.effectiveControl]. Stops cleanly at any
+     * non-speakable item or style boundary so per-item `style` is always honored in B=4 waves.
+     */
+    fun planNextBatch4Wave(
+        items: List<ValidatedBatchItem>,
+        startIndex: Int,
+        maxWaveSize: Int = 4,
+    ): IntRange {
+        if (startIndex !in items.indices || maxWaveSize <= 0) return IntRange.EMPTY
+        val first = items[startIndex]
+        if (first.spokenText.isEmpty()) return IntRange.EMPTY
+        val targetControl = first.effectiveControl
+        var endExclusive = startIndex + 1
+        val limit = minOf(startIndex + maxWaveSize, items.size)
+        while (endExclusive < limit) {
+            val candidate = items[endExclusive]
+            if (candidate.spokenText.isEmpty() || candidate.effectiveControl != targetControl) {
+                break
+            }
+            endExclusive++
+        }
+        return startIndex until endExclusive
+    }
+}
