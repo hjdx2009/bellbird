@@ -66,11 +66,46 @@ internal fun isTrustedSameSignature(
     return PACK_SHA256_HEX_REGEX.matches(hostDigest) && hostDigest == candidateDigest
 }
 
+internal data class PackageIdentitySnapshot(
+    val packageName: String,
+    val versionCode: Long,
+    val lastUpdateTime: Long,
+    val uid: Int,
+    val sourceDir: String,
+    val signatures: SignatureDigestSet,
+)
+
+/**
+ * Re-verification guard closing the TOCTOU window between pre-open `getPackageInfo` and
+ * `createPackageContext(pkg, 0)`: signer digest, `sourceDir`, `uid`, `versionCode`, and
+ * `lastUpdateTime` MUST all remain identical after opening the package context.
+ */
+internal fun matchesVerifiedPackageIdentity(
+    hostSignatures: SignatureDigestSet,
+    expected: PackageIdentitySnapshot,
+    actual: PackageIdentitySnapshot,
+    openedSourceDir: String? = actual.sourceDir,
+    openedUid: Int? = actual.uid,
+): Boolean {
+    return expected.packageName == actual.packageName &&
+        expected.versionCode == actual.versionCode &&
+        expected.lastUpdateTime == actual.lastUpdateTime &&
+        expected.uid >= 0 &&
+        expected.uid == actual.uid &&
+        expected.sourceDir.isNotEmpty() &&
+        expected.sourceDir == actual.sourceDir &&
+        (openedSourceDir == null || openedSourceDir == actual.sourceDir) &&
+        (openedUid == null || openedUid == actual.uid) &&
+        isTrustedSameSignature(hostSignatures, expected.signatures) &&
+        isTrustedSameSignature(hostSignatures, actual.signatures)
+}
+
 internal data class CompanionPackCandidate(
     val packageName: String,
     val versionCode: Long,
     val lastUpdateTime: Long,
     val signatures: SignatureDigestSet,
+    val identity: PackageIdentitySnapshot? = null,
 )
 
 /**
@@ -102,41 +137,97 @@ internal enum class ModelSourceTier {
     EXTERNAL_FILES_DIR,
 }
 
-internal data class ResolvedModelCandidate(
+/**
+ * Self-contained model source coupling a source's `.qtts` models strictly to THAT source's own
+ * assets (`accel/`, `voices/`). Filesystem sources set [allowsSourceAccel] to `false` so they
+ * ALWAYS stage an empty accelerator map (pruning stale caches and never inheriting companion graphs).
+ */
+internal data class ModelSourceBundle<P>(
     val tier: ModelSourceTier,
     val sourceLabel: String,
-    val assetOrFileName: String,
+    val modelNames: List<String>,
+    val allowsSourceAccel: Boolean,
+    val payload: P,
+)
+
+internal data class ModelInitOutcome<P>(
+    val source: ModelSourceBundle<P>,
+    val modelName: String,
 )
 
 /**
- * Pure 3-tier model candidate priority resolver:
- * 1. Local APK / Split / AAB uncompressed `.qtts` assets under `assets/`
- * 2. Trusted same-signature Companion Model Pack APKs (`io.bellbird.pack.*`) in deterministic order
- * 3. App-private local storage (`filesDir/models/` `.qtts`, then `getExternalFilesDir("models")/` `.qtts`)
+ * Production per-source builder establishing strict source order:
+ * 1. Local APK (its own `.qtts` + its own `accel/` + `voices/`)
+ * 2. Each trusted same-signature Companion Model Pack in deterministic order (each strictly paired
+ *    with THAT pack's own `.qtts` + THAT pack's own `accel/` + `voices/`)
+ * 3. App-private `filesDir/models` and `getExternalFilesDir("models")` (each paired strictly with
+ *    EMPTY accelerator assets)
  */
-internal fun resolveOrderedModelCandidates(
-    localApkAssets: List<String>,
-    trustedPackAssets: List<Pair<String, List<String>>>,
-    privateDirFiles: List<String>,
-    externalDirFiles: List<String>,
-    sortNames: (List<String>) -> List<String>,
-): List<ResolvedModelCandidate> {
-    val out = mutableListOf<ResolvedModelCandidate>()
-    for (name in sortNames(localApkAssets)) {
-        out.add(ResolvedModelCandidate(ModelSourceTier.LOCAL_APK, "APK asset", name))
+internal fun <P> buildOrderedModelSources(
+    localApk: ModelSourceBundle<P>?,
+    trustedPacks: List<ModelSourceBundle<P>>,
+    privateFilesDir: ModelSourceBundle<P>?,
+    externalFilesDir: ModelSourceBundle<P>?,
+): List<ModelSourceBundle<P>> = buildList {
+    if (localApk != null && localApk.modelNames.isNotEmpty()) {
+        add(localApk)
     }
-    for ((pkg, names) in trustedPackAssets) {
-        for (name in sortNames(names)) {
-            out.add(ResolvedModelCandidate(ModelSourceTier.COMPANION_PACK, pkg, name))
+    for (pack in trustedPacks) {
+        if (pack.modelNames.isNotEmpty()) {
+            add(pack)
         }
     }
-    for (name in sortNames(privateDirFiles)) {
-        out.add(ResolvedModelCandidate(ModelSourceTier.PRIVATE_FILES_DIR, "filesDir/models", name))
+    if (privateFilesDir != null && privateFilesDir.modelNames.isNotEmpty()) {
+        add(privateFilesDir)
     }
-    for (name in sortNames(externalDirFiles)) {
-        out.add(ResolvedModelCandidate(ModelSourceTier.EXTERNAL_FILES_DIR, "externalFilesDir/models", name))
+    if (externalFilesDir != null && externalFilesDir.modelNames.isNotEmpty()) {
+        add(externalFilesDir)
     }
-    return out
+}
+
+/**
+ * Production per-source model initialization coordinator called directly by
+ * `EngineBridge.ensureInitialized`.
+ *
+ * Guarantees strict model + accelerator coupling:
+ * - Immediately before attempting any `.qtts` from a source, calls [prepareSource] to stage ONLY
+ *   that source's own accelerator assets (or an empty map for filesystem sources) and seed ONLY
+ *   that source's own voice anchors.
+ * - If every `.qtts` in a source fails to open/init (e.g., a higher-version v81 slim companion pack
+ *   on a v79 device, or a broken pack A), advances cleanly to the next source and re-stages THAT
+ *   next source's own accelerator assets before trying its `.qtts`.
+ * - If [prepareSource] returns `null` (unsafe/symlink cacheDir), aborts fail-closed immediately.
+ */
+internal fun <P> tryInitializeOrderedModelSources(
+    sources: List<ModelSourceBundle<P>>,
+    prepareSource: (source: ModelSourceBundle<P>) -> String?,
+    openModel: (source: ModelSourceBundle<P>, modelName: String, cacheDir: String) -> String?,
+    onFirstError: (String) -> Unit = {},
+): ModelInitOutcome<P>? {
+    var hasRecordedError = false
+    fun recordError(err: String) {
+        if (!hasRecordedError) {
+            hasRecordedError = true
+            onFirstError(err)
+        }
+    }
+
+    for (source in sources) {
+        if (source.modelNames.isEmpty()) continue
+        val cacheDir = prepareSource(source)
+        if (cacheDir == null) {
+            recordError("加速插件缓存目录校验失败，已安全中止初始化，请清理应用缓存后重试")
+            return null
+        }
+        for (modelName in source.modelNames) {
+            val err = openModel(source, modelName, cacheDir)
+            if (err == null) {
+                return ModelInitOutcome(source, modelName)
+            }
+            recordError(err)
+        }
+    }
+    return null
 }
 
 /**
@@ -166,6 +257,18 @@ private fun extractSignatureDigestSet(pkgInfo: PackageInfo): SignatureDigestSet 
     }
     val digests = signers.map { sha256CertHex(it.toByteArray()) }.toSet()
     return SignatureDigestSet(sha256Digests = digests, hasMultipleSigners = hasMultiple)
+}
+
+private fun extractPackageIdentitySnapshot(pkgInfo: PackageInfo): PackageIdentitySnapshot {
+    val appInfo = pkgInfo.applicationInfo
+    return PackageIdentitySnapshot(
+        packageName = pkgInfo.packageName,
+        versionCode = pkgInfo.longVersionCode,
+        lastUpdateTime = pkgInfo.lastUpdateTime,
+        uid = appInfo?.uid ?: -1,
+        sourceDir = appInfo?.sourceDir ?: "",
+        signatures = extractSignatureDigestSet(pkgInfo),
+    )
 }
 
 @Suppress("DEPRECATION")
@@ -204,8 +307,9 @@ private fun queryModelPackServices(pm: PackageManager): List<ResolveInfo> {
 
 /**
  * Discover installed Companion Model Pack APKs (`io.bellbird.pack.*`) exposing the disabled marker
- * service [ACTION_MODEL_PACK], verify exact single-signer SHA-256 match against the host APK, and
- * open read-only [AssetManager] handles via `createPackageContext(pkg, 0)`.
+ * service [ACTION_MODEL_PACK], verify exact single-signer SHA-256 match against the host APK, open
+ * read-only [AssetManager] handles via `createPackageContext(pkg, 0)`, and re-verify signer,
+ * `sourceDir`, `uid`, `versionCode`, and `lastUpdateTime` immediately post-open.
  */
 internal fun discoverTrustedModelPacks(context: Context): List<TrustedModelPack> {
     val appCtx = context.applicationContext
@@ -233,14 +337,15 @@ internal fun discoverTrustedModelPacks(context: Context): List<TrustedModelPack>
     val candidates = mutableListOf<CompanionPackCandidate>()
     for (pkg in candidatePkgs) {
         val pkgInfo = getPackageInfoWithSigningCerts(pm, pkg) ?: continue
-        val candSigs = extractSignatureDigestSet(pkgInfo)
+        val preSnapshot = extractPackageIdentitySnapshot(pkgInfo)
         val candidate = CompanionPackCandidate(
             packageName = pkg,
-            versionCode = pkgInfo.longVersionCode,
-            lastUpdateTime = pkgInfo.lastUpdateTime,
-            signatures = candSigs,
+            versionCode = preSnapshot.versionCode,
+            lastUpdateTime = preSnapshot.lastUpdateTime,
+            signatures = preSnapshot.signatures,
+            identity = preSnapshot,
         )
-        if (!isTrustedSameSignature(hostSigs, candSigs)) {
+        if (!isTrustedSameSignature(hostSigs, preSnapshot.signatures)) {
             Log.w(TAG_COMPANION_PACK, "Rejected untrusted companion model pack (signature mismatch): $pkg")
             continue
         }
@@ -250,19 +355,43 @@ internal fun discoverTrustedModelPacks(context: Context): List<TrustedModelPack>
     val ordered = selectOrderedTrustedPacks(hostSigs, candidates)
     val result = mutableListOf<TrustedModelPack>()
     for (cand in ordered) {
+        val preSnapshot = cand.identity ?: continue
         try {
             val packCtx = appCtx.createPackageContext(cand.packageName, 0)
+            // Post-open identity re-verification: confirm package did not swap/update between
+            // pre-verification and `createPackageContext`.
+            val postPkgInfo = getPackageInfoWithSigningCerts(pm, cand.packageName)
+            if (postPkgInfo == null) {
+                Log.w(TAG_COMPANION_PACK, "Discarding companion pack ${cand.packageName}: vanished post-open")
+                continue
+            }
+            val postSnapshot = extractPackageIdentitySnapshot(postPkgInfo)
+            val openedAppInfo = packCtx.applicationInfo
+            if (!matchesVerifiedPackageIdentity(
+                    hostSignatures = hostSigs,
+                    expected = preSnapshot,
+                    actual = postSnapshot,
+                    openedSourceDir = openedAppInfo?.sourceDir ?: "",
+                    openedUid = openedAppInfo?.uid ?: -1,
+                )
+            ) {
+                Log.w(
+                    TAG_COMPANION_PACK,
+                    "Discarding companion pack ${cand.packageName}: post-open identity/signature mismatch",
+                )
+                continue
+            }
             result.add(
                 TrustedModelPack(
                     packageName = cand.packageName,
-                    versionCode = cand.versionCode,
-                    lastUpdateTime = cand.lastUpdateTime,
+                    versionCode = postSnapshot.versionCode,
+                    lastUpdateTime = postSnapshot.lastUpdateTime,
                     packageContext = packCtx,
                 ),
             )
             Log.i(
                 TAG_COMPANION_PACK,
-                "Discovered trusted companion model pack: ${cand.packageName} (versionCode=${cand.versionCode})",
+                "Discovered trusted companion model pack: ${cand.packageName} (versionCode=${postSnapshot.versionCode})",
             )
         } catch (e: Exception) {
             Log.w(TAG_COMPANION_PACK, "Failed to open companion model pack ${cand.packageName}: ${e.message}")
