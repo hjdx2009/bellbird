@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Real-Weight VoxCPM2 LocEnc (12L) + enc_to_lm_proj QDQ ONNX Exporter & Host Verifier.
 
-Matches `/tmp/voxcpm-ref/src/voxcpm/modules/locenc/local_encoder.py` and
-`/tmp/bellbird-hetero/crates/voice-models/src/voxcpm15.rs` (`VoxCpmLocEnc`) bit-for-bit:
+Matches `voxcpm/modules/locenc/local_encoder.py` and
+`crates/voice-models/src/voxcpm15/local_modules.rs` (`VoxCpmLocEnc`) bit-for-bit:
   - Input:  `patch_feat` [B, 4, 64] (FP32)
   - `in_proj`: [64 -> 1024] + bias
   - Prepend `feat_encoder.special_token` at position 0 -> [B, 5, 1024]
@@ -24,6 +24,7 @@ import argparse
 import json
 import math
 import os
+import sys
 from typing import Dict, List, Set, Tuple
 
 import numpy as np
@@ -35,14 +36,21 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from export_common import (
+    build_longrope_tables,
+    default_voxcpm2_hf_dir,
+    make_int4_initializer,
+)
 from export_real_locdit import (
     RealLocDiTV2Ref,
     apply_rope_pt,
-    build_longrope_tables,
     calc_metrics,
     collect_real_calibration_trajectories,
     compute_act_qparams,
-    make_int4_initializer,
     quantize_weight_per_channel,
     rms_norm_pt,
     save_calib_cache,
@@ -631,11 +639,16 @@ def verify_locenc_models(
 def main():
     torch.set_num_threads(8)
     parser = argparse.ArgumentParser(description="Export calibrated real-weight VoxCPM2 LocEnc (12L) + enc_to_lm_proj QDQ ONNX models.")
-    parser.add_argument("--hf-dir", default="/tmp/voxcpm2-hf")
-    parser.add_argument("--out-dir", default="/tmp/k60-htp-exp/real")
+    parser.add_argument(
+        "--hf-dir",
+        default=default_voxcpm2_hf_dir(),
+        help="Path to openbmb/VoxCPM2 HF weights (default: $VOXCPM2_HF_DIR or ./voxcpm2-hf)",
+    )
+    parser.add_argument("--out-dir", default="./out/voxcpm2-locenc")
     parser.add_argument(
         "--calib-cache",
-        default="/tmp/bellbird-hetero/tools/qnn-locdit-export/_calib_v2_cache.npz",
+        default="",
+        help="Optional calibration trajectory cache (.npz); defaults to <out-dir>/_calib_v2_cache.npz",
     )
     parser.add_argument(
         "--weight-bits",
@@ -645,6 +658,7 @@ def main():
         help="Weight quantization bit-width: 8 (W8A16 for v69+) or 4 (per-channel W4A16 for v73+/v79)",
     )
     args = parser.parse_args()
+    calib_cache = args.calib_cache or os.path.join(args.out_dir, "_calib_v2_cache.npz")
 
     safetensors_path = os.path.join(args.hf_dir, "model.safetensors")
     config_path = os.path.join(args.hf_dir, "config.json")
@@ -663,11 +677,11 @@ def main():
     enc_ref = RealLocEncV2Ref(enc_weights, cfg)
 
     # Load authentic solved patches from calibration trajectory cache (or collect fresh if missing)
-    if args.calib_cache and os.path.exists(args.calib_cache):
-        data = np.load(args.calib_cache)
+    if calib_cache and os.path.exists(calib_cache):
+        data = np.load(calib_cache)
         solved_patches = data["solved_patches"].astype(np.float32)
         solved_pidx = data["solved_prompt_idx"].astype(np.int32)
-        print(f"[calib] Loaded {len(solved_patches)} authentic VoxCPM2 patches from {args.calib_cache}")
+        print(f"[calib] Loaded {len(solved_patches)} authentic VoxCPM2 patches from {calib_cache}")
     else:
         dit_weights: Dict[str, torch.Tensor] = {}
         with safe_open(safetensors_path, framework="pt", device="cpu") as f:
@@ -686,8 +700,8 @@ def main():
             safetensors_path, config_path, tokenizer_path, dit_ref, all_prompts,
             patches_per_prompt=6, n_timesteps=6, cfg_value=2.0,
         )
-        if args.calib_cache:
-            save_calib_cache(args.calib_cache, all_samples)
+        if calib_cache:
+            save_calib_cache(calib_cache, all_samples)
         solved_patches = np.stack([s["solved_patch"] for s in all_samples if "solved_patch" in s], axis=0)
         solved_pidx = np.array([s["prompt_idx"] for s in all_samples if "solved_patch" in s], dtype=np.int32)
 

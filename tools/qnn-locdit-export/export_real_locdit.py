@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Real-Weight VoxCPM2 LocDiT V2 QDQ ONNX Exporter & Host Numerical Verifier.
 
-Loads exact pretrained weights from `/tmp/voxcpm2-hf/model.safetensors` & `config.json`,
+Loads exact pretrained weights from `--hf-dir` (`model.safetensors` & `config.json`),
 collects real activation statistics by running authentic VoxCPM2 autoregressive trajectories
 (base_lm + FSQ + residual_lm + feat_encoder + real LocDiT V2 Sway Euler CFG-Zero* steps),
 exports calibrated HTP-v69-compatible opset-17 QDQ ONNX graphs (W8A16 & W8A8),
@@ -14,6 +14,7 @@ import argparse
 import json
 import math
 import os
+import sys
 import time
 from typing import Dict, List, Tuple
 
@@ -25,6 +26,16 @@ from safetensors import safe_open
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from export_common import (
+    build_longrope_tables,
+    default_voxcpm2_hf_dir,
+    make_int4_initializer,
+)
 
 
 # ============================================================================
@@ -55,28 +66,6 @@ def cfg_zero_star_scale_np(pos: np.ndarray, neg: np.ndarray) -> float:
     p = pos.astype(np.float64).ravel()
     n = neg.astype(np.float64).ravel()
     return float(np.dot(p, n) / (np.dot(n, n) + 1e-8))
-
-
-def build_longrope_tables(
-    head_dim: int,
-    seq_len: int,
-    rope_theta: float,
-    max_pos: int,
-    orig_max_pos: int,
-    short_factor: List[float],
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Exact MiniCPMLongRoPE cos/sin of shape [1, 1, seq_len, head_dim] (float32)."""
-    half = head_dim // 2
-    scale = float(max_pos) / float(max(orig_max_pos, 2))
-    scaling_factor = math.sqrt(1.0 + math.log(scale) / math.log(float(max(orig_max_pos, 2))))
-    inv_freq = 1.0 / (float(rope_theta) ** (np.arange(0, head_dim, 2, dtype=np.float64) / float(head_dim)))
-    ext = np.array(short_factor[:half], dtype=np.float64)
-    t = np.arange(seq_len, dtype=np.float64)
-    freqs = np.outer(t, 1.0 / ext) * inv_freq[None, :]
-    emb = np.concatenate([freqs, freqs], axis=-1)
-    cos = (np.cos(emb) * scaling_factor).astype(np.float32).reshape(1, 1, seq_len, head_dim)
-    sin = (np.sin(emb) * scaling_factor).astype(np.float32).reshape(1, 1, seq_len, head_dim)
-    return cos, sin
 
 
 def rms_norm_pt(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
@@ -635,23 +624,6 @@ def quantize_weight_per_channel(w_nk: np.ndarray) -> Tuple[np.ndarray, np.ndarra
     w_q = np.clip(np.rint(w_kn / scales[None, :]), -127, 127).astype(np.int8)
     w_zp = np.zeros((w_kn.shape[1],), dtype=np.int8)
     return w_q, scales, w_zp
-
-
-def pack_int4_bytes(arr_i8: np.ndarray) -> bytes:
-    """Pack signed INT4 values [-8, 7] into ONNX opset-21 little-endian nibble pairs."""
-    flat = (arr_i8.astype(np.int8).ravel() & 0x0F).astype(np.uint8)
-    if flat.size % 2 == 1:
-        flat = np.concatenate([flat, np.zeros(1, dtype=np.uint8)])
-    return (flat[0::2] | (flat[1::2] << 4)).tobytes()
-
-
-def make_int4_initializer(name: str, arr_i8: np.ndarray) -> onnx.TensorProto:
-    t = onnx.TensorProto()
-    t.name = name
-    t.data_type = TensorProto.INT4
-    t.dims.extend(int(d) for d in arr_i8.shape)
-    t.raw_data = pack_int4_bytes(arr_i8)
-    return t
 
 
 def quantize_weight_int4_block32(w_nk: np.ndarray, block_size: int = 32) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -1483,8 +1455,12 @@ def search_mixed_precision_config(
 def main():
     torch.set_num_threads(8)
     parser = argparse.ArgumentParser(description="Export calibrated real-weight VoxCPM2 LocDiT V2 QDQ ONNX models.")
-    parser.add_argument("--hf-dir", default="/tmp/voxcpm2-hf", help="Path to openbmb/VoxCPM2 HF weights")
-    parser.add_argument("--out-dir", default="/tmp/k60-htp-exp/real", help="Output directory for ONNX artifacts")
+    parser.add_argument(
+        "--hf-dir",
+        default=default_voxcpm2_hf_dir(),
+        help="Path to openbmb/VoxCPM2 HF weights (default: $VOXCPM2_HF_DIR or ./voxcpm2-hf)",
+    )
+    parser.add_argument("--out-dir", default="./out/voxcpm2-locdit", help="Output directory for ONNX artifacts")
     parser.add_argument("--patches-per-prompt", type=int, default=6)
     parser.add_argument("--batch-sizes", default="1,4", help="Comma-separated batch sizes, e.g. 1,4")
     parser.add_argument(
@@ -1494,10 +1470,11 @@ def main():
     )
     parser.add_argument(
         "--calib-cache",
-        default="/tmp/bellbird-hetero/tools/qnn-locdit-export/_calib_v2_cache.npz",
-        help="Optional calibration trajectory cache (.npz) shared with export_real_locenc.py",
+        default="",
+        help="Optional calibration trajectory cache (.npz); defaults to <out-dir>/_calib_v2_cache.npz",
     )
     args = parser.parse_args()
+    calib_cache = args.calib_cache or os.path.join(args.out_dir, "_calib_v2_cache.npz")
 
     batch_sizes = [int(x.strip()) for x in args.batch_sizes.split(",") if x.strip()]
     precisions = [x.strip().lower() for x in args.precision.split(",") if x.strip()]
@@ -1531,16 +1508,16 @@ def main():
         "清晨的阳光穿过树叶洒在湖面上，远处的山峦被薄雾轻轻笼罩。",
     ]
 
-    if args.calib_cache and os.path.exists(args.calib_cache):
-        all_samples = load_calib_cache(args.calib_cache)
+    if calib_cache and os.path.exists(calib_cache):
+        all_samples = load_calib_cache(calib_cache)
     else:
         all_prompts = calib_prompts + eval_prompts
         all_samples = collect_real_calibration_trajectories(
             safetensors_path, config_path, tokenizer_path, dit_ref, all_prompts,
             patches_per_prompt=args.patches_per_prompt, n_timesteps=6, cfg_value=2.0,
         )
-        if args.calib_cache:
-            save_calib_cache(args.calib_cache, all_samples)
+        if calib_cache:
+            save_calib_cache(calib_cache, all_samples)
 
     calib_samples = [s for s in all_samples if s["prompt_idx"] < len(calib_prompts)]
     eval_samples = [s for s in all_samples if s["prompt_idx"] >= len(calib_prompts)]
