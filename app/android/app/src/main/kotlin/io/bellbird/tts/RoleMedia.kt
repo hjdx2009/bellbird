@@ -5,6 +5,7 @@ import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
@@ -27,7 +28,8 @@ class RoleMedia(private val activity: Activity) {
     @Volatile private var revision = 0
     private var pending: MethodChannel.Result? = null
     private var playing: AudioTrack? = null
-    private val clips = mutableMapOf<Int, DecodedPcm>()
+    private data class Window(val uri: Uri, val pcm: DecodedPcm)
+    private val clips = mutableMapOf<Int, Window>()
 
     fun register(messenger: BinaryMessenger) {
         MethodChannel(messenger, "io.bellbird.tts/role_media").setMethodCallHandler(::handle)
@@ -51,10 +53,17 @@ class RoleMedia(private val activity: Activity) {
                     result.error("PICK_FAILED", null, null)
                 }
             }
+            "seek" -> {
+                val window = clips[call.argument<Int>("clip")] ?: return result.error("EXPIRED", null, null)
+                val offset = call.argument<Number>("offsetMs")?.toLong() ?: 0L
+                if (offset < 0 || offset >= window.pcm.totalMs) return result.error("INVALID_RANGE", null, null)
+                stop()
+                decode(window.uri, offset, result)
+            }
             "play", "enroll" -> {
                 stop()
                 val id = call.argument<Int>("clip")
-                val pcm = clips[id] ?: return result.error("EXPIRED", null, null)
+                val pcm = clips[id]?.pcm ?: return result.error("EXPIRED", null, null)
                 val start = call.argument<Int>("startMs") ?: -1
                 val end = call.argument<Int>("endMs") ?: -1
                 if (start < 0 || end <= start || end > pcm.durationMs) {
@@ -79,18 +88,12 @@ class RoleMedia(private val activity: Activity) {
                 result.success(null)
             }
             "cleanup" -> worker.execute {
-                val saved = VoicePreferences.getCustomStylePresets(context).map { it.sourceId }.toSet()
-                val sources = managed.getStringSet("owned", emptySet()).orEmpty().toMutableSet()
-                // Only files enrolled by this editor are ours to reclaim. Copies share a source.
-                for (id in sources.toList()) {
-                    if (id in saved || id == VoicePreferences.getDefaultVoiceId(context)) continue
-                    val status = EngineBridge.deleteCustomVoice(context, id)
-                    if (status == EngineBridge.STATUS_OK || status == EngineBridge.STATUS_ERR_UNKNOWN_VOICE) {
-                        sources.remove(id)
-                    }
+                try {
+                    reclaimUnusedSources()
+                    main.post { result.success(null) }
+                } catch (_: Exception) {
+                    main.post { result.error("CLEANUP", null, null) }
                 }
-                managed.edit().putStringSet("owned", sources).apply()
-                main.post { result.success(null) }
             }
             "stop" -> {
                 stop()
@@ -104,6 +107,20 @@ class RoleMedia(private val activity: Activity) {
         }
     }
 
+    private fun reclaimUnusedSources() {
+        val saved = VoicePreferences.getCustomStylePresets(context).map { it.sourceId }.toSet()
+        val sources = managed.getStringSet("owned", emptySet()).orEmpty().toMutableSet()
+        // Only files enrolled by this editor are ours to reclaim. Copies share a source.
+        for (id in sources.toList()) {
+            if (id in saved || id == VoicePreferences.getDefaultVoiceId(context)) continue
+            val status = EngineBridge.deleteCustomVoice(context, id)
+            if (status == EngineBridge.STATUS_OK || status == EngineBridge.STATUS_ERR_UNKNOWN_VOICE) {
+                sources.remove(id)
+            }
+        }
+        managed.edit().putStringSet("owned", sources).apply()
+    }
+
     fun onResult(request: Int, code: Int, data: Intent?): Boolean {
         if (request != 4120) return false
         val reply = pending ?: return true
@@ -113,6 +130,11 @@ class RoleMedia(private val activity: Activity) {
             reply.success(null)
             return true
         }
+        decode(uri, 0, reply)
+        return true
+    }
+
+    private fun decode(uri: Uri, offsetMs: Long, reply: MethodChannel.Result) {
         val rev = ++revision
         worker.execute {
             try {
@@ -120,7 +142,7 @@ class RoleMedia(private val activity: Activity) {
                     context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
                         ?.use { if (it.moveToFirst()) it.getString(0) else null }
                 }.getOrNull() ?: "参考声音"
-                val pcm = AudioImportDecoder.decodeUri(context, uri) { closed || revision != rev }
+                val pcm = AudioImportDecoder.decodeUri(context, uri, { closed || revision != rev }, offsetMs)
                 val peaks = DoubleArray(112) { i ->
                     var max = 0
                     for (j in i * pcm.samples.size / 112 until (i + 1) * pcm.samples.size / 112) {
@@ -131,19 +153,19 @@ class RoleMedia(private val activity: Activity) {
                 main.post {
                     if (closed || rev != revision) {
                         reply.error("CANCELLED", null, null)
-                    } else if (pcm.durationMs < 1000 || peaks.maxOrNull()!! < 0.05) {
+                    } else if (pcm.durationMs < 1000 || (pcm.totalMs <= pcm.durationMs && peaks.maxOrNull()!! < 0.05)) {
                         reply.error("NO_SPEECH", null, null)
                     } else {
-                        clips[rev] = pcm
+                        clips[rev] = Window(uri, pcm)
                         reply.success(mapOf("clip" to rev, "name" to name,
-                            "durationMs" to pcm.durationMs, "peaks" to peaks))
+                            "durationMs" to pcm.durationMs, "peaks" to peaks,
+                            "offsetMs" to pcm.offsetMs, "totalMs" to pcm.totalMs))
                     }
                 }
             } catch (_: Exception) {
                 main.post { reply.error(if (closed || rev != revision) "CANCELLED" else "DECODE", null, null) }
             }
         }
-        return true
     }
 
     private fun play(pcm: DecodedPcm, first: Int, last: Int, rev: Int, reply: MethodChannel.Result) {

@@ -56,7 +56,15 @@ class RoleCatalog {
 }
 
 class ReferenceClip {
-  ReferenceClip(this.id, this.name, this.durationMs, this.peaks);
+  ReferenceClip(
+    this.id,
+    this.name,
+    this.durationMs,
+    this.peaks, {
+    this.offsetMs = 0,
+    this.totalMs = 0,
+  });
+  final int offsetMs, totalMs;
   final int id;
   final String name;
   final int durationMs;
@@ -118,14 +126,29 @@ class RoleApi {
     }
   }
 
+  Future<ReferenceClip> seek(ReferenceClip clip, int offsetMs) async {
+    final data = await _media.invokeMapMethod<String, dynamic>('seek', {
+      'clip': clip.id,
+      'offsetMs': offsetMs,
+    });
+    if (data == null) throw PlatformException(code: 'DECODE');
+    return _clip(data);
+  }
+
   Future<ReferenceClip?> pick() async {
     final data = await _media.invokeMapMethod<String, dynamic>('pick');
     if (data == null) return null;
+    return _clip(data);
+  }
+
+  ReferenceClip _clip(Map<String, dynamic> data) {
     return ReferenceClip(
       data['clip'] as int,
       data['name'] as String,
       data['durationMs'] as int,
       (data['peaks'] as List).cast<double>(),
+      offsetMs: data['offsetMs'] as int? ?? 0,
+      totalMs: data['totalMs'] as int? ?? 0,
     );
   }
 
@@ -145,5 +168,13 @@ class RoleApi {
       _media.invokeMethod<void>('release', {'clip': clip.id});
   Future<void> stop() => _media.invokeMethod<void>('stop');
   Future<void> cancel() => _media.invokeMethod<void>('cancel');
-  Future<void> cleanup() => _media.invokeMethod<void>('cleanup');
+  Future<void> cleanup() async {
+    try {
+      await _media.invokeMethod<void>('cleanup');
+    } on PlatformException {
+      // Do not hide saved roles if cleanup failed. Retry on the next editor close.
+    } on MissingPluginException {
+      // Builds with style support only have no audio drafts.
+    }
+  }
 }

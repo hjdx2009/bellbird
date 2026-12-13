@@ -3,7 +3,7 @@ import 'dart:math' as math;
 import 'package:qwen_voice/services/role_api.dart';
 
 class FakeRoles extends RoleApi {
-  String active = 'night3';
+  String active = 'night0';
   bool importing = true;
   bool released = false;
   VoiceRegion? enrolled;
@@ -16,13 +16,13 @@ class FakeRoles extends RoleApi {
       ('calm_low', '沉稳低声', '沉稳克制，语调低沉舒缓'),
       ('warm_gentle', '温暖舒缓', '温柔舒缓，娓娓道来'),
       ('clear', '初晴', '语气轻快'),
-      ('night3', '夜航', '低沉温和，停顿从容，像深夜电台主播'),
+      ('night0', '夜航', '低沉温和，停顿从容，像深夜电台主播'),
     ])
       <String, dynamic>{
         'id': entry.$1,
         'displayName': entry.$2,
         'controlPrompt': entry.$3,
-        'isCustom': ['clear', 'night3'].contains(entry.$1),
+        'isCustom': ['clear', 'night0'].contains(entry.$1),
       },
   ];
 

@@ -442,7 +442,7 @@ void main() {
     await snap('04-note');
     await tap('role_wave');
     expect(bridge.lastPrompt, contains('声音清亮'));
-    expect(roles.active, 'night3');
+    expect(roles.active, 'night0');
     await snap('05-playing');
     await tap('role_wave');
     await tap('role_import');

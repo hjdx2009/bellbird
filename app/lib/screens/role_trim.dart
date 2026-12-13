@@ -26,14 +26,17 @@ class RoleTrim extends StatefulWidget {
 }
 
 class _RoleTrimState extends State<RoleTrim> with WidgetsBindingObserver {
+  late ReferenceClip clip = widget.clip;
+  double? _seekPosition;
+  bool applied = false;
+  bool loading = false;
   late int start = widget.initial?.startMs ?? 0;
-  late int end =
-      widget.initial?.endMs ?? widget.clip.durationMs.clamp(0, 10000);
+  late int end = widget.initial?.endMs ?? clip.durationMs.clamp(0, 10000);
   bool authorized = false, playing = false, busy = false;
   String? error;
   Timer? timer;
   int revision = 0;
-  VoiceRegion get region => VoiceRegion(widget.clip, start, end);
+  VoiceRegion get region => VoiceRegion(clip, start, end);
 
   @override
   void initState() {
@@ -51,6 +54,7 @@ class _RoleTrimState extends State<RoleTrim> with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     timer?.cancel();
     if (playing) unawaited(widget.api.stop());
+    if (!applied && clip != widget.clip) unawaited(widget.api.release(clip));
     if (busy) unawaited(widget.api.cancel());
     super.dispose();
   }
@@ -92,8 +96,34 @@ class _RoleTrimState extends State<RoleTrim> with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _seek(int offsetMs) async {
+    _stop();
+    setState(() {
+      loading = true;
+      error = null;
+    });
+    try {
+      final next = await widget.api.seek(clip, offsetMs);
+      if (!mounted || ModalRoute.of(context)?.isCurrent != true) {
+        await widget.api.release(next);
+        return;
+      }
+      if (clip != widget.clip) unawaited(widget.api.release(clip));
+      setState(() {
+        clip = next;
+        start = 0;
+        end = clip.durationMs.clamp(0, 10000);
+        authorized = false;
+      });
+    } on Exception {
+      if (mounted) setState(() => error = '无法读取这一段，请换一个位置');
+    } finally {
+      if (mounted) setState(() => loading = false);
+    }
+  }
+
   Future<void> _use() async {
-    if (busy || !authorized) return;
+    if (busy || loading || !authorized) return;
     _stop();
     setState(() {
       busy = true;
@@ -101,7 +131,8 @@ class _RoleTrimState extends State<RoleTrim> with WidgetsBindingObserver {
     });
     try {
       final source = await widget.api.enroll(region, widget.name);
-      if (!mounted) return;
+      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+      applied = true;
       busy = false;
       Navigator.of(context)
           .pop<ImportedVoice>((source: source, region: region));
@@ -119,7 +150,7 @@ class _RoleTrimState extends State<RoleTrim> with WidgetsBindingObserver {
     _stop();
     setState(() {
       start = a.clamp(0, end - 1000);
-      end = b.clamp(start + 1000, widget.clip.durationMs);
+      end = b.clamp(start + 1000, clip.durationMs);
       error = null;
     });
   }
@@ -145,7 +176,7 @@ class _RoleTrimState extends State<RoleTrim> with WidgetsBindingObserver {
               icon: const Icon(Icons.remove, size: 16),
             ),
             Text(
-              _time(left ? start : end),
+              _time(clip.offsetMs + (left ? start : end)),
               style: const TextStyle(
                 fontSize: 14,
                 fontFeatures: [FontFeature.tabularFigures()],
@@ -165,7 +196,7 @@ class _RoleTrimState extends State<RoleTrim> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     final p = widget.palette;
-    final length = widget.clip.durationMs;
+    final length = clip.durationMs;
     return Scaffold(
       backgroundColor: p.surfaceBottom,
       appBar: AppBar(
@@ -177,7 +208,9 @@ class _RoleTrimState extends State<RoleTrim> with WidgetsBindingObserver {
         ),
       ),
       body: SafeArea(
-        child: busy
+        child: loading
+            ? Center(child: CircularProgressIndicator(color: p.accent))
+            : busy
             ? Center(
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
@@ -192,157 +225,253 @@ class _RoleTrimState extends State<RoleTrim> with WidgetsBindingObserver {
                   ],
                 ),
               )
-            : ListView(
-                padding: const EdgeInsets.fromLTRB(25, 38, 25, 22),
-                children: [
-                  const Text(
-                    '选一段清晰的独白',
-                    style: TextStyle(fontSize: 23, fontWeight: FontWeight.w500),
-                  ),
-                  const SizedBox(height: 10),
-                  Text(
-                    '拖动两端，选取只有一个人说话的片段。',
-                    style: TextStyle(color: p.inkSecondary, height: 1.6),
-                  ),
-                  const SizedBox(height: 24),
-                  Row(
-                    children: [
-                      Icon(Icons.graphic_eq_rounded, color: p.accent),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Text(
-                          widget.clip.name,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
+            : LayoutBuilder(
+                builder: (context, bounds) => SingleChildScrollView(
+                  padding: const EdgeInsets.fromLTRB(25, 38, 25, 22),
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      minHeight: (bounds.maxHeight - 60).clamp(
+                        0.0,
+                        double.infinity,
                       ),
-                      TextButton(
-                        onPressed: () => Navigator.pop(context),
-                        child: Text('返回', style: TextStyle(color: p.accent)),
-                      ),
-                    ],
-                  ),
-                  if (length >= 30000)
-                    Text('当前载入前 30 秒', style: TextStyle(color: p.inkSecondary)),
-                  const SizedBox(height: 28),
-                  Text(
-                    '已选 ${(region.duration / 1000).toStringAsFixed(1)} 秒',
-                    style: const TextStyle(fontSize: 15),
-                  ),
-                  const SizedBox(height: 18),
-                  SizedBox(
-                    height: 116,
-                    child: Stack(
-                      fit: StackFit.expand,
+                    ),
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 16),
-                          child: CustomPaint(
-                            painter: _Peaks(
-                              widget.clip.peaks,
-                              start / length,
-                              end / length,
-                              p.accent,
+                        Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            const Text(
+                              '选一段清晰的独白',
+                              style: TextStyle(
+                                fontSize: 23,
+                                fontWeight: FontWeight.w500,
+                              ),
                             ),
-                          ),
+                            const SizedBox(height: 10),
+                            Text(
+                              '拖动两端，选取只有一个人说话的片段。',
+                              style: TextStyle(
+                                color: p.inkSecondary,
+                                height: 1.6,
+                              ),
+                            ),
+                            const SizedBox(height: 24),
+                            Row(
+                              children: [
+                                Icon(Icons.graphic_eq_rounded, color: p.accent),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Text(
+                                    clip.name,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                                Text(
+                                  _time(
+                                    clip.totalMs > 0 ? clip.totalMs : length,
+                                  ),
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: p.inkSecondary,
+                                  ),
+                                ),
+                              ],
+                            ),
+                            if (clip.totalMs > 30000)
+                              Row(
+                                children: [
+                                  IconButton(
+                                    tooltip: '上一段',
+                                    onPressed: clip.offsetMs > 100
+                                        ? () => _seek(
+                                            (clip.offsetMs - 25000).clamp(
+                                              0,
+                                              clip.totalMs,
+                                            ),
+                                          )
+                                        : null,
+                                    icon: const Icon(Icons.chevron_left),
+                                  ),
+                                  Expanded(
+                                    child: Slider(
+                                      value:
+                                          _seekPosition ??
+                                          clip.offsetMs.toDouble().clamp(
+                                            0.0,
+                                            (clip.totalMs - 30000).toDouble(),
+                                          ),
+                                      max: (clip.totalMs - 30000).toDouble(),
+                                      onChanged: (v) =>
+                                          setState(() => _seekPosition = v),
+                                      onChangeEnd: (v) {
+                                        _seekPosition = null;
+                                        _seek(v.round());
+                                      },
+                                      activeColor: p.accent,
+                                    ),
+                                  ),
+                                  IconButton(
+                                    tooltip: '下一段',
+                                    onPressed:
+                                        clip.offsetMs + length <
+                                            clip.totalMs - 100
+                                        ? () => _seek(
+                                            (clip.offsetMs + 25000).clamp(
+                                              0,
+                                              clip.totalMs - 30000,
+                                            ),
+                                          )
+                                        : null,
+                                    icon: const Icon(Icons.chevron_right),
+                                  ),
+                                ],
+                              ),
+                            const SizedBox(height: 28),
+                            Text(
+                              '已选 ${(region.duration / 1000).toStringAsFixed(1)} 秒',
+                              style: const TextStyle(fontSize: 15),
+                            ),
+                            const SizedBox(height: 18),
+                            SizedBox(
+                              height: 116,
+                              child: Stack(
+                                fit: StackFit.expand,
+                                children: [
+                                  Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 16,
+                                    ),
+                                    child: CustomPaint(
+                                      painter: _Peaks(
+                                        clip.peaks,
+                                        start / length,
+                                        end / length,
+                                        p.accent,
+                                      ),
+                                    ),
+                                  ),
+                                  SliderTheme(
+                                    data: SliderTheme.of(context).copyWith(
+                                      trackHeight: 1,
+                                      trackShape:
+                                          const RectangularSliderTrackShape(),
+                                      rangeTrackShape:
+                                          const RectangularRangeSliderTrackShape(),
+                                      activeTrackColor: Colors.transparent,
+                                      inactiveTrackColor: Colors.transparent,
+                                      thumbColor: p.accent,
+                                      overlayShape:
+                                          const RoundSliderOverlayShape(
+                                            overlayRadius: 16,
+                                          ),
+                                      rangeThumbShape:
+                                          const RoundRangeSliderThumbShape(
+                                            enabledThumbRadius: 7,
+                                          ),
+                                    ),
+                                    child: RangeSlider(
+                                      key: const Key('voice_region'),
+                                      min: 0,
+                                      max: length.toDouble(),
+                                      values: RangeValues(
+                                        start.toDouble(),
+                                        end.toDouble(),
+                                      ),
+                                      semanticFormatterCallback: (v) =>
+                                          _time(clip.offsetMs + v.round()),
+                                      onChanged: (v) =>
+                                          _set(v.start.round(), v.end.round()),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(height: 15),
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: FittedBox(
+                                    fit: BoxFit.scaleDown,
+                                    child: _edge(true),
+                                  ),
+                                ),
+                                IconButton.filledTonal(
+                                  key: const Key('raw_play'),
+                                  tooltip: playing ? '停止原声' : '播放原声',
+                                  style: IconButton.styleFrom(
+                                    backgroundColor: p.accent.withValues(
+                                      alpha: .16,
+                                    ),
+                                    foregroundColor: p.accent,
+                                  ),
+                                  onPressed: _play,
+                                  icon: Icon(
+                                    playing
+                                        ? Icons.pause_rounded
+                                        : Icons.play_arrow_rounded,
+                                    size: 30,
+                                  ),
+                                ),
+                                Expanded(
+                                  child: FittedBox(
+                                    fit: BoxFit.scaleDown,
+                                    child: _edge(false),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 46),
+                          ],
                         ),
-                        SliderTheme(
-                          data: SliderTheme.of(context).copyWith(
-                            trackHeight: 1,
-                            trackShape: const RectangularSliderTrackShape(),
-                            rangeTrackShape:
-                                const RectangularRangeSliderTrackShape(),
-                            activeTrackColor: Colors.transparent,
-                            inactiveTrackColor: Colors.transparent,
-                            thumbColor: p.accent,
-                            overlayShape: const RoundSliderOverlayShape(
-                              overlayRadius: 16,
+                        Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            if (error != null)
+                              Text(
+                                error!,
+                                style: const TextStyle(
+                                  color: Color(0xffffc4ac),
+                                ),
+                              ),
+                            CheckboxListTile(
+                              key: const Key('voice_consent'),
+                              controlAffinity: ListTileControlAffinity.leading,
+                              contentPadding: EdgeInsets.zero,
+                              activeColor: p.accent,
+                              checkColor: p.surfaceBottom,
+                              title: Text(
+                                '这是我的声音，或已获本人授权',
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  color: p.inkSecondary,
+                                ),
+                              ),
+                              value: authorized,
+                              onChanged: (v) =>
+                                  setState(() => authorized = v == true),
                             ),
-                            rangeThumbShape: const RoundRangeSliderThumbShape(
-                              enabledThumbRadius: 7,
+                            FilledButton(
+                              key: const Key('use_clip'),
+                              onPressed: authorized ? _use : null,
+                              style: FilledButton.styleFrom(
+                                backgroundColor: p.accent,
+                                foregroundColor: p.surfaceBottom,
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(16),
+                                ),
+                                minimumSize: const Size.fromHeight(52),
+                              ),
+                              child: const Text('使用这段声音'),
                             ),
-                          ),
-                          child: RangeSlider(
-                            key: const Key('voice_region'),
-                            min: 0,
-                            max: length.toDouble(),
-                            values: RangeValues(
-                              start.toDouble(),
-                              end.toDouble(),
-                            ),
-                            semanticFormatterCallback: (v) => _time(v.round()),
-                            onChanged: (v) =>
-                                _set(v.start.round(), v.end.round()),
-                          ),
+                          ],
                         ),
                       ],
                     ),
                   ),
-                  const SizedBox(height: 15),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: FittedBox(
-                          fit: BoxFit.scaleDown,
-                          child: _edge(true),
-                        ),
-                      ),
-                      IconButton.filledTonal(
-                        key: const Key('raw_play'),
-                        tooltip: playing ? '停止原声' : '播放原声',
-                        style: IconButton.styleFrom(
-                          backgroundColor: p.accent.withValues(alpha: .16),
-                          foregroundColor: p.accent,
-                        ),
-                        onPressed: _play,
-                        icon: Icon(
-                          playing
-                              ? Icons.pause_rounded
-                              : Icons.play_arrow_rounded,
-                          size: 30,
-                        ),
-                      ),
-                      Expanded(
-                        child: FittedBox(
-                          fit: BoxFit.scaleDown,
-                          child: _edge(false),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 46),
-                  if (error != null)
-                    Text(
-                      error!,
-                      style: const TextStyle(color: Color(0xffffc4ac)),
-                    ),
-                  CheckboxListTile(
-                    key: const Key('voice_consent'),
-                    controlAffinity: ListTileControlAffinity.leading,
-                    contentPadding: EdgeInsets.zero,
-                    activeColor: p.accent,
-                    checkColor: p.surfaceBottom,
-                    title: Text(
-                      '这是我的声音，或已获本人授权',
-                      style: TextStyle(fontSize: 13, color: p.inkSecondary),
-                    ),
-                    value: authorized,
-                    onChanged: (v) => setState(() => authorized = v == true),
-                  ),
-                  FilledButton(
-                    key: const Key('use_clip'),
-                    onPressed: authorized ? _use : null,
-                    style: FilledButton.styleFrom(
-                      backgroundColor: p.accent,
-                      foregroundColor: p.surfaceBottom,
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(16),
-                      ),
-                      minimumSize: const Size.fromHeight(52),
-                    ),
-                    child: const Text('使用这段声音'),
-                  ),
-                ],
+                ),
               ),
       ),
     );

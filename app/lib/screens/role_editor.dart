@@ -199,12 +199,19 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
 
   Future<void> _close() async {
     if (_saving) return;
+    await _stop();
+    if (!mounted) return;
     if (_dirty && !await _confirm('放弃修改？', '未保存的内容会丢失。', '放弃')) return;
     if (mounted) Navigator.of(context).pop();
   }
 
   Future<void> _save() async {
-    if (_saving || _picking || _validation != null) return;
+    if (_saving ||
+        _picking ||
+        _validation != null ||
+        (_source.isEmpty && _description.isEmpty)) {
+      return;
+    }
     setState(() {
       _saving = true;
       _error = null;
@@ -290,7 +297,11 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
     try {
       await _stop();
       clip = old?.clip ?? await widget.api.pick();
-      if (!mounted || clip == null) return;
+      if (!mounted ||
+          clip == null ||
+          ModalRoute.of(context)?.isCurrent != true) {
+        return;
+      }
       final result = await Navigator.push<ImportedVoice>(
         context,
         MaterialPageRoute(
@@ -347,7 +358,7 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
           padding: EdgeInsets.zero,
           foregroundColor: color,
         ),
-        onPressed: _picking ? null : _import,
+        onPressed: _picking || _saving ? null : _import,
         icon: const Icon(Icons.attach_file_rounded, size: 20),
         label: Text(
           _picking ? '正在读取…' : '导入视频或音频',
@@ -361,7 +372,9 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
         const SizedBox(width: 7),
         Flexible(
           child: TextButton(
-            onPressed: widget.catalog.canImport && !_picking ? _import : null,
+            onPressed: widget.catalog.canImport && !_picking && !_saving
+                ? _import
+                : null,
             style: TextButton.styleFrom(
               padding: EdgeInsets.zero,
               foregroundColor: color,
@@ -380,7 +393,7 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
           ),
         IconButton(
           tooltip: '移除参考声音',
-          onPressed: _picking ? null : _detach,
+          onPressed: _picking || _saving ? null : _detach,
           icon: Icon(Icons.close_rounded, size: 18, color: color),
         ),
       ],

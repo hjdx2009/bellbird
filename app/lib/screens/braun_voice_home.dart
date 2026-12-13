@@ -38,6 +38,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   late final RoleApi? _roleApi =
       widget.roleApi ?? (widget.bridge == null ? RoleApi() : null);
   RoleCatalog? _catalog;
+  bool _initialCleanup = true;
   StreamSubscription<PreviewPlaybackEvent>? _playbackSub;
 
   List<VoiceItem> _voices = VoiceItem.fallbackDefaults();
@@ -465,7 +466,12 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
 
   Future<RoleCatalog?> _readRoles() async {
     try {
-      return await _roleApi?.load();
+      final catalog = await _roleApi?.load();
+      if (_initialCleanup && catalog != null && mounted) {
+        _initialCleanup = false;
+        await _roleApi!.cleanup();
+      }
+      return catalog;
     } on PlatformException {
       return null;
     }
