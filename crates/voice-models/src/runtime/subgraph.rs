@@ -742,6 +742,59 @@ pub trait LmBackboneSession {
         x_out: &mut [f32],
         cancel: &CancelToken,
     ) -> Result<(), TtsError>;
+
+    /// Chunked causal prefill for `base_lm` (`seq_len` tokens starting at `start_pos`).
+    /// Default implementation loops `step_base`; HTP implementations submit 16-token chunks.
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_base(
+        &mut self,
+        x_in: &[f32],
+        start_pos: usize,
+        seq_len: usize,
+        cos_t: &[f32],
+        sin_t: &[f32],
+        perf_hint: PerfHint,
+        x_out: &mut [f32],
+        cancel: &CancelToken,
+    ) -> Result<(), TtsError> {
+        let h = PluginLmBackbone::HIDDEN_DIM;
+        let hd = PluginLmBackbone::HEAD_DIM;
+        for q in 0..seq_len {
+            self.step_base(
+                &x_in[q * h..(q + 1) * h],
+                start_pos + q,
+                &cos_t[q * hd..(q + 1) * hd],
+                &sin_t[q * hd..(q + 1) * hd],
+                perf_hint,
+                &mut x_out[q * h..(q + 1) * h],
+                cancel,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Chunked causal prefill for `residual_lm` (`seq_len` tokens starting at `start_pos`).
+    fn prefill_res(
+        &mut self,
+        x_in: &[f32],
+        start_pos: usize,
+        seq_len: usize,
+        perf_hint: PerfHint,
+        x_out: &mut [f32],
+        cancel: &CancelToken,
+    ) -> Result<(), TtsError> {
+        let h = PluginLmBackbone::HIDDEN_DIM;
+        for q in 0..seq_len {
+            self.step_res(
+                &x_in[q * h..(q + 1) * h],
+                start_pos + q,
+                perf_hint,
+                &mut x_out[q * h..(q + 1) * h],
+                cancel,
+            )?;
+        }
+        Ok(())
+    }
 }
 
 /// Coarse-grained static-KV autoregressive LM accelerator (`base_lm` 28L + `residual_lm` 8L).
@@ -771,6 +824,7 @@ pub struct PluginLmBackbone {
 
 impl PluginLmBackbone {
     pub const STATIC_MAX_SEQ: usize = 256;
+    pub const PREFILL_CHUNK: usize = 16;
     pub const HIDDEN_DIM: usize = 2048;
     pub const HEAD_DIM: usize = 128;
 
@@ -932,6 +986,161 @@ impl LmBackboneSession for PluginLmSession<'_> {
                 }
                 Ok(x_out.iter().all(|v| v.is_finite()))
             })
+    }
+
+    fn prefill_base(
+        &mut self,
+        x_in: &[f32],
+        start_pos: usize,
+        seq_len: usize,
+        cos_t: &[f32],
+        sin_t: &[f32],
+        perf_hint: PerfHint,
+        x_out: &mut [f32],
+        cancel: &CancelToken,
+    ) -> Result<(), TtsError> {
+        if seq_len == 0 {
+            return Ok(());
+        }
+        if start_pos.saturating_add(seq_len) > self.parent.max_seq {
+            return Err(TtsError::InvalidArgument(format!(
+                "HTP base_lm prefill [{start_pos}..+{seq_len}) exceeds static KV max_seq={}",
+                self.parent.max_seq
+            )));
+        }
+        let expected_h = seq_len.saturating_mul(PluginLmBackbone::HIDDEN_DIM);
+        let expected_hd = seq_len.saturating_mul(PluginLmBackbone::HEAD_DIM);
+        if x_in.len() != expected_h
+            || x_out.len() != expected_h
+            || cos_t.len() != expected_hd
+            || sin_t.len() != expected_hd
+        {
+            return Err(TtsError::InvalidArgument(
+                "HTP base_lm prefill tensor length mismatch".into(),
+            ));
+        }
+
+        let h_dim = PluginLmBackbone::HIDDEN_DIM as u32;
+        let hd = PluginLmBackbone::HEAD_DIM as u32;
+        let mut h_mid = vec![0.0f32; PluginLmBackbone::PREFILL_CHUNK * PluginLmBackbone::HIDDEN_DIM];
+        let mut offset = 0usize;
+        while offset < seq_len {
+            if cancel.is_cancelled() {
+                return Err(TtsError::Cancelled);
+            }
+            let chunk = (seq_len - offset).min(PluginLmBackbone::PREFILL_CHUNK);
+            let cur_pos = start_pos + offset;
+            let params = AccelRunParams::for_lm_step(cur_pos as u32, perf_hint.to_abi());
+            let x_slice = &x_in[offset * PluginLmBackbone::HIDDEN_DIM
+                ..(offset + chunk) * PluginLmBackbone::HIDDEN_DIM];
+            let out_slice = &mut x_out[offset * PluginLmBackbone::HIDDEN_DIM
+                ..(offset + chunk) * PluginLmBackbone::HIDDEN_DIM];
+            let cos_slice = &cos_t[offset * PluginLmBackbone::HEAD_DIM
+                ..(offset + chunk) * PluginLmBackbone::HEAD_DIM];
+            let sin_slice = &sin_t[offset * PluginLmBackbone::HEAD_DIM
+                ..(offset + chunk) * PluginLmBackbone::HEAD_DIM];
+            let mid_slice = &mut h_mid[..chunk * PluginLmBackbone::HIDDEN_DIM];
+            let c_u32 = chunk as u32;
+
+            self.parent.health.execute_guarded(
+                "BaseLM",
+                &self.parent.info.backend_name,
+                cancel,
+                || {
+                    {
+                        let in0 = [
+                            TensorIn::new(c"x_in", x_slice, 3, [1, c_u32, h_dim, 0]),
+                            TensorIn::new(c"cos_t", cos_slice, 4, [1, 1, c_u32, hd]),
+                            TensorIn::new(c"sin_t", sin_slice, 4, [1, 1, c_u32, hd]),
+                        ];
+                        let mut out0 =
+                            [TensorOut::new(c"x_out", mid_slice, 3, [1, c_u32, h_dim, 0])];
+                        self.parent
+                            .base_p0
+                            .run(&params, &in0, &mut out0)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    {
+                        let in1 = [
+                            TensorIn::new(c"x_in", mid_slice, 3, [1, c_u32, h_dim, 0]),
+                            TensorIn::new(c"cos_t", cos_slice, 4, [1, 1, c_u32, hd]),
+                            TensorIn::new(c"sin_t", sin_slice, 4, [1, 1, c_u32, hd]),
+                        ];
+                        let mut out1 =
+                            [TensorOut::new(c"x_out", out_slice, 3, [1, c_u32, h_dim, 0])];
+                        self.parent
+                            .base_p1
+                            .run(&params, &in1, &mut out1)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    Ok(out_slice.iter().all(|v| v.is_finite()))
+                },
+            )?;
+            offset += chunk;
+        }
+        Ok(())
+    }
+
+    fn prefill_res(
+        &mut self,
+        x_in: &[f32],
+        start_pos: usize,
+        seq_len: usize,
+        perf_hint: PerfHint,
+        x_out: &mut [f32],
+        cancel: &CancelToken,
+    ) -> Result<(), TtsError> {
+        if seq_len == 0 {
+            return Ok(());
+        }
+        if start_pos.saturating_add(seq_len) > self.parent.max_seq {
+            return Err(TtsError::InvalidArgument(format!(
+                "HTP res_lm prefill [{start_pos}..+{seq_len}) exceeds static KV max_seq={}",
+                self.parent.max_seq
+            )));
+        }
+        let expected_h = seq_len.saturating_mul(PluginLmBackbone::HIDDEN_DIM);
+        if x_in.len() != expected_h || x_out.len() != expected_h {
+            return Err(TtsError::InvalidArgument(
+                "HTP res_lm prefill tensor length mismatch".into(),
+            ));
+        }
+
+        let h_dim = PluginLmBackbone::HIDDEN_DIM as u32;
+        let mut offset = 0usize;
+        while offset < seq_len {
+            if cancel.is_cancelled() {
+                return Err(TtsError::Cancelled);
+            }
+            let chunk = (seq_len - offset).min(PluginLmBackbone::PREFILL_CHUNK);
+            let cur_pos = start_pos + offset;
+            let params = AccelRunParams::for_lm_step(cur_pos as u32, perf_hint.to_abi());
+            let x_slice = &x_in[offset * PluginLmBackbone::HIDDEN_DIM
+                ..(offset + chunk) * PluginLmBackbone::HIDDEN_DIM];
+            let out_slice = &mut x_out[offset * PluginLmBackbone::HIDDEN_DIM
+                ..(offset + chunk) * PluginLmBackbone::HIDDEN_DIM];
+            let c_u32 = chunk as u32;
+
+            self.parent.health.execute_guarded(
+                "ResLM",
+                &self.parent.info.backend_name,
+                cancel,
+                || {
+                    {
+                        let ins = [TensorIn::new(c"x_in", x_slice, 3, [1, c_u32, h_dim, 0])];
+                        let mut outs =
+                            [TensorOut::new(c"x_out", out_slice, 3, [1, c_u32, h_dim, 0])];
+                        self.parent
+                            .res_lm
+                            .run(&params, &ins, &mut outs)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    Ok(out_slice.iter().all(|v| v.is_finite()))
+                },
+            )?;
+            offset += chunk;
+        }
+        Ok(())
     }
 }
 

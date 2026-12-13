@@ -37,10 +37,16 @@ private val LEGACY_MANAGED_HTP_GRAPHS: Set<String> = setOf(
     "voxcpm2.locenc.b4.ctx.onnx",
     "voxcpm2.base_lm.p0.onnx",
     "voxcpm2.base_lm.p0.ctx.onnx",
+    "voxcpm2.base_lm.p0.pf16.ctx.onnx",
+    "voxcpm2.base_lm.p0.ctx_qnn.bin",
     "voxcpm2.base_lm.p1.onnx",
     "voxcpm2.base_lm.p1.ctx.onnx",
+    "voxcpm2.base_lm.p1.pf16.ctx.onnx",
+    "voxcpm2.base_lm.p1.ctx_qnn.bin",
     "voxcpm2.res_lm.onnx",
     "voxcpm2.res_lm.ctx.onnx",
+    "voxcpm2.res_lm.pf16.ctx.onnx",
+    "voxcpm2.res_lm.ctx_qnn.bin",
     "voxcpm15.locdit.b1.onnx",
     "voxcpm15.locdit.b1.ctx.onnx",
     "voxcpm15.locdit.b4.onnx",
@@ -55,7 +61,8 @@ private fun isSafeManagedGraphName(name: String): Boolean {
     if (name.isBlank() || name.contains('/') || name.contains('\\') || name.contains("..")) {
         return false
     }
-    return name.endsWith(".onnx", ignoreCase = true) && !name.startsWith('.')
+    return (name.endsWith(".onnx", ignoreCase = true) || name.endsWith(".bin", ignoreCase = true)) &&
+        !name.startsWith('.')
 }
 
 private fun deleteIfExists(file: File): Boolean = !file.exists() || file.delete()
@@ -400,7 +407,10 @@ object EngineBridge {
         val htpAssets: List<String>? = if (hasPlugin) {
             try {
                 appCtx.assets.list("htp")
-                    ?.filter { it.endsWith(".onnx", ignoreCase = true) }
+                    ?.filter {
+                        it.endsWith(".onnx", ignoreCase = true) ||
+                            it.endsWith(".bin", ignoreCase = true)
+                    }
                     ?.sorted()
                     .orEmpty()
             } catch (e: IOException) {

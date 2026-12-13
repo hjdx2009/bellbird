@@ -10,46 +10,75 @@ import json
 import math
 import os
 import resource
+import struct
 import sys
 import time
-from typing import Dict, List, Set, Tuple
+from typing import Any, Dict, List, Set, Tuple
 
 import numpy as np
 import onnx
 from onnx import TensorProto, helper, numpy_helper
-import onnxruntime as ort
-from safetensors import safe_open
-import torch
-import torch.nn.functional as F
 
-sys.path.insert(0, "/mnt/data2/kenji/perga-4240/data/workspaces/trk_7595da6c78264720a147e0569b78f37f/tools/qnn-locdit-export")
-from export_real_locdit import (
-    apply_rope_pt,
-    build_longrope_tables,
-    calc_metrics,
-    compute_act_qparams,
-    make_int4_initializer,
-    quantize_weight_int4_block32,
-    rms_norm_pt,
-    tokenize_chinese_simple,
-)
+
+def compute_act_qparams_u16(rmin: float, rmax: float) -> Tuple[np.float32, np.uint16]:
+    span = max(float(rmax) - float(rmin), 1e-6)
+    scale = np.float32(span / 65535.0)
+    zp_int = max(0, min(65535, int(round(-float(rmin) / float(scale)))))
+    return scale, np.uint16(zp_int)
+
+
+def make_int4_initializer(name: str, arr_i8: np.ndarray) -> onnx.TensorProto:
+    flat = (arr_i8.astype(np.int8).ravel() & 0x0F).astype(np.uint8)
+    if flat.size % 2 == 1:
+        flat = np.concatenate([flat, np.zeros(1, dtype=np.uint8)])
+    t = onnx.TensorProto()
+    t.name = name
+    t.data_type = TensorProto.INT4
+    t.dims.extend(int(d) for d in arr_i8.shape)
+    t.raw_data = (flat[0::2] | (flat[1::2] << 4)).tobytes()
+    return t
+
+
+def build_longrope_tables(
+    head_dim: int,
+    seq_len: int,
+    rope_theta: float,
+    max_pos: int,
+    orig_max_pos: int,
+    short_factor: List[float],
+) -> Tuple[np.ndarray, np.ndarray]:
+    half = head_dim // 2
+    scale = float(max_pos) / float(max(orig_max_pos, 2))
+    scaling_factor = math.sqrt(1.0 + math.log(scale) / math.log(float(max(orig_max_pos, 2))))
+    inv_freq = 1.0 / (float(rope_theta) ** (np.arange(0, head_dim, 2, dtype=np.float64) / float(head_dim)))
+    ext = np.array(short_factor[:half], dtype=np.float64)
+    t = np.arange(seq_len, dtype=np.float64)
+    freqs = np.outer(t, 1.0 / ext) * inv_freq[None, :]
+    emb = np.concatenate([freqs, freqs], axis=-1)
+    cos = (np.cos(emb) * scaling_factor).astype(np.float32).reshape(1, 1, seq_len, head_dim)
+    sin = (np.sin(emb) * scaling_factor).astype(np.float32).reshape(1, 1, seq_len, head_dim)
+    return cos, sin
 
 MAX_SEQ = 256
 MASK_NEG = -100.0
 
 
 def collect_lm_traces(
-    sd: Dict[str, torch.Tensor],
+    sd: Dict[str, Any],
     cfg: dict,
     vocab: dict,
-    cos_lm: torch.Tensor,
-    sin_lm: torch.Tensor,
+    cos_lm: Any,
+    sin_lm: Any,
     calib_prompts: List[str],
     eval_prompt: str,
     calib_patches_npz: str,
 ):
     """Run authentic VoxCPM2 base_lm + residual_lm trajectories (text prefill + real patch steps)
     in exact PyTorch FP32 and record per-layer activation traces for calibration + held-out eval."""
+    import torch
+    import torch.nn.functional as F
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from export_real_locdit import apply_rope_pt, rms_norm_pt, tokenize_chinese_simple
     lm_cfg = cfg["lm_config"]
     H = lm_cfg["hidden_size"]
     HEADS = lm_cfg["num_attention_heads"]
@@ -289,7 +318,7 @@ def load_lm_calib_cache(cache_path: str):
 
 
 def export_lm_shard_w4a16(
-    sd: Dict[str, torch.Tensor],
+    sd: Any,
     trace: Dict[str, Tuple[float, float]],
     prefix: str,
     layer_start: int,
@@ -299,8 +328,10 @@ def export_lm_shard_w4a16(
     fp16_down_layers: Set[int],
     cfg: dict,
     out_path: str,
+    seq_len: int = 1,
 ) -> None:
-    """Export a static-KV-cache opset-21 IR-10 W4A16 (group=32) ONNX shard for Hexagon v73+/v79."""
+    """Export a static-KV-cache opset-21 IR-10 W4/W8A16 per-channel ONNX shard (seq_len=1 decode or seq_len=16 prefill).
+    Weight initializer names are 100% identical across seq_len values to enable QNN HTP weight sharing!"""
     lm_cfg = cfg["lm_config"]
     H = lm_cfg["hidden_size"]            # 2048
     HEADS = lm_cfg["num_attention_heads"] # 16
@@ -309,6 +340,7 @@ def export_lm_shard_w4a16(
     Q_DIM = HEADS * HD                   # 2048
     EPS = float(lm_cfg["rms_norm_eps"])
     N_LAYERS = layer_end - layer_start
+    S = int(seq_len)
 
     nodes: List[onnx.NodeProto] = []
     inits: List[onnx.TensorProto] = []
@@ -330,13 +362,7 @@ def export_lm_shard_w4a16(
             lo, hi = trace[trace_key]
             rmin = min(lo, 0.0) * 1.08
             rmax = max(hi, 0.0) * 1.08
-        scale, zp = compute_act_qparams(
-            [],
-            dtype_act="uint16",
-            percentile=None,
-            headroom=1.0,
-            fixed_range=(rmin, rmax),
-        )
+        scale, zp = compute_act_qparams_u16(rmin, rmax)
         sn = add_const(f"{tag}_s_{idx}", np.array(scale, dtype=np.float32))
         zn = add_const(f"{tag}_z_{idx}", np.array(zp, dtype=np.uint16))
         q, dq = f"{tag}_q_{idx}", f"{tag}_dq_{idx}"
@@ -389,15 +415,15 @@ def export_lm_shard_w4a16(
     sl_128 = add_const("sl_128", np.array([HD], dtype=np.int64))
     sl_ax3 = add_const("sl_ax3", np.array([3], dtype=np.int64))
 
-    shape_1_h = add_const("shape_1_h", np.array([1, H], dtype=np.int64))
-    shape_q_4d = add_const("shape_q_4d", np.array([1, 1, HEADS, HD], dtype=np.int64))
-    shape_kv_4d = add_const("shape_kv_4d", np.array([1, 1, KV, HD], dtype=np.int64))
-    shape_kv_5d = add_const("shape_kv_5d", np.array([1, KV, 1, MAX_SEQ + 1, HD], dtype=np.int64))
-    shape_kv_exp = add_const("shape_kv_exp", np.array([1, KV, HEADS // KV, MAX_SEQ + 1, HD], dtype=np.int64))
-    shape_kv_h = add_const("shape_kv_h", np.array([1, HEADS, MAX_SEQ + 1, HD], dtype=np.int64))
-    shape_1_qdim = add_const("shape_1_qdim", np.array([1, Q_DIM], dtype=np.int64))
-    shape_1_1_h = add_const("shape_1_1_h", np.array([1, 1, H], dtype=np.int64))
-    shape_1_1_ffn = add_const("shape_1_1_ffn", np.array([1, 1, lm_cfg["intermediate_size"]], dtype=np.int64))
+    shape_1_h = add_const("shape_1_h", np.array([S, H], dtype=np.int64))
+    shape_q_4d = add_const("shape_q_4d", np.array([1, S, HEADS, HD], dtype=np.int64))
+    shape_kv_4d = add_const("shape_kv_4d", np.array([1, S, KV, HD], dtype=np.int64))
+    shape_kv_5d = add_const("shape_kv_5d", np.array([1, KV, 1, MAX_SEQ + S, HD], dtype=np.int64))
+    shape_kv_exp = add_const("shape_kv_exp", np.array([1, KV, HEADS // KV, MAX_SEQ + S, HD], dtype=np.int64))
+    shape_kv_h = add_const("shape_kv_h", np.array([1, HEADS, MAX_SEQ + S, HD], dtype=np.int64))
+    shape_1_qdim = add_const("shape_1_qdim", np.array([S, Q_DIM], dtype=np.int64))
+    shape_1_1_h = add_const("shape_1_1_h", np.array([1, S, H], dtype=np.int64))
+    shape_1_1_ffn = add_const("shape_1_1_ffn", np.array([1, S, lm_cfg["intermediate_size"]], dtype=np.int64))
 
     def rmsnorm(x_in: str, w_key: str, trace_key: str, tag: str, input_max: float) -> str:
         nonlocal idx
@@ -448,20 +474,20 @@ def export_lm_shard_w4a16(
 
     # Graph inputs & outputs
     inputs = [
-        helper.make_tensor_value_info("x_in", TensorProto.FLOAT, [1, 1, H]),
-        helper.make_tensor_value_info("attn_mask", TensorProto.FLOAT, [1, 1, 1, MAX_SEQ + 1]),
+        helper.make_tensor_value_info("x_in", TensorProto.FLOAT, [1, S, H]),
+        helper.make_tensor_value_info("attn_mask", TensorProto.FLOAT, [1, 1, S, MAX_SEQ + S]),
     ]
     if has_rope:
-        inputs.append(helper.make_tensor_value_info("cos_t", TensorProto.FLOAT, [1, 1, 1, HD]))
-        inputs.append(helper.make_tensor_value_info("sin_t", TensorProto.FLOAT, [1, 1, 1, HD]))
+        inputs.append(helper.make_tensor_value_info("cos_t", TensorProto.FLOAT, [1, 1, S, HD]))
+        inputs.append(helper.make_tensor_value_info("sin_t", TensorProto.FLOAT, [1, 1, S, HD]))
     for li in range(N_LAYERS):
         inputs.append(helper.make_tensor_value_info(f"k_in_{li}", TensorProto.FLOAT, [1, KV, MAX_SEQ, HD]))
         inputs.append(helper.make_tensor_value_info(f"v_in_{li}", TensorProto.FLOAT, [1, KV, MAX_SEQ, HD]))
 
-    outputs = [helper.make_tensor_value_info("x_out", TensorProto.FLOAT, [1, 1, H])]
+    outputs = [helper.make_tensor_value_info("x_out", TensorProto.FLOAT, [1, S, H])]
     for li in range(N_LAYERS):
-        outputs.append(helper.make_tensor_value_info(f"k_out_{li}", TensorProto.FLOAT, [1, KV, 1, HD]))
-        outputs.append(helper.make_tensor_value_info(f"v_out_{li}", TensorProto.FLOAT, [1, KV, 1, HD]))
+        outputs.append(helper.make_tensor_value_info(f"k_out_{li}", TensorProto.FLOAT, [1, KV, S, HD]))
+        outputs.append(helper.make_tensor_value_info(f"v_out_{li}", TensorProto.FLOAT, [1, KV, S, HD]))
 
     nodes.append(helper.make_node("Reshape", ["x_in", shape_1_h], ["x_2d_raw"]))
     cur = qdq_u16("x_2d_raw", f"l{layer_start}.in", "xin")
@@ -581,20 +607,28 @@ def export_lm_shard_w4a16(
 
     nodes.append(helper.make_node("Reshape", [cur, shape_1_1_h], ["x_out"]))
 
-    graph = helper.make_graph(nodes, f"{prefix}_l{layer_start}_{layer_end}_w4a16", inputs, outputs, inits)
+    graph = helper.make_graph(nodes, f"{prefix}_l{layer_start}_{layer_end}_s{S}_w4a16", inputs, outputs, inits)
+    nodes.clear()
+    inits.clear()
     model = helper.make_model(
         graph,
         opset_imports=[helper.make_opsetid("", 21), helper.make_opsetid("com.microsoft", 1)],
     )
+    del graph
     model.ir_version = 10
-    onnx.checker.check_model(model)
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     onnx.save(model, out_path)
+    del model
+    gc.collect()
+    onnx.checker.check_model(out_path)
     sz = os.path.getsize(out_path) / (1024.0 * 1024.0)
-    print(f"[export] Saved {out_path} ({sz:.2f} MiB, L{layer_start}..L{layer_end-1}, fp16_down={sorted(fp16_down_layers)})", flush=True)
+    print(f"[export] Saved {out_path} ({sz:.2f} MiB, seq={S}, L{layer_start}..L{layer_end-1}, fp16_down={sorted(fp16_down_layers)})", flush=True)
 
 
 def verify_lm_shards(out_dir: str, eval_steps: List[dict], cos_lm: np.ndarray, sin_lm: np.ndarray):
+    import onnxruntime as ort
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from export_real_locdit import calc_metrics
     so = ort.SessionOptions()
     so.intra_op_num_threads = 8
     so.inter_op_num_threads = 1
@@ -672,23 +706,52 @@ def rss_mb() -> float:
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
 
 
+class _NpTensorWrap:
+    def __init__(self, arr: np.ndarray):
+        self._arr = arr
+
+    def numpy(self) -> np.ndarray:
+        return self._arr
+
+
 class LazySafeTensorDict:
-    """Zero-bloat on-demand reader over safetensors; avoids loading 8+ GB FP32 weights into RAM."""
+    """Pure-NumPy zero-torch on-demand reader over safetensors; avoids loading torch/CUDA or 8 GB RAM."""
 
     def __init__(self, path: str):
-        self._f = safe_open(path, framework="pt", device="cpu")
+        self._f = open(path, "rb")
+        header_len = struct.unpack("<Q", self._f.read(8))[0]
+        self._meta = json.loads(self._f.read(header_len).decode("utf-8"))
+        self._data_offset = 8 + header_len
 
-    def __getitem__(self, key: str) -> torch.Tensor:
-        return self._f.get_tensor(key).float()
+    def __getitem__(self, key: str) -> _NpTensorWrap:
+        info = self._meta[key]
+        dtype = info["dtype"]
+        shape = tuple(info["shape"])
+        start, end = info["data_offsets"]
+        self._f.seek(self._data_offset + start)
+        raw = self._f.read(end - start)
+        if dtype == "BF16":
+            u16 = np.frombuffer(raw, dtype=np.uint16)
+            arr = (u16.astype(np.uint32) << 16).view(np.float32).reshape(shape)
+        elif dtype == "F32":
+            arr = np.frombuffer(raw, dtype=np.float32).reshape(shape).copy()
+        elif dtype == "F16":
+            arr = np.frombuffer(raw, dtype=np.float16).astype(np.float32).reshape(shape)
+        else:
+            raise ValueError(f"Unsupported safetensors dtype {dtype} for {key}")
+        return _NpTensorWrap(arr)
+
+    def close(self) -> None:
+        self._f.close()
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", choices=["all", "p0", "p1", "res", "verify"], default="all")
+    ap.add_argument("--seq-len", type=int, default=1)
     ap.add_argument("--force", action="store_true")
     args = ap.parse_args()
 
-    torch.set_num_threads(4)
     hf_dir = "/tmp/voxcpm2-hf"
     out_dir = "/tmp/mi15-lm-exp/onnx"
     calib_npz = "/tmp/mi15-w4-real/_calib_v2_cache.npz"
@@ -696,8 +759,6 @@ def main():
 
     with open(os.path.join(hf_dir, "config.json")) as f:
         cfg = json.load(f)
-    with open(os.path.join(hf_dir, "tokenizer.json")) as f:
-        vocab = json.load(f)["model"]["vocab"]
 
     lm_cfg = cfg["lm_config"]
     cos_np, sin_np = build_longrope_tables(
@@ -718,6 +779,11 @@ def main():
     if os.path.exists(cache_path):
         base_trace, res_trace, eval_steps = load_lm_calib_cache(cache_path)
     else:
+        import torch
+        from safetensors import safe_open
+        torch.set_num_threads(4)
+        with open(os.path.join(hf_dir, "tokenizer.json")) as f:
+            vocab = json.load(f)["model"]["vocab"]
         sd_full = {}
         with safe_open(sf_path, framework="pt", device="cpu") as f:
             for k in f.keys():
@@ -732,31 +798,32 @@ def main():
         gc.collect()
 
     sd_lazy = LazySafeTensorDict(sf_path)
-    p0_path = os.path.join(out_dir, "voxcpm2.base_lm.p0.onnx")
-    p1_path = os.path.join(out_dir, "voxcpm2.base_lm.p1.onnx")
-    res_path = os.path.join(out_dir, "voxcpm2.res_lm.onnx")
+    sfx = "" if args.seq_len == 1 else f".pf{args.seq_len}"
+    p0_path = os.path.join(out_dir, f"voxcpm2.base_lm.p0{sfx}.onnx")
+    p1_path = os.path.join(out_dir, f"voxcpm2.base_lm.p1{sfx}.onnx")
+    res_path = os.path.join(out_dir, f"voxcpm2.res_lm{sfx}.onnx")
 
     if args.only in ("all", "p0") and (args.force or not os.path.exists(p0_path)):
         export_lm_shard_w4a16(
             sd_lazy, base_trace, "base_lm", 0, 14, has_rope=True, apply_final_norm=False,
-            fp16_down_layers={2}, cfg=cfg, out_path=p0_path,
+            fp16_down_layers={2}, cfg=cfg, out_path=p0_path, seq_len=args.seq_len,
         )
         gc.collect()
-        print(f"[mem] peak RSS after p0: {rss_mb():.1f} MiB", flush=True)
+        print(f"[mem] peak RSS after p0(s={args.seq_len}): {rss_mb():.1f} MiB", flush=True)
     if args.only in ("all", "p1") and (args.force or not os.path.exists(p1_path)):
         export_lm_shard_w4a16(
             sd_lazy, base_trace, "base_lm", 14, 28, has_rope=True, apply_final_norm=True,
-            fp16_down_layers={27}, cfg=cfg, out_path=p1_path,
+            fp16_down_layers={27}, cfg=cfg, out_path=p1_path, seq_len=args.seq_len,
         )
         gc.collect()
-        print(f"[mem] peak RSS after p1: {rss_mb():.1f} MiB", flush=True)
+        print(f"[mem] peak RSS after p1(s={args.seq_len}): {rss_mb():.1f} MiB", flush=True)
     if args.only in ("all", "res") and (args.force or not os.path.exists(res_path)):
         export_lm_shard_w4a16(
             sd_lazy, res_trace, "residual_lm", 0, 8, has_rope=False, apply_final_norm=True,
-            fp16_down_layers=set(), cfg=cfg, out_path=res_path,
+            fp16_down_layers=set(), cfg=cfg, out_path=res_path, seq_len=args.seq_len,
         )
         gc.collect()
-        print(f"[mem] peak RSS after res: {rss_mb():.1f} MiB", flush=True)
+        print(f"[mem] peak RSS after res(s={args.seq_len}): {rss_mb():.1f} MiB", flush=True)
 
     del sd_lazy
     gc.collect()

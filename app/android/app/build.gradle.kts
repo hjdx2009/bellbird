@@ -36,8 +36,8 @@ android {
     }
 
     androidResources {
-        // Store built-in .qtts weights & optional HTP .onnx graphs uncompressed for fast zero-copy/staging access.
-        noCompress += listOf("qtts", "onnx")
+        // Store built-in .qtts weights & optional HTP .onnx/.bin graphs uncompressed for fast zero-copy/staging access.
+        noCompress += listOf("qtts", "onnx", "bin")
     }
 
     val hasQnnPlugin = file("src/main/jniLibs/arm64-v8a/libvoice_plugin_qnn.so").exists()

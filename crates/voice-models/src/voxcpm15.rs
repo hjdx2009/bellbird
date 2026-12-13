@@ -4235,23 +4235,28 @@ impl<'a> VoxCpm15Engine<'a> {
         }
 
         if let Some(ext_lm) = ext_lm.as_deref_mut() {
-            let mut rope_cos_buf = vec![0.0f32; self.dims.head_dim];
-            let mut rope_sin_buf = vec![0.0f32; self.dims.head_dim];
-            let mut step_out = vec![0.0f32; h];
+            let hd = self.dims.head_dim;
+            let mut rope_cos_buf = vec![0.0f32; prefill_len * hd];
+            let mut rope_sin_buf = vec![0.0f32; prefill_len * hd];
             for pos_idx in 0..prefill_len {
-                self.rope
-                    .fill_cos_sin_full(pos_idx, &mut rope_cos_buf, &mut rope_sin_buf);
-                ext_lm.step_base(
-                    &hidden[pos_idx * h..(pos_idx + 1) * h],
+                self.rope.fill_cos_sin_full(
                     pos_idx,
-                    &rope_cos_buf,
-                    &rope_sin_buf,
-                    cfg.perf_hint,
-                    &mut step_out,
-                    cancel,
-                )?;
-                hidden[pos_idx * h..(pos_idx + 1) * h].copy_from_slice(&step_out);
+                    &mut rope_cos_buf[pos_idx * hd..(pos_idx + 1) * hd],
+                    &mut rope_sin_buf[pos_idx * hd..(pos_idx + 1) * hd],
+                );
             }
+            let mut prefill_out = vec![0.0f32; prefill_len * h];
+            ext_lm.prefill_base(
+                &hidden,
+                0,
+                prefill_len,
+                &rope_cos_buf,
+                &rope_sin_buf,
+                cfg.perf_hint,
+                &mut prefill_out,
+                cancel,
+            )?;
+            hidden.copy_from_slice(&prefill_out);
         } else {
             let base_lm = self.base_lm.as_ref().ok_or_else(|| {
                 TtsError::InvalidArgument(
@@ -4316,17 +4321,16 @@ impl<'a> VoxCpm15Engine<'a> {
             }
         }
         if let Some(ext_lm) = ext_lm {
-            let mut step_out = vec![0.0f32; h];
-            for pos_idx in 0..prefill_len {
-                ext_lm.step_res(
-                    &hidden[pos_idx * h..(pos_idx + 1) * h],
-                    pos_idx,
-                    cfg.perf_hint,
-                    &mut step_out,
-                    cancel,
-                )?;
-                hidden[pos_idx * h..(pos_idx + 1) * h].copy_from_slice(&step_out);
-            }
+            let mut prefill_out = vec![0.0f32; prefill_len * h];
+            ext_lm.prefill_res(
+                &hidden,
+                0,
+                prefill_len,
+                cfg.perf_hint,
+                &mut prefill_out,
+                cancel,
+            )?;
+            hidden.copy_from_slice(&prefill_out);
         } else {
             let residual_lm = self.residual_lm.as_ref().ok_or_else(|| {
                 TtsError::InvalidArgument(
