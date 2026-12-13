@@ -352,6 +352,43 @@ impl AccelBackendHealth {
             }
         }
     }
+
+    /// Execute a full guarded step (including post-step state update & finiteness check) inside
+    /// the shared serialization lock so any `TtsError::Internal` poisons the backend BEFORE the
+    /// lock is released to any waiting concurrent stream.
+    pub fn execute_guarded_result<F>(
+        &self,
+        stage: &str,
+        backend_name: &str,
+        cancel: &CancelToken,
+        step_fn: F,
+    ) -> Result<(), TtsError>
+    where
+        F: FnOnce() -> Result<(), TtsError>,
+    {
+        let _guard = self.exec_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_poisoned() {
+            return Err(TtsError::Internal(format!(
+                "{stage} plugin `{backend_name}` disabled after prior backend failure"
+            )));
+        }
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        match step_fn() {
+            Ok(()) => {
+                if cancel.is_cancelled() {
+                    return Err(TtsError::Cancelled);
+                }
+                Ok(())
+            }
+            Err(TtsError::Cancelled) => Err(TtsError::Cancelled),
+            Err(err) => {
+                self.poison();
+                Err(err)
+            }
+        }
+    }
 }
 
 /// Pure profile selection decision governed by HAL `AccelAuthPolicy` (fail-closed; never
@@ -366,8 +403,6 @@ pub fn select_execution_profile(
     graph_open_ok: bool,
     backend_poisoned: bool,
 ) -> (ExecutionProfile, &'static str) {
-    use voice_hal::soc_registry::AccelAuthPolicy;
-
     if backend_poisoned {
         return (ExecutionProfile::CpuOnly, "backend_poisoned");
     }
@@ -382,34 +417,12 @@ pub fn select_execution_profile(
         return (ExecutionProfile::CpuOnly, "plugin_backend_tag_mismatch");
     }
 
-    match hal_npu.auth_policy {
-        AccelAuthPolicy::Denied { reason } => {
-            return (ExecutionProfile::CpuOnly, reason);
-        }
-        AccelAuthPolicy::Authoritative {
-            backend_id: auth_backend,
-            target_tag: auth_tag,
-            ..
-        } => {
-            if p_backend == "qnn" {
-                if auth_backend != "qnn" {
-                    return (ExecutionProfile::CpuOnly, "qnn_not_authorized");
-                }
-                if !hal_npu.fast_rpc_accessible {
-                    return (ExecutionProfile::CpuOnly, "fast_rpc_inaccessible");
-                }
-                if p_tag != auth_tag {
-                    return (ExecutionProfile::CpuOnly, "target_conflict");
-                }
-            } else if auth_backend == p_backend && p_tag != auth_tag {
-                return (ExecutionProfile::CpuOnly, "target_conflict");
-            }
-        }
-        AccelAuthPolicy::AllowSelfProbe { .. } => {
-            if p_backend == "qnn" {
-                return (ExecutionProfile::CpuOnly, "qnn_requires_hal_auth");
-            }
-        }
+    if let Err(reason) =
+        hal_npu
+            .auth_policy
+            .authorize_backend(p_backend, hal_npu.fast_rpc_accessible, Some(p_tag))
+    {
+        return (ExecutionProfile::CpuOnly, reason);
     }
 
     if !graph_open_ok {

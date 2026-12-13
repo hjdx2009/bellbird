@@ -140,9 +140,14 @@ object EngineBridge {
      * isolated empty `cpu_fallback` directory with no `.accel_staged_manifest` on failure so
      * native init executes zero `dlopen`/`probe`).
      */
-    private fun configureOptionalAccelPlugins(appCtx: Context): File {
+    private fun configureOptionalAccelPlugins(appCtx: Context): File? {
+        val variantDeclaredBackends = BuildConfig.PACKAGED_ACCEL_BACKENDS
+            .split(',')
+            .map { it.trim() }
+            .filter(::isValidBackendId)
+            .toSet()
         val nativeDir = appCtx.applicationInfo.nativeLibraryDir
-        val bundledBackends: List<String> = if (nativeDir != null) {
+        val diskBackends: List<String> = if (nativeDir != null) {
             File(nativeDir)
                 .listFiles()
                 ?.mapNotNull { file ->
@@ -159,6 +164,11 @@ object EngineBridge {
                 .orEmpty()
         } else {
             emptyList()
+        }
+        val bundledBackends: List<String> = if (variantDeclaredBackends.isNotEmpty()) {
+            diskBackends.filter { it in variantDeclaredBackends }
+        } else {
+            diskBackends
         }
 
         val assetPrefixByBackend = mutableMapOf<String, String>()
@@ -217,7 +227,12 @@ object EngineBridge {
             logInfo = { Log.i(TAG, it) },
             logWarn = { Log.w(TAG, it) },
         )
-        return resolveEffectiveCacheDir(appCtx.cacheDir, ok)
+        return try {
+            resolveEffectiveCacheDir(appCtx.cacheDir, ok)
+        } catch (e: IOException) {
+            Log.e(TAG, "Unsafe cache directory state (${e.message}); aborting native init fail-closed")
+            null
+        }
     }
 
     fun ensureInitialized(context: Context): Boolean {
@@ -225,7 +240,8 @@ object EngineBridge {
         synchronized(initLock) {
             if (initialized) return true
             val appCtx = context.applicationContext
-            val cacheDir = configureOptionalAccelPlugins(appCtx).absolutePath
+            val safeCacheDir = configureOptionalAccelPlugins(appCtx) ?: return false
+            val cacheDir = safeCacheDir.absolutePath
             var firstFailure: String? = null
 
             // (a) Prefer zero-copy APK uncompressed assets/*.qtts via AssetFileDescriptor mmap.

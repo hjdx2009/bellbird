@@ -315,6 +315,7 @@ pub fn run(args: &[String]) -> Result<Value> {
                         cache_dir,
                         container.model_fingerprint,
                         dims.is_v2,
+                        dims.dit_mean_mode,
                         &htp_cfg,
                     );
                     let exec_profile = htp_bundle.profile;

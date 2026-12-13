@@ -207,7 +207,36 @@ def test_cli_dry_run_exits_zero(tmp_path: Path) -> None:
     assert rc == 0
 
 
-def test_build_accel_bundle_manifest_binds_model_fp_target_and_sha256(tmp_path: Path) -> None:
+def _pb_varint(v: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = v & 0x7F
+        v >>= 7
+        if v:
+            b |= 0x80
+        out.append(b)
+        if not v:
+            break
+    return bytes(out)
+
+
+def _pb_bytes(field: int, payload: bytes) -> bytes:
+    return _pb_varint((field << 3) | 2) + _pb_varint(len(payload)) + payload
+
+
+def _pb_int(field: int, val: int) -> bytes:
+    return _pb_varint((field << 3) | 0) + _pb_varint(val)
+
+
+def _make_epctx_onnx(embed_mode: int, ctx_val: str) -> bytes:
+    attr_embed = _pb_bytes(1, b"embed_mode") + _pb_int(3, embed_mode)
+    attr_ctx = _pb_bytes(1, b"ep_cache_context") + _pb_bytes(4, ctx_val.encode("utf-8"))
+    node = _pb_bytes(4, b"EPContext") + _pb_bytes(5, attr_embed) + _pb_bytes(5, attr_ctx)
+    graph = _pb_bytes(1, node)
+    return _pb_bytes(7, graph)
+
+
+def test_build_accel_bundle_manifest_binds_external_weights_and_migrates_legacy(tmp_path: Path) -> None:
     in_dir = tmp_path / "in"
     out_dir = tmp_path / "out"
     in_dir.mkdir()
@@ -216,12 +245,58 @@ def test_build_accel_bundle_manifest_binds_model_fp_target_and_sha256(tmp_path: 
     target = cho.HEXAGON_TARGETS["v79"]
     jobs = cho.plan_compile_jobs(in_dir, out_dir, target, ["voxcpm2.locdit.b1"])
     ctx_path = out_dir / "voxcpm2.locdit.b1.ctx.onnx"
-    ctx_path.write_bytes(b"MOCK_PRECOMPILED_V79")
+    bin_path = out_dir / "voxcpm2.locdit.b1.ctx_qnn.bin"
+    ctx_path.write_bytes(_make_epctx_onnx(0, bin_path.name))
     fp = "0123456789abcdef0123456789abcdef"
 
-    bundle = cho.build_accel_bundle_manifest(out_dir, target, jobs, fp)
+    # Missing external weight referenced by EPContext(embed_mode=0) MUST fail loudly!
+    with pytest.raises(FileNotFoundError, match="ctx_qnn.bin"):
+        cho.build_accel_bundle_manifest(out_dir, target, jobs, fp)
+
+    bin_path.write_bytes(b"SHARED_QNN_WEIGHTS_V79")
+    bundle = cho.build_accel_bundle_manifest(out_dir, target, jobs, fp, opt_mode="3")
     assert bundle["schema_version"] == 1
+    assert bundle["runtime_abi"] == 3
     assert bundle["backend_id"] == "qnn"
     assert bundle["target_tag"] == "qnn:v79"
     assert bundle["model_fp"] == fp
-    assert bundle["subgraphs"]["voxcpm2.locdit.b1"]["files"]["voxcpm2.locdit.b1.ctx.onnx"] == cho.sha256_file(ctx_path)
+    assert bundle["compile_options"] == {"htp_arch": "v79", "opt_mode": "3", "fp16_precision": True}
+    files = bundle["subgraphs"]["voxcpm2.locdit.b1"]["files"]
+    assert files["voxcpm2.locdit.b1.ctx.onnx"] == cho.sha256_file(ctx_path)
+    assert files["voxcpm2.locdit.b1.ctx_qnn.bin"] == cho.sha256_file(bin_path)
+
+    # CLI `--emit-bundle-manifest-only` migrates existing compiled dir without needing ORT/QNN!
+    rc = cho.main(
+        [
+            "--arch",
+            "v79",
+            "--in-dir",
+            str(in_dir),
+            "--out-dir",
+            str(out_dir),
+            "--subgraphs",
+            "voxcpm2.locdit.b1",
+            "--model-fp",
+            fp,
+            "--emit-bundle-manifest-only",
+        ]
+    )
+    assert rc == 0
+    written = json.loads((out_dir / "accel_bundle_manifest.json").read_text(encoding="utf-8"))
+    assert written == bundle
+
+    # Non-dry-run without `--model-fp` MUST fail loudly instead of emitting an un-openable bundle.
+    with pytest.raises(ValueError, match="--model-fp"):
+        cho.main(
+            [
+                "--arch",
+                "v79",
+                "--in-dir",
+                str(in_dir),
+                "--out-dir",
+                str(out_dir),
+                "--subgraphs",
+                "voxcpm2.locdit.b1",
+                "--emit-bundle-manifest-only",
+            ]
+        )

@@ -9,7 +9,6 @@
 #include <cstring>
 #include <exception>
 #include <memory>
-#include <string>
 
 #if defined(__GNUC__) || defined(__clang__)
 #define VOICE_PLUGIN_EXPORT __attribute__((visibility("default")))
@@ -23,32 +22,28 @@ constexpr const char* kBackendId = "template";
 constexpr const char* kTargetTag = "template:ref";
 constexpr const char* kBackendName = "template-ref";
 
-thread_local std::string g_last_error;
+thread_local char g_last_error[256] = "";
 
 struct TemplateHandle {
-    std::string subgraph_id;
-    std::string last_error;
+    bool is_locdit = false;
+    char last_error[256] = "";
 };
 
-int32_t fail_global(int32_t code, const std::string& msg) { g_last_error = msg; return code; }
-int32_t fail_handle(TemplateHandle* h, int32_t code, const std::string& msg) {
-    if (h) h->last_error = msg;
-    g_last_error = msg;
+void copy_err(char dst[256], const char* msg) noexcept {
+    std::snprintf(dst, 256, "%s", msg ? msg : "");
+}
+int32_t fail_global(int32_t code, const char* msg) noexcept {
+    copy_err(g_last_error, msg);
     return code;
 }
-bool all_finite(const float* p, size_t n) {
+int32_t fail_handle(TemplateHandle* h, int32_t code, const char* msg) noexcept {
+    if (h) copy_err(h->last_error, msg);
+    copy_err(g_last_error, msg);
+    return code;
+}
+bool all_finite(const float* p, size_t n) noexcept {
     for (size_t i = 0; i < n; ++i) if (!std::isfinite(p[i])) return false;
     return true;
-}
-const VoiceTensorIn* find_in(const VoiceTensorIn* arr, uint32_t n, const char* name) {
-    for (uint32_t i = 0; i < n; ++i)
-        if (arr[i].name && std::strcmp(arr[i].name, name) == 0) return &arr[i];
-    return nullptr;
-}
-const VoiceTensorOut* find_out(const VoiceTensorOut* arr, uint32_t n, const char* name) {
-    for (uint32_t i = 0; i < n; ++i)
-        if (arr[i].name && std::strcmp(arr[i].name, name) == 0) return &arr[i];
-    return nullptr;
 }
 
 }  // namespace
@@ -64,8 +59,7 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_probe_v3(
         }
         if (requested_target_tag && requested_target_tag[0] &&
             std::strcmp(requested_target_tag, kTargetTag) != 0) {
-            return fail_global(VOICE_ACCEL_ERR_UNSUP,
-                               std::string("probe_v3: unsupported target_tag ") + requested_target_tag);
+            return fail_global(VOICE_ACCEL_ERR_UNSUP, "probe_v3: unsupported target_tag");
         }
         std::memset(out_info, 0, sizeof(*out_info));
         out_info->abi_version = VOICE_ACCEL_ABI_VERSION;
@@ -74,7 +68,7 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_probe_v3(
         std::snprintf(out_info->backend_id, sizeof(out_info->backend_id), "%s", kBackendId);
         std::snprintf(out_info->target_tag, sizeof(out_info->target_tag), "%s", kTargetTag);
         std::snprintf(out_info->backend_name, sizeof(out_info->backend_name), "%s", kBackendName);
-        g_last_error.clear();
+        g_last_error[0] = '\0';
         return VOICE_ACCEL_OK;
     } catch (const std::exception& e) {
         return fail_global(VOICE_ACCEL_ERR_RUNTIME, e.what());
@@ -87,8 +81,8 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
     const char* runtime_dir, const char* cache_dir, const uint8_t model_fp[16],
     const char* subgraph_id, const VoiceAccelOpenConfig* config, void** out_handle
 ) {
-    if (out_handle) *out_handle = nullptr;
     try {
+        if (out_handle) *out_handle = nullptr;
         (void)cache_dir;
         if (!runtime_dir || !runtime_dir[0] || !model_fp || !subgraph_id || !subgraph_id[0] ||
             !config || !out_handle) {
@@ -104,14 +98,15 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
             std::strcmp(config->target_tag, kTargetTag) != 0) {
             return fail_global(VOICE_ACCEL_ERR_UNSUP, "open_v3: target_tag mismatch");
         }
-        const std::string sg(subgraph_id);
-        if (sg != "voxcpm2.locdit.b1" && sg != "voxcpm2.locenc.b1") {
-            return fail_global(VOICE_ACCEL_ERR_UNSUP, "open_v3: unsupported subgraph " + sg);
+        const bool is_dit = (std::strcmp(subgraph_id, "voxcpm2.locdit.b1") == 0);
+        const bool is_enc = (std::strcmp(subgraph_id, "voxcpm2.locenc.b1") == 0);
+        if (!is_dit && !is_enc) {
+            return fail_global(VOICE_ACCEL_ERR_UNSUP, "open_v3: unsupported subgraph");
         }
         auto h = std::make_unique<TemplateHandle>();
-        h->subgraph_id = sg;
+        h->is_locdit = is_dit;
         *out_handle = h.release();
-        g_last_error.clear();
+        g_last_error[0] = '\0';
         return VOICE_ACCEL_OK;
     } catch (const std::exception& e) {
         return fail_global(VOICE_ACCEL_ERR_RUNTIME, e.what());
@@ -135,15 +130,25 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_run_v3(
             params->perf_hint > VOICE_PERF_ECO || params->batch_size != 1u || params->seq_pos != 0u) {
             return fail_handle(h, VOICE_ACCEL_ERR_INVALID, "run_v3: invalid params");
         }
-        if (h->subgraph_id == "voxcpm2.locdit.b1") {
-            const auto* x = find_in(inputs, n_in, "x_in");
-            const auto* mu = find_in(inputs, n_in, "mu_in");
-            const auto* cond = find_in(inputs, n_in, "cond_in");
-            const auto* st = find_in(inputs, n_in, "sin_t");
-            const auto* sdt = find_in(inputs, n_in, "sin_dt");
-            const auto* vel = find_out(outputs, n_out, "vel_out");
-            if (!x || !mu || !cond || !st || !sdt || !vel ||
-                !x->data || !mu->data || !cond->data || !st->data || !sdt->data || !vel->data ||
+        if (h->is_locdit) {
+            if (n_in != 5u || n_out != 1u) {
+                return fail_handle(h, VOICE_ACCEL_ERR_INVALID, "run_v3: LocDiT requires exact 5 inputs and 1 output");
+            }
+            const VoiceTensorIn *x = nullptr, *mu = nullptr, *cond = nullptr, *st = nullptr, *sdt = nullptr;
+            for (uint32_t i = 0; i < n_in; ++i) {
+                if (!inputs[i].name || !inputs[i].data) return fail_handle(h, VOICE_ACCEL_ERR_INVALID, "run_v3: NULL input");
+                const VoiceTensorIn** slot = nullptr;
+                if (std::strcmp(inputs[i].name, "x_in") == 0) slot = &x;
+                else if (std::strcmp(inputs[i].name, "mu_in") == 0) slot = &mu;
+                else if (std::strcmp(inputs[i].name, "cond_in") == 0) slot = &cond;
+                else if (std::strcmp(inputs[i].name, "sin_t") == 0) slot = &st;
+                else if (std::strcmp(inputs[i].name, "sin_dt") == 0) slot = &sdt;
+                else return fail_handle(h, VOICE_ACCEL_ERR_INVALID, "run_v3: unknown LocDiT input");
+                if (*slot) return fail_handle(h, VOICE_ACCEL_ERR_INVALID, "run_v3: duplicate LocDiT input");
+                *slot = &inputs[i];
+            }
+            const VoiceTensorOut* vel = &outputs[0];
+            if (!vel->name || !vel->data || std::strcmp(vel->name, "vel_out") != 0 ||
                 x->rank != 2u || x->dims[0] != 4u || x->dims[1] != 64u ||
                 mu->rank != 2u || mu->dims[0] != 2u || mu->dims[1] != 1024u ||
                 cond->rank != 2u || cond->dims[0] != 4u || cond->dims[1] != 64u ||
@@ -157,24 +162,25 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_run_v3(
                 return fail_handle(h, VOICE_ACCEL_ERR_INVALID, "run_v3: non-finite LocDiT input");
             }
             // Replace this deterministic reference kernel with your NPU/GPU graph call.
-            const float bias = 0.01f * (st->data[0] + sdt->data[512]);
+            const float bias = 0.01f * st->data[0] + 0.01f * sdt->data[512];
             for (size_t i = 0; i < 256; ++i) {
                 vel->data[i] = 0.25f * x->data[i] + 0.1f * cond->data[i] + 0.05f * mu->data[i] + bias;
                 vel->data[256 + i] = 0.15f * x->data[i] + 0.1f * cond->data[i] + bias;
             }
+            if (!all_finite(vel->data, 512)) return fail_handle(h, VOICE_ACCEL_ERR_RUNTIME, "run_v3: non-finite LocDiT output");
+            h->last_error[0] = '\0';
             return VOICE_ACCEL_OK;
         }
-        const auto* pf = find_in(inputs, n_in, "patch_feat");
-        const auto* emb = find_out(outputs, n_out, "lm_embed");
-        if (!pf || !emb || !pf->data || !emb->data ||
-            pf->rank != 3u || pf->dims[0] != 1u || pf->dims[1] != 4u || pf->dims[2] != 64u ||
-            emb->rank != 2u || emb->dims[0] != 1u || emb->dims[1] != 2048u) {
+        if (n_in != 1u || n_out != 1u || !inputs[0].name || !inputs[0].data || !outputs[0].name || !outputs[0].data ||
+            std::strcmp(inputs[0].name, "patch_feat") != 0 || std::strcmp(outputs[0].name, "lm_embed") != 0 ||
+            inputs[0].rank != 3u || inputs[0].dims[0] != 1u || inputs[0].dims[1] != 4u || inputs[0].dims[2] != 64u ||
+            outputs[0].rank != 2u || outputs[0].dims[0] != 1u || outputs[0].dims[1] != 2048u) {
             return fail_handle(h, VOICE_ACCEL_ERR_INVALID, "run_v3: invalid LocEnc B1 tensors");
         }
-        if (!all_finite(pf->data, 256)) {
-            return fail_handle(h, VOICE_ACCEL_ERR_INVALID, "run_v3: non-finite LocEnc input");
-        }
-        for (size_t i = 0; i < 2048; ++i) emb->data[i] = 0.5f * pf->data[i % 256];
+        if (!all_finite(inputs[0].data, 256)) return fail_handle(h, VOICE_ACCEL_ERR_INVALID, "run_v3: non-finite LocEnc input");
+        for (size_t i = 0; i < 2048; ++i) outputs[0].data[i] = 0.5f * inputs[0].data[i % 256];
+        if (!all_finite(outputs[0].data, 2048)) return fail_handle(h, VOICE_ACCEL_ERR_RUNTIME, "run_v3: non-finite LocEnc output");
+        h->last_error[0] = '\0';
         return VOICE_ACCEL_OK;
     } catch (const std::exception& e) {
         return fail_global(VOICE_ACCEL_ERR_RUNTIME, e.what());
@@ -184,11 +190,11 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_run_v3(
 }
 
 VOICE_PLUGIN_EXPORT void voice_accel_close_v3(void* handle) {
-    delete static_cast<TemplateHandle*>(handle);
+    try { delete static_cast<TemplateHandle*>(handle); } catch (...) {}
 }
 
 VOICE_PLUGIN_EXPORT const char* voice_accel_last_error_v3(void* handle) {
-    return handle ? static_cast<TemplateHandle*>(handle)->last_error.c_str() : g_last_error.c_str();
+    return handle ? static_cast<TemplateHandle*>(handle)->last_error : g_last_error;
 }
 
 }  // extern "C"

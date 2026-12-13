@@ -240,6 +240,7 @@ fn resolve_htp_bundle_falls_back_gracefully_to_cpu_only() {
         cache,
         fp,
         true,
+        false,
         &HtpOffloadConfig {
             plugin_dir: None,
             enable_locenc: true,
@@ -260,6 +261,7 @@ fn resolve_htp_bundle_falls_back_gracefully_to_cpu_only() {
         cache,
         fp,
         true,
+        false,
         &HtpOffloadConfig {
             plugin_dir: Some(missing.clone()),
             enable_locenc: false,
@@ -277,6 +279,7 @@ fn resolve_htp_bundle_falls_back_gracefully_to_cpu_only() {
         cache,
         fp,
         true,
+        false,
         &HtpOffloadConfig {
             plugin_dir: Some(missing),
             enable_locenc: true,
@@ -1165,26 +1168,48 @@ fn android_staged_manifest_gates_auto_discovery_and_blocks_cpu_fallback() {
     std::fs::write(dir.join(ACCEL_STAGED_MANIFEST_FILENAME), "INCOMPLETE\nqnn\n").unwrap();
     assert!(parse_android_staged_manifest(&dir).is_none());
 
-    // 4. Missing or mismatched per-backend manifest -> None.
+    // 4. Missing, mismatched, or empty (0 file entries) per-backend manifest -> None.
     std::fs::create_dir_all(dir.join("accel/qnn")).unwrap();
     std::fs::write(dir.join(ACCEL_STAGED_MANIFEST_FILENAME), "100:12345\nqnn\n").unwrap();
     assert!(parse_android_staged_manifest(&dir).is_none());
     std::fs::write(dir.join("accel/qnn/.accel_backend_manifest"), "99:OLD\n").unwrap();
     assert!(parse_android_staged_manifest(&dir).is_none());
+    // Stamp matches, but 0 file entries -> MUST reject (fail-closed)!
+    std::fs::write(dir.join("accel/qnn/.accel_backend_manifest"), "100:12345\n").unwrap();
+    assert!(parse_android_staged_manifest(&dir).is_none());
 
-    // 5. Valid matching stamp across top-level and backend manifests -> Some(["qnn", "vulkan"]).
+    // 5. Valid matching stamp with real non-symlink files & exact byte sizes -> Some(["qnn", "vulkan"]).
     std::fs::create_dir_all(dir.join("accel/vulkan")).unwrap();
+    let fake_sha = "a".repeat(64);
+    std::fs::write(dir.join("accel/qnn/voxcpm2.locdit.b1.ctx.onnx"), b"qnn-ctx").unwrap();
+    std::fs::write(dir.join("accel/vulkan/voxcpm2.locdit.b1.bin"), b"vk-bin").unwrap();
     std::fs::write(
         dir.join(ACCEL_STAGED_MANIFEST_FILENAME),
         "100:12345\nqnn\nvulkan\n",
     )
     .unwrap();
-    std::fs::write(dir.join("accel/qnn/.accel_backend_manifest"), "100:12345\n").unwrap();
-    std::fs::write(dir.join("accel/vulkan/.accel_backend_manifest"), "100:12345\n").unwrap();
+    std::fs::write(
+        dir.join("accel/qnn/.accel_backend_manifest"),
+        format!("100:12345\nvoxcpm2.locdit.b1.ctx.onnx\t7\t{fake_sha}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("accel/vulkan/.accel_backend_manifest"),
+        format!("100:12345\nvoxcpm2.locdit.b1.bin\t6\t{fake_sha}\n"),
+    )
+    .unwrap();
     assert_eq!(
         parse_android_staged_manifest(&dir),
         Some(vec!["qnn".to_string(), "vulkan".to_string()])
     );
+
+    // 6. Byte-length mismatch on a declared file -> None!
+    std::fs::write(
+        dir.join("accel/qnn/.accel_backend_manifest"),
+        format!("100:12345\nvoxcpm2.locdit.b1.ctx.onnx\t999\t{fake_sha}\n"),
+    )
+    .unwrap();
+    assert!(parse_android_staged_manifest(&dir).is_none());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1321,6 +1346,262 @@ fn multi_plugin_discovery_falls_through_enforces_auth_and_four_iron_laws() {
         "locenc.b4 must never be bound when locenc.b1 is unavailable"
     );
     assert!(b_mtk.lm_backbone.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
+#[test]
+fn authoritative_policy_never_dlopens_unauthorized_candidate() {
+    use std::process::Command;
+
+    let dir = std::env::temp_dir().join(format!(
+        "voice_models_auth_zero_dlopen_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let canary = dir.join("unauthorized_dlopen.canary");
+    let include_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("voice-hal")
+        .join("include");
+    let src = dir.join("extra_canary.c");
+    let so = dir.join("libvoice_plugin_extra.so");
+    std::fs::write(
+        &src,
+        format!(
+            r#"
+#include "voice_accel_plugin.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+__attribute__((constructor)) static void on_load(void) {{
+    FILE* f = fopen("{}", "w");
+    if (f) {{ fputs("loaded\n", f); fclose(f); }}
+}}
+int32_t voice_accel_probe_v3(const char* a, const char* b, VoiceAccelInfo* out) {{
+    (void)a; (void)b; memset(out, 0, sizeof(*out));
+    out->abi_version = VOICE_ACCEL_ABI_VERSION; out->max_batch = 1;
+    strcpy(out->backend_id, "extra"); strcpy(out->target_tag, "extra:v1"); strcpy(out->backend_name, "extra-v1");
+    return VOICE_ACCEL_OK;
+}}
+int32_t voice_accel_open_v3(const char* a, const char* b, const uint8_t c[16], const char* d, const VoiceAccelOpenConfig* e, void** f) {{
+    (void)a;(void)b;(void)c;(void)d;(void)e; *f = malloc(8); return VOICE_ACCEL_OK;
+}}
+int32_t voice_accel_run_v3(void* a, const VoiceAccelRunParams* b, const VoiceTensorIn* c, uint32_t d, const VoiceTensorOut* e, uint32_t f) {{
+    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f; return VOICE_ACCEL_OK;
+}}
+void voice_accel_close_v3(void* a) {{ free(a); }}
+const char* voice_accel_last_error_v3(void* a) {{ (void)a; return ""; }}
+"#,
+            canary.display()
+        ),
+    )
+    .unwrap();
+    let st = Command::new("cc")
+        .args(["-shared", "-fPIC", "-I"])
+        .arg(&include_dir)
+        .arg(&src)
+        .arg("-o")
+        .arg(&so)
+        .status()
+        .expect("compile canary plugin");
+    assert!(st.success());
+
+    let cfg = HtpOffloadConfig {
+        plugin_dir: Some(dir.clone()),
+        enable_locenc: false,
+        enable_batch4: false,
+        enable_lm: false,
+        initial_perf_hint: PerfHint::Balanced,
+    };
+
+    // Authoritative qnn:v79 with QNN absent (and with FastRPC=false) must NEVER dlopen `extra`!
+    for fastrpc in [true, false] {
+        let qnn_profile =
+            DeviceProfile::probe().with_npu(NpuCapability::qualcomm(79, fastrpc));
+        let bundle =
+            resolve_voxcpm_accel_bundle(&qnn_profile, &dir, [0x22; 16], true, false, &cfg, None);
+        assert_eq!(bundle.profile, ExecutionProfile::CpuOnly);
+        assert!(
+            !canary.exists(),
+            "unauthorized candidate plugin was dlopen'd under Authoritative(qnn:v79)!"
+        );
+        let (ep, reason) = select_execution_profile(
+            qnn_profile.npu,
+            Ok(("extra", "extra:v1")),
+            true,
+            false,
+        );
+        assert_eq!(ep, ExecutionProfile::CpuOnly);
+        assert_eq!(reason, "backend_not_authorized");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
+#[test]
+fn plugin_locdit_mean_mode_euler_overflow_critical_section_and_partial_write_sentinel() {
+    use std::process::Command;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use voice_hal::plugin_abi::{AccelPluginLibrary, AccelSubgraphHandle};
+    use voice_hal::{ClusterRole, ClusterThreadPool};
+
+    let dir = std::env::temp_dir().join(format!(
+        "voice_models_locdit_hardening_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let include_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("voice-hal")
+        .join("include");
+    let compile = |name: &str, so_name: &str, code: &str| -> PathBuf {
+        let src = dir.join(name);
+        let so = dir.join(so_name);
+        std::fs::write(&src, code).unwrap();
+        let st = Command::new("cc")
+            .args(["-shared", "-fPIC", "-I"])
+            .arg(&include_dir)
+            .arg(&src)
+            .arg("-o")
+            .arg(&so)
+            .status()
+            .expect("compile mock plugin");
+        assert!(st.success(), "failed to compile {name}");
+        so
+    };
+
+    // Mock plugin where:
+    // - subgraph "voxcpm2.locdit.b1": vel[i] = sin_dt[0] * 0.25 + x_in[i % 256] * 0.1
+    //   (exposes sin_dt difference between dit_mean_mode=false vs true!)
+    // - subgraph "voxcpm2.overflow": returns finite 3e38f32 -> Euler update overflows to Inf!
+    // - subgraph "voxcpm2.partial": writes only 511 of 512 elements -> last element remains NaN sentinel!
+    let so = compile(
+        "locdit_modes.c",
+        "libvoice_plugin_modes.so",
+        r#"
+#include "voice_accel_plugin.h"
+#include <stdlib.h>
+#include <string.h>
+typedef struct { int mode; } H;
+int32_t voice_accel_probe_v3(const char* a, const char* b, VoiceAccelInfo* out) {
+    (void)a; (void)b; memset(out, 0, sizeof(*out));
+    out->abi_version = VOICE_ACCEL_ABI_VERSION; out->max_batch = 1;
+    strcpy(out->backend_id, "modes"); strcpy(out->target_tag, "modes:v1"); strcpy(out->backend_name, "modes-v1");
+    return VOICE_ACCEL_OK;
+}
+int32_t voice_accel_open_v3(const char* a, const char* b, const uint8_t c[16], const char* sg, const VoiceAccelOpenConfig* e, void** out_h) {
+    (void)a;(void)b;(void)c;(void)e;
+    H* h = (H*)malloc(sizeof(H));
+    if (strcmp(sg, "voxcpm2.locdit.b1") == 0) h->mode = 0;
+    else if (strcmp(sg, "voxcpm2.overflow") == 0) h->mode = 1;
+    else if (strcmp(sg, "voxcpm2.partial") == 0) h->mode = 2;
+    else { free(h); *out_h = NULL; return VOICE_ACCEL_ERR_UNSUP; }
+    *out_h = h;
+    return VOICE_ACCEL_OK;
+}
+int32_t voice_accel_run_v3(void* raw, const VoiceAccelRunParams* p, const VoiceTensorIn* ins, uint32_t n_in, const VoiceTensorOut* outs, uint32_t n_out) {
+    (void)p;
+    H* h = (H*)raw;
+    if (!h || n_in != 5 || n_out != 1) return VOICE_ACCEL_ERR_INVALID;
+    float* vel = outs[0].data;
+    if (h->mode == 0) {
+        const float* x = ins[0].data;
+        const float* sin_dt = ins[4].data;
+        float dt_sig = sin_dt[0];
+        for (int i = 0; i < 512; ++i) vel[i] = dt_sig * 0.25f + x[i % 256] * 0.1f;
+        return VOICE_ACCEL_OK;
+    } else if (h->mode == 1) {
+        for (int i = 0; i < 512; ++i) vel[i] = (i < 256) ? 3.0e38f : 0.0f;
+        return VOICE_ACCEL_OK;
+    } else {
+        for (int i = 0; i < 511; ++i) vel[i] = 0.01f; // intentionally omits vel[511]
+        return VOICE_ACCEL_OK;
+    }
+}
+void voice_accel_close_v3(void* a) { free(a); }
+const char* voice_accel_last_error_v3(void* a) { (void)a; return ""; }
+"#,
+    );
+
+    let lib = Arc::new(AccelPluginLibrary::load_plugin_file(&so, &dir, Some("modes"), None).unwrap());
+    let fp = [0x33u8; 16];
+    let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0]);
+    let cancel = CancelToken::new();
+    let noise: Vec<f32> = (0..256).map(|i| (i as f32) * 0.001).collect();
+    let mu = vec![0.05f32; 2048];
+    let cond = vec![0.02f32; 256];
+
+    // 1. Compare dit_mean_mode=false vs dit_mean_mode=true on identical inputs: outputs MUST differ
+    //    because sin_dt receives emb(0.0) vs emb(dt)!
+    let h_false = AccelSubgraphHandle::open(Arc::clone(&lib), &dir, &dir, fp, "voxcpm2.locdit.b1").unwrap();
+    let h_true = AccelSubgraphHandle::open(Arc::clone(&lib), &dir, &dir, fp, "voxcpm2.locdit.b1").unwrap();
+    let solver_false = PluginLocDiTSolver::with_options(
+        h_false, fp, 1, false, Arc::new(AccelBackendHealth::new()),
+    );
+    let solver_true = PluginLocDiTSolver::with_options(
+        h_true, fp, 1, true, Arc::new(AccelBackendHealth::new()),
+    );
+    let mut out_false = vec![0.0f32; 256];
+    let mut out_true = vec![0.0f32; 256];
+    let input = PatchSolveInput {
+        batch_size: 1,
+        patch_size: 4,
+        feat_dim: 64,
+        mu: &mu,
+        prefix_cond: &cond,
+        init_noise: &noise,
+        steps: 4,
+        cfg_scale: 2.0,
+        use_cfg_zero_star: false,
+        perf_hint: PerfHint::Balanced,
+    };
+    solver_false.solve_patches(&input, &mut out_false, &pool, &cancel).unwrap();
+    solver_true.solve_patches(&input, &mut out_true, &pool, &cancel).unwrap();
+    let max_diff = out_false
+        .iter()
+        .zip(out_true.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff > 1e-3,
+        "dit_mean_mode=true must feed non-zero emb(dt) instead of emb(0.0); max_diff={max_diff}"
+    );
+
+    // 2. Huge finite velocity causing Euler overflow -> poisons health inside the same critical section!
+    let health_ov = Arc::new(AccelBackendHealth::new());
+    let h_ov = AccelSubgraphHandle::open(Arc::clone(&lib), &dir, &dir, fp, "voxcpm2.overflow").unwrap();
+    let solver_ov = PluginLocDiTSolver::with_options(
+        h_ov, fp, 1, false, Arc::clone(&health_ov),
+    );
+    let mut out_ov = vec![0.0f32; 256];
+    let err_ov = solver_ov.solve_patches(&input, &mut out_ov, &pool, &cancel).unwrap_err();
+    assert!(matches!(err_ov, TtsError::Internal(_)));
+    assert!(health_ov.is_poisoned(), "Euler overflow must poison health inside critical section");
+    let concurrent_entered = AtomicUsize::new(0);
+    let err_second = health_ov.execute_guarded_result("LocDiT", "modes", &cancel, || {
+        concurrent_entered.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    });
+    assert!(matches!(err_second, Err(TtsError::Internal(_))));
+    assert_eq!(concurrent_entered.load(Ordering::SeqCst), 0);
+
+    // 3. Partial output write leaving NaN sentinel untouched -> fails and poisons health!
+    let health_p = Arc::new(AccelBackendHealth::new());
+    let h_p = AccelSubgraphHandle::open(Arc::clone(&lib), &dir, &dir, fp, "voxcpm2.partial").unwrap();
+    let solver_p = PluginLocDiTSolver::with_options(
+        h_p, fp, 1, false, Arc::clone(&health_p),
+    );
+    let mut out_p = vec![0.0f32; 256];
+    let err_p = solver_p.solve_patches(&input, &mut out_p, &pool, &cancel).unwrap_err();
+    assert!(matches!(err_p, TtsError::Internal(_)));
+    assert!(health_p.is_poisoned(), "partial output write must be caught by NaN sentinel and poison health");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

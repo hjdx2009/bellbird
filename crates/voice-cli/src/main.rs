@@ -672,6 +672,7 @@ fn run_synth(args: &[String]) {
             &repack_dir,
             container.model_fingerprint,
             dims_preview.is_v2,
+            dims_preview.dit_mean_mode,
             &htp_cfg,
         );
         let exec_profile = htp_bundle.profile;
@@ -1707,6 +1708,7 @@ fn run_bench_vox2_batch(args: &[String]) {
         &repack_dir,
         container.model_fingerprint,
         dims_preview.is_v2,
+        dims_preview.dit_mean_mode,
         &htp_cfg,
     );
     let shared = VoxCpmSharedCache::from_qtts(&container).expect("load VoxCpmSharedCache");

@@ -260,24 +260,213 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _is_safe_bundle_filename(name: str) -> bool:
+    if not name or len(name) > 160 or name.startswith("."):
+        return False
+    if "/" in name or "\\" in name or ".." in name:
+        return False
+    return all(0x20 <= ord(c) < 0x7F for c in name)
+
+
+def _pb_read_varint(buf: bytes, pos: int) -> tuple[int, int]:
+    val = 0
+    shift = 0
+    while pos < len(buf) and shift < 64:
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if (b & 0x80) == 0:
+            return val, pos
+        shift += 7
+    raise ValueError("malformed protobuf varint")
+
+
+def _pb_skip(buf: bytes, pos: int, wt: int) -> int:
+    if wt == 0:
+        _, pos = _pb_read_varint(buf, pos)
+        return pos
+    if wt == 1:
+        if pos + 8 > len(buf):
+            raise ValueError("truncated fixed64")
+        return pos + 8
+    if wt == 2:
+        n, pos = _pb_read_varint(buf, pos)
+        if pos + n > len(buf):
+            raise ValueError("truncated length-delimited field")
+        return pos + n
+    if wt == 5:
+        if pos + 4 > len(buf):
+            raise ValueError("truncated fixed32")
+        return pos + 4
+    raise ValueError(f"unsupported protobuf wire type {wt}")
+
+
+def extract_onnx_external_refs(onnx_path: Path) -> List[str]:
+    """Extract all external file references (`EPContext embed_mode=0` and `TensorProto EXTERNAL`)."""
+    if onnx_path.is_symlink() or not onnx_path.is_file():
+        raise ValueError(f"Refusing non-regular or symlink ONNX file: {onnx_path}")
+    data = onnx_path.read_bytes()
+    refs: set[str] = set()
+    pos = 0
+    saw_graph = False
+    while pos < len(data):
+        tag, pos = _pb_read_varint(data, pos)
+        field, wt = tag >> 3, tag & 7
+        if field == 7 and wt == 2:
+            glen, pos = _pb_read_varint(data, pos)
+            gbuf = data[pos : pos + glen]
+            pos += glen
+            saw_graph = True
+            gpos = 0
+            while gpos < len(gbuf):
+                gtag, gpos = _pb_read_varint(gbuf, gpos)
+                gf, gwt = gtag >> 3, gtag & 7
+                if gf == 1 and gwt == 2:
+                    nlen, gpos = _pb_read_varint(gbuf, gpos)
+                    nbuf = gbuf[gpos : gpos + nlen]
+                    gpos += nlen
+                    npos = 0
+                    op_type = ""
+                    has_embed = False
+                    embed_mode = 0
+                    ctx_str: Optional[str] = None
+                    while npos < len(nbuf):
+                        ntag, npos = _pb_read_varint(nbuf, npos)
+                        nf, nwt = ntag >> 3, ntag & 7
+                        if nf == 4 and nwt == 2:
+                            sl, npos = _pb_read_varint(nbuf, npos)
+                            op_type = nbuf[npos : npos + sl].decode("utf-8", errors="replace")
+                            npos += sl
+                        elif nf == 5 and nwt == 2:
+                            al, npos = _pb_read_varint(nbuf, npos)
+                            abuf = nbuf[npos : npos + al]
+                            npos += al
+                            apos = 0
+                            aname = ""
+                            ai: Optional[int] = None
+                            astr: Optional[str] = None
+                            while apos < len(abuf):
+                                atag, apos = _pb_read_varint(abuf, apos)
+                                af, awt = atag >> 3, atag & 7
+                                if af == 1 and awt == 2:
+                                    sl, apos = _pb_read_varint(abuf, apos)
+                                    aname = abuf[apos : apos + sl].decode("utf-8", errors="replace")
+                                    apos += sl
+                                elif af == 3 and awt == 0:
+                                    ai, apos = _pb_read_varint(abuf, apos)
+                                elif af == 4 and awt == 2:
+                                    sl, apos = _pb_read_varint(abuf, apos)
+                                    astr = abuf[apos : apos + sl].decode("utf-8", errors="replace")
+                                    apos += sl
+                                else:
+                                    apos = _pb_skip(abuf, apos, awt)
+                            if aname == "embed_mode" and ai is not None:
+                                has_embed = True
+                                embed_mode = ai
+                            elif aname == "ep_cache_context" and astr is not None:
+                                ctx_str = astr
+                        else:
+                            npos = _pb_skip(nbuf, npos, nwt)
+                    if op_type == "EPContext" and (not has_embed or embed_mode == 0):
+                        if not ctx_str:
+                            raise ValueError(f"EPContext(embed_mode=0) missing ep_cache_context in {onnx_path}")
+                        refs.add(ctx_str)
+                elif gf == 5 and gwt == 2:
+                    tlen, gpos = _pb_read_varint(gbuf, gpos)
+                    tbuf = gbuf[gpos : gpos + tlen]
+                    gpos += tlen
+                    tpos = 0
+                    data_loc = 0
+                    locs: List[str] = []
+                    while tpos < len(tbuf):
+                        ttag, tpos = _pb_read_varint(tbuf, tpos)
+                        tf, twt = ttag >> 3, ttag & 7
+                        if tf == 14 and twt == 0:
+                            data_loc, tpos = _pb_read_varint(tbuf, tpos)
+                        elif tf == 13 and twt == 2:
+                            el, tpos = _pb_read_varint(tbuf, tpos)
+                            ebuf = tbuf[tpos : tpos + el]
+                            tpos += el
+                            epos = 0
+                            ek = ""
+                            ev = ""
+                            while epos < len(ebuf):
+                                etag, epos = _pb_read_varint(ebuf, epos)
+                                ef, ewt = etag >> 3, etag & 7
+                                if ef in (1, 2) and ewt == 2:
+                                    sl, epos = _pb_read_varint(ebuf, epos)
+                                    sv = ebuf[epos : epos + sl].decode("utf-8", errors="replace")
+                                    epos += sl
+                                    if ef == 1:
+                                        ek = sv
+                                    else:
+                                        ev = sv
+                                else:
+                                    epos = _pb_skip(ebuf, epos, ewt)
+                            if ek == "location":
+                                locs.append(ev)
+                        else:
+                            tpos = _pb_skip(tbuf, tpos, twt)
+                    if data_loc == 1:
+                        if not locs:
+                            raise ValueError(f"EXTERNAL TensorProto missing location in {onnx_path}")
+                        refs.update(locs)
+                else:
+                    gpos = _pb_skip(gbuf, gpos, gwt)
+        else:
+            pos = _pb_skip(data, pos, wt)
+    if not saw_graph:
+        raise ValueError(f"ONNX file missing GraphProto: {onnx_path}")
+    return sorted(refs)
+
+
 def build_accel_bundle_manifest(
     out_dir: Path,
     target: HexagonTarget,
     jobs: Sequence[CompileJob],
     model_fp: str,
+    opt_mode: str = "3",
 ) -> Dict[str, Any]:
-    """Build runtime-verified `accel_bundle_manifest.json` binding model_fp + target_tag + SHA-256."""
+    """Build runtime-verified `accel_bundle_manifest.json` binding model_fp + target_tag + compile_options + SHA-256 of graphs and ALL referenced external weights."""
     subgraphs: Dict[str, Any] = {}
     for job in jobs:
         files: Dict[str, str] = {}
-        for p in _job_artifact_paths(out_dir, job):
+        job_paths = _job_artifact_paths(out_dir, job)
+        for p in job_paths:
+            if p.is_symlink() or not p.is_file():
+                raise ValueError(f"Refusing symlink or non-regular artifact: {p}")
+            if not _is_safe_bundle_filename(p.name):
+                raise ValueError(f"Unsafe artifact filename: {p.name}")
             files[p.name] = sha256_file(p)
-        subgraphs[job.subgraph] = {"files": files}
+
+        # Inspect every `.ctx.onnx` / `.pf16.ctx.onnx` protobuf for external weight references
+        # (`.ctx_qnn.bin`, `.onnx.data`, etc.) and ensure every single referenced file is present,
+        # safe, non-symlink, and SHA-256 bound!
+        for out_ctx in job.outputs:
+            if not out_ctx.exists():
+                raise FileNotFoundError(f"Expected compiled context missing: {out_ctx}")
+            for ext_name in extract_onnx_external_refs(out_ctx):
+                if not _is_safe_bundle_filename(ext_name):
+                    raise ValueError(f"Unsafe external weight reference {ext_name!r} in {out_ctx.name}")
+                ext_path = out_dir / ext_name
+                if ext_path.is_symlink() or not ext_path.is_file():
+                    raise FileNotFoundError(
+                        f"External weight {ext_name!r} referenced by {out_ctx.name} is missing or a symlink"
+                    )
+                files[ext_name] = sha256_file(ext_path)
+
+        subgraphs[job.subgraph] = {"files": dict(sorted(files.items()))}
     return {
         "schema_version": 1,
+        "runtime_abi": 3,
         "backend_id": "qnn",
         "target_tag": f"qnn:{target.name}",
         "model_fp": model_fp,
+        "compile_options": {
+            "htp_arch": target.name,
+            "opt_mode": str(opt_mode),
+            "fp16_precision": True,
+        },
         "subgraphs": subgraphs,
     }
 
@@ -483,6 +672,7 @@ def execute_jobs(
             target=target,
             jobs=jobs,
             model_fp=model_fp,
+            opt_mode=opt_mode,
         )
         bundle_path = out_dir / "accel_bundle_manifest.json"
         bfd, tmp_bundle = tempfile.mkstemp(
@@ -544,7 +734,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument(
         "--model-fp",
         default="",
-        help="Optional 32-hex model fingerprint to emit runtime-verified accel_bundle_manifest.json.",
+        help="32-hex model fingerprint (required for non-dry-run builds and --emit-bundle-manifest-only).",
+    )
+    p.add_argument(
+        "--emit-bundle-manifest-only",
+        action="store_true",
+        help="Emit/migrate accel_bundle_manifest.json for an existing compiled --out-dir without compiling.",
     )
     p.add_argument(
         "--dry-run",
@@ -572,8 +767,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     model_fp = args.model_fp.strip().lower()
-    if model_fp and not re.fullmatch(r"[0-9a-f]{32}", model_fp):
-        raise ValueError(f"--model-fp must be 32 lowercase hex characters (got {args.model_fp!r})")
+    if not re.fullmatch(r"[0-9a-f]{32}", model_fp):
+        raise ValueError(
+            f"--model-fp (32 lowercase hex characters) is required for ABI v3 runtime manifest verification (got {args.model_fp!r})"
+        )
+
+    if args.emit_bundle_manifest_only:
+        bundle = build_accel_bundle_manifest(
+            out_dir=args.out_dir,
+            target=target,
+            jobs=jobs,
+            model_fp=model_fp,
+            opt_mode=args.opt_mode,
+        )
+        bundle_path = args.out_dir / "accel_bundle_manifest.json"
+        bfd, tmp_bundle = tempfile.mkstemp(
+            dir=str(args.out_dir), prefix=".accel_bundle_manifest.", suffix=".tmp"
+        )
+        os.close(bfd)
+        try:
+            Path(tmp_bundle).write_text(json.dumps(bundle, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp_bundle, bundle_path)
+        except Exception:
+            if os.path.exists(tmp_bundle):
+                os.unlink(tmp_bundle)
+            raise
+        print(f"Wrote runtime bundle manifest: {bundle_path}", flush=True)
+        return 0
 
     execute_jobs(
         jobs=jobs,

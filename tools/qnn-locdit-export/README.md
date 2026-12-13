@@ -23,16 +23,28 @@ Do **not** maintain per-phone model folders. Compile once per Hexagon architectu
    python3 tools/qnn-locdit-export/export_real_locdit.py ...
    python3 tools/qnn-locdit-export/export_real_locenc.py ...
    ```
-2. **Offline compile with pinned QNN SDK (`onnxruntime-qnn==2.4.0` / QNN `2.48.x`)**:
+2. **Offline compile with pinned QNN SDK (`onnxruntime-qnn==2.4.0` / QNN `2.48.x`) and model fingerprint binding**:
    ```bash
    python3 tools/qnn-locdit-export/compile_htp_offline.py \
      --arch v79 \
      --in-dir /path/to/exported-onnx \
-     --out-dir /path/to/v79-ctx
+     --out-dir /path/to/v79-ctx \
+     --model-fp <32-hex-qtts-model-fingerprint>
    ```
    Use `--dry-run` to inspect the resolved compilation plan without QNN installed.
-3. **Stage compiled `.ctx.onnx` + `.ctx_qnn.bin`** into `assets/htp/` alongside matching
-   `libvoice_plugin_qnn.so` (v2 ABI) and `QNN 2.48.0` arm64-v8a runtime libraries.
+   To migrate an already-compiled legacy `assets/htp/` directory for ABI v3 without recompiling, run:
+   ```bash
+   python3 tools/qnn-locdit-export/compile_htp_offline.py \
+     --arch v79 \
+     --in-dir /path/to/exported-onnx \
+     --out-dir /path/to/existing-v79-ctx \
+     --model-fp <32-hex-qtts-model-fingerprint> \
+     --emit-bundle-manifest-only
+   ```
+3. **Stage compiled `.ctx.onnx`, `.ctx_qnn.bin`, and `accel_bundle_manifest.json`** into
+   `assets/accel/qnn/` (legacy `assets/htp/` is still accepted by `HtpAssetStaging.kt` when
+   `accel_bundle_manifest.json` is present) alongside `libvoice_plugin_qnn.so` (ABI v3) and
+   `QNN 2.48.0` arm64-v8a runtime libraries.
 
 ## Hard-Won Invariants (Do Not Break)
 

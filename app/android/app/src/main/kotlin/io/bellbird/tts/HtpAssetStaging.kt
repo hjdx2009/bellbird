@@ -72,6 +72,7 @@ internal fun isSafeManagedAssetName(name: String): Boolean {
         return false
     }
     return name.endsWith(".onnx", ignoreCase = true) ||
+        name.endsWith(".onnx.data", ignoreCase = true) ||
         name.endsWith(".bin", ignoreCase = true) ||
         name.endsWith(".json", ignoreCase = true)
 }
@@ -90,21 +91,15 @@ private fun atomicReplace(src: File, dst: File): Boolean {
         return false
     }
     return try {
-        try {
-            Files.move(
-                src.toPath(),
-                dst.toPath(),
-                StandardCopyOption.REPLACE_EXISTING,
-                StandardCopyOption.ATOMIC_MOVE,
-            )
-        } catch (_: AtomicMoveNotSupportedException) {
-            Files.move(
-                src.toPath(),
-                dst.toPath(),
-                StandardCopyOption.REPLACE_EXISTING,
-            )
-        }
+        Files.move(
+            src.toPath(),
+            dst.toPath(),
+            StandardCopyOption.REPLACE_EXISTING,
+            StandardCopyOption.ATOMIC_MOVE,
+        )
         true
+    } catch (_: AtomicMoveNotSupportedException) {
+        false
     } catch (_: IOException) {
         false
     }
@@ -172,9 +167,17 @@ private fun readBackendManifest(manifestFile: File): BackendManifest {
             corrupted = true
             continue
         }
+        if (entries.containsKey(name)) {
+            corrupted = true
+            continue
+        }
         entries[name] = StagedEntry(name, size, sha)
     }
-    return BackendManifest(stamp, entries, corrupted)
+    if (corrupted) {
+        // Never retain partial entries from a corrupted manifest for pruning or ownership.
+        return BackendManifest(stamp, emptyMap(), corrupted = true)
+    }
+    return BackendManifest(stamp, entries, corrupted = false)
 }
 
 private fun writeTextAtomic(dir: File, targetFile: File, tmpName: String, content: String): Boolean {
@@ -238,30 +241,19 @@ private fun pruneLegacyRootHtpFiles(
     logWarn: (String) -> Unit,
 ): Boolean {
     val legacyManifest = File(cacheDir, LEGACY_HTP_MANIFEST_NAME)
-    val manifestEntries = mutableSetOf<String>()
-    if (legacyManifest.exists()) {
-        if (legacyManifest.isFile && !isSymlink(legacyManifest)) {
-            val lines = try {
-                legacyManifest.readLines()
-            } catch (_: IOException) {
-                null
-            }
-            if (lines != null && lines.isNotEmpty() && lines.first().trim().isNotEmpty()) {
-                val parsed = lines.drop(1).map { it.trim() }.filter { it.isNotEmpty() }
-                // Only trust entries if EVERY non-blank line in the legacy manifest is a valid managed name.
-                if (parsed.all(::isSafeManagedAssetName)) {
-                    manifestEntries.addAll(parsed)
-                } else {
-                    logWarn("Corrupted legacy .htp_staged_manifest; restricting root cleanup to explicit allowlist")
-                }
-            }
-        }
+    if (legacyManifest.exists() && isSymlink(legacyManifest)) {
+        logWarn("Refusing symlink legacy .htp_staged_manifest")
+        return false
     }
 
-    val targets = (LEGACY_MANAGED_HTP_GRAPHS + manifestEntries).filter(::isSafeManagedAssetName)
+    // Strict allowlist ONLY: never trust arbitrary filenames (e.g. user.onnx/user.json)
+    // written inside an untrusted/corrupted `.htp_staged_manifest`.
     var allRemoved = true
-    for (name in targets) {
-        File(cacheDir, "$name.htp_stage.tmp").delete()
+    for (name in LEGACY_MANAGED_HTP_GRAPHS) {
+        val tmp = File(cacheDir, "$name.htp_stage.tmp")
+        if (tmp.exists() && !isSymlink(tmp)) {
+            tmp.delete()
+        }
         val f = File(cacheDir, name)
         if (f.exists() && !isSymlink(f)) {
             if (f.delete()) {
@@ -271,7 +263,10 @@ private fun pruneLegacyRootHtpFiles(
             }
         }
     }
-    File(cacheDir, "$LEGACY_HTP_MANIFEST_NAME.tmp").delete()
+    val legacyTmp = File(cacheDir, "$LEGACY_HTP_MANIFEST_NAME.tmp")
+    if (legacyTmp.exists() && !isSymlink(legacyTmp)) {
+        legacyTmp.delete()
+    }
     if (allRemoved && legacyManifest.exists() && !isSymlink(legacyManifest)) {
         if (!legacyManifest.delete()) {
             allRemoved = false
@@ -347,12 +342,22 @@ internal fun syncAccelAssets(
         if (!isSymlink(topManifest)) {
             topManifest.delete()
         }
-        File(cacheDir, "$ACCEL_STAGED_MANIFEST_NAME.tmp").delete()
+        val topTmp = File(cacheDir, "$ACCEL_STAGED_MANIFEST_NAME.tmp")
+        if (topTmp.exists() && !isSymlink(topTmp)) {
+            topTmp.delete()
+        }
         for (b in touchedBackends) {
             if (isValidBackendId(b)) {
                 val bDir = File(accelRoot, b)
                 if (bDir.isDirectory && !isSymlink(bDir)) {
-                    // Clean staged temp files and mark backend incomplete if files remain.
+                    val prevBeforeClean = readBackendManifest(File(bDir, ACCEL_BACKEND_MANIFEST_NAME))
+                    val knownManaged = buildSet {
+                        addAll(LEGACY_MANAGED_HTP_GRAPHS)
+                        if (!prevBeforeClean.corrupted) {
+                            addAll(prevBeforeClean.entries.keys)
+                        }
+                        backendAssets?.get(b)?.filter(::isSafeManagedAssetName)?.let(::addAll)
+                    }
                     bDir.listFiles()?.forEach { child ->
                         if (child.name.endsWith(STAGE_TMP_SUFFIX) && !isSymlink(child)) {
                             child.delete()
@@ -360,8 +365,9 @@ internal fun syncAccelAssets(
                     }
                     val okClean = deleteBackendTreeManaged(bDir)
                     if (!okClean) {
+                        // Never take ownership of unrelated user files on cleanup failure.
                         val remaining = bDir.listFiles()
-                            ?.filter { it.isFile && !isSymlink(it) && isSafeManagedAssetName(it.name) }
+                            ?.filter { it.isFile && !isSymlink(it) && it.name in knownManaged }
                             ?.mapNotNull { f ->
                                 sha256Hex(f)?.let { sha -> StagedEntry(f.name, f.length().coerceAtLeast(1L), sha) }
                             }
@@ -439,12 +445,22 @@ internal fun syncAccelAssets(
         logInfo("Pruned obsolete accelerator backend dir: $staleBackend")
     }
 
-    // Pure CPU APK (no active backend assets): remove top-level manifest and succeed cleanly.
+    // Pure CPU APK (no active backend assets): revoke top-level manifest strictly (fail closed if
+    // symlinked or undeletable!).
     if (normalized.isEmpty()) {
-        if (!isSymlink(topManifest)) {
-            topManifest.delete()
+        if (isSymlink(topManifest)) {
+            return@synchronized failClosed(
+                "Refusing symlink top-level .accel_staged_manifest in CPU-only mode",
+                emptySet(),
+            )
         }
-        if (accelRoot.isDirectory && accelRoot.list()?.isEmpty() == true) {
+        if (topManifest.exists() && !topManifest.delete()) {
+            return@synchronized failClosed(
+                "Failed to revoke stale .accel_staged_manifest in CPU-only mode",
+                emptySet(),
+            )
+        }
+        if (accelRoot.isDirectory && !isSymlink(accelRoot) && accelRoot.list()?.isEmpty() == true) {
             accelRoot.delete()
         }
         return@synchronized true
@@ -562,8 +578,12 @@ internal fun syncAccelAssets(
             logInfo("Staged accel asset: ${dst.absolutePath} (${entry.bytes} bytes)")
         }
 
-        // Phase 3: Prune obsolete managed files inside this backend directory.
-        val pruneTargets = (prev.entries.keys - activeSet).filter(::isSafeManagedAssetName)
+        // Phase 3: Prune obsolete managed files inside this backend directory (ONLY from an intact manifest).
+        val pruneTargets = if (!prev.corrupted) {
+            (prev.entries.keys - activeSet).filter(::isSafeManagedAssetName)
+        } else {
+            emptyList()
+        }
         for (stale in pruneTargets) {
             File(backendDir, "$stale$STAGE_TMP_SUFFIX").delete()
             val f = File(backendDir, stale)
@@ -625,10 +645,30 @@ internal fun syncHtpAssets(
  * `.accel_staged_manifest` so native init executes zero `dlopen`/`probe`.
  */
 internal fun resolveEffectiveCacheDir(baseCacheDir: File, syncOk: Boolean): File {
+    if (!baseCacheDir.isDirectory || isSymlink(baseCacheDir)) {
+        throw IOException("Refusing invalid or symlink base cache directory")
+    }
     if (syncOk) return baseCacheDir
     val fallback = File(baseCacheDir, CPU_FALLBACK_CACHE_DIR)
-    fallback.mkdirs()
-    // Belt-and-suspenders: ensure no manifest can ever exist inside `cpu_fallback`.
-    File(fallback, ACCEL_STAGED_MANIFEST_NAME).delete()
+    if (isSymlink(fallback)) {
+        throw IOException("Refusing symlink cpu_fallback cache directory")
+    }
+    if (!fallback.exists()) {
+        try {
+            Files.createDirectory(fallback.toPath())
+        } catch (e: IOException) {
+            throw IOException("Failed to create safe cpu_fallback directory: ${e.message}", e)
+        }
+    }
+    if (isSymlink(fallback) || !fallback.isDirectory) {
+        throw IOException("cpu_fallback path is not a safe regular directory")
+    }
+    val fbManifest = File(fallback, ACCEL_STAGED_MANIFEST_NAME)
+    if (isSymlink(fbManifest)) {
+        throw IOException("Refusing symlink manifest inside cpu_fallback")
+    }
+    if (fbManifest.exists() && !fbManifest.delete()) {
+        throw IOException("Failed to remove stale manifest inside cpu_fallback")
+    }
     return fallback
 }

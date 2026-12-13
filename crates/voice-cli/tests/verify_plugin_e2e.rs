@@ -81,7 +81,76 @@ fn verify_plugin_e2e_discovery_compliance_fault_crash_and_poison_fallback() {
     let template_so = dir.join("libvoice_plugin_template.so");
     compile_cpp_plugin(&template_src, &template_so, 16384);
 
-    // 1. Default static-only mode: PASSes static audit without executing untrusted plugin code.
+    // 0. Zero-execution security boundary: passing `--internal-case`, bogus `BELLBIRD_VERIFY_CTRL_FD`,
+    //    or default static-only mode MUST NEVER dlopen the plugin (constructor canary never created!).
+    let canary_file = dir.join("unauthorized_exec.canary");
+    let canary_src = dir.join("canary_plugin.cpp");
+    std::fs::write(
+        &canary_src,
+        format!(
+            r#"
+#include "voice_accel_plugin.h"
+#include <cstdio>
+#include <cstring>
+#define EXPORT __attribute__((visibility("default")))
+__attribute__((constructor)) static void on_load() {{
+  FILE* f = std::fopen("{}", "w");
+  if (f) {{ std::fputs("ran\n", f); std::fclose(f); }}
+}}
+extern "C" {{
+EXPORT int32_t voice_accel_probe_v3(const char*, const char*, VoiceAccelInfo*) {{ return VOICE_ACCEL_ERR_UNSUP; }}
+EXPORT int32_t voice_accel_open_v3(const char*, const char*, const uint8_t[16], const char*, const VoiceAccelOpenConfig*, void** o) {{ if (o) *o = nullptr; return VOICE_ACCEL_ERR_UNSUP; }}
+EXPORT int32_t voice_accel_run_v3(void*, const VoiceAccelRunParams*, const VoiceTensorIn*, uint32_t, const VoiceTensorOut*, uint32_t) {{ return VOICE_ACCEL_ERR_UNSUP; }}
+EXPORT void voice_accel_close_v3(void*) {{}}
+EXPORT const char* voice_accel_last_error_v3(void*) {{ return ""; }}
+}}
+"#,
+            canary_file.display()
+        ),
+    )
+    .unwrap();
+    let canary_so = dir.join("libvoice_plugin_canary.so");
+    compile_cpp_plugin(&canary_src, &canary_so, 16384);
+
+    let bin = env!("CARGO_BIN_EXE_voice-cli");
+    // 0a. Public CLI must reject `--internal-case` with exit=2 and ZERO execution.
+    let st_internal = Command::new(bin)
+        .args([
+            "verify-plugin",
+            canary_so.to_str().unwrap(),
+            "--internal-case",
+            "abi_probe_and_open_negatives",
+        ])
+        .output()
+        .expect("invoke verify-plugin --internal-case");
+    assert_eq!(st_internal.status.code(), Some(2));
+    assert!(
+        !canary_file.exists(),
+        "--internal-case executed plugin without authorization!"
+    );
+
+    // 0b. Bogus BELLBIRD_VERIFY_CTRL_FD without --execute must reject with exit=2 and ZERO execution.
+    let st_env = Command::new(bin)
+        .args(["verify-plugin", canary_so.to_str().unwrap()])
+        .env("BELLBIRD_VERIFY_CTRL_FD", "3")
+        .output()
+        .expect("invoke verify-plugin with spoofed CTRL_FD");
+    assert_eq!(st_env.status.code(), Some(2));
+    assert!(
+        !canary_file.exists(),
+        "spoofed BELLBIRD_VERIFY_CTRL_FD executed plugin without --execute!"
+    );
+
+    // 0c. Default static-only mode on canary plugin passes static audit with ZERO execution.
+    let (code_c_static, rep_c_static) = run_verify_cli(&[canary_so.to_str().unwrap()]);
+    assert_eq!(code_c_static, 0);
+    assert_eq!(rep_c_static["overall"], "STATIC_PASS_DYNAMIC_SKIPPED");
+    assert!(
+        !canary_file.exists(),
+        "static-only mode must never dlopen plugin!"
+    );
+
+    // 1. Default static-only mode on template: PASSes static audit without executing plugin code.
     let (code_static, rep_static) = run_verify_cli(&[template_so.to_str().unwrap()]);
     assert_eq!(code_static, 0);
     assert_eq!(rep_static["overall"], "STATIC_PASS_DYNAMIC_SKIPPED");
@@ -94,7 +163,26 @@ fn verify_plugin_e2e_discovery_compliance_fault_crash_and_poison_fallback() {
     assert_eq!(rep_exec["overall"], "PASS");
     assert_eq!(rep_exec["dynamic_checks"]["executed"], true);
     assert_eq!(rep_exec["dynamic_checks"]["failed"], 0);
+    assert_eq!(
+        rep_exec["dynamic_checks"]["mandatory_passed"],
+        rep_exec["dynamic_checks"]["mandatory_total"]
+    );
     assert!(rep_exec["dynamic_checks"]["passed"].as_u64().unwrap() >= 4);
+
+    // 2b. With a bogus `--ref-vel`, independent accuracy gate MUST FAIL!
+    let bad_ref = dir.join("bad_ref.bin");
+    let bad_ref_bytes: Vec<u8> = (0..512)
+        .flat_map(|i| ((i as f32) * -10.0 + 5.0).to_le_bytes())
+        .collect();
+    std::fs::write(&bad_ref, &bad_ref_bytes).unwrap();
+    let (code_bad_ref, rep_bad_ref) = run_verify_cli(&[
+        template_so.to_str().unwrap(),
+        "--execute",
+        "--ref-vel",
+        bad_ref.to_str().unwrap(),
+    ]);
+    assert_eq!(code_bad_ref, 1);
+    assert_eq!(rep_bad_ref["overall"], "FAIL");
 
     // 3. Faulty v3 plugin returning NaN: passes static ELF audit, FAILS `--execute`, AND
     //    poisons AccelBackendHealth when invoked through PluginLocDiTSolver -> CpuOnly fallback.

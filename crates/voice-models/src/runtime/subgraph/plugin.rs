@@ -10,7 +10,7 @@ use voice_hal::plugin_abi::{
 };
 use voice_hal::{ClusterThreadPool, DeviceProfile};
 
-use crate::voxcpm15::{sinusoidal_pos_emb, solve_cfm_euler_cfg};
+use crate::voxcpm15::{sinusoidal_pos_emb, solve_cfm_euler_cfg_guarded};
 
 use super::{
     select_execution_profile, validate_patch_encode_io, validate_patch_solve_io,
@@ -232,7 +232,7 @@ impl PatchDiffusionSolver for PluginLocDiTSolver {
         let name_sin_dt = c"sin_dt";
         let name_vel = c"vel_out";
 
-        let res = solve_cfm_euler_cfg(
+        let res = solve_cfm_euler_cfg_guarded(
             b,
             pd,
             input.init_noise,
@@ -242,6 +242,10 @@ impl PatchDiffusionSolver for PluginLocDiTSolver {
             vel_active,
             out_patches,
             cancel,
+            |step_fn| {
+                self.health
+                    .execute_guarded_result("LocDiT", &self.info.backend_name, cancel, step_fn)
+            },
             |t, dt, x_curr, vel_out| {
                 sinusoidal_pos_emb(t, DIT_TIME_EMB_DIM, 1000.0, sin_t);
                 let sin_dt_slice: &[f32] = if self.dit_mean_mode {
@@ -251,104 +255,112 @@ impl PatchDiffusionSolver for PluginLocDiTSolver {
                     sin_dt0.as_slice()
                 };
 
-                self.health
-                    .execute_guarded("LocDiT", &self.info.backend_name, cancel, || {
-                        if static_b == 1 {
-                            let inputs = [
-                                TensorIn::new(name_x, x_curr, 2, [p_u32, d_u32, 0, 0]),
-                                TensorIn::new(
-                                    name_mu,
-                                    &mu_pad[..total_mu],
-                                    2,
-                                    [DIT_MU_TOKENS as u32, DIT_TIME_EMB_DIM as u32, 0, 0],
-                                ),
-                                TensorIn::new(
-                                    name_cond,
-                                    &cond_pad[..total_x],
-                                    2,
-                                    [p_u32, d_u32, 0, 0],
-                                ),
-                                TensorIn::new(
-                                    name_sin_t,
-                                    sin_t.as_slice(),
-                                    2,
-                                    [1, DIT_TIME_EMB_DIM as u32, 0, 0],
-                                ),
-                                TensorIn::new(
-                                    name_sin_dt,
-                                    sin_dt_slice,
-                                    2,
-                                    [1, DIT_TIME_EMB_DIM as u32, 0, 0],
-                                ),
-                            ];
-                            let mut outputs = [TensorOut::new(
-                                name_vel,
-                                vel_out,
-                                2,
-                                [vel_p_u32, d_u32, 0, 0],
-                            )];
-                            self.handle
-                                .run(&params, &inputs, &mut outputs)
-                                .map_err(|e| e.to_string())?;
-                        } else {
-                            x_pad[..active_x].copy_from_slice(x_curr);
-                            x_pad[active_x..total_x].fill(0.0);
-                            let inputs = [
-                                TensorIn::new(
-                                    name_x,
-                                    &x_pad[..total_x],
-                                    3,
-                                    [static_b_u32, p_u32, d_u32, 0],
-                                ),
-                                TensorIn::new(
-                                    name_mu,
-                                    &mu_pad[..total_mu],
-                                    3,
-                                    [
-                                        static_b_u32,
-                                        DIT_MU_TOKENS as u32,
-                                        DIT_TIME_EMB_DIM as u32,
-                                        0,
-                                    ],
-                                ),
-                                TensorIn::new(
-                                    name_cond,
-                                    &cond_pad[..total_x],
-                                    3,
-                                    [static_b_u32, p_u32, d_u32, 0],
-                                ),
-                                TensorIn::new(
-                                    name_sin_t,
-                                    sin_t.as_slice(),
-                                    2,
-                                    [1, DIT_TIME_EMB_DIM as u32, 0, 0],
-                                ),
-                                TensorIn::new(
-                                    name_sin_dt,
-                                    sin_dt_slice,
-                                    2,
-                                    [1, DIT_TIME_EMB_DIM as u32, 0, 0],
-                                ),
-                            ];
-                            let mut outputs = [TensorOut::new(
-                                name_vel,
-                                &mut vel_pad[..total_vel],
-                                3,
-                                [static_b_u32, vel_p_u32, d_u32, 0],
-                            )];
-                            self.handle
-                                .run(&params, &inputs, &mut outputs)
-                                .map_err(|e| e.to_string())?;
-                            vel_out.copy_from_slice(&vel_pad[..active_vel]);
-                        }
-                        Ok(vel_out.iter().all(|v| v.is_finite()))
-                    })
+                // Pre-fill active output buffer with NaN sentinel so a buggy plugin returning OK
+                // without writing every output element is caught and poisoned immediately.
+                vel_out.fill(f32::NAN);
+
+                if static_b == 1 {
+                    let inputs = [
+                        TensorIn::new(name_x, x_curr, 2, [p_u32, d_u32, 0, 0]),
+                        TensorIn::new(
+                            name_mu,
+                            &mu_pad[..total_mu],
+                            2,
+                            [DIT_MU_TOKENS as u32, DIT_TIME_EMB_DIM as u32, 0, 0],
+                        ),
+                        TensorIn::new(
+                            name_cond,
+                            &cond_pad[..total_x],
+                            2,
+                            [p_u32, d_u32, 0, 0],
+                        ),
+                        TensorIn::new(
+                            name_sin_t,
+                            sin_t.as_slice(),
+                            2,
+                            [1, DIT_TIME_EMB_DIM as u32, 0, 0],
+                        ),
+                        TensorIn::new(
+                            name_sin_dt,
+                            sin_dt_slice,
+                            2,
+                            [1, DIT_TIME_EMB_DIM as u32, 0, 0],
+                        ),
+                    ];
+                    let mut outputs = [TensorOut::new(
+                        name_vel,
+                        vel_out,
+                        2,
+                        [vel_p_u32, d_u32, 0, 0],
+                    )];
+                    self.handle
+                        .run(&params, &inputs, &mut outputs)
+                        .map_err(|e| {
+                            TtsError::Internal(format!(
+                                "LocDiT plugin `{}` error: {e}",
+                                self.info.backend_name
+                            ))
+                        })?;
+                } else {
+                    x_pad[..active_x].copy_from_slice(x_curr);
+                    x_pad[active_x..total_x].fill(0.0);
+                    vel_pad[..active_vel].fill(f32::NAN);
+                    let inputs = [
+                        TensorIn::new(
+                            name_x,
+                            &x_pad[..total_x],
+                            3,
+                            [static_b_u32, p_u32, d_u32, 0],
+                        ),
+                        TensorIn::new(
+                            name_mu,
+                            &mu_pad[..total_mu],
+                            3,
+                            [
+                                static_b_u32,
+                                DIT_MU_TOKENS as u32,
+                                DIT_TIME_EMB_DIM as u32,
+                                0,
+                            ],
+                        ),
+                        TensorIn::new(
+                            name_cond,
+                            &cond_pad[..total_x],
+                            3,
+                            [static_b_u32, p_u32, d_u32, 0],
+                        ),
+                        TensorIn::new(
+                            name_sin_t,
+                            sin_t.as_slice(),
+                            2,
+                            [1, DIT_TIME_EMB_DIM as u32, 0, 0],
+                        ),
+                        TensorIn::new(
+                            name_sin_dt,
+                            sin_dt_slice,
+                            2,
+                            [1, DIT_TIME_EMB_DIM as u32, 0, 0],
+                        ),
+                    ];
+                    let mut outputs = [TensorOut::new(
+                        name_vel,
+                        &mut vel_pad[..total_vel],
+                        3,
+                        [static_b_u32, vel_p_u32, d_u32, 0],
+                    )];
+                    self.handle
+                        .run(&params, &inputs, &mut outputs)
+                        .map_err(|e| {
+                            TtsError::Internal(format!(
+                                "LocDiT plugin `{}` error: {e}",
+                                self.info.backend_name
+                            ))
+                        })?;
+                    vel_out.copy_from_slice(&vel_pad[..active_vel]);
+                }
+                Ok(())
             },
         );
-        if let Err(TtsError::Internal(_)) = &res {
-            // Ensure post-Euler non-finite state also poisons the accelerator backend cleanly.
-            self.health.poison();
-        }
         res
     }
 }
@@ -454,6 +466,7 @@ impl PatchEncoder for PluginPatchEncoder {
         )];
         self.health
             .execute_guarded("LocEnc", &self.info.backend_name, cancel, || {
+                out_lm_embed.fill(f32::NAN);
                 {
                     let mut outputs = [TensorOut::new(
                         name_out,
@@ -623,7 +636,8 @@ impl LmBackboneSession for PluginLmSession<'_> {
         self.parent
             .health
             .execute_guarded("BaseLM", &self.parent.info.backend_name, cancel, || {
-                let mut h_mid = [0.0f32; PluginLmBackbone::HIDDEN_DIM];
+                let mut h_mid = [f32::NAN; PluginLmBackbone::HIDDEN_DIM];
+                x_out.fill(f32::NAN);
                 {
                     let in0 = [
                         TensorIn::new(c"x_in", x_in, 3, [1, 1, h_dim, 0]),
@@ -686,6 +700,7 @@ impl LmBackboneSession for PluginLmSession<'_> {
         self.parent
             .health
             .execute_guarded("ResLM", &self.parent.info.backend_name, cancel, || {
+                x_out.fill(f32::NAN);
                 {
                     let ins = [TensorIn::new(c"x_in", x_in, 3, [1, 1, h_dim, 0])];
                     let mut outs = [TensorOut::new(c"x_out", x_out, 3, [1, 1, h_dim, 0])];
@@ -763,6 +778,8 @@ impl LmBackboneSession for PluginLmSession<'_> {
                 &self.parent.info.backend_name,
                 cancel,
                 || {
+                    mid_slice.fill(f32::NAN);
+                    out_slice.fill(f32::NAN);
                     {
                         let in0 = [
                             TensorIn::new(c"x_in", x_slice, 3, [1, c_u32, h_dim, 0]),
@@ -851,6 +868,7 @@ impl LmBackboneSession for PluginLmSession<'_> {
                 &self.parent.info.backend_name,
                 cancel,
                 || {
+                    out_slice.fill(f32::NAN);
                     {
                         let ins = [TensorIn::new(c"x_in", x_slice, 3, [1, c_u32, h_dim, 0])];
                         let mut outs =
@@ -877,16 +895,60 @@ const ACCEL_INCOMPLETE_STAMP: &str = "INCOMPLETE";
 
 /// Verify and parse the Android top-level `.accel_staged_manifest` inside `cache_dir`.
 ///
+fn is_safe_staged_asset_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.len() > 160
+        || name.starts_with('.')
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || name.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".onnx")
+        || lower.ends_with(".onnx.data")
+        || lower.ends_with(".bin")
+        || lower.ends_with(".json")
+}
+
+fn is_lower_hex_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_real_non_symlink_dir(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir())
+}
+
+fn is_real_non_symlink_file(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file())
+}
+
 /// Fail-closed rules (closes Android `cpu_fallback` plugin-escape):
-/// - Returns `None` if `cache_dir` ends with `cpu_fallback`, or if `.accel_staged_manifest` is
-///   missing, unreadable, empty, or stamped `INCOMPLETE`.
-/// - Every listed `backend_id` must pass `is_valid_backend_id` and have a committed, non-incomplete
-///   `cache_dir/accel/<backend_id>/.accel_backend_manifest` matching the top-level stamp.
+/// - Returns `None` if `cache_dir` ends with `cpu_fallback`, is a symlink, or if
+///   `.accel_staged_manifest` is missing, a symlink, unreadable, empty, or stamped `INCOMPLETE`.
+/// - Every listed `backend_id` must be unique, pass `is_valid_backend_id`, reside in a real
+///   non-symlink `cache_dir/accel/<backend_id>/` directory, and have a committed, non-symlink
+///   `.accel_backend_manifest` matching the top-level stamp with >= 1 unique, verified
+///   `<name>\t<size>\t<sha256>` file entry whose real non-symlink file matches `size`.
 pub fn parse_android_staged_manifest(cache_dir: &Path) -> Option<Vec<String>> {
+    use std::collections::HashSet;
+
     if cache_dir.file_name().and_then(|n| n.to_str()) == Some("cpu_fallback") {
         return None;
     }
+    if !is_real_non_symlink_dir(cache_dir) {
+        return None;
+    }
     let manifest_path = cache_dir.join(ACCEL_STAGED_MANIFEST_FILENAME);
+    if !is_real_non_symlink_file(&manifest_path) {
+        return None;
+    }
+    let accel_root = cache_dir.join("accel");
+    if !is_real_non_symlink_dir(&accel_root) {
+        return None;
+    }
     let content = std::fs::read_to_string(&manifest_path).ok()?;
     let mut lines = content.lines().map(str::trim);
     let stamp = lines.next()?;
@@ -894,6 +956,7 @@ pub fn parse_android_staged_manifest(cache_dir: &Path) -> Option<Vec<String>> {
         return None;
     }
     let mut backends = Vec::new();
+    let mut seen_backends = HashSet::new();
     for line in lines {
         if line.is_empty() {
             continue;
@@ -901,18 +964,56 @@ pub fn parse_android_staged_manifest(cache_dir: &Path) -> Option<Vec<String>> {
         if !voice_hal::plugin_abi::is_valid_backend_id(line) {
             return None;
         }
-        let backend_manifest = cache_dir
-            .join("accel")
-            .join(line)
-            .join(ACCEL_BACKEND_MANIFEST_FILENAME);
+        if !seen_backends.insert(line.to_string()) {
+            return None;
+        }
+        let backend_dir = accel_root.join(line);
+        if !is_real_non_symlink_dir(&backend_dir) {
+            return None;
+        }
+        let backend_manifest = backend_dir.join(ACCEL_BACKEND_MANIFEST_FILENAME);
+        if !is_real_non_symlink_file(&backend_manifest) {
+            return None;
+        }
         let b_content = std::fs::read_to_string(&backend_manifest).ok()?;
-        let b_stamp = b_content.lines().next().map(str::trim).unwrap_or("");
+        let mut b_lines = b_content.lines();
+        let b_stamp = b_lines.next().map(str::trim).unwrap_or("");
         if b_stamp != stamp {
             return None;
         }
-        if !backends.iter().any(|b| b == line) {
-            backends.push(line.to_string());
+        let mut entry_count = 0usize;
+        let mut seen_files = HashSet::new();
+        for raw_entry in b_lines {
+            let trimmed = raw_entry.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut cols = trimmed.split('\t');
+            let name = cols.next()?;
+            let size_str = cols.next()?;
+            let sha = cols.next()?;
+            if cols.next().is_some() {
+                return None;
+            }
+            let size: u64 = size_str.parse().ok()?;
+            if !is_safe_staged_asset_name(name)
+                || size == 0
+                || !is_lower_hex_sha256(sha)
+                || !seen_files.insert(name.to_string())
+            {
+                return None;
+            }
+            let asset_path = backend_dir.join(name);
+            let meta = std::fs::symlink_metadata(&asset_path).ok()?;
+            if !meta.file_type().is_file() || meta.len() != size {
+                return None;
+            }
+            entry_count += 1;
         }
+        if entry_count == 0 {
+            return None;
+        }
+        backends.push(line.to_string());
     }
     if backends.is_empty() {
         None
@@ -984,37 +1085,19 @@ pub fn resolve_voxcpm_accel_bundle(
             }
         }
 
-        let requested_tag: Option<&str> = match profile.npu.auth_policy {
-            AccelAuthPolicy::Denied { .. } => break,
-            AccelAuthPolicy::Authoritative {
-                backend_id: auth_backend,
-                target_tag: auth_tag,
-                ..
-            } => {
-                if backend_id == "qnn" {
-                    if auth_backend != "qnn" {
-                        continue;
-                    }
-                    if !profile.npu.fast_rpc_accessible {
-                        crate::diagnostics::log(|| {
-                            "[voice-hetero] FastRPC is not accessible; skipping qnn plugin before dlopen"
-                                .into()
-                        });
-                        continue;
-                    }
-                    Some(auth_tag)
-                } else if auth_backend == backend_id {
-                    Some(auth_tag)
-                } else {
-                    None
-                }
-            }
-            AccelAuthPolicy::AllowSelfProbe { .. } => {
-                if backend_id == "qnn" {
-                    // Never dlopen QNN on non-Qualcomm devices.
-                    continue;
-                }
-                None
+        let requested_tag: Option<&str> = match profile.npu.auth_policy.authorize_backend(
+            &backend_id,
+            profile.npu.fast_rpc_accessible,
+            None,
+        ) {
+            Ok(tag) => tag,
+            Err(reason) => {
+                crate::diagnostics::log(|| {
+                    format!(
+                        "[voice-hetero] skipping candidate plugin `{backend_id}` before dlopen ({reason})"
+                    )
+                });
+                continue;
             }
         };
 
@@ -1224,8 +1307,17 @@ pub fn resolve_voxcpm_htp_bundle(
     cache_dir: &Path,
     model_fp: [u8; 16],
     is_v2: bool,
+    dit_mean_mode: bool,
     config: &HtpOffloadConfig,
 ) -> VoxCpmHtpBundle {
-    resolve_voxcpm_accel_bundle(profile, cache_dir, model_fp, is_v2, false, config, None)
+    resolve_voxcpm_accel_bundle(
+        profile,
+        cache_dir,
+        model_fp,
+        is_v2,
+        dit_mean_mode,
+        config,
+        None,
+    )
 }
 

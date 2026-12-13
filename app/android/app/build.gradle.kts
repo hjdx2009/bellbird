@@ -35,21 +35,21 @@ android {
         }
     }
 
+    buildFeatures {
+        buildConfig = true
+    }
+
     androidResources {
         // Store built-in .qtts weights & optional accelerator graphs uncompressed for fast zero-copy/staging access.
         noCompress += listOf("qtts", "onnx", "bin")
     }
 
-    val hasAccelPlugin = file("src/main/jniLibs/arm64-v8a")
-        .listFiles()
-        ?.any { it.isFile && it.name.startsWith("libvoice_plugin_") && it.name.endsWith(".so") }
-        ?: false
     packaging {
         jniLibs {
-            // Pure CPU builds stay uncompressed & 16KB page-aligned in APK; any variant bundling
-            // one or more `libvoice_plugin_<backend>.so` extracts `.so` to nativeLibraryDir so
-            // `dladdr` sibling discovery and vendor runtimes (e.g. FastRPC Skel/Stub) work on disk.
-            useLegacyPackaging = hasAccelPlugin
+            // Pure CPU builds default to uncompressed 16KB page-aligned in APK; variant-aware
+            // `androidComponents.onVariants` below enables `useLegacyPackaging` per variant when
+            // that variant's resolved JNI sources bundle any `libvoice_plugin_<backend>.so`.
+            useLegacyPackaging = false
         }
     }
 
@@ -85,6 +85,39 @@ android {
 kotlin {
     compilerOptions {
         jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
+    }
+}
+
+androidComponents {
+    onVariants { variant ->
+        val jniDirs = buildList {
+            add(file("src/main/jniLibs"))
+            variant.buildType?.let { add(file("src/$it/jniLibs")) }
+            add(file("src/${variant.name}/jniLibs"))
+            variant.productFlavors.forEach { (_, flavor) -> add(file("src/$flavor/jniLibs")) }
+        }
+        val backendRegex = Regex("^libvoice_plugin_([a-z0-9_]{1,23})\\.so$")
+        val variantBackends = jniDirs
+            .map { File(it, "arm64-v8a") }
+            .filter { it.isDirectory }
+            .flatMap { dir ->
+                dir.listFiles()?.toList().orEmpty()
+            }
+            .mapNotNull { f ->
+                if (!f.isFile) null else backendRegex.matchEntire(f.name)?.groupValues?.get(1)
+            }
+            .distinct()
+            .sorted()
+
+        variant.packaging.jniLibs.useLegacyPackaging.set(variantBackends.isNotEmpty())
+        variant.buildConfigFields?.put(
+            "PACKAGED_ACCEL_BACKENDS",
+            com.android.build.api.variant.BuildConfigField(
+                "String",
+                "\"${variantBackends.joinToString(",")}\"",
+                "Variant-resolved packaged accelerator plugin backend IDs",
+            ),
+        )
     }
 }
 

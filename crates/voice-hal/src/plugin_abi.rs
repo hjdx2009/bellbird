@@ -620,6 +620,7 @@ impl AccelPluginLibrary {
             let (fn_probe, candidate_fbase) =
                 unsafe { resolve_symbol_with_fbase::<FnProbeV3>(dl_guard.0, so_path, "voice_accel_probe_v3")? };
             verify_dso_matches_candidate_path(candidate_fbase, so_path, "voice_accel_probe_v3")?;
+            unsafe { reject_legacy_exports_in_dso(dl_guard.0, so_path, candidate_fbase)? };
 
             let (fn_open, fn_run, fn_close, fn_last_error, fn_prepare_cache) = unsafe {
                 (
@@ -1075,17 +1076,33 @@ fn read_last_error(fn_last_error: FnLastErrorV3, handle: *mut c_void) -> String 
     if ptr.is_null() {
         return "no diagnostic message".to_string();
     }
-    let raw = unsafe { CStr::from_ptr(ptr) }.to_string_lossy();
-    let trimmed = raw.trim();
     const MAX_ERR_BYTES: usize = 512;
-    if trimmed.len() <= MAX_ERR_BYTES {
-        trimmed.to_string()
-    } else {
-        let mut end = MAX_ERR_BYTES;
-        while end > 0 && !trimmed.is_char_boundary(end) {
-            end -= 1;
+    // Bounded scan: never walk unbounded memory if a faulty plugin returns an unterminated string.
+    let mut scan_len = 0usize;
+    let mut truncated = false;
+    while scan_len < MAX_ERR_BYTES {
+        let byte = unsafe { *(ptr as *const u8).add(scan_len) };
+        if byte == 0 {
+            break;
         }
-        format!("{}...", &trimmed[..end])
+        scan_len += 1;
+    }
+    if scan_len == MAX_ERR_BYTES {
+        let next_byte = unsafe { *(ptr as *const u8).add(MAX_ERR_BYTES) };
+        if next_byte != 0 {
+            truncated = true;
+        }
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr as *const u8, scan_len) };
+    let raw = String::from_utf8_lossy(slice);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "no diagnostic message".to_string();
+    }
+    if truncated {
+        format!("{trimmed}...")
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -1149,26 +1166,57 @@ fn verify_dso_matches_candidate_path(
     };
     let cand_meta = std::fs::metadata(so_path)
         .map_err(|e| format!("failed to stat candidate plugin {}: {e}", so_path.display()))?;
-    if let Ok(res_meta) = std::fs::metadata(&resolved_path) {
-        if res_meta.dev() == cand_meta.dev() && res_meta.ino() == cand_meta.ino() {
-            return Ok(());
+    let res_meta = std::fs::metadata(&resolved_path).map_err(|e| {
+        format!(
+            "cannot verify DSO identity for `{sym_name}` (`{}` failed stat: {e})",
+            resolved_path.display()
+        )
+    })?;
+    if res_meta.dev() == cand_meta.dev() && res_meta.ino() == cand_meta.ino() {
+        return Ok(());
+    }
+    Err(format!(
+        "symbol `{sym_name}` resolved to `{}` instead of candidate DSO `{}`",
+        resolved_path.display(),
+        so_path.display()
+    ))
+}
+
+#[cfg(unix)]
+const LEGACY_ABI_SYMBOLS: &[&str] = &[
+    "voice_accel_probe",
+    "voice_accel_open",
+    "voice_accel_run",
+    "voice_accel_close",
+    "voice_accel_last_error",
+    "voice_accel_prepare_cache",
+    "voice_accel_probe_v2",
+    "voice_accel_open_v2",
+    "voice_accel_prepare_cache_v2",
+];
+
+#[cfg(unix)]
+unsafe fn reject_legacy_exports_in_dso(
+    dl: *mut c_void,
+    so_path: &Path,
+    expected_fbase: *mut c_void,
+) -> Result<(), String> {
+    for &legacy in LEGACY_ABI_SYMBOLS {
+        let c_name = CString::new(legacy).expect("static ASCII legacy symbol");
+        let ptr = libc::dlsym(dl, c_name.as_ptr());
+        if ptr.is_null() {
+            continue;
         }
-        return Err(format!(
-            "symbol `{sym_name}` resolved to `{}` instead of candidate DSO `{}`",
-            resolved_path.display(),
-            so_path.display()
-        ));
+        if let Ok((fbase, _)) = symbol_dso_info(ptr, legacy) {
+            if fbase == expected_fbase {
+                return Err(format!(
+                    "plugin `{}` exports forbidden legacy ABI symbol `{legacy}` alongside ABI v3",
+                    so_path.display()
+                ));
+            }
+        }
     }
-    // Fallback when `dli_fname` is a basename/SONAME: compare filename strictly.
-    if resolved_path.file_name() == so_path.file_name() {
-        Ok(())
-    } else {
-        Err(format!(
-            "symbol `{sym_name}` resolved to `{}` instead of candidate DSO `{}`",
-            resolved_path.display(),
-            so_path.display()
-        ))
-    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -1692,6 +1740,36 @@ mod tests {
             .err()
             .expect("missing prepare_cache_v3 must fail");
         assert!(err.contains("voice_accel_prepare_cache_v3"), "got: {err}");
+
+        // 6. Dual-export plugin (complete ABI v3 + legacy v2 symbol in the same DSO) must be rejected!
+        let dual_so = compile(
+            "dual.c",
+            "libvoice_plugin_dual.so",
+            r#"
+            #include "voice_accel_plugin.h"
+            #include <string.h>
+            int32_t voice_accel_probe_v2(const char* d, uint16_t a, void* o) { (void)d; (void)a; (void)o; return -1; }
+            int32_t voice_accel_probe_v3(const char* d, const char* t, VoiceAccelInfo* o) {
+                (void)d; (void)t; memset(o, 0, sizeof(*o));
+                o->abi_version = VOICE_ACCEL_ABI_VERSION; o->max_batch = 1;
+                strcpy(o->backend_id, "dual"); strcpy(o->target_tag, "dual:v1"); strcpy(o->backend_name, "dual-v1");
+                return VOICE_ACCEL_OK;
+            }
+            int32_t voice_accel_open_v3(const char* a, const char* b, const uint8_t c[16], const char* d, const VoiceAccelOpenConfig* e, void** f) {
+                (void)a; (void)b; (void)c; (void)d; (void)e; *f = NULL; return VOICE_ACCEL_ERR_UNSUP;
+            }
+            int32_t voice_accel_run_v3(void* h, const VoiceAccelRunParams* p, const VoiceTensorIn* i, uint32_t ni, const VoiceTensorOut* o, uint32_t no) {
+                (void)h; (void)p; (void)i; (void)ni; (void)o; (void)no; return VOICE_ACCEL_ERR_UNSUP;
+            }
+            void voice_accel_close_v3(void* h) { (void)h; }
+            const char* voice_accel_last_error_v3(void* h) { (void)h; return ""; }
+            "#,
+            &[],
+        );
+        let err = AccelPluginLibrary::load_plugin_file(&dual_so, &dir, Some("dual"), None)
+            .err()
+            .expect("dual-export v3+v2 plugin must fail");
+        assert!(err.contains("voice_accel_probe_v2"), "got: {err}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

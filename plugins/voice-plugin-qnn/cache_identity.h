@@ -7,6 +7,7 @@
 //   - full source ONNX graph bytes (+ external `.onnx.data` bytes if present)
 #pragma once
 
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -18,14 +19,35 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
 namespace voice_qnn {
 
+// Non-symlink regular-file open helper (O_NOFOLLOW prevents symlink traversal/swap attacks).
+inline int open_regular_nofollow(const std::string& path, struct stat* st_out) {
+    struct stat lst {};
+    if (::lstat(path.c_str(), &lst) != 0 || !S_ISREG(lst.st_mode)) {
+        return -1;
+    }
+    int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -1;
+    struct stat fst {};
+    if (::fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode) ||
+        fst.st_dev != lst.st_dev || fst.st_ino != lst.st_ino) {
+        ::close(fd);
+        return -1;
+    }
+    if (st_out) *st_out = fst;
+    return fd;
+}
+
 inline bool file_readable_regular(const std::string& path) {
-    struct stat st {};
-    return ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && ::access(path.c_str(), R_OK) == 0;
+    int fd = open_regular_nofollow(path, nullptr);
+    if (fd < 0) return false;
+    ::close(fd);
+    return true;
 }
 
 inline std::string join_path_simple(const std::string& dir, const std::string& name) {
@@ -93,53 +115,58 @@ public:
 
     bool update_file(const std::string& path) {
         struct stat st {};
-        if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
-        std::ifstream f(path, std::ios::binary);
-        if (!f) return false;
+        int fd = open_regular_nofollow(path, &st);
+        if (fd < 0) return false;
         std::vector<uint8_t> chunk(1u << 20);  // 1 MiB streaming buffer
+        bool ok = true;
         while (true) {
-            f.read(reinterpret_cast<char*>(chunk.data()), static_cast<std::streamsize>(chunk.size()));
-            const std::streamsize got = f.gcount();
+            const ssize_t got = ::read(fd, chunk.data(), chunk.size());
             if (got > 0) {
                 update(chunk.data(), static_cast<size_t>(got));
-            }
-            if (f.bad()) {
-                return false;
-            }
-            if (f.eof()) {
+            } else if (got == 0) {
+                break;
+            } else {
+                ok = false;
                 break;
             }
-            if (!f) {
-                return false;
-            }
         }
-        return true;
+        ::close(fd);
+        return ok;
     }
 
     bool update_file_fingerprint(const std::string& path) {
         struct stat st {};
-        if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+        int fd = open_regular_nofollow(path, &st);
+        if (fd < 0) return false;
         const uint64_t sz = static_cast<uint64_t>(st.st_size);
         uint8_t le[8];
         for (int i = 0; i < 8; ++i) le[i] = static_cast<uint8_t>((sz >> (8 * i)) & 0xFFu);
         update(le, 8);
-        std::ifstream f(path, std::ios::binary);
-        if (!f) return false;
         uint8_t sample[4096];
-        f.read(reinterpret_cast<char*>(sample), sizeof(sample));
-        if (f.bad()) return false;
-        const std::streamsize first_got = f.gcount();
+        const ssize_t first_got = ::read(fd, sample, sizeof(sample));
+        if (first_got < 0) {
+            ::close(fd);
+            return false;
+        }
         if (first_got > 0) update(sample, static_cast<size_t>(first_got));
         if (st.st_size > static_cast<off_t>(sizeof(sample))) {
-            f.clear();
-            f.seekg(st.st_size - static_cast<off_t>(sizeof(sample)), std::ios::beg);
-            if (!f) return false;
-            f.read(reinterpret_cast<char*>(sample), sizeof(sample));
-            if (f.bad()) return false;
-            const std::streamsize tail_got = f.gcount();
-            if (tail_got != static_cast<std::streamsize>(sizeof(sample))) return false;
-            update(sample, static_cast<size_t>(tail_got));
+            const off_t tail_off = st.st_size - static_cast<off_t>(sizeof(sample));
+            if (::lseek(fd, tail_off, SEEK_SET) != tail_off) {
+                ::close(fd);
+                return false;
+            }
+            size_t tail_read = 0;
+            while (tail_read < sizeof(sample)) {
+                const ssize_t r = ::read(fd, sample + tail_read, sizeof(sample) - tail_read);
+                if (r <= 0) {
+                    ::close(fd);
+                    return false;
+                }
+                tail_read += static_cast<size_t>(r);
+            }
+            update(sample, sizeof(sample));
         }
+        ::close(fd);
         return true;
     }
 
@@ -315,7 +342,15 @@ private:
     size_t pos_ = 0;
 
     void skip_ws() {
-        while (pos_ < s_.size() && std::isspace(static_cast<unsigned char>(s_[pos_]))) ++pos_;
+        // Strict RFC 8259 JSON whitespace only (space, tab, LF, CR).
+        while (pos_ < s_.size()) {
+            const char c = s_[pos_];
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+                ++pos_;
+            } else {
+                break;
+            }
+        }
     }
 
     bool parse_value(MiniJson* out, int depth) {
@@ -357,7 +392,8 @@ private:
         while (pos_ < s_.size()) {
             const char c = s_[pos_++];
             if (c == '"') return true;
-            if (static_cast<unsigned char>(c) < 0x20) return false;
+            const unsigned char uc = static_cast<unsigned char>(c);
+            if (uc < 0x20 || uc >= 0x7f) return false;  // strict printable ASCII subset
             if (c == '\\') {
                 if (pos_ >= s_.size()) return false;
                 const char esc = s_[pos_++];
@@ -382,8 +418,14 @@ private:
     bool parse_int(MiniJson* out) {
         const size_t start = pos_;
         if (s_[pos_] == '-') ++pos_;
-        if (pos_ >= s_.size() || !std::isdigit(static_cast<unsigned char>(s_[pos_]))) return false;
-        while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) ++pos_;
+        if (pos_ >= s_.size() || s_[pos_] < '0' || s_[pos_] > '9') return false;
+        // RFC 8259 forbids leading zeros (e.g. `01`, `-01`).
+        if (s_[pos_] == '0') {
+            ++pos_;
+            if (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') return false;
+        } else {
+            while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') ++pos_;
+        }
         if (pos_ < s_.size() && (s_[pos_] == '.' || s_[pos_] == 'e' || s_[pos_] == 'E')) {
             return false;
         }
@@ -456,9 +498,279 @@ private:
     }
 };
 
+// Read a non-symlink regular file into memory up to `max_bytes` via `O_NOFOLLOW`.
+inline bool read_regular_file_bounded(
+    const std::string& path,
+    size_t max_bytes,
+    std::string* out,
+    std::string* err_out
+) {
+    struct stat st {};
+    int fd = open_regular_nofollow(path, &st);
+    if (fd < 0) {
+        if (err_out) *err_out = "unreadable or symlink file: " + path;
+        return false;
+    }
+    if (st.st_size <= 0 || static_cast<uint64_t>(st.st_size) > static_cast<uint64_t>(max_bytes)) {
+        ::close(fd);
+        if (err_out) *err_out = "invalid file size: " + path;
+        return false;
+    }
+    const size_t expected = static_cast<size_t>(st.st_size);
+    out->assign(expected, '\0');
+    size_t got_total = 0;
+    while (got_total < expected) {
+        const ssize_t r = ::read(fd, &(*out)[got_total], expected - got_total);
+        if (r <= 0) {
+            ::close(fd);
+            if (err_out) *err_out = "short read on file: " + path;
+            return false;
+        }
+        got_total += static_cast<size_t>(r);
+    }
+    ::close(fd);
+    return true;
+}
+
+// Minimal bounds-checked protobuf wire scanner for ONNX ModelProto external file references:
+//   1. `EPContext` nodes with `embed_mode == 0` -> string attribute `ep_cache_context` (external `.bin`)
+//   2. `TensorProto` initializers with `data_location == 1` (EXTERNAL) -> `external_data["location"]`
+namespace pb_detail {
+
+inline bool read_varint(const uint8_t* data, size_t len, size_t* pos, uint64_t* out) {
+    uint64_t val = 0;
+    unsigned shift = 0;
+    while (*pos < len && shift < 64) {
+        const uint8_t b = data[(*pos)++];
+        val |= static_cast<uint64_t>(b & 0x7Fu) << shift;
+        if ((b & 0x80u) == 0u) {
+            *out = val;
+            return true;
+        }
+        shift += 7;
+    }
+    return false;
+}
+
+inline bool skip_field(const uint8_t* data, size_t len, size_t* pos, uint32_t wire_type) {
+    uint64_t v = 0;
+    switch (wire_type) {
+        case 0: return read_varint(data, len, pos, &v);
+        case 1:
+            if (len - *pos < 8) return false;
+            *pos += 8;
+            return true;
+        case 2:
+            if (!read_varint(data, len, pos, &v) || v > static_cast<uint64_t>(len - *pos)) return false;
+            *pos += static_cast<size_t>(v);
+            return true;
+        case 5:
+            if (len - *pos < 4) return false;
+            *pos += 4;
+            return true;
+        default:
+            return false;
+    }
+}
+
+inline bool read_bytes(const uint8_t* data, size_t len, size_t* pos, const uint8_t** ptr, size_t* n) {
+    uint64_t sz = 0;
+    if (!read_varint(data, len, pos, &sz) || sz > static_cast<uint64_t>(len - *pos)) return false;
+    *ptr = data + *pos;
+    *n = static_cast<size_t>(sz);
+    *pos += *n;
+    return true;
+}
+
+inline bool scan_tensor_proto(const uint8_t* data, size_t len, std::set<std::string>* out_refs) {
+    size_t pos = 0;
+    uint64_t data_location = 0;
+    std::vector<std::string> locations;
+    while (pos < len) {
+        uint64_t tag = 0;
+        if (!read_varint(data, len, &pos, &tag)) return false;
+        const uint32_t field = static_cast<uint32_t>(tag >> 3);
+        const uint32_t wt = static_cast<uint32_t>(tag & 7u);
+        if (field == 14 && wt == 0) {
+            if (!read_varint(data, len, &pos, &data_location)) return false;
+        } else if (field == 13 && wt == 2) {
+            const uint8_t* entry = nullptr;
+            size_t elen = 0;
+            if (!read_bytes(data, len, &pos, &entry, &elen)) return false;
+            size_t epos = 0;
+            std::string k, v;
+            while (epos < elen) {
+                uint64_t etag = 0;
+                if (!read_varint(entry, elen, &epos, &etag)) return false;
+                const uint32_t ef = static_cast<uint32_t>(etag >> 3);
+                const uint32_t ewt = static_cast<uint32_t>(etag & 7u);
+                if ((ef == 1 || ef == 2) && ewt == 2) {
+                    const uint8_t* sp = nullptr;
+                    size_t sl = 0;
+                    if (!read_bytes(entry, elen, &epos, &sp, &sl)) return false;
+                    if (ef == 1) k.assign(reinterpret_cast<const char*>(sp), sl);
+                    else v.assign(reinterpret_cast<const char*>(sp), sl);
+                } else {
+                    if (!skip_field(entry, elen, &epos, ewt)) return false;
+                }
+            }
+            if (k == "location") locations.push_back(v);
+        } else {
+            if (!skip_field(data, len, &pos, wt)) return false;
+        }
+    }
+    if (data_location == 1) {
+        if (locations.empty()) return false;
+        for (const auto& loc : locations) out_refs->insert(loc);
+    }
+    return true;
+}
+
+inline bool scan_node_proto(const uint8_t* data, size_t len, std::set<std::string>* out_refs) {
+    size_t pos = 0;
+    std::string op_type;
+    bool has_embed_mode = false;
+    int64_t embed_mode = 0;
+    bool has_ctx_str = false;
+    std::string ctx_str;
+    while (pos < len) {
+        uint64_t tag = 0;
+        if (!read_varint(data, len, &pos, &tag)) return false;
+        const uint32_t field = static_cast<uint32_t>(tag >> 3);
+        const uint32_t wt = static_cast<uint32_t>(tag & 7u);
+        if (field == 4 && wt == 2) {
+            const uint8_t* sp = nullptr;
+            size_t sl = 0;
+            if (!read_bytes(data, len, &pos, &sp, &sl)) return false;
+            op_type.assign(reinterpret_cast<const char*>(sp), sl);
+        } else if (field == 5 && wt == 2) {
+            const uint8_t* attr = nullptr;
+            size_t alen = 0;
+            if (!read_bytes(data, len, &pos, &attr, &alen)) return false;
+            size_t apos = 0;
+            std::string aname;
+            int64_t ai = 0;
+            bool has_i = false;
+            std::string as;
+            bool has_s = false;
+            while (apos < alen) {
+                uint64_t atag = 0;
+                if (!read_varint(attr, alen, &apos, &atag)) return false;
+                const uint32_t af = static_cast<uint32_t>(atag >> 3);
+                const uint32_t awt = static_cast<uint32_t>(atag & 7u);
+                if (af == 1 && awt == 2) {
+                    const uint8_t* sp = nullptr;
+                    size_t sl = 0;
+                    if (!read_bytes(attr, alen, &apos, &sp, &sl)) return false;
+                    aname.assign(reinterpret_cast<const char*>(sp), sl);
+                } else if (af == 3 && awt == 0) {
+                    uint64_t iv = 0;
+                    if (!read_varint(attr, alen, &apos, &iv)) return false;
+                    ai = static_cast<int64_t>(iv);
+                    has_i = true;
+                } else if (af == 4 && awt == 2) {
+                    const uint8_t* sp = nullptr;
+                    size_t sl = 0;
+                    if (!read_bytes(attr, alen, &apos, &sp, &sl)) return false;
+                    as.assign(reinterpret_cast<const char*>(sp), sl);
+                    has_s = true;
+                } else {
+                    if (!skip_field(attr, alen, &apos, awt)) return false;
+                }
+            }
+            if (aname == "embed_mode" && has_i) {
+                has_embed_mode = true;
+                embed_mode = ai;
+            } else if (aname == "ep_cache_context" && has_s) {
+                has_ctx_str = true;
+                ctx_str = as;
+            }
+        } else {
+            if (!skip_field(data, len, &pos, wt)) return false;
+        }
+    }
+    if (op_type == "EPContext" && (!has_embed_mode || embed_mode == 0)) {
+        if (!has_ctx_str || ctx_str.empty()) return false;
+        out_refs->insert(ctx_str);
+    }
+    return true;
+}
+
+inline bool scan_graph_proto(const uint8_t* data, size_t len, std::set<std::string>* out_refs) {
+    size_t pos = 0;
+    while (pos < len) {
+        uint64_t tag = 0;
+        if (!read_varint(data, len, &pos, &tag)) return false;
+        const uint32_t field = static_cast<uint32_t>(tag >> 3);
+        const uint32_t wt = static_cast<uint32_t>(tag & 7u);
+        if (field == 1 && wt == 2) {
+            const uint8_t* np = nullptr;
+            size_t nl = 0;
+            if (!read_bytes(data, len, &pos, &np, &nl)) return false;
+            if (!scan_node_proto(np, nl, out_refs)) return false;
+        } else if (field == 5 && wt == 2) {
+            const uint8_t* tp = nullptr;
+            size_t tl = 0;
+            if (!read_bytes(data, len, &pos, &tp, &tl)) return false;
+            if (!scan_tensor_proto(tp, tl, out_refs)) return false;
+        } else {
+            if (!skip_field(data, len, &pos, wt)) return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace pb_detail
+
+inline bool extract_onnx_external_refs(
+    const std::string& onnx_path,
+    std::set<std::string>* out_refs,
+    std::string* err_out
+) {
+    std::string raw;
+    if (!read_regular_file_bounded(onnx_path, 64u * 1024u * 1024u, &raw, err_out)) {
+        return false;
+    }
+    const uint8_t* data = reinterpret_cast<const uint8_t*>(raw.data());
+    const size_t len = raw.size();
+    size_t pos = 0;
+    bool saw_graph = false;
+    while (pos < len) {
+        uint64_t tag = 0;
+        if (!pb_detail::read_varint(data, len, &pos, &tag)) {
+            if (err_out) *err_out = "malformed ONNX protobuf header in " + onnx_path;
+            return false;
+        }
+        const uint32_t field = static_cast<uint32_t>(tag >> 3);
+        const uint32_t wt = static_cast<uint32_t>(tag & 7u);
+        if (field == 7 && wt == 2) {
+            const uint8_t* gp = nullptr;
+            size_t gl = 0;
+            if (!pb_detail::read_bytes(data, len, &pos, &gp, &gl) ||
+                !pb_detail::scan_graph_proto(gp, gl, out_refs)) {
+                if (err_out) *err_out = "malformed ONNX GraphProto in " + onnx_path;
+                return false;
+            }
+            saw_graph = true;
+        } else {
+            if (!pb_detail::skip_field(data, len, &pos, wt)) {
+                if (err_out) *err_out = "malformed ONNX field in " + onnx_path;
+                return false;
+            }
+        }
+    }
+    if (!saw_graph) {
+        if (err_out) *err_out = "ONNX file missing GraphProto: " + onnx_path;
+        return false;
+    }
+    return true;
+}
+
 // Verify `accel_bundle_manifest.json` in `bundle_dir` before opening any precompiled `.ctx.onnx`.
-// Enforces model_fp, backend_id, target_tag, subgraph_id, and full SHA-256 of every listed file
-// (including primary `.ctx.onnx`, optional `.pf16.ctx.onnx`, and `.bin` sidecars).
+// Enforces:
+//   - non-symlink regular files via O_NOFOLLOW for manifest, `.ctx.onnx`, `.pf16.ctx.onnx`, and all external weights;
+//   - model_fp, backend_id, target_tag, runtime_abi==3, compile_options.htp_arch, subgraph_id;
+//   - full SHA-256 of EVERY listed file AND every external reference parsed directly out of the `.ctx.onnx` / `.pf16.ctx.onnx` protobuf!
 inline bool verify_precompiled_bundle_manifest(
     const std::string& bundle_dir,
     const uint8_t      model_fp[16],
@@ -470,24 +782,11 @@ inline bool verify_precompiled_bundle_manifest(
     std::string*       err_out
 ) {
     const std::string manifest_path = join_path_simple(bundle_dir, "accel_bundle_manifest.json");
-    if (!file_readable_regular(manifest_path)) {
-        if (err_out) *err_out = "missing precompiled graph identity manifest: " + manifest_path;
-        return false;
-    }
-    struct stat st {};
-    if (::stat(manifest_path.c_str(), &st) != 0 || st.st_size <= 0 || st.st_size > 1024 * 1024) {
-        if (err_out) *err_out = "invalid manifest size: " + manifest_path;
-        return false;
-    }
-    std::ifstream f(manifest_path, std::ios::binary);
-    if (!f) {
-        if (err_out) *err_out = "failed to open manifest: " + manifest_path;
-        return false;
-    }
-    std::string raw(static_cast<size_t>(st.st_size), '\0');
-    f.read(&raw[0], st.st_size);
-    if (!f || f.gcount() != st.st_size) {
-        if (err_out) *err_out = "failed to read manifest: " + manifest_path;
+    std::string raw;
+    if (!read_regular_file_bounded(manifest_path, 1024u * 1024u, &raw, err_out)) {
+        if (err_out && err_out->empty()) {
+            *err_out = "missing precompiled graph identity manifest: " + manifest_path;
+        }
         return false;
     }
 
@@ -499,12 +798,18 @@ inline bool verify_precompiled_bundle_manifest(
     }
 
     const MiniJson* sv = root.get("schema_version");
+    const MiniJson* rabi = root.get("runtime_abi");
     const MiniJson* bid = root.get("backend_id");
     const MiniJson* ttag = root.get("target_tag");
     const MiniJson* mfp = root.get("model_fp");
+    const MiniJson* copts = root.get("compile_options");
     const MiniJson* sgs = root.get("subgraphs");
     if (!sv || sv->kind != MiniJson::Kind::Int || sv->int_val != 1) {
         if (err_out) *err_out = "accel_bundle_manifest.json: unsupported schema_version";
+        return false;
+    }
+    if (!rabi || rabi->kind != MiniJson::Kind::Int || rabi->int_val != 3) {
+        if (err_out) *err_out = "accel_bundle_manifest.json: missing or mismatched runtime_abi (expected 3)";
         return false;
     }
     if (!bid || bid->kind != MiniJson::Kind::String || bid->str_val != expected_backend_id) {
@@ -513,6 +818,18 @@ inline bool verify_precompiled_bundle_manifest(
     }
     if (!ttag || ttag->kind != MiniJson::Kind::String || ttag->str_val != expected_target_tag) {
         if (err_out) *err_out = "accel_bundle_manifest.json: target_tag mismatch";
+        return false;
+    }
+    if (!copts || copts->kind != MiniJson::Kind::Object) {
+        if (err_out) *err_out = "accel_bundle_manifest.json: missing compile_options object";
+        return false;
+    }
+    const MiniJson* opt_arch = copts->get("htp_arch");
+    const MiniJson* opt_fp16 = copts->get("fp16_precision");
+    if (!opt_arch || opt_arch->kind != MiniJson::Kind::String ||
+        (expected_backend_id + ":" + opt_arch->str_val) != expected_target_tag ||
+        !opt_fp16 || opt_fp16->kind != MiniJson::Kind::Bool) {
+        if (err_out) *err_out = "accel_bundle_manifest.json: compile_options htp_arch/fp16_precision mismatch";
         return false;
     }
     const std::string expected_fp = hex_fingerprint16(model_fp);
@@ -534,15 +851,40 @@ inline bool verify_precompiled_bundle_manifest(
         if (err_out) *err_out = "accel_bundle_manifest.json: missing files map for '" + subgraph_id + "'";
         return false;
     }
-    if (files->get(primary_ctx_filename) == nullptr) {
+    if (!is_safe_manifest_filename(primary_ctx_filename) || files->get(primary_ctx_filename) == nullptr) {
         if (err_out) *err_out = "accel_bundle_manifest.json: primary context '" + primary_ctx_filename + "' not listed";
         return false;
     }
-    if (!optional_pf16_filename.empty() && files->get(optional_pf16_filename) == nullptr) {
+    if (!optional_pf16_filename.empty() &&
+        (!is_safe_manifest_filename(optional_pf16_filename) || files->get(optional_pf16_filename) == nullptr)) {
         if (err_out) *err_out = "accel_bundle_manifest.json: sibling pf16 context '" + optional_pf16_filename + "' not listed";
         return false;
     }
 
+    // 1. Inspect the actual ONNX protobuf(s) to discover EVERY external weight/context reference
+    //    (e.g., `.ctx_qnn.bin` via EPContext embed_mode=0 or `.onnx.data` via TensorProto EXTERNAL).
+    //    Every single referenced file MUST be a safe filename AND explicitly listed in `files`!
+    std::set<std::string> required_external_refs;
+    if (!extract_onnx_external_refs(join_path_simple(bundle_dir, primary_ctx_filename), &required_external_refs, err_out)) {
+        return false;
+    }
+    if (!optional_pf16_filename.empty()) {
+        if (!extract_onnx_external_refs(join_path_simple(bundle_dir, optional_pf16_filename), &required_external_refs, err_out)) {
+            return false;
+        }
+    }
+    for (const auto& ext_ref : required_external_refs) {
+        if (!is_safe_manifest_filename(ext_ref)) {
+            if (err_out) *err_out = "accel_bundle_manifest.json: unsafe external reference '" + ext_ref + "' in ONNX graph";
+            return false;
+        }
+        if (files->get(ext_ref) == nullptr) {
+            if (err_out) *err_out = "accel_bundle_manifest.json: external weight '" + ext_ref + "' referenced by graph is missing from manifest";
+            return false;
+        }
+    }
+
+    // 2. Verify every declared file in `files` is a non-symlink regular file matching full SHA-256.
     for (const auto& kv : files->obj_val) {
         const std::string& fname = kv.first;
         const MiniJson& digest = kv.second;
@@ -554,7 +896,7 @@ inline bool verify_precompiled_bundle_manifest(
         }
         const std::string actual = sha256_file_hex(join_path_simple(bundle_dir, fname));
         if (actual.empty() || actual != digest.str_val) {
-            if (err_out) *err_out = "accel_bundle_manifest.json: SHA-256 mismatch for '" + fname + "'";
+            if (err_out) *err_out = "accel_bundle_manifest.json: SHA-256 mismatch or symlink for '" + fname + "'";
             return false;
         }
     }

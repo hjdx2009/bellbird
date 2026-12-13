@@ -201,9 +201,88 @@ class AccelAssetStagingTest {
                         copyAsset = { _, _, tmp -> tmp.writeText("1234") },
                     ),
                 )
+
+                // 5. Symlink cpu_fallback MUST throw IOException and NEVER delete target manifest!
+                val victimManifest = File(target, ".accel_staged_manifest").apply { writeText("DO_NOT_DELETE\n") }
+                File(cache, "cpu_fallback").deleteRecursively()
+                Files.createSymbolicLink(File(cache, "cpu_fallback").toPath(), target.toPath())
+                var threw = false
+                try {
+                    resolveEffectiveCacheDir(cache, syncOk = false)
+                } catch (_: IOException) {
+                    threw = true
+                }
+                assertTrue("resolveEffectiveCacheDir must reject symlink cpu_fallback", threw)
+                assertTrue("symlink target manifest must remain untouched", victimManifest.exists())
             } finally {
                 target.deleteRecursively()
             }
+        } finally {
+            cache.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun corruptedNewManifestAndForgedLegacyManifestNeverDeleteUserFilesAndSupportsOnnxData() {
+        val cache = newTempDir("bellbird_accel_corrupt_protect_")
+        try {
+            // 1. Forged legacy `.htp_staged_manifest` with clean header + user files MUST NOT delete them!
+            val rootUserOnnx = File(cache, "user.onnx").apply { writeText("USER_ONNX") }
+            val rootUserJson = File(cache, "user.json").apply { writeText("USER_JSON") }
+            File(cache, ".htp_staged_manifest").writeText("1:valid\nuser.onnx\nuser.json\n")
+
+            // 2. Corrupted backend manifest listing a user file before a malformed line MUST NOT prune it!
+            val qnnDir = File(cache, "accel/qnn").apply { mkdirs() }
+            val backendUserFile = File(qnnDir, "user_keep.onnx").apply { writeText("KEEP_IN_BACKEND") }
+            val sha = "a".repeat(64)
+            File(qnnDir, ".accel_backend_manifest").writeText(
+                "9:old\nuser_keep.onnx\t15\t$sha\nMALFORMED_LINE\n",
+            )
+
+            val ok = syncAccelAssets(
+                cacheDir = cache,
+                currentStamp = "40:900",
+                backendAssets = mapOf(
+                    "qnn" to listOf(
+                        "voxcpm2.locdit.b1.ctx.onnx",
+                        "voxcpm2.locdit.b1.onnx.data",
+                        "accel_bundle_manifest.json",
+                    ),
+                ),
+                expectedLength = { _, n ->
+                    when (n) {
+                        "voxcpm2.locdit.b1.ctx.onnx" -> 7L
+                        "voxcpm2.locdit.b1.onnx.data" -> 9L
+                        else -> 2L
+                    }
+                },
+                copyAsset = { _, n, tmp ->
+                    when (n) {
+                        "voxcpm2.locdit.b1.ctx.onnx" -> tmp.writeText("CTX_V40")
+                        "voxcpm2.locdit.b1.onnx.data" -> tmp.writeText("EXT_DATA!")
+                        else -> tmp.writeText("{}")
+                    }
+                },
+            )
+            assertTrue(ok)
+            assertEquals("USER_ONNX", rootUserOnnx.readText())
+            assertEquals("USER_JSON", rootUserJson.readText())
+            assertEquals("KEEP_IN_BACKEND", backendUserFile.readText())
+            assertEquals("EXT_DATA!", File(qnnDir, "voxcpm2.locdit.b1.onnx.data").readText())
+
+            // 3. Symlinked top-level manifest in empty-asset (CPU) mode MUST fail closed!
+            val decoy = File(cache, "decoy_manifest").apply { writeText("DECOY") }
+            File(cache, ".accel_staged_manifest").delete()
+            Files.createSymbolicLink(File(cache, ".accel_staged_manifest").toPath(), decoy.toPath())
+            val emptyRes = syncAccelAssets(
+                cacheDir = cache,
+                currentStamp = "41:950",
+                backendAssets = emptyMap(),
+                expectedLength = { _, _ -> -1L },
+                copyAsset = { _, _, _ -> },
+            )
+            assertFalse("symlinked top manifest must fail closed even on empty assets", emptyRes)
+            assertTrue("symlink target must not be deleted", decoy.exists())
         } finally {
             cache.deleteRecursively()
         }

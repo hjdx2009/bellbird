@@ -340,9 +340,46 @@ pub(crate) fn solve_cfm_euler_cfg<F>(
     vel_buf: &mut [f32],
     out_patches: &mut [f32],
     cancel: &CancelToken,
+    eval_velocity: F,
+) -> Result<(), TtsError>
+where
+    F: FnMut(f32, f32, &[f32], &mut [f32]) -> Result<(), TtsError>,
+{
+    solve_cfm_euler_cfg_guarded(
+        batch_size,
+        patch_elems,
+        init_noise,
+        n_timesteps,
+        cfg_value,
+        use_cfg_zero_star,
+        vel_buf,
+        out_patches,
+        cancel,
+        |f| f(),
+        eval_velocity,
+    )
+}
+
+/// Guarded variant of [`solve_cfm_euler_cfg`] where `step_guard` wraps velocity prediction,
+/// velocity finiteness verification, CFG-Zero*/Euler state update, and post-Euler state finiteness
+/// verification inside a single atomic critical section (preventing concurrent streams from
+/// entering a faulting accelerator before health poisoning completes).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_cfm_euler_cfg_guarded<G, F>(
+    batch_size: usize,
+    patch_elems: usize,
+    init_noise: &[f32],
+    n_timesteps: usize,
+    cfg_value: f32,
+    use_cfg_zero_star: bool,
+    vel_buf: &mut [f32],
+    out_patches: &mut [f32],
+    cancel: &CancelToken,
+    mut step_guard: G,
     mut eval_velocity: F,
 ) -> Result<(), TtsError>
 where
+    G: FnMut(&mut dyn FnMut() -> Result<(), TtsError>) -> Result<(), TtsError>,
     F: FnMut(f32, f32, &[f32], &mut [f32]) -> Result<(), TtsError>,
 {
     if batch_size == 0 || patch_elems == 0 {
@@ -399,45 +436,48 @@ where
         }
 
         if !(use_cfg_zero_star && step <= zero_init_steps) {
-            eval_velocity(t, dt, out_patches, vel_active)?;
-            if cancel.is_cancelled() {
-                return Err(TtsError::Cancelled);
-            }
-            if !vel_active.iter().all(|v| v.is_finite()) {
-                return Err(TtsError::Internal(
-                    "CFM velocity predictor produced non-finite output".into(),
-                ));
-            }
-
-            // Per-lane independent CFG-Zero* scaling & Euler step.
-            for b in 0..batch_size {
-                let v_base = b * 2 * patch_elems;
-                let pos = &vel_active[v_base..v_base + patch_elems];
-                let neg = &vel_active[v_base + patch_elems..v_base + 2 * patch_elems];
-                let x_lane = &mut out_patches[b * patch_elems..(b + 1) * patch_elems];
-
-                let st_star = if use_cfg_zero_star {
-                    cfg_zero_star_scale(pos, neg)
-                } else {
-                    1.0f32
-                };
-                if !st_star.is_finite() {
+            step_guard(&mut || {
+                eval_velocity(t, dt, out_patches, vel_active)?;
+                if cancel.is_cancelled() {
+                    return Err(TtsError::Cancelled);
+                }
+                if !vel_active.iter().all(|v| v.is_finite()) {
                     return Err(TtsError::Internal(
-                        "CFM CFG-Zero* produced non-finite scale".into(),
+                        "CFM velocity predictor produced non-finite output".into(),
                     ));
                 }
 
-                for j in 0..patch_elems {
-                    let neg_s = neg[j] * st_star;
-                    let dphi = neg_s + cfg_value * (pos[j] - neg_s);
-                    x_lane[j] -= dt * dphi;
+                // Per-lane independent CFG-Zero* scaling & Euler step.
+                for b in 0..batch_size {
+                    let v_base = b * 2 * patch_elems;
+                    let pos = &vel_active[v_base..v_base + patch_elems];
+                    let neg = &vel_active[v_base + patch_elems..v_base + 2 * patch_elems];
+                    let x_lane = &mut out_patches[b * patch_elems..(b + 1) * patch_elems];
+
+                    let st_star = if use_cfg_zero_star {
+                        cfg_zero_star_scale(pos, neg)
+                    } else {
+                        1.0f32
+                    };
+                    if !st_star.is_finite() {
+                        return Err(TtsError::Internal(
+                            "CFM CFG-Zero* produced non-finite scale".into(),
+                        ));
+                    }
+
+                    for j in 0..patch_elems {
+                        let neg_s = neg[j] * st_star;
+                        let dphi = neg_s + cfg_value * (pos[j] - neg_s);
+                        x_lane[j] -= dt * dphi;
+                    }
                 }
-            }
-            if !out_patches.iter().all(|v| v.is_finite()) {
-                return Err(TtsError::Internal(
-                    "CFM Euler update produced non-finite patch state".into(),
-                ));
-            }
+                if !out_patches.iter().all(|v| v.is_finite()) {
+                    return Err(TtsError::Internal(
+                        "CFM Euler update produced non-finite patch state".into(),
+                    ));
+                }
+                Ok(())
+            })?;
         }
 
         if cancel.is_cancelled() {

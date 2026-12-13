@@ -113,6 +113,51 @@ pub enum AccelAuthPolicy {
     AllowSelfProbe { vendor: &'static str },
 }
 
+impl AccelAuthPolicy {
+    /// Shared single-source-of-truth authorization gate used BOTH before `dlopen` during
+    /// candidate discovery and during final `ExecutionProfile` selection.
+    ///
+    /// - `Denied`: rejects every backend before `dlopen`.
+    /// - `Authoritative`: authorizes ONLY the single HAL-authorized `backend_id` (and exact
+    ///   `target_tag` once probed); any other backend is rejected before `dlopen`.
+    /// - `AllowSelfProbe`: rejects `qnn` before `dlopen` while allowing non-QNN backends to
+    ///   self-probe (`Ok(None)`).
+    pub fn authorize_backend(
+        self,
+        backend_id: &str,
+        fast_rpc_accessible: bool,
+        reported_target_tag: Option<&str>,
+    ) -> Result<Option<&'static str>, &'static str> {
+        match self {
+            Self::Denied { reason } => Err(reason),
+            Self::Authoritative {
+                backend_id: auth_backend,
+                target_tag: auth_tag,
+                ..
+            } => {
+                if backend_id != auth_backend {
+                    return Err("backend_not_authorized");
+                }
+                if backend_id == "qnn" && !fast_rpc_accessible {
+                    return Err("fast_rpc_inaccessible");
+                }
+                if let Some(tag) = reported_target_tag {
+                    if tag != auth_tag {
+                        return Err("target_conflict");
+                    }
+                }
+                Ok(Some(auth_tag))
+            }
+            Self::AllowSelfProbe { .. } => {
+                if backend_id == "qnn" {
+                    return Err("qnn_requires_hal_auth");
+                }
+                Ok(None)
+            }
+        }
+    }
+}
+
 /// Look up a `HexagonArchSpec` by numeric Hexagon generation (e.g. `69`, `73`, `75`, `79`, `81`).
 pub fn find_hexagon_arch(arch: u16) -> Option<&'static HexagonArchSpec> {
     HEXAGON_ARCH_SPECS.iter().find(|spec| spec.arch == arch)

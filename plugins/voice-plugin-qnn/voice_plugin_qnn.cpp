@@ -32,6 +32,7 @@
 
 #include <algorithm>
 #include <array>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -153,20 +154,27 @@ uint32_t kind_max_batch(SubgraphKind k) {
     return (k == SubgraphKind::LocDiTB4 || k == SubgraphKind::LocEncB4) ? kMaxBatch : 1u;
 }
 
-thread_local std::string g_last_error;
+constexpr size_t kLastErrorCap = 512;
+thread_local char g_last_error[kLastErrorCap] = "";
 
-void set_global_error(const std::string& msg) {
-    g_last_error = msg;
+void set_global_error_cstr(const char* msg) noexcept {
+    std::snprintf(g_last_error, kLastErrorCap, "%s", msg ? msg : "");
+}
+
+void set_global_error(const std::string& msg) noexcept {
+    set_global_error_cstr(msg.c_str());
 }
 
 bool file_readable(const std::string& path) {
-    struct stat st {};
-    return ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && ::access(path.c_str(), R_OK) == 0;
+    return voice_qnn::file_readable_regular(path);
 }
 
 bool file_nonempty(const std::string& path) {
     struct stat st {};
-    return ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
+    int fd = voice_qnn::open_regular_nofollow(path, &st);
+    if (fd < 0) return false;
+    ::close(fd);
+    return st.st_size > 0;
 }
 
 std::string join_path(const std::string& dir, const std::string& name) {
@@ -265,16 +273,6 @@ uint16_t validate_requested_htp_arch(
     return target_arch;
 }
 
-std::string hex_fingerprint(const uint8_t fp[16]) {
-    static constexpr char kHex[] = "0123456789abcdef";
-    std::string out(32, '0');
-    for (size_t i = 0; i < 16; ++i) {
-        out[2 * i] = kHex[(fp[i] >> 4) & 0x0F];
-        out[2 * i + 1] = kHex[fp[i] & 0x0F];
-    }
-    return out;
-}
-
 // Resolves QNN HTP performance mode string strictly from `perf_hint`; returns nullptr if unknown.
 const char* resolve_perf_mode(uint32_t perf_hint) {
     switch (perf_hint) {
@@ -303,23 +301,12 @@ bool all_finite(const float* data, size_t n) {
     return true;
 }
 
-size_t tensor_numel(uint32_t rank, const uint32_t dims[4]) {
-    if (rank == 0 || rank > 4) return 0;
-    size_t n = 1;
-    for (uint32_t i = 0; i < rank; ++i) {
-        if (dims[i] == 0) return 0;
-        const size_t d = static_cast<size_t>(dims[i]);
-        if (n > (static_cast<size_t>(-1) / d)) return 0;
-        n *= d;
-    }
-    return n;
-}
-
 int64_t ort_shape_numel(const std::vector<int64_t>& shape) {
     if (shape.empty()) return 0;
     int64_t n = 1;
     for (int64_t d : shape) {
         if (d <= 0) return -1;
+        if (n > LLONG_MAX / d) return -1;
         n *= d;
     }
     return n;
@@ -331,7 +318,7 @@ struct QnnPluginHandle {
     std::string subgraph_id;
     std::string runtime_dir;
     std::string model_path;
-    std::string last_error;
+    char last_error[kLastErrorCap] = "";
     uint16_t hexagon_arch = 0;
     std::mutex run_mu;
 
@@ -393,13 +380,18 @@ struct QnnPluginHandle {
     Ort::Value out_tensor{nullptr};
 };
 
-int32_t set_handle_error(QnnPluginHandle* h, int32_t code, const std::string& msg) {
-    VOICE_QNN_LOGW("%s", msg.c_str());
+int32_t set_handle_error_cstr(QnnPluginHandle* h, int32_t code, const char* msg) noexcept {
+    const char* safe = msg ? msg : "";
+    VOICE_QNN_LOGW("%s", safe);
     if (h != nullptr) {
-        h->last_error = msg;
+        std::snprintf(h->last_error, kLastErrorCap, "%s", safe);
     }
-    set_global_error(msg);
+    set_global_error_cstr(safe);
     return code;
+}
+
+int32_t set_handle_error(QnnPluginHandle* h, int32_t code, const std::string& msg) noexcept {
+    return set_handle_error_cstr(h, code, msg.c_str());
 }
 
 int32_t probe_internal(
@@ -486,25 +478,40 @@ int32_t run_locdit(
                 " unsupported (allowed 1.." + std::to_string(h->static_batch) + ")");
     }
 
+    if (n_in != 5u || n_out != 1u) {
+        return set_handle_error_cstr(
+            h, VOICE_ACCEL_ERR_INVALID,
+            "voice_accel_run_v3: LocDiT requires exact 5 inputs and 1 output");
+    }
     const VoiceTensorIn* t_x = nullptr;
     const VoiceTensorIn* t_mu = nullptr;
     const VoiceTensorIn* t_cond = nullptr;
     const VoiceTensorIn* t_sin_t = nullptr;
     const VoiceTensorIn* t_sin_dt = nullptr;
     for (uint32_t i = 0; i < n_in; ++i) {
-        if (inputs[i].name == nullptr || inputs[i].data == nullptr) continue;
-        if (std::strcmp(inputs[i].name, "x_in") == 0) t_x = &inputs[i];
-        else if (std::strcmp(inputs[i].name, "mu_in") == 0) t_mu = &inputs[i];
-        else if (std::strcmp(inputs[i].name, "cond_in") == 0) t_cond = &inputs[i];
-        else if (std::strcmp(inputs[i].name, "sin_t") == 0) t_sin_t = &inputs[i];
-        else if (std::strcmp(inputs[i].name, "sin_dt") == 0) t_sin_dt = &inputs[i];
+        if (inputs[i].name == nullptr || inputs[i].data == nullptr) {
+            return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "voice_accel_run_v3: NULL LocDiT input");
+        }
+        const VoiceTensorIn** slot = nullptr;
+        if (std::strcmp(inputs[i].name, "x_in") == 0) slot = &t_x;
+        else if (std::strcmp(inputs[i].name, "mu_in") == 0) slot = &t_mu;
+        else if (std::strcmp(inputs[i].name, "cond_in") == 0) slot = &t_cond;
+        else if (std::strcmp(inputs[i].name, "sin_t") == 0) slot = &t_sin_t;
+        else if (std::strcmp(inputs[i].name, "sin_dt") == 0) slot = &t_sin_dt;
+        else {
+            return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "voice_accel_run_v3: unknown LocDiT input");
+        }
+        if (*slot != nullptr) {
+            return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "voice_accel_run_v3: duplicate LocDiT input");
+        }
+        *slot = &inputs[i];
     }
 
-    const VoiceTensorOut* t_vel = nullptr;
-    for (uint32_t i = 0; i < n_out; ++i) {
-        if (outputs[i].name == nullptr || outputs[i].data == nullptr) continue;
-        if (std::strcmp(outputs[i].name, "vel_out") == 0) t_vel = &outputs[i];
+    if (outputs[0].name == nullptr || outputs[0].data == nullptr ||
+        std::strcmp(outputs[0].name, "vel_out") != 0) {
+        return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "voice_accel_run_v3: invalid LocDiT output descriptor");
     }
+    const VoiceTensorOut* t_vel = &outputs[0];
 
     if (t_x == nullptr || t_mu == nullptr || t_cond == nullptr ||
         t_sin_t == nullptr || t_sin_dt == nullptr || t_vel == nullptr) {
@@ -588,11 +595,12 @@ int32_t run_locdit(
             1);
 
         std::memcpy(t_vel->data, h->vel_buf.data(), copy_vel * sizeof(float));
-        h->last_error.clear();
+        h->last_error[0] = '\0';
         return VOICE_ACCEL_OK;
     } catch (const std::exception& e) {
-        return set_handle_error(h, VOICE_ACCEL_ERR_RUNTIME,
-                                std::string("voice_accel_run_v3(") + h->subgraph_id + "): " + e.what());
+        return set_handle_error_cstr(h, VOICE_ACCEL_ERR_RUNTIME, e.what());
+    } catch (...) {
+        return set_handle_error_cstr(h, VOICE_ACCEL_ERR_RUNTIME, "voice_accel_run_v3: unknown LocDiT exception");
     }
 }
 
@@ -615,32 +623,29 @@ int32_t run_locenc(
                 " unsupported (allowed 1.." + std::to_string(h->static_batch) + ")");
     }
 
-    const VoiceTensorIn* t_patch = nullptr;
-    for (uint32_t i = 0; i < n_in; ++i) {
-        if (inputs[i].name == nullptr || inputs[i].data == nullptr) continue;
-        if (std::strcmp(inputs[i].name, "patch_feat") == 0) t_patch = &inputs[i];
-    }
-
-    const VoiceTensorOut* t_embed = nullptr;
-    for (uint32_t i = 0; i < n_out; ++i) {
-        if (outputs[i].name == nullptr || outputs[i].data == nullptr) continue;
-        if (std::strcmp(outputs[i].name, "lm_embed") == 0) t_embed = &outputs[i];
-    }
-
-    if (t_patch == nullptr || t_embed == nullptr) {
-        return set_handle_error(
+    if (n_in != 1u || n_out != 1u ||
+        inputs[0].name == nullptr || inputs[0].data == nullptr ||
+        outputs[0].name == nullptr || outputs[0].data == nullptr ||
+        std::strcmp(inputs[0].name, "patch_feat") != 0 ||
+        std::strcmp(outputs[0].name, "lm_embed") != 0) {
+        return set_handle_error_cstr(
             h, VOICE_ACCEL_ERR_INVALID,
-            "voice_accel_run: missing required LocEnc tensor (need patch_feat, lm_embed)");
+            "voice_accel_run_v3: LocEnc requires exact 1 input (patch_feat) and 1 output (lm_embed)");
     }
+    const VoiceTensorIn* t_patch = &inputs[0];
+    const VoiceTensorOut* t_embed = &outputs[0];
 
     const size_t active_in = static_cast<size_t>(B) * kPatchElems;
     const size_t active_out = static_cast<size_t>(B) * kLmHiddenDim;
-    if (tensor_numel(t_patch->rank, t_patch->dims) != active_in ||
-        tensor_numel(t_embed->rank, t_embed->dims) != active_out) {
+    if (t_patch->rank != 3u || t_patch->dims[0] != B || t_patch->dims[1] != kPatchSize || t_patch->dims[2] != kFeatDim ||
+        t_embed->rank != 2u || t_embed->dims[0] != B || t_embed->dims[1] != kLmHiddenDim) {
         return set_handle_error(
             h, VOICE_ACCEL_ERR_INVALID,
-            "voice_accel_run(" + h->subgraph_id + "): LocEnc tensor shape mismatch for batch_size=" +
+            "voice_accel_run_v3(" + h->subgraph_id + "): LocEnc tensor shape mismatch for batch_size=" +
                 std::to_string(B));
+    }
+    if (!all_finite(t_patch->data, active_in)) {
+        return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "voice_accel_run_v3: non-finite LocEnc input");
     }
 
     std::lock_guard<std::mutex> lock(h->run_mu);
@@ -665,11 +670,12 @@ int32_t run_locenc(
             1);
 
         std::memcpy(t_embed->data, h->enc_out_buf.data(), active_out * sizeof(float));
-        h->last_error.clear();
+        h->last_error[0] = '\0';
         return VOICE_ACCEL_OK;
     } catch (const std::exception& e) {
-        return set_handle_error(h, VOICE_ACCEL_ERR_RUNTIME,
-                                std::string("voice_accel_run(") + h->subgraph_id + "): " + e.what());
+        return set_handle_error_cstr(h, VOICE_ACCEL_ERR_RUNTIME, e.what());
+    } catch (...) {
+        return set_handle_error_cstr(h, VOICE_ACCEL_ERR_RUNTIME, "voice_accel_run_v3: unknown LocEnc exception");
     }
 }
 
@@ -692,31 +698,38 @@ int32_t run_lm_shard(
                 " >= max_seq=" + std::to_string(kLmMaxSeq));
     }
 
+    const uint32_t expected_in = h->lm_has_rope ? 3u : 1u;
+    if (n_in != expected_in || n_out != 1u) {
+        return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "voice_accel_run_v3: LM shard tensor count mismatch");
+    }
     const VoiceTensorIn* t_x = nullptr;
     const VoiceTensorIn* t_cos = nullptr;
     const VoiceTensorIn* t_sin = nullptr;
     for (uint32_t i = 0; i < n_in; ++i) {
-        if (inputs[i].name == nullptr || inputs[i].data == nullptr) continue;
-        if (std::strcmp(inputs[i].name, "x_in") == 0) t_x = &inputs[i];
-        else if (std::strcmp(inputs[i].name, "cos_t") == 0) t_cos = &inputs[i];
-        else if (std::strcmp(inputs[i].name, "sin_t") == 0) t_sin = &inputs[i];
+        if (inputs[i].name == nullptr || inputs[i].data == nullptr) {
+            return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "voice_accel_run_v3: NULL LM input");
+        }
+        const VoiceTensorIn** slot = nullptr;
+        if (std::strcmp(inputs[i].name, "x_in") == 0) slot = &t_x;
+        else if (h->lm_has_rope && std::strcmp(inputs[i].name, "cos_t") == 0) slot = &t_cos;
+        else if (h->lm_has_rope && std::strcmp(inputs[i].name, "sin_t") == 0) slot = &t_sin;
+        else {
+            return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "voice_accel_run_v3: unknown LM input");
+        }
+        if (*slot != nullptr) {
+            return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "voice_accel_run_v3: duplicate LM input");
+        }
+        *slot = &inputs[i];
     }
 
-    const VoiceTensorOut* t_out = nullptr;
-    for (uint32_t i = 0; i < n_out; ++i) {
-        if (outputs[i].name == nullptr || outputs[i].data == nullptr) continue;
-        if (std::strcmp(outputs[i].name, "x_out") == 0) t_out = &outputs[i];
+    if (outputs[0].name == nullptr || outputs[0].data == nullptr ||
+        std::strcmp(outputs[0].name, "x_out") != 0) {
+        return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "voice_accel_run_v3: invalid LM output descriptor");
     }
+    const VoiceTensorOut* t_out = &outputs[0];
 
-    if (t_x == nullptr || t_out == nullptr) {
-        return set_handle_error(
-            h, VOICE_ACCEL_ERR_INVALID,
-            "voice_accel_run(" + h->subgraph_id + "): missing x_in or x_out");
-    }
-    if (h->lm_has_rope && (t_cos == nullptr || t_sin == nullptr)) {
-        return set_handle_error(
-            h, VOICE_ACCEL_ERR_INVALID,
-            "voice_accel_run(" + h->subgraph_id + "): missing cos_t or sin_t for RoPE LM shard");
+    if (t_x == nullptr || (h->lm_has_rope && (t_cos == nullptr || t_sin == nullptr))) {
+        return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "voice_accel_run_v3: missing required LM input");
     }
 
     if (t_x->rank != 3u || t_x->dims[0] != 1u || t_x->dims[2] != kLmHiddenDim ||
@@ -739,14 +752,21 @@ int32_t run_lm_shard(
             "voice_accel_run(" + h->subgraph_id + "): pos+seq_len (" + std::to_string(pos) + "+" +
                 std::to_string(seq_len) + ") exceeds max_seq=" + std::to_string(kLmMaxSeq));
     }
+    if (!all_finite(t_x->data, static_cast<size_t>(seq_len) * kLmHiddenDim)) {
+        return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "voice_accel_run_v3: non-finite LM x_in");
+    }
     if (h->lm_has_rope) {
-        const size_t expected_rope = static_cast<size_t>(seq_len) * kLmHeadDim;
-        if (tensor_numel(t_cos->rank, t_cos->dims) != expected_rope ||
-            tensor_numel(t_sin->rank, t_sin->dims) != expected_rope) {
-            return set_handle_error(
+        if (t_cos->rank != 4u || t_cos->dims[0] != 1u || t_cos->dims[1] != 1u ||
+            t_cos->dims[2] != seq_len || t_cos->dims[3] != kLmHeadDim ||
+            t_sin->rank != 4u || t_sin->dims[0] != 1u || t_sin->dims[1] != 1u ||
+            t_sin->dims[2] != seq_len || t_sin->dims[3] != kLmHeadDim) {
+            return set_handle_error_cstr(
                 h, VOICE_ACCEL_ERR_INVALID,
-                "voice_accel_run(" + h->subgraph_id + "): cos_t/sin_t numel mismatch for seq_len=" +
-                    std::to_string(seq_len));
+                "voice_accel_run_v3: cos_t/sin_t must be rank-4 [1, 1, seq_len, 128]");
+        }
+        const size_t expected_rope = static_cast<size_t>(seq_len) * kLmHeadDim;
+        if (!all_finite(t_cos->data, expected_rope) || !all_finite(t_sin->data, expected_rope)) {
+            return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "voice_accel_run_v3: non-finite RoPE cos_t/sin_t");
         }
     }
 
@@ -882,11 +902,12 @@ int32_t run_lm_shard(
             }
         }
 
-        h->last_error.clear();
+        h->last_error[0] = '\0';
         return VOICE_ACCEL_OK;
     } catch (const std::exception& e) {
-        return set_handle_error(h, VOICE_ACCEL_ERR_RUNTIME,
-                                std::string("voice_accel_run(") + h->subgraph_id + "): " + e.what());
+        return set_handle_error_cstr(h, VOICE_ACCEL_ERR_RUNTIME, e.what());
+    } catch (...) {
+        return set_handle_error_cstr(h, VOICE_ACCEL_ERR_RUNTIME, "voice_accel_run_v3: unknown LM exception");
     }
 }
 
@@ -910,10 +931,10 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_probe_v3(
         }
         return rc;
     } catch (const std::exception& e) {
-        set_global_error(std::string("voice_accel_probe_v3: ") + e.what());
+        set_global_error_cstr(e.what());
         return VOICE_ACCEL_ERR_RUNTIME;
     } catch (...) {
-        set_global_error("voice_accel_probe_v3: unknown C++ exception");
+        set_global_error_cstr("voice_accel_probe_v3: unknown C++ exception");
         return VOICE_ACCEL_ERR_RUNTIME;
     }
 }
@@ -924,39 +945,40 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_prepare_cache_v3(
     const char* out_ctx_path,
     uint32_t    opt_level
 ) {
-    if (runtime_dir == nullptr || runtime_dir[0] == '\0' ||
-        source_path == nullptr || source_path[0] == '\0' ||
-        out_ctx_path == nullptr || out_ctx_path[0] == '\0') {
-        set_global_error("voice_accel_prepare_cache: invalid NULL/empty argument");
-        return VOICE_ACCEL_ERR_INVALID;
-    }
-
-    const std::string rdir(runtime_dir);
-    const std::string src(source_path);
-    const std::string dst(out_ctx_path);
-
-    if (!file_readable(src)) {
-        set_global_error("voice_accel_prepare_cache: source graph unreadable: " + src);
-        return VOICE_ACCEL_ERR_IO;
-    }
-    if (!file_readable(join_path(rdir, "libQnnHtp.so")) ||
-        !file_readable(join_path(rdir, "libQnnHtpPrepare.so"))) {
-        set_global_error("voice_accel_prepare_cache: libQnnHtp.so or libQnnHtpPrepare.so missing in " + rdir);
-        return VOICE_ACCEL_ERR_UNSUP;
-    }
-
-    ensure_parent_dir(dst);
-    std::string adsp_err;
-    if (!configure_adsp_env(rdir, &adsp_err)) {
-        set_global_error("voice_accel_prepare_cache: " + adsp_err);
-        return VOICE_ACCEL_ERR_RUNTIME;
-    }
-
-    const uint32_t clamped_opt = (opt_level == 0u) ? 3u : std::min<uint32_t>(opt_level, 3u);
-    const std::string tmp_path = dst + ".tmp." + std::to_string(static_cast<long>(::getpid())) + ".onnx";
-    ::unlink(tmp_path.c_str());
-
+    std::string tmp_path;
     try {
+        if (runtime_dir == nullptr || runtime_dir[0] == '\0' ||
+            source_path == nullptr || source_path[0] == '\0' ||
+            out_ctx_path == nullptr || out_ctx_path[0] == '\0') {
+            set_global_error_cstr("voice_accel_prepare_cache_v3: invalid NULL/empty argument");
+            return VOICE_ACCEL_ERR_INVALID;
+        }
+
+        const std::string rdir(runtime_dir);
+        const std::string src(source_path);
+        const std::string dst(out_ctx_path);
+
+        if (!file_readable(src)) {
+            set_global_error("voice_accel_prepare_cache_v3: source graph unreadable: " + src);
+            return VOICE_ACCEL_ERR_IO;
+        }
+        if (!file_readable(join_path(rdir, "libQnnHtp.so")) ||
+            !file_readable(join_path(rdir, "libQnnHtpPrepare.so"))) {
+            set_global_error("voice_accel_prepare_cache_v3: libQnnHtp.so or libQnnHtpPrepare.so missing in " + rdir);
+            return VOICE_ACCEL_ERR_UNSUP;
+        }
+
+        ensure_parent_dir(dst);
+        std::string adsp_err;
+        if (!configure_adsp_env(rdir, &adsp_err)) {
+            set_global_error("voice_accel_prepare_cache_v3: " + adsp_err);
+            return VOICE_ACCEL_ERR_RUNTIME;
+        }
+
+        const uint32_t clamped_opt = (opt_level == 0u) ? 3u : std::min<uint32_t>(opt_level, 3u);
+        tmp_path = dst + ".tmp." + std::to_string(static_cast<long>(::getpid())) + ".onnx";
+        ::unlink(tmp_path.c_str());
+
         Ort::SessionOptions opts;
         opts.SetIntraOpNumThreads(1);
         opts.SetInterOpNumThreads(1);
@@ -981,25 +1003,25 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_prepare_cache_v3(
 
         if (!file_nonempty(tmp_path)) {
             ::unlink(tmp_path.c_str());
-            set_global_error("voice_accel_prepare_cache: QNN EP did not produce context binary at " + tmp_path);
+            set_global_error("voice_accel_prepare_cache_v3: QNN EP did not produce context binary at " + tmp_path);
             return VOICE_ACCEL_ERR_RUNTIME;
         }
 
         if (::rename(tmp_path.c_str(), dst.c_str()) != 0) {
             ::unlink(tmp_path.c_str());
-            set_global_error("voice_accel_prepare_cache: atomic rename failed to " + dst);
+            set_global_error("voice_accel_prepare_cache_v3: atomic rename failed to " + dst);
             return VOICE_ACCEL_ERR_IO;
         }
 
-        set_global_error("");
+        set_global_error_cstr("");
         return VOICE_ACCEL_OK;
     } catch (const std::exception& e) {
-        ::unlink(tmp_path.c_str());
-        set_global_error(std::string("voice_accel_prepare_cache_v3: ") + e.what());
+        if (!tmp_path.empty()) ::unlink(tmp_path.c_str());
+        set_global_error_cstr(e.what());
         return VOICE_ACCEL_ERR_RUNTIME;
     } catch (...) {
-        ::unlink(tmp_path.c_str());
-        set_global_error("voice_accel_prepare_cache_v3: unknown C++ exception");
+        if (!tmp_path.empty()) ::unlink(tmp_path.c_str());
+        set_global_error_cstr("voice_accel_prepare_cache_v3: unknown C++ exception");
         return VOICE_ACCEL_ERR_RUNTIME;
     }
 }
@@ -1012,151 +1034,157 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
     const VoiceAccelOpenConfig* config,
     void**                      out_handle
 ) {
-    if (out_handle != nullptr) {
-        *out_handle = nullptr;
-    }
-    if (runtime_dir == nullptr || runtime_dir[0] == '\0' ||
-        model_fp == nullptr ||
-        subgraph_id == nullptr || subgraph_id[0] == '\0' ||
-        config == nullptr ||
-        out_handle == nullptr) {
-        set_global_error("voice_accel_open_v3: invalid NULL/empty argument");
-        return VOICE_ACCEL_ERR_INVALID;
-    }
-
-    if (config->abi_version != VOICE_ACCEL_ABI_VERSION) {
-        set_global_error("voice_accel_open_v3: unsupported config abi_version=" +
-                         std::to_string(config->abi_version) + " (expected " +
-                         std::to_string(VOICE_ACCEL_ABI_VERSION) + ")");
-        return VOICE_ACCEL_ERR_UNSUP;
-    }
-    if (config->flags != 0u || config->reserved != 0u) {
-        set_global_error("voice_accel_open_v3: non-zero config.flags/reserved");
-        return VOICE_ACCEL_ERR_INVALID;
-    }
-    if (::strnlen(config->target_tag, sizeof(config->target_tag)) == sizeof(config->target_tag)) {
-        set_global_error("voice_accel_open_v3: config.target_tag missing NUL terminator");
-        return VOICE_ACCEL_ERR_INVALID;
-    }
-    const char* init_perf = resolve_perf_mode(config->initial_perf_hint);
-    if (init_perf == nullptr) {
-        set_global_error("voice_accel_open_v3: invalid initial_perf_hint=" +
-                         std::to_string(config->initial_perf_hint));
-        return VOICE_ACCEL_ERR_INVALID;
-    }
-
-    const std::string sg(subgraph_id);
-    SubgraphKind kind = SubgraphKind::LocDiTB1;
-    if (!parse_subgraph_kind(sg, &kind)) {
-        set_global_error("voice_accel_open_v3: unsupported subgraph_id '" + sg + "'");
-        return VOICE_ACCEL_ERR_UNSUP;
-    }
-
-    VoiceAccelInfo info{};
-    std::string probe_err;
-    int32_t prc = probe_internal(runtime_dir, config->target_tag, &info, &probe_err);
-    if (prc != VOICE_ACCEL_OK) {
-        set_global_error(probe_err);
-        return prc;
-    }
-    uint16_t probed_arch = 0;
-    if (!parse_qnn_target_tag(info.target_tag, &probed_arch)) {
-        set_global_error("voice_accel_open_v3: invalid probed target_tag");
-        return VOICE_ACCEL_ERR_RUNTIME;
-    }
-
-    const std::string rdir(runtime_dir);
-    const std::string cdir = (cache_dir != nullptr) ? std::string(cache_dir) : std::string();
-    const std::string fp_hex = hex_fingerprint(model_fp);
-
-    std::string adsp_err;
-    if (!configure_adsp_env(rdir, &adsp_err)) {
-        set_global_error("voice_accel_open_v2: " + adsp_err);
-        return VOICE_ACCEL_ERR_RUNTIME;
-    }
-
-    const std::string rt_ctx = join_path(rdir, sg + ".ctx.onnx");
-    const std::string cdir_ctx = cdir.empty() ? std::string() : join_path(cdir, sg + ".ctx.onnx");
-    const std::string rt_onnx = join_path(rdir, sg + ".onnx");
-    const std::string cdir_onnx = cdir.empty() ? std::string() : join_path(cdir, sg + ".onnx");
-
-    // Locate the active source ONNX graph (if shipped) so we can bind the compiled QNN context
-    // cache strictly to the exact graph bytes + external weights + arch + runtime identity.
-    std::string src_onnx;
-    if (file_nonempty(rt_onnx)) {
-        src_onnx = rt_onnx;
-    } else if (!cdir_onnx.empty() && file_nonempty(cdir_onnx)) {
-        src_onnx = cdir_onnx;
-    }
-
-    std::string load_path;
-    if (!src_onnx.empty()) {
-        const std::string graph_id = voice_qnn::compute_graph_export_identity(
-            rdir, model_fp, sg, probed_arch, static_cast<uint32_t>(ORT_API_VERSION), src_onnx);
-        if (graph_id.empty()) {
-            set_global_error("voice_accel_open_v3: failed to hash source ONNX graph: " + src_onnx);
-            return VOICE_ACCEL_ERR_IO;
+    try {
+        if (out_handle != nullptr) {
+            *out_handle = nullptr;
         }
-
-        if (!cdir.empty()) {
-            const std::string fname =
-                voice_qnn::build_qnn_cache_filename(model_fp, sg, probed_arch, graph_id);
-            const std::string ctx_cache_path = join_path(cdir, fname);
-            if (file_nonempty(ctx_cache_path)) {
-                load_path = ctx_cache_path;
-            } else {
-                if ((info.flags & VOICE_ACCEL_FLAG_PREPARE) == 0u) {
-                    set_global_error("voice_accel_open_v3: cache miss for graph identity " + graph_id +
-                                     " (" + src_onnx + ") and libQnnHtpPrepare.so is missing in " + rdir);
-                    return VOICE_ACCEL_ERR_UNSUP;
-                }
-                int32_t crc = voice_accel_prepare_cache_v3(rdir.c_str(), src_onnx.c_str(), ctx_cache_path.c_str(), 3u);
-                if (crc != VOICE_ACCEL_OK) {
-                    return crc;
-                }
-                load_path = ctx_cache_path;
-            }
-        } else {
-            if ((info.flags & VOICE_ACCEL_FLAG_PREPARE) == 0u) {
-                set_global_error("voice_accel_open: uncompiled ONNX (" + src_onnx +
-                                 ") requires libQnnHtpPrepare.so in " + rdir);
-                return VOICE_ACCEL_ERR_UNSUP;
-            }
-            load_path = src_onnx;
-        }
-    } else if (!cdir_ctx.empty() && file_nonempty(cdir_ctx)) {
-        load_path = cdir_ctx;
-    } else if (file_nonempty(rt_ctx)) {
-        load_path = rt_ctx;
-    } else {
-        set_global_error("voice_accel_open_v3: no source ONNX or precompiled context found for subgraph '" + sg +
-                         "' (checked " + rt_onnx + ", " + cdir_onnx + ", " + cdir_ctx + ", " + rt_ctx + ")");
-        return VOICE_ACCEL_ERR_IO;
-    }
-
-    // Optional weight-shared m=16 prefill sibling context (`<sg>.pf16.ctx.onnx`) in the same directory.
-    std::string pf16_path;
-    if (src_onnx.empty()) {
-        const auto slash = load_path.find_last_of('/');
-        const std::string parent = (slash == std::string::npos) ? std::string(".") : load_path.substr(0, slash);
-        const std::string primary_name = (slash == std::string::npos) ? load_path : load_path.substr(slash + 1);
-        std::string pf16_name;
-        if (is_lm_kind(kind)) {
-            const std::string candidate = join_path(parent, sg + ".pf16.ctx.onnx");
-            if (file_nonempty(candidate)) {
-                pf16_path = candidate;
-                pf16_name = sg + ".pf16.ctx.onnx";
-            }
-        }
-        std::string manifest_err;
-        if (!voice_qnn::verify_precompiled_bundle_manifest(
-                parent, model_fp, "qnn", std::string(info.target_tag), sg, primary_name, pf16_name, &manifest_err)) {
-            set_global_error("voice_accel_open_v3(" + sg + "): " + manifest_err);
+        if (runtime_dir == nullptr || runtime_dir[0] == '\0' ||
+            model_fp == nullptr ||
+            subgraph_id == nullptr || subgraph_id[0] == '\0' ||
+            config == nullptr ||
+            out_handle == nullptr) {
+            set_global_error_cstr("voice_accel_open_v3: invalid NULL/empty argument");
             return VOICE_ACCEL_ERR_INVALID;
         }
-    }
 
-    try {
+        if (config->abi_version != VOICE_ACCEL_ABI_VERSION) {
+            set_global_error("voice_accel_open_v3: unsupported config abi_version=" +
+                             std::to_string(config->abi_version) + " (expected " +
+                             std::to_string(VOICE_ACCEL_ABI_VERSION) + ")");
+            return VOICE_ACCEL_ERR_UNSUP;
+        }
+        if (config->flags != 0u || config->reserved != 0u) {
+            set_global_error_cstr("voice_accel_open_v3: non-zero config.flags/reserved");
+            return VOICE_ACCEL_ERR_INVALID;
+        }
+        if (::strnlen(config->target_tag, sizeof(config->target_tag)) == sizeof(config->target_tag)) {
+            set_global_error_cstr("voice_accel_open_v3: config.target_tag missing NUL terminator");
+            return VOICE_ACCEL_ERR_INVALID;
+        }
+        const char* init_perf = resolve_perf_mode(config->initial_perf_hint);
+        if (init_perf == nullptr) {
+            set_global_error("voice_accel_open_v3: invalid initial_perf_hint=" +
+                             std::to_string(config->initial_perf_hint));
+            return VOICE_ACCEL_ERR_INVALID;
+        }
+
+        const std::string sg(subgraph_id);
+        SubgraphKind kind = SubgraphKind::LocDiTB1;
+        if (!parse_subgraph_kind(sg, &kind)) {
+            set_global_error("voice_accel_open_v3: unsupported subgraph_id '" + sg + "'");
+            return VOICE_ACCEL_ERR_UNSUP;
+        }
+
+        VoiceAccelInfo info{};
+        std::string probe_err;
+        int32_t prc = probe_internal(runtime_dir, config->target_tag, &info, &probe_err);
+        if (prc != VOICE_ACCEL_OK) {
+            set_global_error(probe_err);
+            return prc;
+        }
+        uint16_t probed_arch = 0;
+        if (!parse_qnn_target_tag(info.target_tag, &probed_arch)) {
+            set_global_error_cstr("voice_accel_open_v3: invalid probed target_tag");
+            return VOICE_ACCEL_ERR_RUNTIME;
+        }
+
+        const std::string rdir(runtime_dir);
+        const std::string cdir = (cache_dir != nullptr) ? std::string(cache_dir) : std::string();
+
+        std::string adsp_err;
+        if (!configure_adsp_env(rdir, &adsp_err)) {
+            set_global_error("voice_accel_open_v3: " + adsp_err);
+            return VOICE_ACCEL_ERR_RUNTIME;
+        }
+
+        const std::string cdir_manifest = cdir.empty() ? std::string() : join_path(cdir, "accel_bundle_manifest.json");
+        const std::string rdir_manifest = join_path(rdir, "accel_bundle_manifest.json");
+        const std::string cdir_ctx = cdir.empty() ? std::string() : join_path(cdir, sg + ".ctx.onnx");
+        const std::string rt_ctx = join_path(rdir, sg + ".ctx.onnx");
+
+        // Manifest-verified precompiled `.ctx.onnx` ALWAYS takes strict priority so an unverified
+        // `.onnx` source graph or legacy cache can NEVER shadow or bypass `accel_bundle_manifest.json`.
+        std::string load_path;
+        std::string pf16_path;
+        const bool has_precompiled_cdir = (!cdir.empty() && (file_nonempty(cdir_manifest) || file_nonempty(cdir_ctx)));
+        const bool has_precompiled_rdir = (file_nonempty(rdir_manifest) || file_nonempty(rt_ctx));
+
+        if (has_precompiled_cdir || has_precompiled_rdir) {
+            const std::string bundle_dir = has_precompiled_cdir ? cdir : rdir;
+            const std::string primary_name = sg + ".ctx.onnx";
+            load_path = join_path(bundle_dir, primary_name);
+            if (!file_nonempty(load_path)) {
+                set_global_error("voice_accel_open_v3(" + sg + "): missing precompiled context " + load_path);
+                return VOICE_ACCEL_ERR_IO;
+            }
+            std::string pf16_name;
+            if (is_lm_kind(kind)) {
+                const std::string candidate = join_path(bundle_dir, sg + ".pf16.ctx.onnx");
+                if (file_nonempty(candidate)) {
+                    pf16_path = candidate;
+                    pf16_name = sg + ".pf16.ctx.onnx";
+                }
+            }
+            std::string manifest_err;
+            if (!voice_qnn::verify_precompiled_bundle_manifest(
+                    bundle_dir, model_fp, "qnn", std::string(info.target_tag), sg, primary_name, pf16_name, &manifest_err)) {
+                set_global_error("voice_accel_open_v3(" + sg + "): " + manifest_err);
+                return VOICE_ACCEL_ERR_INVALID;
+            }
+        } else {
+            // Online source-`.onnx` compilation is strictly opt-in for explicit non-Android CLI workflows.
+#ifdef __ANDROID__
+            set_global_error("voice_accel_open_v3(" + sg + "): missing manifest-verified precompiled context (online .onnx shadowing disabled on Android)");
+            return VOICE_ACCEL_ERR_IO;
+#else
+            const char* allow_online = std::getenv("VOICE_QNN_ALLOW_ONLINE_COMPILE");
+            if (!allow_online || std::strcmp(allow_online, "1") != 0) {
+                set_global_error("voice_accel_open_v3(" + sg + "): no manifest-verified precompiled context found (set VOICE_QNN_ALLOW_ONLINE_COMPILE=1 for explicit CLI source .onnx)");
+                return VOICE_ACCEL_ERR_IO;
+            }
+            const std::string rt_onnx = join_path(rdir, sg + ".onnx");
+            const std::string cdir_onnx = cdir.empty() ? std::string() : join_path(cdir, sg + ".onnx");
+            std::string src_onnx;
+            if (file_nonempty(rt_onnx)) {
+                src_onnx = rt_onnx;
+            } else if (!cdir_onnx.empty() && file_nonempty(cdir_onnx)) {
+                src_onnx = cdir_onnx;
+            } else {
+                set_global_error("voice_accel_open_v3(" + sg + "): no source ONNX or precompiled context found");
+                return VOICE_ACCEL_ERR_IO;
+            }
+            const std::string graph_id = voice_qnn::compute_graph_export_identity(
+                rdir, model_fp, sg, probed_arch, static_cast<uint32_t>(ORT_API_VERSION), src_onnx);
+            if (graph_id.empty()) {
+                set_global_error("voice_accel_open_v3: failed to hash source ONNX graph: " + src_onnx);
+                return VOICE_ACCEL_ERR_IO;
+            }
+            if (!cdir.empty()) {
+                const std::string fname =
+                    voice_qnn::build_qnn_cache_filename(model_fp, sg, probed_arch, graph_id);
+                const std::string ctx_cache_path = join_path(cdir, fname);
+                if (file_nonempty(ctx_cache_path)) {
+                    load_path = ctx_cache_path;
+                } else {
+                    if ((info.flags & VOICE_ACCEL_FLAG_PREPARE) == 0u) {
+                        set_global_error("voice_accel_open_v3: cache miss for graph identity " + graph_id +
+                                         " and libQnnHtpPrepare.so is missing");
+                        return VOICE_ACCEL_ERR_UNSUP;
+                    }
+                    int32_t crc = voice_accel_prepare_cache_v3(rdir.c_str(), src_onnx.c_str(), ctx_cache_path.c_str(), 3u);
+                    if (crc != VOICE_ACCEL_OK) return crc;
+                    load_path = ctx_cache_path;
+                }
+            } else {
+                if ((info.flags & VOICE_ACCEL_FLAG_PREPARE) == 0u) {
+                    set_global_error("voice_accel_open_v3: uncompiled ONNX requires libQnnHtpPrepare.so");
+                    return VOICE_ACCEL_ERR_UNSUP;
+                }
+                load_path = src_onnx;
+            }
+#endif
+        }
+
         auto h = std::make_unique<QnnPluginHandle>();
         h->kind = kind;
         h->static_batch = kind_max_batch(kind);
@@ -1540,7 +1568,7 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
         const bool has_pf16 = (h->lm_pf16_session != nullptr);
         (void)has_pf16;
         *out_handle = h.release();
-        set_global_error("");
+        set_global_error_cstr("");
         VOICE_QNN_LOGI("opened %s on qnn-htp-v%u (batch=%u, pf16=%s, graph=%s)",
                        sg.c_str(),
                        static_cast<unsigned>(probed_arch),
@@ -1549,14 +1577,12 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
                        load_path.c_str());
         return VOICE_ACCEL_OK;
     } catch (const std::exception& e) {
-        const std::string msg = std::string("voice_accel_open_v3(") + sg + "): " + e.what();
-        VOICE_QNN_LOGW("%s", msg.c_str());
-        set_global_error(msg);
+        VOICE_QNN_LOGW("voice_accel_open_v3: %s", e.what());
+        set_global_error_cstr(e.what());
         return VOICE_ACCEL_ERR_RUNTIME;
     } catch (...) {
-        const std::string msg = std::string("voice_accel_open_v3(") + sg + "): unknown C++ exception";
-        VOICE_QNN_LOGW("%s", msg.c_str());
-        set_global_error(msg);
+        VOICE_QNN_LOGW("voice_accel_open_v3: unknown C++ exception");
+        set_global_error_cstr("voice_accel_open_v3: unknown C++ exception");
         return VOICE_ACCEL_ERR_RUNTIME;
     }
 }
@@ -1567,22 +1593,22 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_run_v3(
     const VoiceTensorIn*       inputs,  uint32_t n_in,
     const VoiceTensorOut*      outputs, uint32_t n_out
 ) {
-    if (handle == nullptr || params == nullptr || inputs == nullptr || outputs == nullptr) {
-        set_global_error("voice_accel_run_v3: NULL argument");
-        return VOICE_ACCEL_ERR_INVALID;
-    }
-    auto* h = static_cast<QnnPluginHandle*>(handle);
-    if (params->flags != 0u ||
-        params->reserved[0] != 0u || params->reserved[1] != 0u ||
-        params->reserved[2] != 0u || params->reserved[3] != 0u) {
-        return set_handle_error(h, VOICE_ACCEL_ERR_INVALID, "voice_accel_run_v3: non-zero params.flags/reserved");
-    }
-    if (resolve_perf_mode(params->perf_hint) == nullptr) {
-        return set_handle_error(
-            h, VOICE_ACCEL_ERR_INVALID,
-            "voice_accel_run_v3: invalid perf_hint=" + std::to_string(params->perf_hint));
-    }
+    QnnPluginHandle* h = static_cast<QnnPluginHandle*>(handle);
     try {
+        if (handle == nullptr || params == nullptr || inputs == nullptr || outputs == nullptr) {
+            set_global_error_cstr("voice_accel_run_v3: NULL argument");
+            return VOICE_ACCEL_ERR_INVALID;
+        }
+        if (params->flags != 0u ||
+            params->reserved[0] != 0u || params->reserved[1] != 0u ||
+            params->reserved[2] != 0u || params->reserved[3] != 0u) {
+            return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "voice_accel_run_v3: non-zero params.flags/reserved");
+        }
+        if (resolve_perf_mode(params->perf_hint) == nullptr) {
+            return set_handle_error(
+                h, VOICE_ACCEL_ERR_INVALID,
+                "voice_accel_run_v3: invalid perf_hint=" + std::to_string(params->perf_hint));
+        }
         if (is_locdit_kind(h->kind)) {
             return run_locdit(h, params, inputs, n_in, outputs, n_out);
         }
@@ -1591,25 +1617,27 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_run_v3(
         }
         return run_locenc(h, params, inputs, n_in, outputs, n_out);
     } catch (const std::exception& e) {
-        return set_handle_error(h, VOICE_ACCEL_ERR_RUNTIME,
-                                std::string("voice_accel_run_v3: ") + e.what());
+        return set_handle_error_cstr(h, VOICE_ACCEL_ERR_RUNTIME, e.what());
     } catch (...) {
-        return set_handle_error(h, VOICE_ACCEL_ERR_RUNTIME, "voice_accel_run_v3: unknown C++ exception");
+        return set_handle_error_cstr(h, VOICE_ACCEL_ERR_RUNTIME, "voice_accel_run_v3: unknown C++ exception");
     }
 }
 
 VOICE_PLUGIN_EXPORT void voice_accel_close_v3(void* handle) {
-    if (handle == nullptr) return;
-    auto* h = static_cast<QnnPluginHandle*>(handle);
-    delete h;
+    try {
+        if (handle == nullptr) return;
+        auto* h = static_cast<QnnPluginHandle*>(handle);
+        delete h;
+    } catch (...) {
+    }
 }
 
 VOICE_PLUGIN_EXPORT const char* voice_accel_last_error_v3(void* handle) {
     if (handle != nullptr) {
         auto* h = static_cast<QnnPluginHandle*>(handle);
-        return h->last_error.c_str();
+        return h->last_error;
     }
-    return g_last_error.c_str();
+    return g_last_error;
 }
 
 }  // extern "C"

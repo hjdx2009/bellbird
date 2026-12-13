@@ -97,24 +97,62 @@ int main() {
     // 3. Precompiled bundle manifest identity binding (`accel_bundle_manifest.json`)
     const std::string bdir = tmp + "/precompiled";
     assert(::mkdir(bdir.c_str(), 0755) == 0);
+    // 3. Verify precompiled bundle manifest identity binding (`accel_bundle_manifest.json`)
+    //    including ONNX protobuf external weight refs (`EPContext(embed_mode=0)` + `TensorProto EXTERNAL`),
+    //    runtime/compile binding, O_NOFOLLOW symlink rejection, and strict MiniJson grammar.
+    auto pb_varint = [](uint64_t v) -> std::string {
+        std::string out;
+        do {
+            uint8_t b = static_cast<uint8_t>(v & 0x7Fu);
+            v >>= 7;
+            if (v) b |= 0x80u;
+            out.push_back(static_cast<char>(b));
+        } while (v);
+        return out;
+    };
+    auto pb_bytes = [&](uint32_t field, const std::string& payload) -> std::string {
+        return pb_varint((static_cast<uint64_t>(field) << 3) | 2u) + pb_varint(payload.size()) + payload;
+    };
+    auto pb_int = [&](uint32_t field, uint64_t val) -> std::string {
+        return pb_varint((static_cast<uint64_t>(field) << 3) | 0u) + pb_varint(val);
+    };
+    auto make_epctx_onnx = [&](int embed_mode, const std::string& ctx_val) -> std::string {
+        std::string attr_embed = pb_bytes(1, "embed_mode") + pb_int(3, static_cast<uint64_t>(embed_mode));
+        std::string attr_ctx = pb_bytes(1, "ep_cache_context") + pb_bytes(4, ctx_val);
+        std::string node = pb_bytes(4, "EPContext") + pb_bytes(5, attr_embed) + pb_bytes(5, attr_ctx);
+        std::string graph = pb_bytes(1, node);
+        return pb_bytes(7, graph);
+    };
+    auto make_ext_tensor_onnx = [&](const std::string& loc_file) -> std::string {
+        std::string entry = pb_bytes(1, "location") + pb_bytes(2, loc_file);
+        std::string tensor = pb_bytes(13, entry) + pb_int(14, 1);  // EXTERNAL = 1
+        std::string graph = pb_bytes(5, tensor);
+        return pb_bytes(7, graph);
+    };
+
     const std::string ctx_name = sg + ".ctx.onnx";
-    write_file(bdir + "/" + ctx_name, "PRECOMPILED_QNN_CTX_BYTES_V79");
+    const std::string bin_name = sg + ".ctx_qnn.bin";
+    write_file(bdir + "/" + ctx_name, make_epctx_onnx(0, bin_name));
+    write_file(bdir + "/" + bin_name, "QNN_SHARED_WEIGHT_BINARY_V79");
     const std::string ctx_sha = voice_qnn::sha256_file_hex(bdir + "/" + ctx_name);
-    assert(ctx_sha.size() == 64);
+    const std::string bin_sha = voice_qnn::sha256_file_hex(bdir + "/" + bin_name);
+    assert(ctx_sha.size() == 64 && bin_sha.size() == 64);
 
     // 3a. Missing manifest MUST fail-closed.
     std::string merr;
     assert(!voice_qnn::verify_precompiled_bundle_manifest(
         bdir, fp, "qnn", "qnn:v79", sg, ctx_name, "", &merr));
 
-    // 3b. Valid manifest MUST pass.
+    // 3b. Manifest omitting external `.ctx_qnn.bin` referenced by EPContext(embed_mode=0) MUST FAIL!
     const std::string fp_hex = voice_qnn::hex_fingerprint16(fp);
-    const std::string good_manifest =
+    const std::string missing_bin_manifest =
         "{\n"
         "  \"schema_version\": 1,\n"
+        "  \"runtime_abi\": 3,\n"
         "  \"backend_id\": \"qnn\",\n"
         "  \"target_tag\": \"qnn:v79\",\n"
         "  \"model_fp\": \"" + fp_hex + "\",\n"
+        "  \"compile_options\": {\"htp_arch\": \"v79\", \"fp16_precision\": true},\n"
         "  \"subgraphs\": {\n"
         "    \"" + sg + "\": {\n"
         "      \"files\": {\n"
@@ -123,25 +161,82 @@ int main() {
         "    }\n"
         "  }\n"
         "}\n";
+    write_file(bdir + "/accel_bundle_manifest.json", missing_bin_manifest);
+    assert(!voice_qnn::verify_precompiled_bundle_manifest(
+        bdir, fp, "qnn", "qnn:v79", sg, ctx_name, "", &merr));
+
+    // 3c. Valid manifest with both `.ctx.onnx` AND `.ctx_qnn.bin` MUST pass.
+    const std::string good_manifest =
+        "{\n"
+        "  \"schema_version\": 1,\n"
+        "  \"runtime_abi\": 3,\n"
+        "  \"backend_id\": \"qnn\",\n"
+        "  \"target_tag\": \"qnn:v79\",\n"
+        "  \"model_fp\": \"" + fp_hex + "\",\n"
+        "  \"compile_options\": {\"htp_arch\": \"v79\", \"fp16_precision\": true},\n"
+        "  \"subgraphs\": {\n"
+        "    \"" + sg + "\": {\n"
+        "      \"files\": {\n"
+        "        \"" + ctx_name + "\": \"" + ctx_sha + "\",\n"
+        "        \"" + bin_name + "\": \"" + bin_sha + "\"\n"
+        "      }\n"
+        "    }\n"
+        "  }\n"
+        "}\n";
     write_file(bdir + "/accel_bundle_manifest.json", good_manifest);
     assert(voice_qnn::verify_precompiled_bundle_manifest(
         bdir, fp, "qnn", "qnn:v79", sg, ctx_name, "", &merr));
 
-    // 3c. Cross-model fingerprint mismatch MUST fail.
+    // 3d. Cross-model fingerprint mismatch, target mismatch, and tampered external `.bin` MUST fail.
     uint8_t wrong_fp[16];
     std::memcpy(wrong_fp, fp, 16);
     wrong_fp[0] ^= 0xFFu;
     assert(!voice_qnn::verify_precompiled_bundle_manifest(
         bdir, wrong_fp, "qnn", "qnn:v79", sg, ctx_name, "", &merr));
-
-    // 3d. Target tag mismatch (v69 vs v79) MUST fail.
     assert(!voice_qnn::verify_precompiled_bundle_manifest(
         bdir, fp, "qnn", "qnn:v69", sg, ctx_name, "", &merr));
-
-    // 3e. Corrupted/tampered context bytes MUST fail SHA-256 verification.
-    write_file(bdir + "/" + ctx_name, "TAMPERED_PRECOMPILED_QNN_CTX_BYTES");
+    write_file(bdir + "/" + bin_name, "SWAPPED_WEIGHT_BINARY");
     assert(!voice_qnn::verify_precompiled_bundle_manifest(
         bdir, fp, "qnn", "qnn:v79", sg, ctx_name, "", &merr));
+    write_file(bdir + "/" + bin_name, "QNN_SHARED_WEIGHT_BINARY_V79");
+
+    // 3e. Symlinked artifact MUST be rejected by O_NOFOLLOW.
+    const std::string real_bin = tmp + "/outside.bin";
+    write_file(real_bin, "QNN_SHARED_WEIGHT_BINARY_V79");
+    ::unlink((bdir + "/" + bin_name).c_str());
+    assert(::symlink(real_bin.c_str(), (bdir + "/" + bin_name).c_str()) == 0);
+    assert(!voice_qnn::verify_precompiled_bundle_manifest(
+        bdir, fp, "qnn", "qnn:v79", sg, ctx_name, "", &merr));
+    ::unlink((bdir + "/" + bin_name).c_str());
+
+    // 3f. TensorProto EXTERNAL `.onnx.data` reference MUST be enforced too.
+    const std::string ext_data = sg + ".onnx.data";
+    write_file(bdir + "/" + ctx_name, make_ext_tensor_onnx(ext_data));
+    write_file(bdir + "/" + ext_data, "EXTERNAL_TENSOR_DATA");
+    const std::string ext_ctx_sha = voice_qnn::sha256_file_hex(bdir + "/" + ctx_name);
+    const std::string ext_data_sha = voice_qnn::sha256_file_hex(bdir + "/" + ext_data);
+    const std::string ext_missing =
+        "{\"schema_version\":1,\"runtime_abi\":3,\"backend_id\":\"qnn\",\"target_tag\":\"qnn:v79\","
+        "\"model_fp\":\"" + fp_hex + "\",\"compile_options\":{\"htp_arch\":\"v79\",\"fp16_precision\":true},"
+        "\"subgraphs\":{\"" + sg + "\":{\"files\":{\"" + ctx_name + "\":\"" + ext_ctx_sha + "\"}}}}";
+    write_file(bdir + "/accel_bundle_manifest.json", ext_missing);
+    assert(!voice_qnn::verify_precompiled_bundle_manifest(
+        bdir, fp, "qnn", "qnn:v79", sg, ctx_name, "", &merr));
+    const std::string ext_ok =
+        "{\"schema_version\":1,\"runtime_abi\":3,\"backend_id\":\"qnn\",\"target_tag\":\"qnn:v79\","
+        "\"model_fp\":\"" + fp_hex + "\",\"compile_options\":{\"htp_arch\":\"v79\",\"fp16_precision\":true},"
+        "\"subgraphs\":{\"" + sg + "\":{\"files\":{\"" + ctx_name + "\":\"" + ext_ctx_sha + "\",\"" +
+        ext_data + "\":\"" + ext_data_sha + "\"}}}}";
+    write_file(bdir + "/accel_bundle_manifest.json", ext_ok);
+    assert(voice_qnn::verify_precompiled_bundle_manifest(
+        bdir, fp, "qnn", "qnn:v79", sg, ctx_name, "", &merr));
+
+    // 3g. MiniJson strict RFC 8259 grammar: reject leading zeros (`01`) and non-RFC whitespace (`\f`, `\v`).
+    voice_qnn::MiniJson j_out;
+    assert(!voice_qnn::MiniJsonParser("{\"schema_version\": 01}").parse(&j_out));
+    assert(!voice_qnn::MiniJsonParser("{\f\"schema_version\": 1}").parse(&j_out));
+    assert(!voice_qnn::MiniJsonParser("{\v\"schema_version\": 1}").parse(&j_out));
+    assert(voice_qnn::MiniJsonParser("{\"schema_version\": 0}").parse(&j_out));
 
     // Cleanup temp files
     std::string rm_cmd = "rm -rf " + tmp;
