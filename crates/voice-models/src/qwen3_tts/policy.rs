@@ -75,15 +75,19 @@ impl WatermarkController {
     }
 
     /// Required total unplayed audio slack (seconds) before starting a `Batch >= 2` wave.
+    ///
+    /// If the front batch lane produces `r = r_b4_lane / r_play` seconds of audio per wall second
+    /// (`r < 1`), generating a `D`-second sentence takes `D / r` wall seconds, during which the
+    /// buffer drains by `D * (1/r - 1) = D * (r_play / r_b4_lane - 1)`.
     fn batch_ready_sec(&self, next_sentence_chars: usize, rate: f32) -> f64 {
         let rate_f = (rate as f64).clamp(0.5, 2.5);
         let r_play = 12.5 * rate_f;
         let step_ms = (self.ema_b4_lane_ms_per_frame + self.ema_c2w_ms_per_frame).max(1.0);
         let r_b4_lane = 1000.0 / step_ms;
-        let deficit = (1.0 - r_b4_lane / r_play).clamp(0.20, 0.85);
+        let drain_ratio = (r_play / r_b4_lane - 1.0).clamp(0.0, 4.0);
         let est_frames = (next_sentence_chars.clamp(6, 80) * 4 + 12) as f64;
         let next_est_sec = (est_frames / 12.5) / rate_f;
-        (next_est_sec * deficit + 2.5).clamp(4.5, 10.0)
+        (next_est_sec * drain_ratio + 2.5).clamp(4.5, 10.0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -196,17 +200,21 @@ mod tests {
         ctrl.observe_b4_lane(40, 40.0 * 140.0);
         ctrl.observe_c2w(24, 24.0 * 16.0);
 
-        // With thin lead (e.g. 1.5s or 3.8s under PcmBudget=3s + AudioTrack 0.8s), MUST stay in B=1 on Full Big!
+        // With thin lead (e.g. 1.5s, 3.8s under PcmBudget=3s + AudioTrack 0.8s, or 7.5s < ~8.49s
+        // required by true buffer-drain physics), MUST stay in B=1 on Full Big!
         let low = ctrl.decide_wave(Some(1.5), 14, 1.25, 4, 5, ThermalLevel::None, false, false);
         assert_eq!(low.batch_size, 1);
         assert!(!low.eco_perf_only);
         let cap3s = ctrl.decide_wave(Some(3.8), 14, 1.25, 4, 5, ThermalLevel::None, false, false);
         assert_eq!(cap3s.batch_size, 1);
         assert!(!cap3s.eco_perf_only);
+        let below_drain = ctrl.decide_wave(Some(7.5), 14, 1.25, 4, 5, ThermalLevel::None, false, false);
+        assert_eq!(below_drain.batch_size, 1);
+        assert!(!below_drain.eco_perf_only);
 
-        // Once total lead (client-accepted + Rust unread) reaches safe cushion (e.g. 8.0s),
+        // Once total lead (client-accepted + Rust unread) reaches safe cushion (e.g. 9.0s),
         // enter Perf-Only Eco Batch=4!
-        let cruise = ctrl.decide_wave(Some(8.0), 14, 1.25, 4, 5, ThermalLevel::None, false, false);
+        let cruise = ctrl.decide_wave(Some(9.0), 14, 1.25, 4, 5, ThermalLevel::None, false, false);
         assert_eq!(cruise.batch_size, 4);
         assert!(cruise.eco_perf_only);
 
@@ -223,5 +231,41 @@ mod tests {
         let hot = ctrl.decide_wave(Some(12.0), 14, 1.25, 4, 5, ThermalLevel::None, false, true);
         assert_eq!(hot.batch_size, 1);
         assert!(hot.eco_perf_only);
+    }
+
+    #[test]
+    fn batch_ready_sec_matches_true_buffer_drain_physics() {
+        // r = r_b4_lane / r_play = 0.5 at 1.0x (r_play=12.5 f/s, step_ms=160ms -> r_b4_lane=6.25 f/s):
+        // drain_ratio = 1/0.5 - 1 = 1.0. For 16 chars -> est_frames=76 -> D = 6.08s -> 6.08*1.0 + 2.5 = 8.58s.
+        let half_speed = WatermarkController {
+            ema_b1_ms_per_frame: 40.0,
+            ema_b4_lane_ms_per_frame: 140.0,
+            ema_c2w_ms_per_frame: 20.0,
+            observed_b1_waves: 1,
+        };
+        let ready_half = half_speed.batch_ready_sec(16, 1.0);
+        assert!(
+            (ready_half - 8.58).abs() < 1e-6,
+            "expected D*(1/r-1)+2.5 = 8.58s for r=0.5, got {ready_half}"
+        );
+
+        // r >= 1.0 (front batch lane at or faster than real-time): drain_ratio clamps to 0.0 -> 4.5s floor.
+        let fast_batch = WatermarkController {
+            ema_b1_ms_per_frame: 30.0,
+            ema_b4_lane_ms_per_frame: 50.0,
+            ema_c2w_ms_per_frame: 20.0,
+            observed_b1_waves: 1,
+        };
+        assert_eq!(fast_batch.batch_ready_sec(20, 1.0), 4.5);
+
+        // Very slow batch lane (r << 0.2): drain_ratio clamps to 4.0 and total threshold clamps to 10.0s.
+        let very_slow = WatermarkController {
+            ema_b1_ms_per_frame: 40.0,
+            ema_b4_lane_ms_per_frame: 800.0,
+            ema_c2w_ms_per_frame: 100.0,
+            observed_b1_waves: 1,
+        };
+        assert_eq!(very_slow.batch_ready_sec(6, 1.0), 10.0);
+        assert_eq!(very_slow.batch_ready_sec(80, 2.5), 10.0);
     }
 }

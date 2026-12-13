@@ -2,7 +2,7 @@
 //! execution profiles (`ExecutionProfile`).
 //!
 //! Design principles (see `docs/HETEROGENEOUS_ARCHITECTURE.md`):
-//! - Closed `ExecutionProfile` enum (`CpuOnly` | `HybridHtpLocDiT`) — no open Cartesian matrix.
+//! - Closed `ExecutionProfile` enum (`CpuOnly` | `HybridAccel(AccelTarget)` | `FullAccel(AccelTarget)`) — no open Cartesian matrix.
 //! - Intent-level whole-patch solver (`solve_patches`) supporting `batch >= 1` and deterministic
 //!   host-generated `init_noise` for bit-exact CPU vs HTP SNR comparisons.
 //! - Zero-overhead fallback to `CpuOnly` whenever NPU hardware, plugin `.so`, or cached context

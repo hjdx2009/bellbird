@@ -482,21 +482,10 @@ impl<'a> AudioVaeEncoder<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::qtts_format::crc32_ieee;
     use std::io::Write;
     use voice_contract::ModelSource;
     use voice_hal::{ClusterRole, DeviceProfile};
-
-    fn crc32_ieee_test(bytes: &[u8]) -> u32 {
-        let mut crc = 0xFFFF_FFFFu32;
-        for &b in bytes {
-            crc ^= u32::from(b);
-            for _ in 0..8 {
-                let mask = (crc & 1).wrapping_neg();
-                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-            }
-        }
-        !crc
-    }
 
     fn write_test_qtts(tensors: &[(&str, Vec<u64>, Vec<f32>)]) -> std::path::PathBuf {
         let meta = br#"{"model_arch":"voxcpm15","model_id":"test","preset":"test","sample_rate":48000,"frame_rate_hz":6.25,"num_codebooks":0}"#;
@@ -539,7 +528,7 @@ mod tests {
         buf[80..88].copy_from_slice(&(index_off as u64).to_le_bytes());
         buf[88..96].copy_from_slice(&(index.len() as u64).to_le_bytes());
         buf[96..100].copy_from_slice(&(tensors.len() as u32).to_le_bytes());
-        let header_crc = crc32_ieee_test(&buf[0..100]);
+        let header_crc = crc32_ieee(&buf[0..100]);
         buf[100..104].copy_from_slice(&header_crc.to_le_bytes());
         buf[meta_off..meta_off + meta.len()].copy_from_slice(meta);
         buf[index_off..index_off + index.len()].copy_from_slice(&index);
