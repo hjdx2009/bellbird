@@ -435,6 +435,19 @@ fn validate_patch_encode_io(
 pub trait LmBackboneSession {
     fn max_seq(&self) -> usize;
 
+    /// Returns true if the accelerator's persistent KV buffer already holds the verified
+    /// prefix `(prefix_hash, prefix_len)` at positions `0..prefix_len`.
+    fn has_cached_prefix(&self, _prefix_hash: u64, _prefix_len: usize) -> bool {
+        false
+    }
+
+    /// Record that positions `0..prefix_len` of the persistent KV buffer now hold the
+    /// verified prefix `prefix_hash` for both `base_lm` and `res_lm`.
+    fn mark_prefix_cached(&mut self, _prefix_hash: u64, _prefix_len: usize) {}
+
+    /// Invalidate any recorded persistent KV prefix snapshot.
+    fn clear_cached_prefix(&mut self) {}
+
     #[allow(clippy::too_many_arguments)]
     fn step_base(
         &mut self,

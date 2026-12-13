@@ -1663,9 +1663,20 @@ fn run_bench_vox2_batch(args: &[String]) {
         .and_then(|s| s.parse::<f64>().ok())
         .unwrap_or(0.0);
     let enable_htp_lm = has_flag(args, "--htp-lm") && batch_size == 1;
+    let lock_voice = has_flag(args, "--lock-voice");
+    let use_kv_prefix_cache = !has_flag(args, "--no-kv-prefix-cache");
+    let use_legado_corpus = has_flag(args, "--legado");
     let out_wav = parse_string_flag(args, "--out").map(PathBuf::from);
     let sentences: Vec<String> = match parse_string_flag(args, "--text") {
         Some(t) => split_balanced_sentences(&t),
+        None if use_legado_corpus => vec![
+            "推开木门，微凉的夜风迎面吹了进来。".to_string(),
+            "他低头看了眼掌心的铜钥匙，没有说话。".to_string(),
+            "走廊尽头的油灯轻轻晃动，影子拉得很长。".to_string(),
+            "远处钟楼敲响了三下，街道彻底安静下来。".to_string(),
+            "她把旧信折叠好，轻轻放进外套内侧口袋。".to_string(),
+            "明天清晨的第一班火车，绝不能再错过了。".to_string(),
+        ],
         None => DEFAULT_VOX2_BATCH_SENTENCES
             .iter()
             .map(|s| (*s).to_string())
@@ -1729,8 +1740,11 @@ fn run_bench_vox2_batch(args: &[String]) {
         retry_badcase: false,
         seed,
         perf_hint: htp_perf,
+        use_ref_audio_prefix_cache: use_kv_prefix_cache,
         ..Default::default()
     };
+
+    let mut locked_prompt: Option<voice_models::voxcpm15::VoxCpmVoicePrompt> = None;
 
     let native_sr = vox.dims.sample_rate;
     let mut last_pcm = Vec::new();
@@ -1759,11 +1773,14 @@ fn run_bench_vox2_batch(args: &[String]) {
                 cpu_loc_enc_loaded: vox.has_cpu_loc_enc(),
                 ..Default::default()
             };
-            for s in &sentences {
+            let mut per_sentence_prefill_ms = Vec::with_capacity(sentences.len());
+            for (s_idx, s) in sentences.iter().enumerate() {
                 let mut scfg = vox_cfg.clone();
                 scfg.text = s.clone();
-                let (spcm, sstats) = vox
-                    .synthesize_native_44k(
+                scfg.seed = seed.wrapping_add(s_idx as u64);
+                scfg.prompt = locked_prompt.clone();
+                let (spcm, spatches, sstats) = vox
+                    .synthesize_native_44k_with_patches(
                         &profile,
                         &scfg,
                         ar_threads_override,
@@ -1771,6 +1788,33 @@ fn run_bench_vox2_batch(args: &[String]) {
                         &CancelToken::new(),
                     )
                     .expect("VoxCPM Full-NPU B=1 synthesis failed");
+                if lock_voice
+                    && locked_prompt.is_none()
+                    && sstats.stopped_by_head
+                    && spatches.len() >= 6
+                {
+                    let keep_n = spatches.len().min(30);
+                    let ref_patches = spatches[..keep_n].to_vec();
+                    let ar_pool = ClusterThreadPool::for_role(
+                        &profile,
+                        ClusterRole::PerfSteady,
+                        ar_threads_override.or(Some(4)),
+                    );
+                    let cached_embeds = vox
+                        .preencode_prompt_patches(
+                            &ar_pool,
+                            &ref_patches,
+                            htp_perf,
+                            &CancelToken::new(),
+                        )
+                        .ok();
+                    locked_prompt = Some(voice_models::voxcpm15::VoxCpmVoicePrompt {
+                        prompt_text: s.clone(),
+                        prompt_patches: ref_patches,
+                        cached_feat_embeds: cached_embeds,
+                    });
+                }
+                per_sentence_prefill_ms.push(sstats.prefill_ms);
                 st.per_sentence_patches.push(sstats.patches_generated);
                 st.total_patches += sstats.patches_generated;
                 st.prefill_ms += sstats.prefill_ms;
@@ -1778,7 +1822,21 @@ fn run_bench_vox2_batch(args: &[String]) {
                 st.locdit_ms += sstats.locdit_ms;
                 st.locenc_ms += sstats.locenc_ms;
                 st.vae_ms += sstats.vae_ms;
+                if s_idx == 0 {
+                    st.ttfa_ms = sstats.ttfa_ms;
+                }
                 all_pcm.extend_from_slice(&spcm);
+            }
+            if round_idx == 0 || rounds == 1 {
+                println!(
+                    "  [prefill_per_sentence_ms] {:?} (lock_voice={} kv_prefix_cache={})",
+                    per_sentence_prefill_ms
+                        .iter()
+                        .map(|v| format!("{v:.1}"))
+                        .collect::<Vec<_>>(),
+                    lock_voice,
+                    use_kv_prefix_cache,
+                );
             }
             st.wall_ms = t_round.elapsed().as_secs_f64() * 1000.0;
             st.audio_sec = all_pcm.len() as f64 / native_sr as f64;

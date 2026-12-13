@@ -2,7 +2,7 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use voice_contract::{CancelToken, TtsError};
 use voice_hal::plugin_abi::{
@@ -318,6 +318,7 @@ pub struct PluginLmBackbone {
     max_seq: usize,
     health: Arc<AccelBackendHealth>,
     session_gate: LmSessionGate,
+    cached_prefix: Mutex<Option<(u64, usize)>>,
 }
 
 impl PluginLmBackbone {
@@ -341,6 +342,7 @@ impl PluginLmBackbone {
             max_seq: Self::STATIC_MAX_SEQ,
             health,
             session_gate: LmSessionGate::default(),
+            cached_prefix: Mutex::new(None),
         }
     }
 }
@@ -378,6 +380,29 @@ impl LmBackboneSession for PluginLmSession<'_> {
         self.parent.max_seq
     }
 
+    fn has_cached_prefix(&self, prefix_hash: u64, prefix_len: usize) -> bool {
+        if prefix_len == 0 || prefix_len >= self.parent.max_seq || self.parent.health.is_poisoned()
+        {
+            return false;
+        }
+        matches!(
+            self.parent.cached_prefix.lock().ok().and_then(|g| *g),
+            Some((h, l)) if h == prefix_hash && l == prefix_len
+        )
+    }
+
+    fn mark_prefix_cached(&mut self, prefix_hash: u64, prefix_len: usize) {
+        if let Ok(mut g) = self.parent.cached_prefix.lock() {
+            *g = Some((prefix_hash, prefix_len));
+        }
+    }
+
+    fn clear_cached_prefix(&mut self) {
+        if let Ok(mut g) = self.parent.cached_prefix.lock() {
+            *g = None;
+        }
+    }
+
     fn step_base(
         &mut self,
         x_in: &[f32],
@@ -407,11 +432,14 @@ impl LmBackboneSession for PluginLmSession<'_> {
             ));
         }
 
+        if pos == 0 {
+            self.clear_cached_prefix();
+        }
         let params = AccelRunParams::for_lm_step(pos as u32, perf_hint.to_abi());
         let h_dim = PluginLmBackbone::HIDDEN_DIM as u32;
         let hd = PluginLmBackbone::HEAD_DIM as u32;
 
-        self.parent
+        let res = self.parent
             .health
             .execute_guarded("BaseLM", &self.parent.info.backend_name, cancel, || {
                 let mut h_mid = [0.0f32; PluginLmBackbone::HIDDEN_DIM];
@@ -440,7 +468,11 @@ impl LmBackboneSession for PluginLmSession<'_> {
                         .map_err(|e| e.to_string())?;
                 }
                 Ok(x_out.iter().all(|v| v.is_finite()))
-            })
+            });
+        if res.is_err() {
+            self.clear_cached_prefix();
+        }
+        res
     }
 
     fn step_res(
@@ -468,10 +500,13 @@ impl LmBackboneSession for PluginLmSession<'_> {
             ));
         }
 
+        if pos == 0 {
+            self.clear_cached_prefix();
+        }
         let params = AccelRunParams::for_lm_step(pos as u32, perf_hint.to_abi());
         let h_dim = PluginLmBackbone::HIDDEN_DIM as u32;
 
-        self.parent
+        let res = self.parent
             .health
             .execute_guarded("ResLM", &self.parent.info.backend_name, cancel, || {
                 {
@@ -483,7 +518,11 @@ impl LmBackboneSession for PluginLmSession<'_> {
                         .map_err(|e| e.to_string())?;
                 }
                 Ok(x_out.iter().all(|v| v.is_finite()))
-            })
+            });
+        if res.is_err() {
+            self.clear_cached_prefix();
+        }
+        res
     }
 
     fn prefill_base(
@@ -524,12 +563,16 @@ impl LmBackboneSession for PluginLmSession<'_> {
             ));
         }
 
+        if start_pos == 0 {
+            self.clear_cached_prefix();
+        }
         let h_dim = PluginLmBackbone::HIDDEN_DIM as u32;
         let hd = PluginLmBackbone::HEAD_DIM as u32;
         let mut h_mid = vec![0.0f32; PluginLmBackbone::PREFILL_CHUNK * PluginLmBackbone::HIDDEN_DIM];
         let mut offset = 0usize;
         while offset < seq_len {
             if cancel.is_cancelled() {
+                self.clear_cached_prefix();
                 return Err(TtsError::Cancelled);
             }
             let chunk = (seq_len - offset).min(PluginLmBackbone::PREFILL_CHUNK);
@@ -546,7 +589,7 @@ impl LmBackboneSession for PluginLmSession<'_> {
             let mid_slice = &mut h_mid[..chunk * PluginLmBackbone::HIDDEN_DIM];
             let c_u32 = chunk as u32;
 
-            self.parent.health.execute_guarded(
+            let step_res = self.parent.health.execute_guarded(
                 "BaseLM",
                 &self.parent.info.backend_name,
                 cancel,
@@ -579,7 +622,11 @@ impl LmBackboneSession for PluginLmSession<'_> {
                     }
                     Ok(out_slice.iter().all(|v| v.is_finite()))
                 },
-            )?;
+            );
+            if let Err(err) = step_res {
+                self.clear_cached_prefix();
+                return Err(err);
+            }
             offset += chunk;
         }
         Ok(())
@@ -616,10 +663,14 @@ impl LmBackboneSession for PluginLmSession<'_> {
             ));
         }
 
+        if start_pos == 0 {
+            self.clear_cached_prefix();
+        }
         let h_dim = PluginLmBackbone::HIDDEN_DIM as u32;
         let mut offset = 0usize;
         while offset < seq_len {
             if cancel.is_cancelled() {
+                self.clear_cached_prefix();
                 return Err(TtsError::Cancelled);
             }
             let chunk = (seq_len - offset).min(PluginLmBackbone::PREFILL_CHUNK);
@@ -631,7 +682,7 @@ impl LmBackboneSession for PluginLmSession<'_> {
                 ..(offset + chunk) * PluginLmBackbone::HIDDEN_DIM];
             let c_u32 = chunk as u32;
 
-            self.parent.health.execute_guarded(
+            let step_res = self.parent.health.execute_guarded(
                 "ResLM",
                 &self.parent.info.backend_name,
                 cancel,
@@ -647,7 +698,11 @@ impl LmBackboneSession for PluginLmSession<'_> {
                     }
                     Ok(out_slice.iter().all(|v| v.is_finite()))
                 },
-            )?;
+            );
+            if let Err(err) = step_res {
+                self.clear_cached_prefix();
+                return Err(err);
+            }
             offset += chunk;
         }
         Ok(())

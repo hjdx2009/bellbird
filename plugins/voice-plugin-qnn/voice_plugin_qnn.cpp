@@ -340,6 +340,7 @@ struct QnnPluginHandle {
     // Pre-allocated static-KV LM shard buffers (zero heap allocation & zero KV FFI copy in run!)
     uint32_t lm_layers = 0u;
     bool lm_has_rope = false;
+    uint32_t lm_kv_valid_len = 0u;
     std::vector<float> lm_x_in_buf;    // 2048
     std::vector<float> lm_x_out_buf;   // 2048
     std::vector<float> lm_mask_buf;    // MAX_SEQ + 1 (257)
@@ -741,12 +742,25 @@ int32_t run_lm_shard(
 
     std::lock_guard<std::mutex> lock(h->run_mu);
 
-    // Reset static KV cache at sequence start (pos == 0) to guarantee zero cross-utterance leakage.
+    // Clear stale KV positions at or after `pos`.
+    // - `pos == 0`: full reset (guarantees zero cross-utterance leakage).
+    // - `0 < pos < lm_kv_valid_len`: in-place rewind to a verified prefix boundary (preserves KV[0..pos]!).
     if (pos == 0u) {
         for (uint32_t li = 0; li < h->lm_layers; ++li) {
             std::memset(h->lm_k_in_bufs[li].data(), 0, h->lm_k_in_bufs[li].size() * sizeof(float));
             std::memset(h->lm_v_in_bufs[li].data(), 0, h->lm_v_in_bufs[li].size() * sizeof(float));
         }
+        h->lm_kv_valid_len = 0u;
+    } else if (pos < h->lm_kv_valid_len) {
+        const size_t clear_bytes = (kLmMaxSeq - static_cast<size_t>(pos)) * kLmHeadDim * sizeof(float);
+        for (uint32_t li = 0; li < h->lm_layers; ++li) {
+            for (size_t head = 0; head < kLmKvHeads; ++head) {
+                const size_t off = (head * kLmMaxSeq + static_cast<size_t>(pos)) * kLmHeadDim;
+                std::memset(h->lm_k_in_bufs[li].data() + off, 0, clear_bytes);
+                std::memset(h->lm_v_in_bufs[li].data() + off, 0, clear_bytes);
+            }
+        }
+        h->lm_kv_valid_len = pos;
     }
 
     try {
@@ -871,9 +885,11 @@ int32_t run_lm_shard(
             }
         }
 
+        h->lm_kv_valid_len = pos + seq_len;
         h->last_error.clear();
         return VOICE_ACCEL_OK;
     } catch (const std::exception& e) {
+        h->lm_kv_valid_len = 0u;
         return set_handle_error(h, VOICE_ACCEL_ERR_RUNTIME,
                                 std::string("voice_accel_run(") + h->subgraph_id + "): " + e.what());
     }
