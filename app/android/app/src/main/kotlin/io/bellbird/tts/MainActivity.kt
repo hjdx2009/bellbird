@@ -1,7 +1,11 @@
 package io.bellbird.tts
 
+import android.Manifest
+import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.Settings
 import io.flutter.embedding.android.FlutterActivity
@@ -13,10 +17,24 @@ class MainActivity : FlutterActivity() {
     companion object {
         private const val METHOD_CHANNEL = "io.bellbird.tts/tts"
         private const val EVENT_CHANNEL = "io.bellbird.tts/preview_events"
+        private const val RECORDING_EVENT_CHANNEL = "io.bellbird.tts/voice_recording_events"
+        private const val REQUEST_CODE_RECORD_AUDIO = 4101
+        private const val REQUEST_CODE_PICK_AUDIO = 4102
     }
 
+    private data class PendingAudioPick(
+        val displayName: String,
+        val languageTag: String?,
+        val setAsDefault: Boolean,
+        val result: MethodChannel.Result,
+    )
+
     private var eventSink: EventChannel.EventSink? = null
+    private var recordingEventSink: EventChannel.EventSink? = null
     private lateinit var previewPlayer: PreviewPlayer
+    private lateinit var voiceRecorder: VoiceRecorder
+    private var pendingRecordStartResult: MethodChannel.Result? = null
+    private var pendingAudioPick: PendingAudioPick? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -25,6 +43,9 @@ class MainActivity : FlutterActivity() {
 
         previewPlayer = PreviewPlayer(applicationContext) { payload ->
             eventSink?.success(payload)
+        }
+        voiceRecorder = VoiceRecorder { payload ->
+            recordingEventSink?.success(payload)
         }
 
         EventChannel(flutterEngine.dartExecutor.binaryMessenger, EVENT_CHANNEL)
@@ -35,6 +56,17 @@ class MainActivity : FlutterActivity() {
 
                 override fun onCancel(arguments: Any?) {
                     eventSink = null
+                }
+            })
+
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, RECORDING_EVENT_CHANNEL)
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    recordingEventSink = events
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    recordingEventSink = null
                 }
             })
 
@@ -218,9 +250,246 @@ class MainActivity : FlutterActivity() {
                         previewPlayer.stop(emitIdle = true)
                         result.success(null)
                     }
+                    "listCustomVoices" -> {
+                        Thread({
+                            try {
+                                val supported = EngineBridge.supportsVoiceCloning(applicationContext)
+                                val voices = EngineBridge.listCustomVoices(applicationContext)
+                                val payload = mapOf(
+                                    "supported" to supported,
+                                    "voices" to voices.map { it.toMap() },
+                                )
+                                runOnUiThread { result.success(payload) }
+                            } catch (e: Exception) {
+                                runOnUiThread {
+                                    result.error("INTERNAL", e.message ?: "Failed to list custom voices", null)
+                                }
+                            }
+                        }, "BellbirdListCustomVoices").start()
+                    }
+                    "createVoiceFromAudioFile" -> {
+                        val displayName = call.argument<String>("displayName")?.trim().orEmpty()
+                        val filePath = call.argument<String>("filePath")?.trim().orEmpty()
+                        val languageTag = call.argument<String>("languageTag")
+                        val setAsDefault = call.argument<Boolean>("setAsDefault") == true
+                        if (displayName.isEmpty() || filePath.isEmpty()) {
+                            result.error("INVALID_ARG", "displayName and filePath must not be empty", null)
+                        } else {
+                            Thread({
+                                val op = EngineBridge.createVoiceFromAudioFile(
+                                    context = applicationContext,
+                                    displayName = displayName,
+                                    filePath = filePath,
+                                    languageTag = languageTag,
+                                )
+                                finishVoiceOperation(op, setAsDefault, result)
+                            }, "BellbirdImportFile").start()
+                        }
+                    }
+                    "pickAndImportVoice" -> {
+                        val displayName = call.argument<String>("displayName")?.trim().orEmpty()
+                        val languageTag = call.argument<String>("languageTag")
+                        val setAsDefault = call.argument<Boolean>("setAsDefault") == true
+                        if (displayName.isEmpty()) {
+                            result.error("INVALID_ARG", "displayName must not be empty", null)
+                        } else if (pendingAudioPick != null) {
+                            result.error("BUSY", "Another audio file picker is already active", null)
+                        } else {
+                            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                                addCategory(Intent.CATEGORY_OPENABLE)
+                                type = "audio/*"
+                            }
+                            pendingAudioPick = PendingAudioPick(
+                                displayName = displayName,
+                                languageTag = languageTag,
+                                setAsDefault = setAsDefault,
+                                result = result,
+                            )
+                            try {
+                                @Suppress("DEPRECATION")
+                                startActivityForResult(intent, REQUEST_CODE_PICK_AUDIO)
+                            } catch (_: ActivityNotFoundException) {
+                                pendingAudioPick = null
+                                result.error("UNSUPPORTED", "No document picker available for audio files", null)
+                            }
+                        }
+                    }
+                    "startVoiceRecording" -> {
+                        if (pendingRecordStartResult != null) {
+                            result.error("BUSY", "Microphone permission request already in progress", null)
+                        } else {
+                            previewPlayer.stop(emitIdle = true)
+                            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+                                PackageManager.PERMISSION_GRANTED
+                            ) {
+                                startVoiceRecordingNow(result)
+                            } else {
+                                pendingRecordStartResult = result
+                                requestPermissions(
+                                    arrayOf(Manifest.permission.RECORD_AUDIO),
+                                    REQUEST_CODE_RECORD_AUDIO,
+                                )
+                            }
+                        }
+                    }
+                    "stopVoiceRecordingAndCreateVoice" -> {
+                        val displayName = call.argument<String>("displayName")?.trim().orEmpty()
+                        val languageTag = call.argument<String>("languageTag")
+                        val setAsDefault = call.argument<Boolean>("setAsDefault") == true
+                        if (displayName.isEmpty()) {
+                            result.error("INVALID_ARG", "displayName must not be empty", null)
+                        } else {
+                            Thread({
+                                val recorded = voiceRecorder.stop()
+                                if (recorded == null || recorded.samples.isEmpty()) {
+                                    runOnUiThread {
+                                        result.error("INVALID_ARG", "No voice recording captured", null)
+                                    }
+                                    return@Thread
+                                }
+                                val op = EngineBridge.createVoiceFromPcm(
+                                    context = applicationContext,
+                                    displayName = displayName,
+                                    pcm = recorded.samples,
+                                    sampleRate = recorded.sampleRate,
+                                    languageTag = languageTag,
+                                )
+                                finishVoiceOperation(op, setAsDefault, result)
+                            }, "BellbirdEnrollRecording").start()
+                        }
+                    }
+                    "cancelVoiceRecording" -> {
+                        Thread({
+                            voiceRecorder.cancel()
+                            runOnUiThread { result.success(true) }
+                        }, "BellbirdCancelRecording").start()
+                    }
+                    "deleteCustomVoice" -> {
+                        val voiceId = call.argument<String>("voiceId")?.trim().orEmpty()
+                        if (voiceId.isEmpty()) {
+                            result.error("INVALID_ARG", "voiceId must not be empty", null)
+                        } else {
+                            Thread({
+                                val status = EngineBridge.deleteCustomVoice(applicationContext, voiceId)
+                                runOnUiThread {
+                                    if (status == EngineBridge.STATUS_OK) {
+                                        result.success(true)
+                                    } else {
+                                        result.error(
+                                            EngineBridge.mapStatusToErrorCode(status),
+                                            EngineBridge.mapStatusToMessage(status),
+                                            null,
+                                        )
+                                    }
+                                }
+                            }, "BellbirdDeleteVoice").start()
+                        }
+                    }
+                    "renameCustomVoice" -> {
+                        val voiceId = call.argument<String>("voiceId")?.trim().orEmpty()
+                        val displayName = call.argument<String>("displayName")?.trim().orEmpty()
+                        if (voiceId.isEmpty() || displayName.isEmpty()) {
+                            result.error("INVALID_ARG", "voiceId and displayName must not be empty", null)
+                        } else {
+                            Thread({
+                                val op = EngineBridge.renameCustomVoice(
+                                    context = applicationContext,
+                                    voiceId = voiceId,
+                                    displayName = displayName,
+                                )
+                                finishVoiceOperation(op, setAsDefault = false, result = result)
+                            }, "BellbirdRenameVoice").start()
+                        }
+                    }
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    private fun startVoiceRecordingNow(result: MethodChannel.Result) {
+        val started = voiceRecorder.start()
+        if (started.isSuccess) {
+            result.success(
+                mapOf(
+                    "recording" to true,
+                    "sampleRate" to VoiceRecorder.SAMPLE_RATE,
+                    "maxDurationMs" to (VoiceRecorder.MAX_RECORD_SECONDS * 1_000),
+                ),
+            )
+        } else {
+            val err = started.exceptionOrNull()
+            val code = if (err is SecurityException) "PERMISSION_DENIED" else "RECORD_ERROR"
+            result.error(code, err?.message ?: "Failed to start voice recording", null)
+        }
+    }
+
+    private fun finishVoiceOperation(
+        op: VoiceOperationResult,
+        setAsDefault: Boolean,
+        result: MethodChannel.Result,
+    ) {
+        val voice = op.voice
+        if (op.isOk && voice != null) {
+            if (setAsDefault) {
+                VoicePreferences.setDefaultVoiceId(applicationContext, voice.voiceId)
+            }
+            runOnUiThread { result.success(voice.toMap()) }
+        } else {
+            runOnUiThread {
+                result.error(
+                    op.errorCode ?: EngineBridge.mapStatusToErrorCode(op.status),
+                    op.errorMessage ?: EngineBridge.mapStatusToMessage(op.status),
+                    null,
+                )
+            }
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        if (requestCode == REQUEST_CODE_RECORD_AUDIO) {
+            val pending = pendingRecordStartResult
+            pendingRecordStartResult = null
+            if (pending != null) {
+                val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+                if (granted) {
+                    startVoiceRecordingNow(pending)
+                } else {
+                    pending.error("PERMISSION_DENIED", "Microphone permission denied", null)
+                }
+            }
+            return
+        }
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == REQUEST_CODE_PICK_AUDIO) {
+            val pending = pendingAudioPick
+            pendingAudioPick = null
+            if (pending != null) {
+                val uri = if (resultCode == Activity.RESULT_OK) data?.data else null
+                if (uri == null) {
+                    pending.result.error("CANCELLED", "Audio file selection cancelled", null)
+                } else {
+                    Thread({
+                        val op = EngineBridge.createVoiceFromAudioUri(
+                            context = applicationContext,
+                            displayName = pending.displayName,
+                            uri = uri,
+                            languageTag = pending.languageTag,
+                        )
+                        finishVoiceOperation(op, pending.setAsDefault, pending.result)
+                    }, "BellbirdImportUri").start()
+                }
+            }
+            return
+        }
+        super.onActivityResult(requestCode, resultCode, data)
     }
 
     override fun onPause() {
@@ -228,9 +497,19 @@ class MainActivity : FlutterActivity() {
         if (::previewPlayer.isInitialized) {
             previewPlayer.stop(emitIdle = true)
         }
+        if (::voiceRecorder.isInitialized && voiceRecorder.isRecording()) {
+            voiceRecorder.cancel()
+        }
     }
 
     override fun onDestroy() {
+        pendingRecordStartResult?.error("CANCELLED", "Activity destroyed", null)
+        pendingRecordStartResult = null
+        pendingAudioPick?.result?.error("CANCELLED", "Activity destroyed", null)
+        pendingAudioPick = null
+        if (::voiceRecorder.isInitialized) {
+            voiceRecorder.cancel()
+        }
         if (::previewPlayer.isInitialized) {
             previewPlayer.stop(emitIdle = false)
         }

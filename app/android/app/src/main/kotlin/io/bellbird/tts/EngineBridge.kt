@@ -1,10 +1,12 @@
 package io.bellbird.tts
 
 import android.content.Context
+import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.util.Log
 import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.nio.ByteBuffer
@@ -15,6 +17,32 @@ data class VoiceEntry(
     val languageTag: String,
     val previewText: String,
 )
+
+data class CustomVoiceEntry(
+    val voiceId: String,
+    val displayName: String,
+    val languageTag: String,
+    val previewText: String,
+    val createdAtMs: Long = 0L,
+) {
+    fun toMap(): Map<String, Any> = mapOf(
+        "voiceId" to voiceId,
+        "displayName" to displayName,
+        "languageTag" to languageTag,
+        "previewText" to previewText,
+        "createdAtMs" to createdAtMs,
+        "isCustom" to true,
+    )
+}
+
+data class VoiceOperationResult(
+    val status: Int,
+    val voice: CustomVoiceEntry? = null,
+    val errorCode: String? = null,
+    val errorMessage: String? = null,
+) {
+    val isOk: Boolean get() = status == EngineBridge.STATUS_OK && voice != null
+}
 
 data class StylePresetEntry(
     val id: String,
@@ -51,7 +79,12 @@ object EngineBridge {
     const val CHUNK_BYTES = 9_600 // 200ms @ 24kHz PCM16 Mono
 
     const val STATUS_OK = 0
+    const val STATUS_ERR_NOT_INIT = 1
+    const val STATUS_ERR_INVALID_ARG = 2
+    const val STATUS_ERR_INVALID_MODEL = 3
+    const val STATUS_ERR_UNKNOWN_VOICE = 4
     const val STATUS_ERR_CANCELLED = 5
+    const val STATUS_ERR_INTERNAL = 99
 
     @Volatile
     private var initialized = false
@@ -90,6 +123,35 @@ object EngineBridge {
 
     @JvmStatic
     external fun nativeSupportsStyleControl(): Boolean
+
+    @JvmStatic
+    external fun nativeSetVoicesDir(voicesDir: String): Int
+
+    @JvmStatic
+    external fun nativeSupportsVoiceCloning(): Boolean
+
+    @JvmStatic
+    external fun nativeListCustomVoicesJson(): String
+
+    @JvmStatic
+    external fun nativeCreateVoiceFromPcm(
+        displayName: String,
+        pcm: ShortArray,
+        sampleRate: Int,
+        languageTag: String?,
+        cancelTokenPtr: Long,
+        outStatus: IntArray,
+    ): String?
+
+    @JvmStatic
+    external fun nativeDeleteCustomVoice(voiceId: String): Int
+
+    @JvmStatic
+    external fun nativeRenameCustomVoice(
+        voiceId: String,
+        displayName: String,
+        outStatus: IntArray,
+    ): String?
 
     @JvmStatic
     external fun nativeCancelTokenNew(): Long
@@ -274,6 +336,16 @@ object EngineBridge {
         synchronized(initLock) {
             if (initialized) return true
             val appCtx = context.applicationContext
+            // Register durable custom-voice storage (`filesDir/voices`, never `cacheDir`) before
+            // loading the model so persisted `.bbvoice` characters are available immediately.
+            val voicesDir = voicesDirectory(appCtx)
+            if (!voicesDir.exists()) {
+                voicesDir.mkdirs()
+            }
+            val voicesDirStatus = nativeSetVoicesDir(voicesDir.absolutePath)
+            if (voicesDirStatus != STATUS_OK) {
+                Log.w(TAG, "Failed to register custom voices dir ${voicesDir.absolutePath}: status=$voicesDirStatus")
+            }
             val safeCacheDir = configureOptionalAccelPlugins(appCtx) ?: return false
             val cacheDir = safeCacheDir.absolutePath
             var firstFailure: String? = null
@@ -352,6 +424,9 @@ object EngineBridge {
         }
     }
 
+    fun voicesDirectory(context: Context): File =
+        File(context.applicationContext.filesDir, "voices")
+
     fun getEngineStatus(context: Context): Map<String, Any?> {
         ensureInitialized(context)
         return hashMapOf(
@@ -359,7 +434,258 @@ object EngineBridge {
             "modelName" to activeModelName,
             "error" to lastInitError,
             "supportsStyleControl" to (initialized && nativeSupportsStyleControl()),
+            "supportsVoiceCloning" to (initialized && nativeSupportsVoiceCloning()),
         )
+    }
+
+    fun supportsVoiceCloning(context: Context): Boolean {
+        if (!ensureInitialized(context)) return false
+        return nativeSupportsVoiceCloning()
+    }
+
+    fun listCustomVoicesJson(context: Context): String {
+        if (!ensureInitialized(context)) return "[]"
+        return nativeListCustomVoicesJson()
+    }
+
+    fun listCustomVoices(context: Context): List<CustomVoiceEntry> {
+        val raw = listCustomVoicesJson(context)
+        val result = mutableListOf<CustomVoiceEntry>()
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                parseCustomVoiceObject(obj)?.let(result::add)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to parse custom voices JSON: ${e.message}")
+        }
+        return result
+    }
+
+    fun createVoiceFromPcm(
+        context: Context,
+        displayName: String,
+        pcm: ShortArray,
+        sampleRate: Int,
+        languageTag: String? = "zh-CN",
+        cancelTokenPtr: Long = 0L,
+    ): VoiceOperationResult {
+        if (!ensureInitialized(context)) {
+            return VoiceOperationResult(
+                status = STATUS_ERR_NOT_INIT,
+                errorCode = "NOT_INITIALIZED",
+                errorMessage = lastInitError ?: "Voice engine is not initialized",
+            )
+        }
+        if (!nativeSupportsVoiceCloning()) {
+            return VoiceOperationResult(
+                status = STATUS_ERR_INVALID_MODEL,
+                errorCode = "UNSUPPORTED",
+                errorMessage = "Active model does not include the voice-cloning audio encoder",
+            )
+        }
+        val cleanName = displayName.trim()
+        if (cleanName.isEmpty()) {
+            return VoiceOperationResult(
+                status = STATUS_ERR_INVALID_ARG,
+                errorCode = "INVALID_ARG",
+                errorMessage = "Voice display name must not be empty",
+            )
+        }
+        if (pcm.isEmpty() || sampleRate <= 0) {
+            return VoiceOperationResult(
+                status = STATUS_ERR_INVALID_ARG,
+                errorCode = "INVALID_ARG",
+                errorMessage = "Reference audio is empty or has invalid sample rate",
+            )
+        }
+        val outStatus = IntArray(1)
+        val rawJson = nativeCreateVoiceFromPcm(
+            displayName = cleanName,
+            pcm = pcm,
+            sampleRate = sampleRate,
+            languageTag = languageTag?.trim()?.takeIf { it.isNotEmpty() },
+            cancelTokenPtr = cancelTokenPtr,
+            outStatus = outStatus,
+        )
+        val status = outStatus[0]
+        if (status != STATUS_OK || rawJson.isNullOrBlank()) {
+            return VoiceOperationResult(
+                status = if (status != STATUS_OK) status else STATUS_ERR_INTERNAL,
+                errorCode = mapStatusToErrorCode(status),
+                errorMessage = mapStatusToMessage(status),
+            )
+        }
+        val parsed = try {
+            parseCustomVoiceObject(JSONObject(rawJson))
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to parse created custom voice JSON: ${e.message}")
+            null
+        }
+        return if (parsed != null) {
+            VoiceOperationResult(status = STATUS_OK, voice = parsed)
+        } else {
+            VoiceOperationResult(
+                status = STATUS_ERR_INTERNAL,
+                errorCode = "INTERNAL",
+                errorMessage = "Failed to parse created voice metadata",
+            )
+        }
+    }
+
+    fun createVoiceFromAudioUri(
+        context: Context,
+        displayName: String,
+        uri: Uri,
+        languageTag: String? = "zh-CN",
+    ): VoiceOperationResult {
+        val decoded = try {
+            AudioImportDecoder.decodeUri(context, uri)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return VoiceOperationResult(
+                status = STATUS_ERR_CANCELLED,
+                errorCode = "CANCELLED",
+                errorMessage = "Audio import cancelled",
+            )
+        } catch (e: Exception) {
+            return VoiceOperationResult(
+                status = STATUS_ERR_INVALID_ARG,
+                errorCode = "DECODE_ERROR",
+                errorMessage = e.message ?: "Failed to decode audio file",
+            )
+        }
+        return createVoiceFromPcm(
+            context = context,
+            displayName = displayName,
+            pcm = decoded.samples,
+            sampleRate = decoded.sampleRate,
+            languageTag = languageTag,
+        )
+    }
+
+    fun createVoiceFromAudioFile(
+        context: Context,
+        displayName: String,
+        filePath: String,
+        languageTag: String? = "zh-CN",
+    ): VoiceOperationResult {
+        val decoded = try {
+            AudioImportDecoder.decodeFile(filePath)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return VoiceOperationResult(
+                status = STATUS_ERR_CANCELLED,
+                errorCode = "CANCELLED",
+                errorMessage = "Audio import cancelled",
+            )
+        } catch (e: Exception) {
+            return VoiceOperationResult(
+                status = STATUS_ERR_INVALID_ARG,
+                errorCode = "DECODE_ERROR",
+                errorMessage = e.message ?: "Failed to decode audio file",
+            )
+        }
+        return createVoiceFromPcm(
+            context = context,
+            displayName = displayName,
+            pcm = decoded.samples,
+            sampleRate = decoded.sampleRate,
+            languageTag = languageTag,
+        )
+    }
+
+    fun deleteCustomVoice(context: Context, voiceId: String): Int {
+        if (!ensureInitialized(context)) return STATUS_ERR_NOT_INIT
+        val cleanId = voiceId.trim()
+        if (cleanId.isEmpty()) return STATUS_ERR_INVALID_ARG
+        val status = nativeDeleteCustomVoice(cleanId)
+        if (status == STATUS_OK && VoicePreferences.getDefaultVoiceId(context) == cleanId) {
+            val fallback = listVoices(context).firstOrNull()?.voiceId
+            if (!fallback.isNullOrBlank()) {
+                VoicePreferences.setDefaultVoiceId(context, fallback)
+            }
+        }
+        return status
+    }
+
+    fun renameCustomVoice(
+        context: Context,
+        voiceId: String,
+        displayName: String,
+    ): VoiceOperationResult {
+        if (!ensureInitialized(context)) {
+            return VoiceOperationResult(
+                status = STATUS_ERR_NOT_INIT,
+                errorCode = "NOT_INITIALIZED",
+                errorMessage = lastInitError ?: "Voice engine is not initialized",
+            )
+        }
+        val cleanId = voiceId.trim()
+        val cleanName = displayName.trim()
+        if (cleanId.isEmpty() || cleanName.isEmpty()) {
+            return VoiceOperationResult(
+                status = STATUS_ERR_INVALID_ARG,
+                errorCode = "INVALID_ARG",
+                errorMessage = "voiceId and displayName must not be empty",
+            )
+        }
+        val outStatus = IntArray(1)
+        val rawJson = nativeRenameCustomVoice(cleanId, cleanName, outStatus)
+        val status = outStatus[0]
+        if (status != STATUS_OK || rawJson.isNullOrBlank()) {
+            return VoiceOperationResult(
+                status = if (status != STATUS_OK) status else STATUS_ERR_INTERNAL,
+                errorCode = mapStatusToErrorCode(status),
+                errorMessage = mapStatusToMessage(status),
+            )
+        }
+        val parsed = try {
+            parseCustomVoiceObject(JSONObject(rawJson))
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to parse renamed custom voice JSON: ${e.message}")
+            null
+        }
+        return if (parsed != null) {
+            VoiceOperationResult(status = STATUS_OK, voice = parsed)
+        } else {
+            VoiceOperationResult(
+                status = STATUS_ERR_INTERNAL,
+                errorCode = "INTERNAL",
+                errorMessage = "Failed to parse renamed voice metadata",
+            )
+        }
+    }
+
+    private fun parseCustomVoiceObject(obj: JSONObject): CustomVoiceEntry? {
+        val id = obj.optString("voice_id").trim()
+        if (id.isEmpty()) return null
+        return CustomVoiceEntry(
+            voiceId = id,
+            displayName = obj.optString("display_name", id),
+            languageTag = obj.optString("language_tag", "zh-CN"),
+            previewText = obj.optString("preview_text", ""),
+            createdAtMs = obj.optLong("created_at_ms", 0L),
+        )
+    }
+
+    internal fun mapStatusToErrorCode(status: Int): String = when (status) {
+        STATUS_ERR_NOT_INIT -> "NOT_INITIALIZED"
+        STATUS_ERR_INVALID_ARG -> "INVALID_ARG"
+        STATUS_ERR_INVALID_MODEL -> "UNSUPPORTED"
+        STATUS_ERR_UNKNOWN_VOICE -> "UNKNOWN_VOICE"
+        STATUS_ERR_CANCELLED -> "CANCELLED"
+        else -> "INTERNAL"
+    }
+
+    internal fun mapStatusToMessage(status: Int): String = when (status) {
+        STATUS_ERR_NOT_INIT -> "Voice engine is not initialized"
+        STATUS_ERR_INVALID_ARG -> "Reference audio is too short, too quiet, or invalid (provide >= 1.5s of clear speech)"
+        STATUS_ERR_INVALID_MODEL -> "Active model does not support voice cloning"
+        STATUS_ERR_UNKNOWN_VOICE -> "Custom voice not found"
+        STATUS_ERR_CANCELLED -> "Operation cancelled"
+        else -> "Voice cloning operation failed (status=$status)"
     }
 
     fun supportsStyleControl(context: Context): Boolean {

@@ -52,6 +52,7 @@ use crate::text_frontend::split_sentences;
 use crate::{PcmStream, VoicePipeline};
 
 mod audio_vae;
+pub mod audio_vae_encoder;
 mod backbone;
 mod local_modules;
 mod pipeline;
@@ -146,7 +147,11 @@ pub struct VoxCpm15Dims {
     pub dit_mean_mode: bool,
     pub default_cfg_value: f32,
     pub sample_rate: u32,
+    pub encode_sample_rate: u32,
     pub sr_bin_boundaries: Vec<u32>,
+    pub encoder_dim: usize,
+    pub encoder_rates: Vec<usize>,
+    pub encoder_hop_length: usize,
     pub decoder_dim: usize,
     pub decoder_rates: Vec<usize>,
     pub hop_length: usize,
@@ -326,6 +331,37 @@ impl VoxCpm15Dims {
             .map(|v| v as u32)
             .unwrap_or(container.metadata.sample_rate)
             .max(16_000);
+        let encode_sample_rate = vae["sample_rate"]
+            .as_u64()
+            .map(|v| v as u32)
+            .unwrap_or(if is_v2 { 16_000 } else { sample_rate })
+            .max(8_000);
+        let encoder_dim = vae["encoder_dim"].as_u64().unwrap_or(128) as usize;
+        let encoder_rates: Vec<usize> = vae["encoder_rates"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_u64().map(|u| u as usize))
+                    .collect()
+            })
+            .filter(|v: &Vec<usize>| !v.is_empty())
+            .unwrap_or_else(|| {
+                if is_v2 {
+                    vec![2, 5, 8, 8]
+                } else {
+                    vec![2, 3, 6, 7, 7]
+                }
+            });
+        let encoder_hop_length = encoder_rates
+            .iter()
+            .try_fold(1usize, |n, &stride| {
+                if stride == 0 || stride.checked_mul(2).is_none() {
+                    None
+                } else {
+                    n.checked_mul(stride)
+                }
+            })
+            .ok_or_else(|| TtsError::InvalidModel("invalid AudioVAE encoder stride".into()))?;
         let sr_bin_boundaries: Vec<u32> = vae["sr_bin_boundaries"]
             .as_array()
             .map(|arr| {
@@ -414,7 +450,11 @@ impl VoxCpm15Dims {
             dit_mean_mode,
             default_cfg_value,
             sample_rate,
+            encode_sample_rate,
             sr_bin_boundaries,
+            encoder_dim,
+            encoder_rates,
+            encoder_hop_length,
             decoder_dim,
             decoder_rates,
             hop_length,
@@ -482,6 +522,25 @@ impl VoxCpmSharedCache {
             .entry(voice_id.to_owned())
             .or_insert(candidate)
             .clone()
+    }
+
+    pub(crate) fn set_prompt(&self, voice_id: &str, prompt: VoxCpmVoicePrompt) {
+        let mut prompts = self.prompts.lock().unwrap_or_else(|e| e.into_inner());
+        prompts.insert(voice_id.to_owned(), prompt);
+    }
+
+    pub(crate) fn remove_prompt(&self, voice_id: &str) {
+        let mut prompts = self.prompts.lock().unwrap_or_else(|e| e.into_inner());
+        prompts.remove(voice_id);
+    }
+
+    pub(crate) fn update_cached_feat_embeds(&self, voice_id: &str, embeds: Vec<f32>) {
+        let mut prompts = self.prompts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = prompts.get_mut(voice_id) {
+            if entry.cached_feat_embeds.is_none() {
+                entry.cached_feat_embeds = Some(embeds);
+            }
+        }
     }
 
     pub fn from_qtts(container: &QttsContainer) -> Result<Self, TtsError> {
