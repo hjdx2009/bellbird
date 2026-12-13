@@ -46,7 +46,7 @@ require_release_keystore = true
 
 [audit]
 require_16kb_align = true
-forbid_permissions = ["android.permission.INTERNET"]
+forbid_permissions = ["android.permission.INTERNET", "android.permission.QUERY_ALL_PACKAGES"]
 
 [companion]
 prosody_qtts = "target/models/qwen3_0.6b_prosody_q8_prod.qtts"

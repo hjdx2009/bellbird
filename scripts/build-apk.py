@@ -51,6 +51,11 @@ HOST_PACKAGE_NAME = "io.bellbird.tts"
 MODEL_PACK_PACKAGE_PREFIX = "io.bellbird.pack."
 MODEL_PACK_ACTION = "io.bellbird.tts.action.MODEL_PACK"
 MODEL_PACK_MAX_PACKAGE_LEN = 128
+BACKEND_ID_REGEX = re.compile(r"^[a-z0-9_]{1,23}$")
+DEFAULT_FORBID_PERMISSIONS = (
+    "android.permission.INTERNET",
+    "android.permission.QUERY_ALL_PACKAGES",
+)
 
 QTTS_MAGIC = b"QTTS0001"
 QTTS_FLAG_ENCODER_STRIPPED = 1 << 0
@@ -219,6 +224,56 @@ def inspect_qtts_header(path: Path) -> QttsInfo:
         model_arch=model_arch,
         model_id=model_id,
     )
+
+
+def validate_accel_backend_id(backend: str) -> str:
+    """Validate accelerator backend ID (`none` or strict `^[a-z0-9_]{1,23}$` matching Kotlin)."""
+    cleaned = backend.strip()
+    if cleaned == "none":
+        return "none"
+    if not BACKEND_ID_REGEX.fullmatch(cleaned):
+        raise ValueError(
+            f"Invalid accel backend ID {backend!r}: must be 'none' or match ^[a-z0-9_]{{1,23}}$"
+        )
+    return cleaned
+
+
+def _assert_non_symlink_dir(path: Path) -> None:
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        raise FileNotFoundError(f"Directory not found: {path}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"Refusing symlink directory: {path}")
+    if not stat.S_ISDIR(st.st_mode):
+        raise NotADirectoryError(f"Expected regular directory: {path}")
+
+
+def _assert_direct_regular_file(path: Path) -> None:
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        raise FileNotFoundError(f"File not found: {path}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"Refusing symlink file: {path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Expected regular file (not dir/fifo/device): {path}")
+
+
+def _iter_direct_regular_files(directory: Path, *, suffix: Optional[str] = None) -> List[Path]:
+    """List direct regular files in `directory`, explicitly rejecting any symlink directory or entry."""
+    _assert_non_symlink_dir(directory)
+    out: List[Path] = []
+    for item in sorted(directory.iterdir()):
+        st = os.lstat(item)
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"Refusing symlink entry inside {directory}: {item.name}")
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        if suffix is not None and not item.name.endswith(suffix):
+            continue
+        out.append(item)
+    return out
 
 
 def sanitize_model_pack_package_name(profile_id: str) -> str:
@@ -436,7 +491,7 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
     )
 
     # Accel backend & paths
-    accel_backend = str(accel.get("backend", "none")).strip().lower()
+    accel_backend = validate_accel_backend_id(str(accel.get("backend", "none")))
     raw_graph_dirs: List[str]
     if args.graph_dir:
         raw_graph_dirs = list(args.graph_dir)
@@ -508,6 +563,12 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
         or ""
     ).strip()
 
+    profile_forbid = list(audit.get("forbid_permissions", []))
+    forbid_permissions: List[str] = []
+    for perm in (*DEFAULT_FORBID_PERMISSIONS, *profile_forbid):
+        if perm and perm not in forbid_permissions:
+            forbid_permissions.append(perm)
+
     return ResolvedPlan(
         profile_path=profile_path,
         local_config_path=local_path,
@@ -544,7 +605,7 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
         max_ir_version=int(accel.get("max_ir_version", 10)),
         require_release_keystore=bool(signing.get("require_release_keystore", True)),
         require_16kb_align=bool(audit.get("require_16kb_align", True)),
-        forbid_permissions=list(audit.get("forbid_permissions", ["android.permission.INTERNET"])),
+        forbid_permissions=forbid_permissions,
         prosody_qtts=prosody_qtts,
         android_sdk=_resolve_path(sdk_raw),
         android_ndk=_resolve_path(ndk_raw),
@@ -1172,12 +1233,53 @@ def _sha256_file(path: Path) -> str:
 
 
 def _link_or_copy(src: Path, dst: Path) -> None:
+    _assert_direct_regular_file(src)
     if dst.exists() or dst.is_symlink():
         raise FileExistsError(f"Refusing to overwrite existing staged file: {dst}")
     try:
         os.link(src, dst)
     except OSError:
         shutil.copy2(src, dst)
+
+
+def audit_core_apk_zip(
+    apk_path: Path,
+    *,
+    accel_backend: str = "none",
+    required_runtime_libs: Sequence[str] = (),
+) -> None:
+    """Audit a final signed `--mode core` APK ZIP to guarantee zero model/graph contamination and
+    presence of expected lightweight accelerator `.so` runtime/plugin libraries."""
+    validated_backend = validate_accel_backend_id(accel_backend)
+    with zipfile.ZipFile(apk_path, "r") as zf:
+        entries = zf.namelist()
+    contaminated: List[str] = []
+    for name in entries:
+        low = name.lower()
+        if (
+            low.endswith(".qtts")
+            or low.endswith(".qtts.bin")
+            or low.startswith("assets/accel/")
+            or low.startswith("assets/htp/")
+            or low.startswith("assets/voices/")
+            or low.startswith("assets/prosody/")
+        ):
+            contaminated.append(name)
+    if contaminated:
+        raise RuntimeError(
+            f"Release gate FAILED: Core APK contains forbidden heavy model/accel assets: {contaminated}"
+        )
+
+    if validated_backend != "none":
+        entry_set = set(entries)
+        expected_libs = [f"lib/arm64-v8a/libvoice_plugin_{validated_backend}.so"] + [
+            f"lib/arm64-v8a/{lib}" for lib in required_runtime_libs
+        ]
+        missing_libs = [lib for lib in expected_libs if lib not in entry_set]
+        if missing_libs:
+            raise RuntimeError(
+                f"Release gate FAILED: Core APK missing expected accelerator libraries: {missing_libs}"
+            )
 
 
 def _fetch_ort_headers(version: str, cache_dir: Path) -> Path:
@@ -1288,15 +1390,15 @@ def build_model_pack_apk(
     voices_dir: Optional[Path] = None,
     prosody_qtts: Optional[Path] = None,
     require_16kb_align: bool = True,
-    forbid_permissions: Sequence[str] = ("android.permission.INTERNET",),
+    forbid_permissions: Sequence[str] = DEFAULT_FORBID_PERMISSIONS,
 ) -> Dict[str, Any]:
     """Build a pure-data, zero-code, same-signature Companion ModelPack APK via aapt2 + zipalign + apksigner."""
     if not re.fullmatch(r"io\.bellbird\.pack\.[a-z][a-z0-9_]*", package_name) or len(package_name) > MODEL_PACK_MAX_PACKAGE_LEN:
         raise ValueError(f"Invalid Companion ModelPack package_name: {package_name!r}")
     if version_code <= 0:
         raise ValueError(f"version_code must be >= 1 (got {version_code})")
-    if not model_qtts.is_file():
-        raise FileNotFoundError(f"Model .qtts not found: {model_qtts}")
+    accel_backend = validate_accel_backend_id(accel_backend)
+    _assert_direct_regular_file(model_qtts)
     if not model_asset_name or "/" in model_asset_name or "\\" in model_asset_name or not model_asset_name.endswith(".qtts"):
         raise ValueError(f"Invalid model_asset_name for Companion ModelPack: {model_asset_name!r}")
 
@@ -1325,17 +1427,17 @@ def build_model_pack_apk(
         # 1. Stage .qtts at assets/<model_asset_name>
         _link_or_copy(model_qtts, pack_assets / model_asset_name)
 
-        # 2. Stage optional NPU accel bundle under assets/accel/<backend>/
+        # 2. Stage optional NPU accel bundle under assets/accel/<backend>/ (direct regular files only)
         if accel_backend != "none" and accel_bundle_dir is not None:
+            bundle_files = _iter_direct_regular_files(accel_bundle_dir)
             accel_dst = pack_assets / "accel" / accel_backend
             accel_dst.mkdir(parents=True, exist_ok=True)
-            for item in sorted(accel_bundle_dir.iterdir()):
-                if item.is_file():
-                    _link_or_copy(item, accel_dst / item.name)
+            for item in bundle_files:
+                _link_or_copy(item, accel_dst / item.name)
 
-        # 3. Stage optional built-in studio voice anchors under assets/voices/*.bbvoice
-        if voices_dir is not None and voices_dir.is_dir():
-            bbvoices = [p for p in sorted(voices_dir.iterdir()) if p.is_file() and p.name.endswith(".bbvoice")]
+        # 3. Stage optional built-in studio voice anchors under assets/voices/*.bbvoice (direct regular files only)
+        if voices_dir is not None and (voices_dir.exists() or voices_dir.is_symlink()):
+            bbvoices = _iter_direct_regular_files(voices_dir, suffix=".bbvoice")
             if bbvoices:
                 voices_dst = pack_assets / "voices"
                 voices_dst.mkdir(parents=True, exist_ok=True)
@@ -1343,7 +1445,8 @@ def build_model_pack_apk(
                     _link_or_copy(p, voices_dst / p.name)
 
         # 4. Stage optional bundled prosody director under assets/prosody/*.qtts.bin
-        if prosody_qtts is not None and prosody_qtts.is_file():
+        if prosody_qtts is not None and (prosody_qtts.exists() or prosody_qtts.is_symlink()):
+            _assert_direct_regular_file(prosody_qtts)
             prosody_dst = pack_assets / "prosody"
             prosody_dst.mkdir(parents=True, exist_ok=True)
             bundled_name = (
@@ -1733,10 +1836,8 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
                 _link_or_copy(effective_model_qtts, dst_qtts)
                 staged_files.append(dst_qtts)
 
-            if not is_core and plan.voices_dir is not None and plan.voices_dir.is_dir():
-                bbvoices = [
-                    p for p in sorted(plan.voices_dir.iterdir()) if p.is_file() and p.name.endswith(".bbvoice")
-                ]
+            if not is_core and plan.voices_dir is not None and (plan.voices_dir.exists() or plan.voices_dir.is_symlink()):
+                bbvoices = _iter_direct_regular_files(plan.voices_dir, suffix=".bbvoice")
                 if bbvoices:
                     voices_dst = assets_dir / "voices"
                     if voices_dst.exists():
@@ -1773,16 +1874,19 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
                         raise FileExistsError(f"Refusing to overwrite pre-existing {accel_root}")
                     accel_dst.mkdir(parents=True, exist_ok=True)
                     staged_dirs.append(accel_root)
-                    for item in sorted(bundle_stage_dir.iterdir()):
-                        if item.is_file():
-                            _link_or_copy(item, accel_dst / item.name)
+                    for item in _iter_direct_regular_files(bundle_stage_dir):
+                        _link_or_copy(item, accel_dst / item.name)
 
+                _assert_direct_regular_file(plugin_so)
                 dst_plugin = jnilibs_dir / plugin_so.name
                 shutil.copy2(plugin_so, dst_plugin)
                 staged_files.append(dst_plugin)
+                _assert_non_symlink_dir(plan.runtime_libs_dir)
                 for lib_name in plan.required_runtime_libs:
+                    src_lib = plan.runtime_libs_dir / lib_name
+                    _assert_direct_regular_file(src_lib)
                     dst_lib = jnilibs_dir / lib_name
-                    shutil.copy2(plan.runtime_libs_dir / lib_name, dst_lib)
+                    shutil.copy2(src_lib, dst_lib)
                     staged_files.append(dst_lib)
 
             # Step 5: Flutter Release APK build
@@ -1810,8 +1914,15 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
             if not plan.keep_gradle_apk:
                 built_apk.unlink(missing_ok=True)
 
-            # Step 6: Hard Release Gates (16 KB alignment, signing, zero-INTERNET permission, SHA-256)
+            # Step 6: Hard Release Gates (16 KB alignment, signing, zero-INTERNET/QUERY_ALL_PACKAGES,
+            # Core ZIP contamination audit, SHA-256)
             print(f"==> [6/6] Running release gates on {plan.out_apk.name}...", flush=True)
+            if is_core:
+                audit_core_apk_zip(
+                    plan.out_apk,
+                    accel_backend=plan.accel_backend,
+                    required_runtime_libs=plan.required_runtime_libs,
+                )
             actual_cert_sha, declared_perms = _verify_apk_release_gates(
                 apk_path=plan.out_apk,
                 zipalign=zipalign,

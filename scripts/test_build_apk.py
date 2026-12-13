@@ -479,3 +479,213 @@ def test_doctor_mode_specific_requirements(tmp_path: Path):
     assert by_id_pack["android_ndk"].status == "ok"
     assert by_id_pack["flutter"].status == "ok"
     assert by_id_pack["model_qtts"].status == "fail"
+
+
+def test_backend_id_validation_and_symlink_rejection(tmp_path: Path):
+    assert MOD.validate_accel_backend_id("none") == "none"
+    assert MOD.validate_accel_backend_id("qnn") == "qnn"
+    assert MOD.validate_accel_backend_id("a" * 23) == "a" * 23
+
+    for bad in ("", "QNN", "../qnn", "qnn/sub", "qnn\\sub", "qnn-v79", "a" * 24, "qnn space"):
+        with pytest.raises(ValueError):
+            MOD.validate_accel_backend_id(bad)
+
+    # Symlink file rejected by _link_or_copy
+    real_file = tmp_path / "real.qtts"
+    real_file.write_bytes(b"QTTS_DATA")
+    sym_file = tmp_path / "link.qtts"
+    sym_file.symlink_to(real_file)
+    with pytest.raises(ValueError, match="Refusing symlink"):
+        MOD._link_or_copy(sym_file, tmp_path / "dst.qtts")
+
+    # Symlink entry inside a staging directory rejected by _iter_direct_regular_files
+    bundle_dir = tmp_path / "bundle"
+    bundle_dir.mkdir()
+    (bundle_dir / "good.onnx").write_bytes(b"OK")
+    (bundle_dir / "evil.onnx").symlink_to(real_file)
+    with pytest.raises(ValueError, match="Refusing symlink"):
+        MOD._iter_direct_regular_files(bundle_dir)
+
+    # Symlink directory rejected
+    sym_dir = tmp_path / "sym_bundle"
+    sym_dir.symlink_to(bundle_dir)
+    with pytest.raises(ValueError, match="Refusing symlink"):
+        MOD._iter_direct_regular_files(sym_dir)
+
+    # build_model_pack_apk rejects invalid backend ID and symlink model_qtts upfront
+    sdk = Path(os.environ.get("ANDROID_HOME") or "/mnt/data2/kenji/qwen-tts-toolchains/android-sdk")
+    with pytest.raises(ValueError, match="Invalid accel backend ID"):
+        MOD.build_model_pack_apk(
+            package_name="io.bellbird.pack.test",
+            version_code=1,
+            version_name="1.0.0",
+            app_label="Test",
+            out_apk=tmp_path / "out.apk",
+            android_sdk=sdk,
+            java_home=None,
+            key_properties_path=None,
+            allow_debug_sign=True,
+            model_qtts=real_file,
+            model_asset_name="model.qtts",
+            accel_backend="../escape",
+        )
+    with pytest.raises(ValueError, match="Refusing symlink"):
+        MOD.build_model_pack_apk(
+            package_name="io.bellbird.pack.test",
+            version_code=1,
+            version_name="1.0.0",
+            app_label="Test",
+            out_apk=tmp_path / "out.apk",
+            android_sdk=sdk,
+            java_home=None,
+            key_properties_path=None,
+            allow_debug_sign=True,
+            model_qtts=sym_file,
+            model_asset_name="model.qtts",
+            accel_backend="none",
+        )
+
+
+def test_core_apk_zip_contamination_gate_and_query_all_packages_denial(tmp_path: Path):
+    def _make_zip(path: Path, entries: list[str]) -> Path:
+        with zipfile.ZipFile(path, "w") as zf:
+            for e in entries:
+                zf.writestr(e, b"stub")
+        return path
+
+    # 1. Clean Core APK with expected QNN plugin + runtime libs passes
+    clean_core = _make_zip(
+        tmp_path / "clean_core.apk",
+        [
+            "AndroidManifest.xml",
+            "lib/arm64-v8a/libvoice_engine.so",
+            "lib/arm64-v8a/libvoice_jni.so",
+            "lib/arm64-v8a/libvoice_plugin_qnn.so",
+            "lib/arm64-v8a/libonnxruntime.so",
+            "lib/arm64-v8a/libQnnHtp.so",
+        ],
+    )
+    MOD.audit_core_apk_zip(
+        clean_core,
+        accel_backend="qnn",
+        required_runtime_libs=["libonnxruntime.so", "libQnnHtp.so"],
+    )
+
+    # 2. Contaminated Core APKs (case-insensitive .qtts, assets/accel/, assets/htp/) MUST fail
+    for bad_entry in (
+        "assets/voxcpm2.qtts",
+        "assets/VOXCPM2.QTTS",
+        "assets/accel/qnn/voxcpm2.locdit.b1.ctx.onnx",
+        "assets/HTP/voxcpm2.locdit.b1.ctx.onnx",
+        "assets/voices/voxcpm_default.bbvoice",
+        "assets/prosody/director.qtts.bin",
+    ):
+        bad_apk = _make_zip(
+            tmp_path / f"bad_{bad_entry.replace('/', '_')}.apk",
+            [
+                "AndroidManifest.xml",
+                "lib/arm64-v8a/libvoice_plugin_qnn.so",
+                "lib/arm64-v8a/libonnxruntime.so",
+                bad_entry,
+            ],
+        )
+        with pytest.raises(RuntimeError, match="forbidden heavy model/accel assets"):
+            MOD.audit_core_apk_zip(
+                bad_apk,
+                accel_backend="qnn",
+                required_runtime_libs=["libonnxruntime.so"],
+            )
+
+    # 3. Core APK missing expected accelerator plugin .so MUST fail
+    missing_plugin = _make_zip(
+        tmp_path / "missing_plugin.apk",
+        ["AndroidManifest.xml", "lib/arm64-v8a/libvoice_engine.so"],
+    )
+    with pytest.raises(RuntimeError, match="missing expected accelerator libraries"):
+        MOD.audit_core_apk_zip(
+            missing_plugin,
+            accel_backend="qnn",
+            required_runtime_libs=["libonnxruntime.so"],
+        )
+
+    # 4. Universal INTERNET + QUERY_ALL_PACKAGES denial across all profiles & custom minimal TOMLs
+    for prof in MOD.list_profiles():
+        args = MOD.parse_args(["--profile", prof["id"], "--no-local-config"])
+        plan = MOD.resolve_plan(args)
+        assert "android.permission.INTERNET" in plan.forbid_permissions
+        assert "android.permission.QUERY_ALL_PACKAGES" in plan.forbid_permissions
+
+    custom_toml = tmp_path / "custom_minimal.toml"
+    custom_toml.write_text(
+        """
+schema_version = 1
+[profile]
+id = "custom-min"
+[accel]
+backend = "none"
+[audit]
+forbid_permissions = ["android.permission.INTERNET"]
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    custom_plan = MOD.resolve_plan(MOD.parse_args(["--config", str(custom_toml), "--no-local-config"]))
+    assert "android.permission.INTERNET" in custom_plan.forbid_permissions
+    assert "android.permission.QUERY_ALL_PACKAGES" in custom_plan.forbid_permissions
+
+    # 5. Real aapt2 release gate MUST reject an APK declaring QUERY_ALL_PACKAGES!
+    sdk = Path(os.environ.get("ANDROID_HOME") or "/mnt/data2/kenji/qwen-tts-toolchains/android-sdk")
+    java_home = Path(os.environ.get("JAVA_HOME") or "/mnt/data2/kenji/qwen-tts-toolchains/jdk-17")
+    bt = MOD._find_build_tools(sdk)
+    android_jar = MOD._find_android_jar(sdk)
+    keytool = java_home / "bin" / "keytool"
+    if bt and android_jar and keytool.is_file():
+        ks_path = tmp_path / "perm-test.jks"
+        subprocess.run(
+            [
+                str(keytool), "-genkeypair", "-keystore", str(ks_path), "-storetype", "PKCS12",
+                "-keyalg", "RSA", "-keysize", "2048", "-validity", "365", "-alias", "t",
+                "-storepass", "pass1234", "-keypass", "pass1234", "-dname", "CN=PermTest, C=US",
+            ],
+            check=True, capture_output=True, text=True,
+        )
+        bad_manifest = tmp_path / "BadPermManifest.xml"
+        bad_manifest.write_text(
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="io.bellbird.permtest">\n'
+            '  <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="35" />\n'
+            '  <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />\n'
+            '  <application android:label="Bad" android:hasCode="false" />\n'
+            '</manifest>\n',
+            encoding="utf-8",
+        )
+        unsigned_bad = tmp_path / "bad_perm_unsigned.apk"
+        signed_bad = tmp_path / "bad_perm_signed.apk"
+        env = os.environ.copy()
+        env["JAVA_HOME"] = str(java_home)
+        env["PATH"] = f"{java_home / 'bin'}:{env.get('PATH', '')}"
+        subprocess.run(
+            [str(bt / "aapt2"), "link", "-I", str(android_jar), "--manifest", str(bad_manifest), "-o", str(unsigned_bad)],
+            env=env, check=True, capture_output=True, text=True,
+        )
+        subprocess.run(
+            [
+                str(bt / "apksigner"), "sign", "--ks", str(ks_path), "--ks-pass", "pass:pass1234",
+                "--ks-key-alias", "t", "--key-pass", "pass:pass1234", "--out", str(signed_bad), str(unsigned_bad),
+            ],
+            env=env, check=True, capture_output=True, text=True,
+        )
+        with pytest.raises(RuntimeError, match="QUERY_ALL_PACKAGES"):
+            MOD._verify_apk_release_gates(
+                apk_path=signed_bad,
+                zipalign=bt / "zipalign",
+                apksigner=bt / "apksigner",
+                aapt2=bt / "aapt2",
+                base_env=env,
+                key_props=None,
+                java_home=java_home,
+                require_16kb_align=False,
+                allow_debug_sign=True,
+                forbid_permissions=MOD.DEFAULT_FORBID_PERMISSIONS,
+                require_zero_permissions=False,
+            )
