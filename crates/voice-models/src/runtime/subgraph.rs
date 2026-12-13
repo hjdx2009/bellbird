@@ -642,7 +642,7 @@ impl PatchEncoder for PluginPatchEncoder {
         let name_in = c"patch_feat";
         let name_out = c"lm_embed";
 
-        let params = AccelRunParams::new(b_u32, 1, 1.0, false, input.perf_hint.to_abi());
+        let params = AccelRunParams::new(b_u32, 0, 1.0, false, input.perf_hint.to_abi());
         let inputs = [TensorIn::new(
             name_in,
             input.patch_feat,

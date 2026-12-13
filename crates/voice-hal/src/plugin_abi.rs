@@ -336,17 +336,18 @@ impl Drop for AccelPluginLibrary {
 }
 
 impl AccelPluginLibrary {
-    /// Lazily `dlopen` `libvoice_plugin_qnn.so` inside `plugin_dir`, resolve the 6 C-ABI
-    /// entry points, and verify `voice_accel_probe` + `VOICE_ACCEL_ABI_VERSION == 1`.
+    /// Lazily `dlopen` `libvoice_plugin_qnn.so` inside `plugin_dir`, resolve the 6 ABI v2 C-ABI
+    /// entry points, and verify `voice_accel_probe_v2` + `VOICE_ACCEL_ABI_VERSION == 2`.
     pub fn load(plugin_dir: &Path) -> Result<Self, String> {
         Self::load_for_arch(plugin_dir, None)
     }
 
     /// Load `libvoice_plugin_qnn.so` targeting a HAL-authoritative Hexagon `expected_arch`.
     ///
-    /// Passes `expected_arch` directly into `voice_accel_probe` via ABI v2 (zero process-global
+    /// Passes `expected_arch` directly into `voice_accel_probe_v2` via ABI v2 (zero process-global
     /// `setenv` mutation) so the plugin only validates that exact runtime pair and rejects any
-    /// conflicting arch reported by the plugin.
+    /// conflicting arch reported by the plugin. Old v1 plugins lack `voice_accel_probe_v2` and are
+    /// rejected safely at `dlsym` time before any plugin code is called.
     pub fn load_for_arch(plugin_dir: &Path, expected_arch: Option<u16>) -> Result<Self, String> {
         let so_path = plugin_dir.join(QNN_PLUGIN_FILENAME);
         if !so_path.is_file() {
@@ -377,11 +378,12 @@ impl AccelPluginLibrary {
             let mut dl_guard = DlGuard(raw_dl);
 
             // Safety: `dl_guard.0` is a valid `dlopen` handle and every `Fn*` type matches the
-            // ABI v2 signature in `voice_accel_plugin.h`.
+            // ABI v2 signature in `voice_accel_plugin.h`. Resolving the versioned `_v2` symbols
+            // ensures a legacy v1 plugin `.so` is rejected cleanly before invocation.
             let (fn_probe, fn_open, fn_run, fn_close, fn_last_error, fn_prepare_cache) = unsafe {
                 (
-                    resolve_symbol::<FnProbe>(dl_guard.0, &so_path, "voice_accel_probe")?,
-                    resolve_symbol::<FnOpen>(dl_guard.0, &so_path, "voice_accel_open")?,
+                    resolve_symbol::<FnProbe>(dl_guard.0, &so_path, "voice_accel_probe_v2")?,
+                    resolve_symbol::<FnOpen>(dl_guard.0, &so_path, "voice_accel_open_v2")?,
                     resolve_symbol::<FnRun>(dl_guard.0, &so_path, "voice_accel_run")?,
                     resolve_symbol::<FnClose>(dl_guard.0, &so_path, "voice_accel_close")?,
                     resolve_symbol::<FnLastError>(dl_guard.0, &so_path, "voice_accel_last_error")?,
@@ -396,7 +398,7 @@ impl AccelPluginLibrary {
             let rc = unsafe { fn_probe(c_runtime_dir.as_ptr(), target_arch, &mut raw_info) };
             if rc != VOICE_ACCEL_OK {
                 let detail = read_last_error(fn_last_error, std::ptr::null_mut());
-                return Err(format!("voice_accel_probe failed (rc={rc}): {detail}"));
+                return Err(format!("voice_accel_probe_v2 failed (rc={rc}): {detail}"));
             }
             let info = AccelInfo::validate_raw(&raw_info)?;
             if let Some(req_arch) = expected_arch {
@@ -1010,5 +1012,58 @@ mod tests {
     #[test]
     fn discover_sibling_plugin_dir_returns_none_on_non_android() {
         assert!(discover_sibling_plugin_dir().is_none());
+    }
+
+    #[cfg(all(unix, not(target_os = "android")))]
+    #[test]
+    fn rejects_legacy_v1_plugin_so_safely_before_invoking_v1_probe() {
+        use std::process::Command;
+
+        let dir = std::env::temp_dir().join(format!(
+            "voice_hal_v1_plugin_reject_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let src = dir.join("v1_dummy.c");
+        let so = dir.join(QNN_PLUGIN_FILENAME);
+        std::fs::write(
+            &src,
+            r#"
+            #include <stdlib.h>
+            #include <stdint.h>
+            int32_t voice_accel_probe(const char* d, void* out) { (void)d; (void)out; abort(); }
+            int32_t voice_accel_open(const char* a, const char* b, const uint8_t* c, const char* d, void** e) {
+                (void)a; (void)b; (void)c; (void)d; (void)e; abort();
+            }
+            int32_t voice_accel_run(void* h, const void* p, const void* i, uint32_t ni, const void* o, uint32_t no) {
+                (void)h; (void)p; (void)i; (void)ni; (void)o; (void)no; return -1;
+            }
+            void voice_accel_close(void* h) { (void)h; }
+            const char* voice_accel_last_error(void* h) { (void)h; return "v1"; }
+            "#,
+        )
+        .unwrap();
+
+        let cc_status = Command::new("cc")
+            .args(["-shared", "-fPIC"])
+            .arg(&src)
+            .arg("-o")
+            .arg(&so)
+            .status()
+            .expect("invoke system C compiler for v1 rejection test");
+        assert!(cc_status.success(), "failed to compile dummy v1 plugin .so");
+
+        let err = match AccelPluginLibrary::load_for_arch(&dir, Some(79)) {
+            Ok(_) => panic!("legacy v1 plugin must be rejected by v2 loader"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("voice_accel_probe_v2"),
+            "expected missing v2 probe symbol error, got: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

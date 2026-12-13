@@ -175,19 +175,33 @@ std::string join_path(const std::string& dir, const std::string& name) {
 }
 
 // Qualcomm's closed-source FastRPC stub (`libcdsprpc.so`) requires `ADSP_LIBRARY_PATH` to locate
-// remote Hexagon Skel libraries. Guard with a mutex and set at most once per distinct runtime_dir
-// to avoid repeated `setenv` calls when opening multiple subgraphs.
-void configure_adsp_env(const std::string& runtime_dir) {
+// remote Hexagon Skel libraries. Pin the first successfully configured `runtime_dir` once per
+// process, verify `setenv` succeeds, and reject conflicting directories rather than mutating
+// process-global environment variables repeatedly.
+bool configure_adsp_env(const std::string& runtime_dir, std::string* err_out) {
     static std::mutex mu;
     static std::string configured_dir;
     std::lock_guard<std::mutex> lock(mu);
-    if (configured_dir == runtime_dir) {
-        return;
+    if (!configured_dir.empty()) {
+        if (configured_dir == runtime_dir) {
+            return true;
+        }
+        if (err_out) {
+            *err_out = "ADSP_LIBRARY_PATH already pinned to '" + configured_dir +
+                       "'; refusing conflicting runtime_dir '" + runtime_dir + "'";
+        }
+        return false;
     }
     std::string adsp = runtime_dir;
     adsp += ";/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp;/dsp";
-    ::setenv("ADSP_LIBRARY_PATH", adsp.c_str(), 1);
+    if (::setenv("ADSP_LIBRARY_PATH", adsp.c_str(), 1) != 0) {
+        if (err_out) {
+            *err_out = "setenv(ADSP_LIBRARY_PATH) failed for runtime_dir '" + runtime_dir + "'";
+        }
+        return false;
+    }
     configured_dir = runtime_dir;
+    return true;
 }
 
 bool is_known_hexagon_arch(uint16_t arch) {
@@ -242,7 +256,7 @@ std::string hex_fingerprint(const uint8_t fp[16]) {
     return out;
 }
 
-// Resolves QNN HTP performance mode string strictly from the caller-provided `perf_hint`.
+// Resolves QNN HTP performance mode string strictly from `perf_hint`; returns nullptr if unknown.
 const char* resolve_perf_mode(uint32_t perf_hint) {
     switch (perf_hint) {
         case VOICE_PERF_BURST:
@@ -254,7 +268,7 @@ const char* resolve_perf_mode(uint32_t perf_hint) {
         case VOICE_PERF_ECO:
             return "low_balanced";
         default:
-            return "balanced";
+            return nullptr;
     }
 }
 
@@ -758,7 +772,7 @@ int32_t run_lm_shard(
 
 extern "C" {
 
-VOICE_PLUGIN_EXPORT int32_t voice_accel_probe(
+VOICE_PLUGIN_EXPORT int32_t voice_accel_probe_v2(
     const char*     runtime_dir,
     uint16_t        target_arch,
     VoiceAccelInfo* out_info
@@ -802,7 +816,11 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_prepare_cache(
     }
 
     ensure_parent_dir(dst);
-    configure_adsp_env(rdir);
+    std::string adsp_err;
+    if (!configure_adsp_env(rdir, &adsp_err)) {
+        set_global_error("voice_accel_prepare_cache: " + adsp_err);
+        return VOICE_ACCEL_ERR_RUNTIME;
+    }
 
     const uint32_t clamped_opt = (opt_level == 0u) ? 3u : std::min<uint32_t>(opt_level, 3u);
     const std::string tmp_path = dst + ".tmp." + std::to_string(static_cast<long>(::getpid())) + ".onnx";
@@ -852,7 +870,7 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_prepare_cache(
     }
 }
 
-VOICE_PLUGIN_EXPORT int32_t voice_accel_open(
+VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v2(
     const char*                 runtime_dir,
     const char*                 cache_dir,
     const uint8_t               model_fp[16],
@@ -865,22 +883,33 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open(
         subgraph_id == nullptr || subgraph_id[0] == '\0' ||
         config == nullptr ||
         out_handle == nullptr) {
-        set_global_error("voice_accel_open: invalid NULL/empty argument");
+        set_global_error("voice_accel_open_v2: invalid NULL/empty argument");
         return VOICE_ACCEL_ERR_INVALID;
     }
     *out_handle = nullptr;
 
     if (config->abi_version != VOICE_ACCEL_ABI_VERSION) {
-        set_global_error("voice_accel_open: unsupported config abi_version=" +
+        set_global_error("voice_accel_open_v2: unsupported config abi_version=" +
                          std::to_string(config->abi_version) + " (expected " +
                          std::to_string(VOICE_ACCEL_ABI_VERSION) + ")");
         return VOICE_ACCEL_ERR_UNSUP;
+    }
+    if (config->reserved != 0u) {
+        set_global_error("voice_accel_open_v2: non-zero config.reserved=" +
+                         std::to_string(config->reserved));
+        return VOICE_ACCEL_ERR_INVALID;
+    }
+    const char* init_perf = resolve_perf_mode(config->initial_perf_hint);
+    if (init_perf == nullptr) {
+        set_global_error("voice_accel_open_v2: invalid initial_perf_hint=" +
+                         std::to_string(config->initial_perf_hint));
+        return VOICE_ACCEL_ERR_INVALID;
     }
 
     const std::string sg(subgraph_id);
     SubgraphKind kind = SubgraphKind::LocDiTB1;
     if (!parse_subgraph_kind(sg, &kind)) {
-        set_global_error("voice_accel_open: unsupported subgraph_id '" + sg + "'");
+        set_global_error("voice_accel_open_v2: unsupported subgraph_id '" + sg + "'");
         return VOICE_ACCEL_ERR_UNSUP;
     }
 
@@ -896,7 +925,11 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open(
     const std::string cdir = (cache_dir != nullptr) ? std::string(cache_dir) : std::string();
     const std::string fp_hex = hex_fingerprint(model_fp);
 
-    configure_adsp_env(rdir);
+    std::string adsp_err;
+    if (!configure_adsp_env(rdir, &adsp_err)) {
+        set_global_error("voice_accel_open_v2: " + adsp_err);
+        return VOICE_ACCEL_ERR_RUNTIME;
+    }
 
     const std::string rt_ctx = join_path(rdir, sg + ".ctx.onnx");
     const std::string cdir_ctx = cdir.empty() ? std::string() : join_path(cdir, sg + ".ctx.onnx");
@@ -971,8 +1004,6 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open(
         opts.SetInterOpNumThreads(1);
         opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
         opts.AddConfigEntry("session.disable_cpu_ep_fallback", "1");
-
-        const char* init_perf = resolve_perf_mode(config->initial_perf_hint);
 
         std::unordered_map<std::string, std::string> qnn_opts;
         qnn_opts["backend_path"] = join_path(rdir, "libQnnHtp.so");
@@ -1232,6 +1263,14 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_run(
         return VOICE_ACCEL_ERR_INVALID;
     }
     auto* h = static_cast<QnnPluginHandle*>(handle);
+    if (params->reserved[0] != 0u || params->reserved[1] != 0u) {
+        return set_handle_error(h, VOICE_ACCEL_ERR_INVALID, "voice_accel_run: non-zero params.reserved");
+    }
+    if (resolve_perf_mode(params->perf_hint) == nullptr) {
+        return set_handle_error(
+            h, VOICE_ACCEL_ERR_INVALID,
+            "voice_accel_run: invalid perf_hint=" + std::to_string(params->perf_hint));
+    }
     if (is_locdit_kind(h->kind)) {
         return run_locdit(h, params, inputs, n_in, outputs, n_out);
     }

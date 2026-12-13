@@ -16,7 +16,7 @@ Bellbird 的业务极其聚焦——离线长听 TTS。我们在 `main` 里其�
 
 1. **两个粗粒度 Stage Trait**：已有的 `StreamingDecoder<I>` + 新增的 `PatchDiffusionSolver`（代表整块扩散求解，而不是单个矩阵乘）；
 2. **一个加载前静态决议器 `PlacementPlan`**：在 `Engine::load` 之前决定每个 Stage 跑 CPU 还是 NPU，并让 CPU **跳过**已划归 NPU 的权重加载（消灭双份内存）；
-3. **一个 6 函数纯 C-ABI 动态插件接口 `voice_accel_v1`**：通过 `dlopen` 按需加载独立 `.so`（如 `libvoice_plugin_qnn.so`），核心 `libvoice_engine.so` 永远保持 `~1.2 MB`、零厂商 SDK 依赖、100% 纯 CPU 兜底。
+3. **一个 6 函数纯 C-ABI 动态插件接口（`voice_accel_plugin.h` v2）**：通过 `dlopen` 按需加载独立 `.so`（如 `libvoice_plugin_qnn.so`），核心 `libvoice_engine.so` 永远保持 `~1.2 MB`、零厂商 SDK 依赖、100% 纯 CPU 兜底。
 
 ---
 
@@ -248,10 +248,10 @@ typedef struct {
 } VoiceAccelRunParams;
 
 // 1. 查询协议版本与硬件能力（显式传 HAL target_arch，无副作用、失败返回非 0）
-int32_t voice_accel_probe(const char* runtime_dir, uint16_t target_arch, VoiceAccelInfo* out_info);
+int32_t voice_accel_probe_v2(const char* runtime_dir, uint16_t target_arch, VoiceAccelInfo* out_info);
 
 // 2. 打开已编译/缓存的静态子图会话（绑定模型 16B 指纹 + 子图 ID + 显式配置）
-int32_t voice_accel_open(
+int32_t voice_accel_open_v2(
     const char* runtime_dir,
     const char* cache_dir,
     const uint8_t model_fp[16],

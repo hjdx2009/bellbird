@@ -579,9 +579,16 @@ impl VoicePipeline for VoxCpm15Pipeline {
                                     && stopped
                                     && (6..=max_lock_patches).contains(&captured_patches.len())
                                 {
+                                    let preencode_perf_hint =
+                                        if htp_offloaded && level() < ThermalLevel::Moderate {
+                                            htp_perf_hint
+                                        } else {
+                                            PerfHint::from_thermal(level())
+                                        };
                                     let cached_embeds = match eng.preencode_prompt_patches(
                                         &ar_pool,
                                         &captured_patches,
+                                        preencode_perf_hint,
                                         &cancel_worker,
                                     ) {
                                         Ok(embeds) => Some(embeds),

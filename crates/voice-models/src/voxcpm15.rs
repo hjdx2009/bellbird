@@ -4425,6 +4425,7 @@ impl<'a> VoxCpm15Engine<'a> {
         &self,
         pool: &ClusterThreadPool,
         patches: &[Vec<f32>],
+        perf_hint: PerfHint,
         cancel: &CancelToken,
     ) -> Result<Vec<f32>, TtsError> {
         let h = self.dims.hidden_size;
@@ -4446,7 +4447,7 @@ impl<'a> VoxCpm15Engine<'a> {
                 pool,
                 &arena,
                 patch,
-                PerfHint::Sustained,
+                perf_hint,
                 &mut enc_seq,
                 &mut scratch,
                 &mut out[a * h..(a + 1) * h],

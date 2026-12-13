@@ -66,14 +66,14 @@ typedef struct {
 } VoiceAccelRunParams;
 
 /* 1. Probe hardware/runtime capability for HAL-authoritative target_arch without side effects. */
-int32_t voice_accel_probe(
+int32_t voice_accel_probe_v2(
     const char*     runtime_dir,
     uint16_t        target_arch,
     VoiceAccelInfo* out_info
 );
 
 /* 2. Open a compiled/cached static subgraph bound to model_fp + subgraph_id + explicit config. */
-int32_t voice_accel_open(
+int32_t voice_accel_open_v2(
     const char*                 runtime_dir,
     const char*                 cache_dir,
     const uint8_t               model_fp[16],

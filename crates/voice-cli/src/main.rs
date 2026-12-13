@@ -79,9 +79,10 @@ fn main() {
             eprintln!("  voice-cli bench-cp [--batch 1|4] [--threads N] [--frames F] [--warmup W]");
             eprintln!("  voice-cli inspect-qtts <file.qtts> [--repack-dir <dir>]");
             eprintln!("  voice-cli synth-codes --qtts <file.qtts> --repack-dir <dir> --text <text> [--speaker uncle_fu] [--language chinese] [--max-frames 80] [--threads N] [--out-codes <file.bin>] [--greedy] [--streaming-text] [--seed 42]");
-            eprintln!("  voice-cli synth --qtts <file.qtts> --repack-dir <dir> --text <text> [--speaker uncle_fu] [--language auto] [--mode auto|single|paragraph] [--batch-size N] [--rate 1.0] [--max-frames 120] [--threads N] [--batch-threads N] [--vocoder-threads N] [--plugin-dir <dir>] [--htp-perf burst|sustained|balanced|eco] [--no-locenc-htp] --out <file.wav>");
-            eprintln!("  voice-cli bench-paragraph --qtts <file.qtts> --repack-dir <dir> [--text <paragraph>] [--speaker uncle_fu] [--batch-size 4] [--threads N] [--batch-threads 4] [--vocoder-threads N] [--max-frames 120] [--compare-b1] --out <file.wav>");
-            eprintln!("  voice-cli bench-vox2-batch --qtts <voxcpm2.qtts> --repack-dir <dir> [--plugin-dir <dir>] [--htp-perf sustained|balanced|burst|eco] [--no-locenc-htp] [--batch-size 1|2|4] [--timesteps 6] [--threads 4] [--vocoder-threads 1] [--seed 42] [--text <paragraph>] [--out <file.wav>]");
+            eprintln!("  voice-cli synth --qtts <file.qtts> --repack-dir <dir> --text <text> [--speaker uncle_fu] [--language auto] [--mode auto|single|paragraph] [--batch-size N] [--rate 1.0] [--max-frames 120] [--threads N] [--batch-threads N] [--vocoder-threads N] [--vocoder-precision fp16|auto] [--plugin-dir <dir>] [--htp-perf burst|sustained|balanced|eco] [--no-locenc-htp] [--no-htp-lm] --out <file.wav>");
+            eprintln!("  voice-cli bench-paragraph --qtts <file.qtts> --repack-dir <dir> [--text <paragraph>] [--speaker uncle_fu] [--batch-size 4] [--threads N] [--batch-threads 4] [--vocoder-threads N] [--vocoder-precision fp16|auto] [--max-frames 120] [--compare-b1] --out <file.wav>");
+            eprintln!("  voice-cli bench-vox2-batch --qtts <voxcpm2.qtts> --repack-dir <dir> [--plugin-dir <dir>] [--htp-perf sustained|balanced|burst|eco] [--vocoder-precision fp16|auto] [--no-locenc-htp] [--batch-size 1|2|4] [--timesteps 6] [--threads 4] [--vocoder-threads 1] [--seed 42] [--text <paragraph>] [--out <file.wav>]");
+            eprintln!("  voice-cli stream-sim --qtts <file.qtts> --repack-dir <dir> [--text <text>] [--speaker <id>] [--rate 1.0] [--rounds 1] [--pace-ms 0] [--pcm-budget-secs 3..60] [--vocoder-precision fp16|auto] [--plugin-dir <dir>] [--htp-perf balanced|sustained|burst|eco] [--no-locenc-htp] [--no-htp-lm] [--out <file.wav>]");
             std::process::exit(2);
         }
     }
@@ -1643,7 +1644,6 @@ fn run_bench_vox2_batch(args: &[String]) {
     let htp_perf = parse_htp_perf_flag(args, PerfHint::Sustained);
     let vocoder_precision = parse_vocoder_precision_flag(args);
     let enable_locenc = !has_flag(args, "--no-locenc-htp");
-    let enable_lm = !has_flag(args, "--no-htp-lm");
     let batch_size = parse_usize_flag(args, "--batch-size", 4).clamp(1, 4);
     let timesteps = parse_usize_flag(args, "--timesteps", 6);
     let cfg_value = parse_string_flag(args, "--cfg")
@@ -1694,7 +1694,7 @@ fn run_bench_vox2_batch(args: &[String]) {
         plugin_dir,
         enable_locenc,
         enable_batch4: batch_size > 1,
-        enable_lm,
+        enable_lm: false, // `synthesize_sentences_batch` requires per-lane CPU LM KV caches
         initial_perf_hint: htp_perf,
     };
     let htp_bundle = resolve_voxcpm_htp_bundle(
