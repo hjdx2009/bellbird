@@ -723,6 +723,36 @@ fn lm_backbone_default_prefill_validates_bounds_slices_and_partitions_tokens() {
 #[test]
 fn lm_prefix_cache_default_and_stateful_rewind_contract() {
     let cancel = CancelToken::new();
+
+    // 0. Exercise the REAL `PluginLmBackbone` prefix-cache state machine directly:
+    //    `pos == 0`, partial rewind (`0 < pos < cached_len`), non-overlapping rewind (`pos >= cached_len`),
+    //    invalid prefix lengths, and poisoned health gating.
+    let state = super::plugin::LmPrefixCacheState::default();
+    assert!(!state.has(0xABCD, 32, 256, false));
+    // Reject invalid prefix lengths (0 and >= max_seq).
+    state.mark(0xABCD, 0, 256);
+    assert!(!state.has(0xABCD, 0, 256, false));
+    state.mark(0xABCD, 256, 256);
+    assert!(!state.has(0xABCD, 256, 256, false));
+    // Valid mark -> hit unless poisoned or hash/len mismatch.
+    state.mark(0xABCD, 32, 256);
+    assert!(state.has(0xABCD, 32, 256, false));
+    assert!(!state.has(0xABCD, 32, 256, true));
+    assert!(!state.has(0x9999, 32, 256, false));
+    assert!(!state.has(0xABCD, 16, 256, false));
+    // Writing at `pos == cached_len` (32) or `pos > cached_len` (48) preserves KV[0..32).
+    state.invalidate_if_overwritten(32);
+    assert!(state.has(0xABCD, 32, 256, false));
+    state.invalidate_if_overwritten(48);
+    assert!(state.has(0xABCD, 32, 256, false));
+    // Partial rewind `0 < pos < cached_len` (e.g. pos=16) MUST invalidate cached prefix!
+    state.invalidate_if_overwritten(16);
+    assert!(!state.has(0xABCD, 32, 256, false));
+    // Full reset `pos == 0` MUST invalidate cached prefix!
+    state.mark(0xABCD, 32, 256);
+    state.invalidate_if_overwritten(0);
+    assert!(!state.has(0xABCD, 32, 256, false));
+
     // 1. Default LmBackboneSession trait returns false (safe opt-in for non-caching backends).
     struct DefaultNoopLmSession;
     impl LmBackboneSession for DefaultNoopLmSession {
@@ -760,29 +790,26 @@ fn lm_prefix_cache_default_and_stateful_rewind_contract() {
     assert!(!default_sess.has_cached_prefix(0x1234, 32));
     default_sess.clear_cached_prefix();
 
-    // 2. Stateful prefix-caching session simulates in-place KV[0..prefix_len] reuse & invalidation.
+    // 2. Stateful prefix-caching session using the real `LmPrefixCacheState` to verify bit-identical
+    //    rewind outputs and strict invalidation on partial/full overwrite.
     struct PrefixCachingSession {
         max_seq: usize,
         kv_valid_len: usize,
         kv_slots: Vec<f32>,
-        cached_prefix: Option<(u64, usize)>,
-        poisoned: bool,
+        cache: super::plugin::LmPrefixCacheState,
     }
     impl LmBackboneSession for PrefixCachingSession {
         fn max_seq(&self) -> usize {
             self.max_seq
         }
         fn has_cached_prefix(&self, prefix_hash: u64, prefix_len: usize) -> bool {
-            !self.poisoned
-                && prefix_len > 0
-                && prefix_len < self.max_seq
-                && self.cached_prefix == Some((prefix_hash, prefix_len))
+            self.cache.has(prefix_hash, prefix_len, self.max_seq, false)
         }
         fn mark_prefix_cached(&mut self, prefix_hash: u64, prefix_len: usize) {
-            self.cached_prefix = Some((prefix_hash, prefix_len));
+            self.cache.mark(prefix_hash, prefix_len, self.max_seq);
         }
         fn clear_cached_prefix(&mut self) {
-            self.cached_prefix = None;
+            self.cache.clear();
         }
         fn step_base(
             &mut self,
@@ -794,8 +821,8 @@ fn lm_prefix_cache_default_and_stateful_rewind_contract() {
             x_out: &mut [f32],
             _cancel: &CancelToken,
         ) -> Result<(), TtsError> {
+            self.cache.invalidate_if_overwritten(pos);
             if pos == 0 {
-                self.cached_prefix = None;
                 self.kv_slots.fill(0.0);
                 self.kv_valid_len = 0;
             } else if pos < self.kv_valid_len {
@@ -827,8 +854,7 @@ fn lm_prefix_cache_default_and_stateful_rewind_contract() {
         max_seq: 16,
         kv_valid_len: 0,
         kv_slots: vec![0.0; 16],
-        cached_prefix: None,
-        poisoned: false,
+        cache: super::plugin::LmPrefixCacheState::default(),
     };
     let cos = vec![1.0f32; 4 * 2];
     let sin = vec![0.0f32; 4 * 2];
@@ -856,8 +882,23 @@ fn lm_prefix_cache_default_and_stateful_rewind_contract() {
     )
     .unwrap();
     assert_eq!(out2_cached[2], 41.0); // 10 + 20 + 5 + 6, stale [3, 4] cleared!
+    assert!(sess.has_cached_prefix(0xABCD, 2)); // pos == 2 preserved prefix [0..2)
 
-    // Compare against full cold recompute of utterance 2: must be bit-identical and clear old cache.
+    // Partial rewind into prefix (`pos = 1 < 2`) MUST invalidate cached prefix!
+    let mut partial_out = vec![0.0f32; 2];
+    sess.step_base(
+        &[99.0, 0.0],
+        1,
+        &cos[..2],
+        &sin[..2],
+        PerfHint::Balanced,
+        &mut partial_out,
+        &cancel,
+    )
+    .unwrap();
+    assert!(!sess.has_cached_prefix(0xABCD, 2));
+
+    // Compare against full cold recompute of utterance 2: must be bit-identical.
     let x2_full = vec![10.0, 0.0, 20.0, 0.0, 5.0, 0.0, 6.0, 0.0];
     let mut out2_cold = vec![0.0f32; 8];
     sess.prefill_base(
@@ -872,7 +913,6 @@ fn lm_prefix_cache_default_and_stateful_rewind_contract() {
     )
     .unwrap();
     assert_eq!(out2_cached[2], out2_cold[6]);
-    assert!(!sess.has_cached_prefix(0xABCD, 2)); // pos==0 invalidated stale prefix
 
     // Out-of-order jump beyond kv_valid_len must fail rather than read unpopulated slots.
     let mut bad = vec![0.0f32; 2];

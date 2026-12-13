@@ -1034,6 +1034,13 @@ impl<'a> VoxCpm15Engine<'a> {
         }
     }
 
+    fn resolve_active_prompt<'c>(&self, cfg: &'c VoxCpmGenerateConfig) -> Option<&'c VoxCpmVoicePrompt> {
+        let ref_only_ok = self.dims.is_v2 && cfg.use_ref_audio_prefix_cache;
+        cfg.prompt.as_ref().filter(|pr| {
+            !pr.prompt_patches.is_empty() && (ref_only_ok || !pr.prompt_text.trim().is_empty())
+        })
+    }
+
     /// VoxCPM2 native reference-only prefill with in-place persistent HTP LM KV prefix reuse:
     /// `[103 (<|ref_audio_start|>), ref_audio_patches[0..ref_len], 104 (<|ref_audio_end|>), target_text..., 101 (<|audio_start|>)]`.
     #[allow(clippy::too_many_arguments)]
@@ -1185,11 +1192,9 @@ impl<'a> VoxCpm15Engine<'a> {
             &mut hidden[0..h],
         );
         let mut prompt_feat_embeds = vec![0.0f32; ref_len * h];
-        if let Some(cached) = pr
-            .cached_feat_embeds
-            .as_ref()
-            .filter(|c| c.len() >= ref_len * h)
-        {
+        if let Some(cached) = pr.cached_feat_embeds.as_ref().filter(|c| {
+            c.len() == pr.prompt_patches.len() * h || c.len() == ref_len * h
+        }) {
             prompt_feat_embeds.copy_from_slice(&cached[..ref_len * h]);
             hidden[h..(1 + ref_len) * h].copy_from_slice(&prompt_feat_embeds);
         } else {
@@ -1781,11 +1786,7 @@ impl<'a> VoxCpm15Engine<'a> {
         let enc_h = self.dims.enc_hidden_size;
         let dit_h = self.dims.dit_hidden_size;
 
-        let ref_only_ok = self.dims.is_v2 && cfg.use_ref_audio_prefix_cache;
-        let active_prompt = cfg
-            .prompt
-            .as_ref()
-            .filter(|pr| !pr.prompt_patches.is_empty() && (ref_only_ok || !pr.prompt_text.trim().is_empty()));
+        let active_prompt = self.resolve_active_prompt(cfg);
 
         // Arena sized for up to PREFILL_CHUNK=32 (H=2048) or LocDiT m=22 KleidiAI LHS packing
         let arena = StaticArena::new(8 * 1024 * 1024);
@@ -2407,10 +2408,7 @@ impl<'a> VoxCpm15Engine<'a> {
                     None
                 };
 
-                let active_prompt = cfg
-                    .prompt
-                    .as_ref()
-                    .filter(|pr| !pr.prompt_patches.is_empty() && !pr.prompt_text.trim().is_empty());
+                let active_prompt = self.resolve_active_prompt(cfg);
 
                 // Reusable per-step batched scratch buffers (sized for max wave width = 4)
                 let mut lm_hiddens_act = vec![0.0f32; 4 * h];

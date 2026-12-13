@@ -588,6 +588,9 @@ int32_t run_locdit(
     } catch (const std::exception& e) {
         return set_handle_error(h, VOICE_ACCEL_ERR_RUNTIME,
                                 std::string("voice_accel_run(") + h->subgraph_id + "): " + e.what());
+    } catch (...) {
+        return set_handle_error(h, VOICE_ACCEL_ERR_RUNTIME,
+                                std::string("voice_accel_run(") + h->subgraph_id + "): unknown C++ exception");
     }
 }
 
@@ -660,6 +663,9 @@ int32_t run_locenc(
     } catch (const std::exception& e) {
         return set_handle_error(h, VOICE_ACCEL_ERR_RUNTIME,
                                 std::string("voice_accel_run(") + h->subgraph_id + "): " + e.what());
+    } catch (...) {
+        return set_handle_error(h, VOICE_ACCEL_ERR_RUNTIME,
+                                std::string("voice_accel_run(") + h->subgraph_id + "): unknown C++ exception");
     }
 }
 
@@ -898,6 +904,10 @@ int32_t run_lm_shard(
         h->lm_kv_valid_len = 0u;
         return set_handle_error(h, VOICE_ACCEL_ERR_RUNTIME,
                                 std::string("voice_accel_run(") + h->subgraph_id + "): " + e.what());
+    } catch (...) {
+        h->lm_kv_valid_len = 0u;
+        return set_handle_error(h, VOICE_ACCEL_ERR_RUNTIME,
+                                std::string("voice_accel_run(") + h->subgraph_id + "): unknown C++ exception");
     }
 }
 

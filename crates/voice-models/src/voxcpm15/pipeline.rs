@@ -594,7 +594,9 @@ impl VoicePipeline for VoxCpm15Pipeline {
                                 // Lock the speaker timbre on the first cleanly finished sentence
                                 // (6..=80 patches, ~1..12.8s) and pre-encode its `LocEnc` embeddings
                                 // ONCE so ALL subsequent sentences & calls share 100% identical voice!
-                                let max_lock_patches = if lm_offloaded { 36 } else { 80 };
+                                // VoxCPM2 slices `ref_patches` to `<= VOXCPM2_REF_PREFIX_MAX_PATCHES`,
+                                // so long opening sentences still lock cleanly under HTP static KV.
+                                let max_lock_patches = if lm_offloaded && !eng.dims.is_v2 { 36 } else { 80 };
                                 if active_prompt.is_none()
                                     && stopped
                                     && (6..=max_lock_patches).contains(&captured_patches.len())

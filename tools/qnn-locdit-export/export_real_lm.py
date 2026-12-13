@@ -626,7 +626,11 @@ def export_lm_shard_w4a16(
     gc.collect()
     onnx.checker.check_model(out_path)
     sz = os.path.getsize(out_path) / (1024.0 * 1024.0)
-    print(f"[export] Saved {out_path} ({sz:.2f} MiB, seq={S}, L{layer_start}..L{layer_end-1}, fp16_down={sorted(fp16_down_layers)})", flush=True)
+    print(
+        f"[export] Saved {out_path} ({sz:.2f} MiB, seq={S}, L{layer_start}..L{layer_end-1}, "
+        f"down_bits={down_bits}, v_bits={v_bits}, w8_down={sorted(w8_down_layers or ())}, fp16_down={sorted(fp16_down_layers)})",
+        flush=True,
+    )
 
 
 def verify_lm_shards(out_dir: str, eval_steps: List[dict], cos_lm: np.ndarray, sin_lm: np.ndarray):
@@ -766,9 +770,9 @@ def main():
     ap.add_argument("--only", choices=["all", "p0", "p1", "res", "verify"], default="all")
     ap.add_argument("--seq-len", type=int, default=1)
     ap.add_argument("--force", action="store_true")
-    ap.add_argument("--out-dir", default="/tmp/mi15-lm-exp/onnx")
-    ap.add_argument("--calib-npz", default="/tmp/cache-exp-a-onnx/calib.npz")
-    ap.add_argument("--cache-path", default="/tmp/cache-exp-a-onnx/_lm_calib_cache.npz")
+    ap.add_argument("--out-dir", default="/tmp/bellbird-lm-onnx")
+    ap.add_argument("--calib-npz", default="/tmp/bellbird-lm-onnx/calib.npz")
+    ap.add_argument("--cache-path", default="")
     ap.add_argument("--down-bits", type=int, choices=[4, 8], default=8)
     ap.add_argument("--v-bits", type=int, choices=[4, 8], default=8)
     ap.add_argument("--w8-base-down", default="", help="Comma-separated base_lm layers kept in W8 down_proj")
@@ -800,7 +804,8 @@ def main():
     ]
     eval_prompt = "清晨的阳光穿过树叶洒在湖面上，远处的山峦被薄雾轻轻笼罩。"
 
-    cache_path = args.cache_path
+    cache_path = args.cache_path or os.path.join(out_dir, "_lm_calib_cache.npz")
+    os.makedirs(os.path.dirname(cache_path) or ".", exist_ok=True)
     if os.path.exists(cache_path):
         base_trace, res_trace, eval_steps = load_lm_calib_cache(cache_path)
     else:

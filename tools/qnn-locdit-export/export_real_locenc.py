@@ -43,7 +43,6 @@ from export_real_locdit import (
     collect_real_calibration_trajectories,
     compute_act_qparams,
     make_int4_initializer,
-    quantize_weight_int4_block32,
     quantize_weight_per_channel,
     rms_norm_pt,
     save_calib_cache,
@@ -310,7 +309,7 @@ def export_locenc_qdq_onnx(
         nonlocal idx
         idx += 1
         w_np = enc_ref.w[w_key].numpy()
-        use_w4 = (weight_bits == 4) and (w_np.shape[1] % 32 == 0) and (w_np.size >= 262_144)
+        use_w4 = (weight_bits == 4) and (w_np.size >= 262_144)
         wdq = f"{tag}_wdq_{idx}"
         if use_w4:
             # Per-channel symmetric INT4 (axis=1) avoids ORT QNN EP 1.29 block_size=32 miscompilation on v79.
@@ -643,7 +642,7 @@ def main():
         type=int,
         choices=[4, 8],
         default=8,
-        help="Weight quantization bit-width: 8 (W8A16 for v69+) or 4 (group-32 W4A16 for v73+/v79)",
+        help="Weight quantization bit-width: 8 (W8A16 for v69+) or 4 (per-channel W4A16 for v73+/v79)",
     )
     args = parser.parse_args()
 

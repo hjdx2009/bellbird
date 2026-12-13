@@ -81,7 +81,7 @@ fn main() {
             eprintln!("  voice-cli synth-codes --qtts <file.qtts> --repack-dir <dir> --text <text> [--speaker uncle_fu] [--language chinese] [--max-frames 80] [--threads N] [--out-codes <file.bin>] [--greedy] [--streaming-text] [--seed 42]");
             eprintln!("  voice-cli synth --qtts <file.qtts> --repack-dir <dir> --text <text> [--speaker uncle_fu] [--language auto] [--mode auto|single|paragraph] [--batch-size N] [--rate 1.0] [--max-frames 120] [--threads N] [--batch-threads N] [--vocoder-threads N] [--vocoder-precision fp16|auto] [--plugin-dir <dir>] [--htp-perf burst|sustained|balanced|eco] [--no-locenc-htp] [--no-htp-lm] --out <file.wav>");
             eprintln!("  voice-cli bench-paragraph --qtts <file.qtts> --repack-dir <dir> [--text <paragraph>] [--speaker uncle_fu] [--batch-size 4] [--threads N] [--batch-threads 4] [--vocoder-threads N] [--vocoder-precision fp16|auto] [--max-frames 120] [--compare-b1] --out <file.wav>");
-            eprintln!("  voice-cli bench-vox2-batch --qtts <voxcpm2.qtts> --repack-dir <dir> [--plugin-dir <dir>] [--htp-perf sustained|balanced|burst|eco] [--vocoder-precision fp16|auto] [--no-locenc-htp] [--batch-size 1|2|4] [--timesteps 6] [--threads 4] [--vocoder-threads 1] [--seed 42] [--text <paragraph>] [--out <file.wav>]");
+            eprintln!("  voice-cli bench-vox2-batch --qtts <voxcpm2.qtts> --repack-dir <dir> [--plugin-dir <dir>] [--htp-perf sustained|balanced|burst|eco] [--vocoder-precision fp16|auto] [--no-locenc-htp] [--batch-size 1|2|4] [--htp-lm] [--lock-voice] [--no-kv-prefix-cache] [--legado] [--rounds 1] [--pace-rate 0.0] [--timesteps 6] [--threads 4] [--vocoder-threads 1] [--seed 42] [--text <paragraph>] [--out <file.wav>]");
             eprintln!("  voice-cli stream-sim --qtts <file.qtts> --repack-dir <dir> [--text <text>] [--speaker <id>] [--rate 1.0] [--rounds 1] [--pace-ms 0] [--pcm-budget-secs 3..60] [--vocoder-precision fp16|auto] [--plugin-dir <dir>] [--htp-perf balanced|sustained|burst|eco] [--no-locenc-htp] [--no-htp-lm] [--out <file.wav>]");
             std::process::exit(2);
         }
@@ -1794,7 +1794,9 @@ fn run_bench_vox2_batch(args: &[String]) {
                     && sstats.stopped_by_head
                     && spatches.len() >= 6
                 {
-                    let keep_n = spatches.len().min(30);
+                    let keep_n = spatches
+                        .len()
+                        .min(voice_models::voxcpm15::VOXCPM2_REF_PREFIX_MAX_PATCHES);
                     let ref_patches = spatches[..keep_n].to_vec();
                     let ar_pool = ClusterThreadPool::for_role(
                         &profile,
