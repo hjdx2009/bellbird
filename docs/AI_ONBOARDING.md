@@ -110,25 +110,35 @@ Once received, jump to **Phase 3**.
 
 ---
 
-### Phase 2B: PC + ADB Route (Install & Run Real `Bellbird-Detect.apk` Sandbox)
+### Phase 2B: PC + ADB Route (Manual-Install First-Class Fallback — Never Wedged by OEM Permissions)
 
-1. Use `target/detect-dist/Bellbird-Detect.apk` if already built locally, or download `Bellbird-Detect.apk` from `https://github.com/keanji-x/bellbird/releases` (e.g., `gh release download --repo keanji-x/bellbird --pattern 'Bellbird-Detect.apk' -D /tmp/bellbird-detect`).
-2. Install and launch (inside the repo run `./scripts/adb-probe-helper.sh install-detect <apk>`, otherwise run):
+> **Important reality check for the AI:** Most Xiaomi/Redmi (HyperOS/MIUI), OPPO/OnePlus/Realme (ColorOS), vivo/iQOO (OriginOS), and Huawei/Honor (HarmonyOS/MagicOS) phones **block silent `adb install` by default** — even with USB Debugging ON, `adb install` frequently fails with `INSTALL_FAILED_USER_RESTRICTED`, `INSTALL_FAILED_VERIFICATION_FAILURE`, `INSTALL_FAILED_ABORTED`, `SecurityException`, or hangs waiting for an on-screen lock-screen password.
+> **Rule:** **Never ask the user to sign in to a vendor account, insert a SIM card, or disable complex OEM security toggles just to make `adb install` work.** On ANY `adb install` failure or 25s timeout (or immediately via `--push-only` on those OEMs), push the APK to `/sdcard/Download/Bellbird-Detect.apk` and let the user tap-to-install manually!
+
+1. Use `target/detect-dist/Bellbird-Detect.apk` if built locally, or download `Bellbird-Detect.apk` from `https://github.com/keanji-x/bellbird/releases` (e.g., `gh release download --repo keanji-x/bellbird --pattern 'Bellbird-Detect.apk' -D /tmp/bellbird-detect`).
+2. Install or auto-fallback to manual install (inside the repo run `./scripts/adb-probe-helper.sh install-detect <apk>` or pass `--push-only`; otherwise run):
 
 ```bash
 APK_PATH="/path/to/Bellbird-Detect.apk"
-if adb install -r "$APK_PATH" 2>&1 | tee /tmp/bellbird-adb-install.log; then
+if timeout 25 adb install -r "$APK_PATH" >/tmp/bellbird-adb-install.log 2>&1; then
   adb shell am start -n io.bellbird.detect/.MainActivity
+  echo "STATUS=INSTALLED_AND_LAUNCHED"
+elif grep -q "INSTALL_FAILED_UPDATE_INCOMPATIBLE" /tmp/bellbird-adb-install.log; then
+  echo "STATUS=SIGNATURE_CONFLICT"
 else
-  if grep -q "INSTALL_FAILED_USER_RESTRICTED" /tmp/bellbird-adb-install.log; then
-    adb push "$APK_PATH" /sdcard/Download/Bellbird-Detect.apk
-    echo "PUSHED_TO_DOWNLOAD"
-  fi
+  adb push "$APK_PATH" /sdcard/Download/Bellbird-Detect.apk
+  adb shell "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d 'file:///sdcard/Download/Bellbird-Detect.apk'" >/dev/null 2>&1 || true
+  echo "STATUS=PUSHED_FOR_MANUAL_INSTALL"
 fi
 ```
 
-- If `PUSHED_TO_DOWNLOAD`: do NOT bypass OEM restrictions; tell the user: *"Your phone blocked silent USB install, so I copied `Bellbird-Detect.apk` into your phone's **Files -> Download** folder. Tap it to install, open **Bellbird Detect**, tap **Run Hardware Detect** -> **Copy MD** (or **Save JSON**), and share it here."*
-- If launched automatically: ask the user to tap **Run Hardware Detect** (~2s) and then **Copy MD** (or **Save JSON** to `Download/bellbird-device-report.json` so you can `adb pull` it).
+3. **Handle each state cleanly:**
+   - `STATUS=SIGNATURE_CONFLICT`: Tell the user an older differently-signed `Bellbird Detect` is installed; uninstall it (or run `adb uninstall io.bellbird.detect`) and retry.
+   - `STATUS=PUSHED_FOR_MANUAL_INSTALL` (**expected & totally normal on OEM ROMs**): Tell the user: *"Your phone blocks silent USB installs by default, so I copied `Bellbird-Detect.apk` into **Files -> Download** on your phone. Tap it to install manually (allow unknown sources / confirm install if prompted), and tell me once it's installed!"*
+     - Once installed, run `./scripts/adb-probe-helper.sh launch-detect` (or `adb shell am start -n io.bellbird.detect/.MainActivity`) or have them tap **Bellbird Detect** on the home screen.
+   - `STATUS=INSTALLED_AND_LAUNCHED` (or once opened): Ask the user to tap **Run Hardware Detect** (~2s), then tap **Copy MD** and paste it here (or tap **Save JSON** to `Download/bellbird-device-report.json` so you can `adb pull` it).
+
+> **Managed/locked device fallback:** If the phone completely forbids sideloading any third-party APK, jump directly to **Phase 2C** to run `voice-cli probe-device` from `/data/local/tmp` or collect the read-only whitelist pre-check.
 
 ---
 

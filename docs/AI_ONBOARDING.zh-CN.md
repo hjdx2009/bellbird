@@ -131,29 +131,44 @@ AI 逐条发给用户（每次 1–2 步）：
 
 ---
 
-### Phase 2B：电脑 + ADB 路线（优先跑真实 `Bellbird-Detect.apk` 沙箱）
+### Phase 2B：电脑 + ADB 路线（默认兼容「手动安装」，不被 OEM 权限卡死）
+
+> **重要现实提醒（给 AI）**：国产安卓机（小米/红米 HyperOS、OPPO/一加 ColorOS、vivo/iQOO OriginOS、华为/荣耀 HarmonyOS）绝大多数**默认禁止 `adb install` 静默装 APK**——就算开了 USB 调试，也常报 `INSTALL_FAILED_USER_RESTRICTED`、`INSTALL_FAILED_VERIFICATION_FAILURE`、`INSTALL_FAILED_ABORTED`、`SecurityException`，甚至弹出密码框直接卡住超时。
+> **原则**：**不要折腾用户去登厂商账号、插 SIM 卡或关一堆安全开关！** 只要 `adb install` 失败或 25 秒超时（或者你直接判断是上述国产机型，直接加 `--push-only`），立刻把 APK 推到手机 `/sdcard/Download/Bellbird-Detect.apk` 让用户在手机上点一下手动安装，体验反而最快最稳。
 
 1. **准备 APK**：
    - 如果在 `bellbird` 仓库中已有 `target/detect-dist/Bellbird-Detect.apk` 直接用；
-   - 否则从 GitHub Releases 下载最新版本（若用户已装 `gh`：`gh release download --repo keanji-x/bellbird --pattern 'Bellbird-Detect.apk' -D /tmp/bellbird-detect`；或让用户从 `https://github.com/keanji-x/bellbird/releases` 下载）。
-2. **安装并打开 App**（在仓库内可直接运行 `./scripts/adb-probe-helper.sh install-detect <apk路径>`；无仓库时运行下方命令）：
+   - 否则从 GitHub Releases 下载最新版本（若已装 `gh`：`gh release download --repo keanji-x/bellbird --pattern 'Bellbird-Detect.apk' -D /tmp/bellbird-detect`；或让用户直接用手机浏览器/微信文件传输助手拿到 `Bellbird-Detect.apk`）。
+2. **安装或自动回退推送到手机下载目录**（在仓库内直接跑 `./scripts/adb-probe-helper.sh install-detect <apk路径>`，已知小米/OPPO/vivo/华为可直接加 `--push-only`；无仓库时运行下方命令）：
 
 ```bash
 APK_PATH="/path/to/Bellbird-Detect.apk"
-if adb install -r "$APK_PATH" 2>&1 | tee /tmp/bellbird-adb-install.log; then
+# 限时 25 秒尝试 adb install；遇到签名冲突提示先卸载旧版；遇到任何权限拦截/超时直接推到手机 Download 手动点安装
+if timeout 25 adb install -r "$APK_PATH" >/tmp/bellbird-adb-install.log 2>&1; then
   adb shell am start -n io.bellbird.detect/.MainActivity
+  echo "STATUS=INSTALLED_AND_LAUNCHED"
+elif grep -q "INSTALL_FAILED_UPDATE_INCOMPATIBLE" /tmp/bellbird-adb-install.log; then
+  echo "STATUS=SIGNATURE_CONFLICT"
 else
-  if grep -q "INSTALL_FAILED_USER_RESTRICTED" /tmp/bellbird-adb-install.log; then
-    adb push "$APK_PATH" /sdcard/Download/Bellbird-Detect.apk
-    echo "PUSHED_TO_DOWNLOAD"
-  fi
+  adb push "$APK_PATH" /sdcard/Download/Bellbird-Detect.apk
+  adb shell "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d 'file:///sdcard/Download/Bellbird-Detect.apk'" >/dev/null 2>&1 || true
+  echo "STATUS=PUSHED_FOR_MANUAL_INSTALL"
 fi
 ```
 
-- 如果输出 `PUSHED_TO_DOWNLOAD`（常见于小米 HyperOS 未开 USB 安装）：**绝对不要绕过限制**，直接温和告诉用户：
-  > 「手机拦截了电脑静默安装，我已经把 `Bellbird-Detect.apk` 传到你手机的 **文件管理 → Download（下载）** 目录里了，你在手机上点一下它安装，然后打开点 **Run Hardware Detect** → **Copy MD** 发给我（或点 **Save JSON** 存到下载目录，我直接用 ADB 读出来）！」
-- 如果成功自动拉起 App：告诉用户：
-  > 「已经在你手机屏幕上打开 **Bellbird Detect** 了！请点一下 **Run Hardware Detect**（约 2 秒），跑完后点 **Copy MD** 贴给我；或者点 **Save JSON** 存到 `Download/bellbird-device-report.json`，告诉我我直接拉取。」
+3. **按状态引导用户（绝不卡壳）**：
+   - 若返回 `STATUS=SIGNATURE_CONFLICT`：告诉用户手机里已装过不同签名的旧版 `Bellbird Detect`，请先卸载旧版（或运行 `adb uninstall io.bellbird.detect`）后重试。
+   - 若返回 `STATUS=PUSHED_FOR_MANUAL_INSTALL`（**最常见，完全正常**）：告诉用户：
+     > 「手机系统限制了电脑直接静默安装，这是正常保护！我已经把 `Bellbird-Detect.apk` 传到你手机的 **文件管理 → Download（下载）** 目录里了（也可用微信/QQ 文件传输助手发到手机）。请你点一下它手动安装，装好告诉我！」
+     - **附：各品牌手动安装 APK 点法速查（若用户问弹框怎么点）**：
+       - **小米 / 红米（HyperOS / MIUI）**：提示安全守护/未知来源时，点「允许本次安装 / 继续安装」（如果提示「高风险/无备案」，点底部小字「了解风险 → 单次授权安装」；这是开源本地工具，0 权限无联网）。
+       - **OPPO / 一加 / 真我（ColorOS）**：提示来源验证时输入锁屏密码，点「继续安装」。
+       - **vivo / iQOO（OriginOS）**：提示安全检测时点「继续安装」（必要时输入锁屏密码）。
+       - **华为 / 荣耀（HarmonyOS / MagicOS）**：如提示纯净模式拦截，按系统引导选择「本次单次授权安装」或临时在 `设置 → 系统和更新 → 纯净模式` 关闭增强防护后再点安装。
+     - 用户回复“装好了”后，可直接运行 `./scripts/adb-probe-helper.sh launch-detect`（或 `adb shell am start -n io.bellbird.detect/.MainActivity`）帮用户打开，或让用户直接点桌面图标 **Bellbird Detect**。
+   - 若返回 `STATUS=INSTALLED_AND_LAUNCHED` 或 App 已打开：请用户在手机点 **Run Hardware Detect**（约 2 秒）→ 点 **Copy MD** 贴回对话；或者点 **Save JSON** 存到 `Download/bellbird-device-report.json` 后由你用 `adb pull` 读取。
+
+> **极端兜底**：如果手机是企业/校园管控机完全禁止安装任何第三方 APK，直接转到 **Phase 2C**，用 `/data/local/tmp` 免安装运行 `voice-cli probe-device` 或只读白名单命令完成采集。
 
 ---
 
