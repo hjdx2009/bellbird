@@ -736,6 +736,167 @@ fn try_reencode_anchor_waveform(
     Ok(Some(encoded))
 }
 
+/// Core decision helper for refining streaming Voice Design S1 captured patches before publishing.
+///
+/// On VoxCPM2 (`is_v2 == true`), decodes `captured_patches`, checks acoustic health via
+/// [`assess_anchor_waveform_health`], and when an `AudioVaeEncoder` is bundled
+/// (`has_audio_encoder == true`), re-encodes the decoded waveform into clean `-20 dBFS`
+/// `AudioVaeEncoder` latent space (matching `synthesize_and_normalize_cold_anchor`).
+///
+/// Returns:
+/// - `Ok(Some(canonical_patches))` when the anchor is healthy (and re-encoded if v2 + encoder).
+/// - `Ok(None)` when the capture fails waveform health, decode fails non-fatally, or
+///   `has_audio_encoder` is true and re-encoding finds no usable voiced speech (preventing S2..N
+///   from locking onto an unvoiced/whispery/noisy S1).
+/// - `Err(TtsError::Cancelled)` if cancelled at any stage.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn refine_preview_captured_patches_with<FDecode, FReencode>(
+    captured_patches: Vec<Vec<f32>>,
+    is_v2: bool,
+    patch_size: usize,
+    feat_dim: usize,
+    has_audio_encoder: bool,
+    cancel: &CancelToken,
+    decode_fn: FDecode,
+    reencode_fn: FReencode,
+) -> Result<Option<Vec<Vec<f32>>>, TtsError>
+where
+    FDecode: FnOnce(&[f32], usize, &CancelToken) -> Result<Vec<f32>, TtsError>,
+    FReencode: FnOnce(&[f32], &CancelToken) -> Result<Option<Vec<Vec<f32>>>, TtsError>,
+{
+    if cancel.is_cancelled() {
+        return Err(TtsError::Cancelled);
+    }
+
+    let mut ref_patches = if is_v2 {
+        let Some(pd) = patch_size.checked_mul(feat_dim) else {
+            return Ok(None);
+        };
+        if pd == 0
+            || captured_patches.is_empty()
+            || !captured_patches
+                .iter()
+                .all(|p| p.len() == pd && p.iter().all(|v| v.is_finite()))
+        {
+            return Ok(None);
+        }
+        let Some(t_frames) = captured_patches.len().checked_mul(patch_size) else {
+            return Ok(None);
+        };
+        let mut flat = Vec::with_capacity(captured_patches.len().saturating_mul(pd));
+        for p in &captured_patches {
+            flat.extend_from_slice(p);
+        }
+        let pcm = match decode_fn(&flat, t_frames, cancel) {
+            Ok(pcm) => pcm,
+            Err(TtsError::Cancelled) => return Err(TtsError::Cancelled),
+            Err(err) => {
+                crate::diagnostics::log(|| format!("stage=preview_anchor_decode_skip err={err}"));
+                return Ok(None);
+            }
+        };
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+
+        let health = assess_anchor_waveform_health(&pcm);
+        crate::diagnostics::log(|| {
+            format!(
+                "stage=preview_anchor_health patches={} rms={:.4} peak={:.4} clips={} jump={:.4} healthy={}",
+                captured_patches.len(),
+                health.rms,
+                health.peak,
+                health.clip_count,
+                health.high_jump_ratio,
+                health.is_healthy
+            )
+        });
+        if !health.is_healthy {
+            return Ok(None);
+        }
+
+        if has_audio_encoder {
+            if cancel.is_cancelled() {
+                return Err(TtsError::Cancelled);
+            }
+            match reencode_fn(&pcm, cancel) {
+                Ok(Some(reencoded)) => {
+                    if reencoded.is_empty()
+                        || reencoded.len() > super::VOXCPM2_REF_PREFIX_MAX_PATCHES
+                        || !reencoded
+                            .iter()
+                            .all(|p| p.len() == pd && p.iter().all(|v| v.is_finite()))
+                    {
+                        crate::diagnostics::log(|| {
+                            format!(
+                                "stage=preview_anchor_reencode_skip raw_patches={} reason=invalid_shape",
+                                captured_patches.len()
+                            )
+                        });
+                        return Ok(None);
+                    }
+                    crate::diagnostics::log(|| {
+                        format!(
+                            "stage=preview_anchor_reencoded raw_patches={} enc_patches={}",
+                            captured_patches.len(),
+                            reencoded.len()
+                        )
+                    });
+                    reencoded
+                }
+                Ok(None) => {
+                    crate::diagnostics::log(|| {
+                        format!(
+                            "stage=preview_anchor_reencode_skip raw_patches={} reason=no_voiced_speech",
+                            captured_patches.len()
+                        )
+                    });
+                    return Ok(None);
+                }
+                Err(TtsError::Cancelled) => return Err(TtsError::Cancelled),
+                Err(err) => {
+                    crate::diagnostics::log(|| {
+                        format!(
+                            "stage=preview_anchor_reencode_skip raw_patches={} err={err}",
+                            captured_patches.len()
+                        )
+                    });
+                    return Ok(None);
+                }
+            }
+        } else {
+            captured_patches
+        }
+    } else {
+        captured_patches
+    };
+
+    canonicalize_patches_f16(&mut ref_patches);
+    Ok(Some(ref_patches))
+}
+
+/// Decode, health-check, and (when bundled) `AudioVaeEncoder`-reencode streaming Voice Design S1
+/// captured patches before publishing into `VoxCpmSharedCache`.
+fn refine_preview_captured_patches(
+    captured_patches: Vec<Vec<f32>>,
+    container: &QttsContainer,
+    has_audio_encoder: bool,
+    eng: &VoxCpm15Engine,
+    ar_pool: &ClusterThreadPool,
+    cancel: &CancelToken,
+) -> Result<Option<Vec<Vec<f32>>>, TtsError> {
+    refine_preview_captured_patches_with(
+        captured_patches,
+        eng.dims.is_v2,
+        eng.dims.patch_size,
+        eng.dims.feat_dim,
+        has_audio_encoder,
+        cancel,
+        |flat, t_frames, tok| eng.audio_vae.decode_full(ar_pool, flat, t_frames, tok),
+        |pcm, tok| try_reencode_anchor_waveform(pcm, container, &eng.dims, ar_pool, tok),
+    )
+}
+
 /// Optionally align cached Voice Design preview patches into clean `-20 dBFS` `AudioVaeEncoder`
 /// latent space without holding any pipeline lock (`custom_voice_lock`, `custom_voices`, or
 /// `shared.prompts`). Falls back cleanly to `cached_patches` on any non-cancel failure.
@@ -2246,38 +2407,54 @@ impl VoxCpm15Pipeline {
                                         max_lock_patches,
                                     )
                                 {
-                                    let preencode_perf_hint =
-                                        if htp_offloaded && level() < ThermalLevel::Moderate {
-                                            htp_perf_hint
-                                        } else {
-                                            PerfHint::from_thermal(level())
-                                        };
-                                    let mut ref_patches = captured_patches;
-                                    canonicalize_patches_f16(&mut ref_patches);
-                                    let cached_embeds = match eng.preencode_prompt_patches(
+                                    match refine_preview_captured_patches(
+                                        captured_patches,
+                                        container,
+                                        has_audio_encoder,
+                                        eng,
                                         &ar_pool,
-                                        &ref_patches,
-                                        preencode_perf_hint,
                                         &cancel_worker,
                                     ) {
-                                        Ok(embeds) => Some(embeds),
+                                        Ok(Some(ref_patches)) => {
+                                            let preencode_perf_hint = if htp_offloaded
+                                                && level() < ThermalLevel::Moderate
+                                            {
+                                                htp_perf_hint
+                                            } else {
+                                                PerfHint::from_thermal(level())
+                                            };
+                                            let cached_embeds = match eng.preencode_prompt_patches(
+                                                &ar_pool,
+                                                &ref_patches,
+                                                preencode_perf_hint,
+                                                &cancel_worker,
+                                            ) {
+                                                Ok(embeds) => Some(embeds),
+                                                Err(err) => {
+                                                    ar_res = Err(err);
+                                                    break;
+                                                }
+                                            };
+                                            let vp = VoxCpmVoicePrompt {
+                                                prompt_text: if eng.dims.is_v2 {
+                                                    String::new()
+                                                } else {
+                                                    sentence.clone()
+                                                },
+                                                prompt_patches: ref_patches,
+                                                cached_feat_embeds: cached_embeds,
+                                            };
+                                            if let Some(published) =
+                                                shared.publish_prompt(&prompt_key, vp)
+                                            {
+                                                active_prompt = Some(published);
+                                            }
+                                        }
+                                        Ok(None) => {}
                                         Err(err) => {
                                             ar_res = Err(err);
                                             break;
                                         }
-                                    };
-                                    let vp = VoxCpmVoicePrompt {
-                                        prompt_text: if eng.dims.is_v2 {
-                                            String::new()
-                                        } else {
-                                            sentence.clone()
-                                        },
-                                        prompt_patches: ref_patches,
-                                        cached_feat_embeds: cached_embeds,
-                                    };
-                                    if let Some(published) = shared.publish_prompt(&prompt_key, vp)
-                                    {
-                                        active_prompt = Some(published);
                                     }
                                 }
                             }
