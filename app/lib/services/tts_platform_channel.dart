@@ -248,11 +248,7 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
     try {
       final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
         'setProsodyConfig',
-        {
-          'mode': mode,
-          'intensity': intensity,
-          'modelPath': ?modelPath,
-        },
+        {'mode': mode, 'intensity': intensity, 'modelPath': ?modelPath},
       );
       if (raw == null) {
         return const ProsodyStatus(state: 'error', lastError: '更新语气导演配置未返回结果');

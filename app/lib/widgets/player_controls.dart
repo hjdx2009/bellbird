@@ -15,13 +15,11 @@ class PlayerControls extends StatelessWidget {
     required this.showWaitHint,
     required this.singleVoice,
     required this.roleMode,
-    required this.speed,
     required this.engineStatus,
     required this.prompt,
     required this.onEdit,
     required this.onSettings,
     required this.onEnable,
-    required this.onSpeed,
     required this.onSkip,
     required this.onPlay,
     required this.onVoices,
@@ -34,13 +32,11 @@ class PlayerControls extends StatelessWidget {
   final bool singleVoice;
   final bool roleMode;
   bool get _busy => phase == PreviewPhase.loading || phase.waiting;
-  final String speed;
   final EngineStatus engineStatus;
   final ReadingPrompt prompt;
   final VoidCallback onEdit;
   final VoidCallback onSettings;
   final VoidCallback onEnable;
-  final VoidCallback onSpeed;
   final ValueChanged<int> onSkip;
   final VoidCallback onPlay;
   final VoidCallback onVoices;
@@ -51,7 +47,18 @@ class PlayerControls extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       children: [
         if (!engineStatus.ready && !_busy) _modelNotice(),
-        SizedBox(height: compact ? 66 : 110, child: _buildTools(palette)),
+        SizedBox(
+          height: compact ? 66 : 110,
+          child: Center(
+            child: FractionallySizedBox(
+              widthFactor: 0.6,
+              child: AnimatedSwitcher(
+                duration: const Duration(milliseconds: 240),
+                child: _setupPrompt(),
+              ),
+            ),
+          ),
+        ),
         _buildBottomControlDeck(palette),
       ],
     );
@@ -189,39 +196,6 @@ class PlayerControls extends StatelessWidget {
     );
   }
 
-  Widget _buildTools(MorandiPalette pal) {
-    final color = pal.ink.withValues(alpha: 0.49);
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 12),
-      child: Row(
-        children: [
-          Expanded(
-            child: singleVoice || roleMode
-                ? const SizedBox.shrink()
-                : _editButton(color),
-          ),
-          Expanded(
-            flex: 3,
-            child: AnimatedSwitcher(
-              duration: const Duration(milliseconds: 240),
-              child: _setupPrompt(),
-            ),
-          ),
-          Expanded(
-            child: singleVoice || roleMode
-                ? const SizedBox.shrink()
-                : IconButton(
-                    key: const Key('system_settings_btn'),
-                    tooltip: '系统语音与息屏设置',
-                    onPressed: onSettings,
-                    icon: PlayerIcon(PlayerSymbol.settings, color: color),
-                  ),
-          ),
-        ],
-      ),
-    );
-  }
-
   Widget _editButton(Color color) => IconButton(
     key: const Key('excerpt_editor_trigger'),
     tooltip: '编辑试听文本',
@@ -244,30 +218,7 @@ class PlayerControls extends StatelessWidget {
         height: 60,
         child: Row(
           children: [
-            Expanded(
-              child: roleMode
-                  ? _editButton(pal.inkSecondary)
-                  : TextButton(
-                      key: const Key('speed_cycle_btn'),
-                      onPressed: onSpeed,
-                      style: TextButton.styleFrom(
-                        padding: EdgeInsets.zero,
-                        foregroundColor: pal.inkSecondary,
-                      ),
-                      child: FittedBox(
-                        fit: BoxFit.scaleDown,
-                        child: Text(
-                          speed,
-                          semanticsLabel: '切换语速 $speed',
-                          maxLines: 1,
-                          style: const TextStyle(
-                            fontSize: 14,
-                            fontWeight: FontWeight.w500,
-                          ),
-                        ),
-                      ),
-                    ),
-            ),
+            Expanded(child: _editButton(pal.inkSecondary)),
             if (!singleVoice)
               Expanded(
                 child: TransportKey(
@@ -301,7 +252,15 @@ class PlayerControls extends StatelessWidget {
               ),
             Expanded(
               child: singleVoice
-                  ? _editButton(pal.inkSecondary)
+                  ? IconButton(
+                      key: const Key('system_settings_btn'),
+                      tooltip: '系统语音与息屏设置',
+                      onPressed: onSettings,
+                      icon: PlayerIcon(
+                        PlayerSymbol.settings,
+                        color: pal.inkSecondary,
+                      ),
+                    )
                   : IconButton(
                       key: const Key('voice_list_btn'),
                       tooltip: roleMode ? '切换角色' : '切换音色',

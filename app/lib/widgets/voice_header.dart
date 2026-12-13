@@ -28,7 +28,7 @@ class VoiceHeader extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final showSettings = onSelect == null || voice.style != null;
+    final showSettings = onSelect != null;
     final height = compact ? 106.0 : 134.0;
     const titleAlignment = Alignment(-1, 0.19);
     final settingsTop = (height - 48) * (1 + titleAlignment.y) / 2;

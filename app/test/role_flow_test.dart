@@ -9,6 +9,12 @@ import 'package:qwen_voice/services/role_api.dart';
 import 'fake_roles.dart';
 import 'fake_voice_platform_bridge.dart';
 
+class _FailedCatalog extends FakeRoles {
+  @override
+  Future<RoleCatalog> load() async =>
+      throw PlatformException(code: 'UNAVAILABLE');
+}
+
 class _FailedPick extends FakeRoles {
   @override
   Future<ReferenceClip> pick() async => throw PlatformException(code: 'DECODE');
@@ -115,6 +121,25 @@ class _Replacing extends FakeRoles {
 }
 
 void main() {
+  testWidgets('Role failure keeps edit and settings without a speed fallback', (
+    tester,
+  ) async {
+    final bridge = FakeVoicePlatformBridge(speechRate: 1.5);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: BraunVoiceHome(bridge: bridge, roleApi: _FailedCatalog()),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('speed_cycle_btn')), findsNothing);
+    expect(find.byKey(const Key('system_settings_btn')), findsOneWidget);
+    expect(find.byKey(const Key('excerpt_editor_trigger')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('play_pause_btn')));
+    await tester.pump();
+    expect(bridge.lastPreviewRate, 1.0);
+    expect(bridge.speechRate, 1.5);
+  });
+
   testWidgets('Replacing a file keeps the prior selection until confirmation', (
     tester,
   ) async {

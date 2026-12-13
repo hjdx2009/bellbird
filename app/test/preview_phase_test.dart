@@ -29,7 +29,7 @@ bool _grillePlaying(WidgetTester tester) => tester
 
 void main() {
   testWidgets(
-    'One queued tap starts only after hydration with the saved voice and speed',
+    'One queued tap starts only after hydration with the saved voice at natural speed',
     (tester) async {
       final ready = Completer<void>();
       final fake = FakeVoicePlatformBridge(
@@ -39,6 +39,8 @@ void main() {
         autoPlay: false,
       );
       await _mount(tester, fake);
+      expect(find.byKey(const Key('speed_cycle_btn')), findsNothing);
+      expect(find.byKey(const Key('excerpt_editor_trigger')), findsOneWidget);
       expect(fake.starts, 0);
       await _toggle(tester);
       expect(fake.starts, 0);
@@ -48,7 +50,7 @@ void main() {
       await tester.pump();
       expect(fake.starts, 1);
       expect(fake.lastPreviewVoiceId, 'zh_narrator_calm');
-      expect(fake.lastPreviewRate, 1.5);
+      expect(fake.lastPreviewRate, 1.0);
       expect(_grillePlaying(tester), isFalse);
       await tester.pump(const Duration(milliseconds: 300));
       expect(find.text('正在准备声音'), findsOneWidget);

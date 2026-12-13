@@ -32,8 +32,6 @@ class BraunVoiceHome extends StatefulWidget {
 
 class _BraunVoiceHomeState extends State<BraunVoiceHome>
     with WidgetsBindingObserver {
-  static const List<double> _speedStops = [1.0, 1.25, 1.5, 2.0];
-
   late final VoicePlatformBridge _bridge;
   late final RoleApi? _roleApi =
       widget.roleApi ?? (widget.bridge == null ? RoleApi() : null);
@@ -62,7 +60,6 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   Future<SettingsDestination>? _launch;
   bool _configuring = false;
   int _refreshRevision = 0;
-  double _speechRate = 1.0;
   EngineStatus _engineStatus = const EngineStatus(ready: false);
 
   late PassageTimeline _timeline;
@@ -163,14 +160,12 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       loadedVoices,
       setup,
       savedDefaultVoiceId,
-      savedRate,
       catalog,
     ) = await (
       _bridge.getEngineStatus(),
       _bridge.listVoices(),
       _bridge.readingSetup(),
       _bridge.getDefaultVoiceId(),
-      _bridge.getSpeechRate(),
       _readRoles(),
     ).wait;
     if (!mounted) return;
@@ -199,7 +194,6 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
             : PreviewPhase.ready,
         amplitude: 0.0,
       );
-      _speechRate = _snapSpeed(savedRate);
       _fromPalette = activeVoice.palette;
       if (!_passage.isCustom) {
         _timeline = PassageTimeline(
@@ -292,30 +286,10 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     }
   }
 
-  double _snapSpeed(double rate) {
-    double best = _speedStops[1];
-    double minDiff = double.infinity;
-    for (final stop in _speedStops) {
-      final d = (stop - rate).abs();
-      if (d < minDiff) {
-        minDiff = d;
-        best = stop;
-      }
-    }
-    return best;
-  }
-
   void _recomputeEstimatedSeconds() {
     final chars = _timeline.text.replaceAll(RegExp(r'\s+'), '').length;
-    final secs =
-        ((chars.clamp(1, 5000) * 0.18) / (_catalog == null ? _speechRate : 1.0))
-            .round();
+    final secs = (chars.clamp(1, 5000) * 0.18).round();
     _totalSeconds = secs.clamp(2, 120);
-  }
-
-  String _formatSpeed(double rate) {
-    if (rate == 1.25) return '1.25×';
-    return '${rate.toStringAsFixed(1)}×';
   }
 
   Future<void> _switchVoiceByDelta(int delta) async {
@@ -385,27 +359,6 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     if (play) await _startPreview(startProgress: resume);
   }
 
-  Future<void> _cycleSpeed() async {
-    await _voiceLoad;
-    if (!mounted) return;
-    final idx = _speedStops.indexOf(_speechRate);
-    final nextRate = _speedStops[(idx + 1) % _speedStops.length];
-    HapticFeedback.selectionClick();
-
-    final resumeFrom = _progress;
-    final wasPlaying = _phase.active;
-
-    setState(() {
-      _speechRate = nextRate;
-      _recomputeEstimatedSeconds();
-    });
-    await _bridge.setSpeechRate(nextRate);
-
-    if (mounted && wasPlaying && _phase.active && _speechRate == nextRate) {
-      await _startPreview(startProgress: resumeFrom);
-    }
-  }
-
   Future<void> _togglePlayPause() async {
     if (_phase.active) {
       await _stopPreview();
@@ -440,7 +393,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         voiceId: _currentVoice.speakerId,
         controlPrompt: _currentVoice.style?.prompt,
         text: _timeline.text,
-        speechRate: _catalog == null ? _speechRate : 1.0,
+        speechRate: 1.0,
         startProgress: _progress,
       );
     } on Exception {
@@ -662,13 +615,11 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
                           singleVoice: _voices.length == 1,
                           roleMode: _catalog != null,
                           showWaitHint: _showWaitHint,
-                          speed: _formatSpeed(_speechRate),
                           engineStatus: _engineStatus,
                           prompt: _reading.prompt,
                           onEdit: _openExcerptSheet,
                           onSettings: _openSettings,
                           onEnable: _enableReading,
-                          onSpeed: _cycleSpeed,
                           onSkip: _switchVoiceByDelta,
                           onPlay: _togglePlayPause,
                           onVoices: _openVoiceSheet,
