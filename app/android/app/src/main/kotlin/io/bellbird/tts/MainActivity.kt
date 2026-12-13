@@ -623,7 +623,7 @@ class MainActivity : FlutterActivity() {
         if (requestCode == REQ_IMPORT_PROSODY_MODEL) {
             val pending = pendingImportResult
             pendingImportResult = null
-            if (pending == null) return
+            if (pending == null || activityDestroyed.get()) return
             val uri = if (resultCode == Activity.RESULT_OK) data?.data else null
             if (uri == null) {
                 pending.success(mapOf("ok" to false, "cancelled" to true))
@@ -631,6 +631,7 @@ class MainActivity : FlutterActivity() {
             }
             ProsodyModelManager.importFromUriAsync(applicationContext, uri) { payload, error ->
                 runOnUiThread {
+                    if (activityDestroyed.get()) return@runOnUiThread
                     if (error != null) {
                         pending.error("INTERNAL", error.message ?: "Failed to import prosody model", null)
                     } else {
@@ -666,6 +667,8 @@ class MainActivity : FlutterActivity() {
         pendingRecordStartResult = null
         pendingAudioPick?.result?.error("CANCELLED", "Activity destroyed", null)
         pendingAudioPick = null
+        pendingImportResult?.success(mapOf("ok" to false, "cancelled" to true))
+        pendingImportResult = null
         if (::voiceRecorder.isInitialized) {
             voiceRecorder.cancelAsync()
         }

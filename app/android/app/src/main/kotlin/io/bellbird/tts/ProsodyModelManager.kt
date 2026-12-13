@@ -185,17 +185,8 @@ object ProsodyModelManager {
         val clampedMode = mode.coerceIn(0, 2)
         val clampedIntensity = intensity.coerceIn(0, 2)
 
-        // Immediately signal native epoch bump on OFF/RulesOnly so any slow in-flight load
-        // currently running on the executor aborts promptly instead of making the user wait.
-        if (clampedMode == VoicePreferences.PROSODY_MODE_OFF ||
-            clampedMode == VoicePreferences.PROSODY_MODE_RULES_ONLY
-        ) {
-            try {
-                EngineBridge.nativeProsodySetConfig(clampedMode, clampedIntensity)
-            } catch (_: Throwable) {
-            }
-        }
-
+        // Never execute JNI unload/drop/wait on the Android UI thread; all native mutations
+        // serialize strictly on `executor` guarded by `configVersion`.
         executor.execute {
             try {
                 val payload = updateConfigLocked(appCtx, myVersion, clampedMode, clampedIntensity, modelPath)
@@ -255,19 +246,17 @@ object ProsodyModelManager {
             return buildStatusPayload(context)
         }
 
-        // AutoModel mode: only load verified internal files
+        // AutoModel mode: only load verified internal files; persist fallback ONLY AFTER load succeeds
         val installed = listInstalledModels(context)
-        var targetPath = resolveTrustedInternalModelPath(context, prefs.modelPath)
-        if (targetPath == null) {
-            targetPath = installed.firstOrNull()?.path
-            if (targetPath != null && configVersion.get() == capturedVersion) {
-                VoicePreferences.setProsodySettings(context, prefs.mode, prefs.intensity, targetPath)
-            }
-        }
+        val savedTrusted = resolveTrustedInternalModelPath(context, prefs.modelPath)
+        val targetPath = savedTrusted ?: installed.firstOrNull()?.path
+        val usedFallbackPath = savedTrusted == null && targetPath != null
 
         if (targetPath != null && configVersion.get() == capturedVersion) {
             val rc = EngineBridge.nativeProsodyLoadPath(targetPath)
-            if (rc != EngineBridge.STATUS_OK && rc != EngineBridge.STATUS_ERR_CANCELLED) {
+            if (rc == EngineBridge.STATUS_OK && usedFallbackPath && configVersion.get() == capturedVersion) {
+                VoicePreferences.setProsodySettings(context, prefs.mode, prefs.intensity, targetPath)
+            } else if (rc != EngineBridge.STATUS_OK && rc != EngineBridge.STATUS_ERR_CANCELLED) {
                 Log.w(TAG, "Failed to load prosody model on startup (status=$rc)")
             }
         }
@@ -397,16 +386,23 @@ object ProsodyModelManager {
             val fpHex = modelObj.optString("fingerprint", "").filter { it.isLetterOrDigit() }.take(32)
                 .ifEmpty { UUID.randomUUID().toString().replace("-", "") }
             val destFile = File(dir, "prosody_${fpHex}.qtts")
+            val newlyPublished: Boolean
             if (destFile.exists()) {
                 // Identical content already imported; discard duplicate temp without touching live inode
                 tmpFile.delete()
+                newlyPublished = false
             } else if (!tmpFile.renameTo(destFile)) {
                 tmpFile.delete()
                 return mapOf("ok" to false, "error" to "发布模型文件失败")
+            } else {
+                newlyPublished = true
             }
 
             val finalPath = resolveTrustedInternalModelPath(context, destFile.path)
-                ?: return mapOf("ok" to false, "error" to "导入文件路径校验失败")
+                ?: run {
+                    if (newlyPublished) destFile.delete()
+                    return mapOf("ok" to false, "error" to "导入文件路径校验失败")
+                }
 
             if (configVersion.get() != myVersion) {
                 return mapOf(
@@ -419,23 +415,42 @@ object ProsodyModelManager {
             val prev = VoicePreferences.getProsodySettings(context)
             if (prev.mode == VoicePreferences.PROSODY_MODE_AUTO_MODEL) {
                 val rc = EngineBridge.nativeProsodyLoadPath(finalPath)
+                if (configVersion.get() != myVersion) {
+                    return mapOf(
+                        "ok" to true,
+                        "importedPath" to finalPath,
+                        "status" to buildStatusPayload(context),
+                    )
+                }
                 if (rc != EngineBridge.STATUS_OK) {
                     val origErr = readNativeLastError() ?: "加载新导入模型失败 (code=$rc)"
-                    // Roll back to previous model if one was active
+                    // Quarantine newly published file so failed artifacts are not left discoverable
+                    if (newlyPublished) {
+                        EngineBridge.nativeProsodyUnload()
+                        destFile.delete()
+                    }
+                    // Roll back to previous model if one was active and report rollback outcome
+                    var rollbackSuffix = ""
                     val prevTrusted = resolveTrustedInternalModelPath(context, prev.modelPath)
                     if (prevTrusted != null && prevTrusted != finalPath) {
-                        EngineBridge.nativeProsodyLoadPath(prevTrusted)
+                        val rbRc = EngineBridge.nativeProsodyLoadPath(prevTrusted)
+                        if (rbRc != EngineBridge.STATUS_OK) {
+                            rollbackSuffix = "（回滚旧模型失败 code=$rbRc）"
+                        }
                     }
+                    val fullErr = "$origErr$rollbackSuffix"
                     return mapOf(
                         "ok" to false,
-                        "error" to origErr,
-                        "status" to buildStatusPayload(context, overrideError = origErr),
+                        "error" to fullErr,
+                        "status" to buildStatusPayload(context, overrideError = fullErr),
                     )
                 }
             }
 
-            // Persist imported model path atomically AFTER native verification/load succeeds
-            VoicePreferences.setProsodySettings(context, prev.mode, prev.intensity, finalPath)
+            // Re-check transaction version before committing preferences atomically
+            if (configVersion.get() == myVersion) {
+                VoicePreferences.setProsodySettings(context, prev.mode, prev.intensity, finalPath)
+            }
             return mapOf(
                 "ok" to true,
                 "importedPath" to finalPath,
@@ -468,19 +483,32 @@ object ProsodyModelManager {
             )
         }
 
+        var activationError: String? = null
+        var activatedFallback = true
         if (wasSelected && configVersion.get() == myVersion) {
             val next = listInstalledModels(context).firstOrNull()?.path
             if (prev.mode == VoicePreferences.PROSODY_MODE_AUTO_MODEL) {
                 if (next != null) {
                     val rc = EngineBridge.nativeProsodyLoadPath(next)
-                    if (rc == EngineBridge.STATUS_OK) {
-                        VoicePreferences.setProsodySettings(context, prev.mode, prev.intensity, next)
-                    } else {
-                        EngineBridge.nativeProsodySetConfig(VoicePreferences.PROSODY_MODE_OFF, prev.intensity)
-                        VoicePreferences.setProsodySettings(context, VoicePreferences.PROSODY_MODE_OFF, prev.intensity, next)
+                    if (configVersion.get() == myVersion) {
+                        if (rc == EngineBridge.STATUS_OK) {
+                            VoicePreferences.setProsodySettings(context, prev.mode, prev.intensity, next)
+                        } else {
+                            activatedFallback = false
+                            activationError = readNativeLastError() ?: "已删除原模型，但切换备选模型失败 (code=$rc)"
+                            EngineBridge.nativeProsodySetConfig(VoicePreferences.PROSODY_MODE_OFF, prev.intensity)
+                            EngineBridge.nativeProsodyUnload()
+                            VoicePreferences.setProsodySettings(
+                                context,
+                                VoicePreferences.PROSODY_MODE_OFF,
+                                prev.intensity,
+                                null,
+                            )
+                        }
                     }
                 } else {
                     EngineBridge.nativeProsodySetConfig(VoicePreferences.PROSODY_MODE_OFF, prev.intensity)
+                    EngineBridge.nativeProsodyUnload()
                     VoicePreferences.setProsodySettings(context, VoicePreferences.PROSODY_MODE_OFF, prev.intensity, null)
                 }
             } else {
@@ -488,8 +516,11 @@ object ProsodyModelManager {
             }
         }
         return mapOf(
-            "ok" to true,
-            "status" to buildStatusPayload(context),
+            "ok" to (activationError == null),
+            "fileDeleted" to true,
+            "activated" to activatedFallback,
+            "error" to activationError,
+            "status" to buildStatusPayload(context, overrideError = activationError),
         )
     }
 

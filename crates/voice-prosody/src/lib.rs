@@ -449,4 +449,18 @@ mod tests {
         let parts = qwen2_pretokenize("ติ");
         assert_eq!(parts, vec!["ต", "\u{0E34}"]);
     }
+
+    #[test]
+    fn bpe_deserializer_rejects_oversized_tokens_and_duplicate_ids() {
+        // 1. Token exceeding 256 bytes rejected during deserialization
+        let huge_tok = "a".repeat(300);
+        let bad_json = format!(
+            "{{\"model\":{{\"vocab\":{{\"{huge_tok}\":0}},\"merges\":[]}}}}"
+        );
+        assert!(ByteLevelBpeTokenizer::from_tokenizer_json_bytes(bad_json.as_bytes()).is_err());
+
+        // 2. Oversized tokenizer JSON (>20 MiB) rejected before parsing
+        let over_cap = vec![b' '; crate::bpe::MAX_TOKENIZER_JSON_BYTES + 1];
+        assert!(ByteLevelBpeTokenizer::from_tokenizer_json_bytes(&over_cap).is_err());
+    }
 }

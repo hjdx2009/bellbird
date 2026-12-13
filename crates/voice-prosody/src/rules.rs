@@ -119,7 +119,7 @@ pub fn gate_model_probabilities(
     debug_assert_eq!(probs.len(), labels.len());
     let neutral_idx = labels
         .iter()
-        .position(|l| l.control.is_empty() || l.id.eq_ignore_ascii_case("neutral"))
+        .position(|l| l.id.trim().eq_ignore_ascii_case("neutral"))
         .unwrap_or(0);
     let neutral_spec = &labels[neutral_idx];
 

@@ -1028,27 +1028,31 @@ impl VoicePipeline for VoxCpm15Pipeline {
 
                         // Protect HTP 256-slot static KV budget on unusually long sentences ONLY
                         // for auto-generated prosody controls (never altering OFF or ManualOverride).
+                        // Uses the exact `encode_control_tag` + `encode_tts_prompt_after_control`
+                        // token count and leaves >= 64 decode slots (~10.2s) of headroom.
                         if from_auto_prosody && lm_offloaded {
+                            const HTP_MAX_SEQ: usize = 256;
+                            const MIN_HTP_DECODE_HEADROOM: usize = 64;
                             if let Some(ref ctrl) = sent_control {
-                                let ref_len = active_prompt.as_ref().map_or(0, |p| {
-                                    p.prompt_patches
-                                        .len()
-                                        .min(super::VOXCPM2_REF_PREFIX_MAX_PATCHES)
-                                });
-                                let ctrl_toks = eng.tokenizer.encode(ctrl).len();
-                                let text_toks = eng.tokenizer.encode(sentence).len();
-                                // Total prompt prefix tokens before audio generation:
-                                // ref_patches + 2 framing + ctrl_toks + text_toks + 1 eos/sep.
-                                if ref_len + 2 + ctrl_toks + text_toks + 1 > 185 {
+                                let ref_patches = active_prompt
+                                    .as_ref()
+                                    .map_or(0, |p| p.prompt_patches.len());
+                                let exact_prefill = eng.exact_controlled_prefill_len(
+                                    ref_patches,
+                                    sentence,
+                                    ctrl,
+                                );
+                                if exact_prefill + MIN_HTP_DECODE_HEADROOM > HTP_MAX_SEQ {
                                     sent_control = None;
                                 }
                             }
                         }
                         prev_pause_ms = sent_pause_ms;
 
-                        // Intra-paragraph 1-sentence async lookahead while HTP synthesizes sentence `i`
-                        // Only prefetch when HTP is active so CPU-fallback devices do not contend.
-                        if htp_offloaded {
+                        // Intra-paragraph 1-sentence async lookahead while Full-NPU HTP synthesizes
+                        // sentence `i`. Only prefetch when BOTH LocDiT and LM run on HTP so
+                        // hybrid/CPU-fallback devices never contend with System 1 CPU threads.
+                        if htp_offloaded && lm_offloaded {
                             if let (Some(resolver), Some(next_sent)) =
                                 (active_prosody.as_ref(), sentences.get(s_idx + 1))
                             {

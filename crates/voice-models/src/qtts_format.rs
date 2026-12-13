@@ -617,7 +617,7 @@ impl QttsContainer {
     /// bounded `File` IO without `mmap`-ing model weights). Suitable for Settings UI discovery.
     pub fn inspect_metadata_from_path(path: &Path) -> Result<(QttsMetadata, u64, [u8; 16]), TtsError> {
         use std::io::{Read, Seek, SeekFrom};
-        const MAX_META_BYTES: u64 = 16 * 1024 * 1024;
+        const MAX_META_BYTES: u64 = 1 * 1024 * 1024;
         let mut file = File::open(path)
             .map_err(|e| TtsError::InvalidModel(format!("cannot open {}: {e}", path.display())))?;
         let file_meta = file
@@ -675,13 +675,17 @@ impl QttsContainer {
 
     /// Full streaming verification returning parsed metadata, embedded tokenizer JSON, and validated
     /// tensor index entries without `mmap`-ing the file. Enables import-time validation to enforce
-    /// the exact same tensor/schema/tokenizer invariants as runtime loading.
+    /// the exact same alignment, remap, numeric finiteness, tensor, schema, and tokenizer invariants
+    /// as runtime loading — all within strict bounded memory budgets.
     pub fn verify_canonical_fingerprint_file_with_index(
         path: &Path,
     ) -> Result<QttsVerifiedIndex, TtsError> {
         use std::io::{Read, Seek, SeekFrom};
-        const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
-        const MAX_TOKENIZER_JSON_BYTES: usize = 32 * 1024 * 1024;
+        const MAX_META_BYTES: u64 = 1 * 1024 * 1024; // 1 MiB metadata JSON cap
+        const MAX_VOCAB_BYTES: u64 = 24 * 1024 * 1024; // 24 MiB vocab section cap
+        const MAX_PREFIX_INDEX_BYTES: u64 = 4 * 1024 * 1024;
+        const MAX_TENSOR_INDEX_BYTES: u64 = 4 * 1024 * 1024;
+        const MAX_TOKENIZER_JSON_BYTES: usize = 20 * 1024 * 1024;
         const CHUNK: usize = 256 * 1024;
 
         let mut file = File::open(path)
@@ -716,7 +720,7 @@ impl QttsContainer {
 
         let read_u64 = |off: usize| u64::from_le_bytes(hdr[off..off + 8].try_into().unwrap());
         let mut end = QTTS_HEADER_LEN as u64;
-        let mut check_sec = |off_field: usize, label: &str| -> Result<(u64, u64), TtsError> {
+        let mut check_sec = |off_field: usize, max_len: u64, label: &str| -> Result<(u64, u64), TtsError> {
             let off = read_u64(off_field);
             let len = read_u64(off_field + 8);
             if len == 0 {
@@ -727,16 +731,18 @@ impl QttsContainer {
                 };
             }
             let sec_end = off.checked_add(len).ok_or_else(size_error)?;
-            if off < end || sec_end > file_size || len > MAX_INDEX_BYTES {
-                return Err(TtsError::InvalidModel(format!("invalid {label} section bounds")));
+            if off < end || sec_end > file_size || len > max_len {
+                return Err(TtsError::InvalidModel(format!(
+                    "invalid or oversized {label} section (len={len}, max={max_len})"
+                )));
             }
             end = sec_end;
             Ok((off, len))
         };
-        let (meta_off, meta_len) = check_sec(32, "metadata")?;
-        let (vocab_off, vocab_len) = check_sec(48, "vocab")?;
-        let (prefix_off, prefix_len) = check_sec(64, "prefix_kv")?;
-        let (index_off, index_len) = check_sec(80, "tensor_index")?;
+        let (meta_off, meta_len) = check_sec(32, MAX_META_BYTES, "metadata")?;
+        let (vocab_off, vocab_len) = check_sec(48, MAX_VOCAB_BYTES, "vocab")?;
+        let (prefix_off, prefix_len) = check_sec(64, MAX_PREFIX_INDEX_BYTES, "prefix_kv")?;
+        let (index_off, index_len) = check_sec(80, MAX_TENSOR_INDEX_BYTES, "tensor_index")?;
         let tensor_count = checked_size(read_u32_le(&hdr, 96).into())?;
         if meta_len == 0 || tensor_count > MAX_TENSORS || (tensor_count as u64) > index_len / 60 {
             return Err(TtsError::InvalidModel("invalid metadata or tensor_count".into()));
@@ -744,24 +750,8 @@ impl QttsContainer {
 
         let mut sha = Sha256::new();
         let mut buf = vec![0u8; CHUNK];
-        let hash_range = |f: &mut File, sha: &mut Sha256, off: u64, len: u64, buf: &mut [u8]| -> Result<(), TtsError> {
-            if len == 0 {
-                return Ok(());
-            }
-            f.seek(SeekFrom::Start(off))
-                .map_err(|e| TtsError::InvalidModel(format!("seek failed: {e}")))?;
-            let mut rem = len;
-            while rem > 0 {
-                let take = (rem as usize).min(buf.len());
-                f.read_exact(&mut buf[..take])
-                    .map_err(|e| TtsError::InvalidModel(format!("read failed: {e}")))?;
-                sha.update(&buf[..take]);
-                rem -= take as u64;
-            }
-            Ok(())
-        };
 
-        // 1. Metadata
+        // 1. Metadata (bounded <= 1 MiB)
         file.seek(SeekFrom::Start(meta_off))
             .map_err(|e| TtsError::InvalidModel(format!("seek metadata failed: {e}")))?;
         let mut meta_bytes = vec![0u8; meta_len as usize];
@@ -770,8 +760,17 @@ impl QttsContainer {
         let metadata: QttsMetadata = serde_json::from_slice(&meta_bytes)
             .map_err(|e| TtsError::InvalidModel(format!("invalid metadata JSON: {e}")))?;
         sha.update(&meta_bytes);
+        drop(meta_bytes);
+        let is_prosody = metadata.arch() == ModelArch::ProsodyLm;
 
-        // 2. Vocab section (validate structure and capture embedded tokenizer JSON)
+        // ProsodyLm v1 does not use pre-baked section 3 prefix_kv; reject unexpected payloads cleanly.
+        if is_prosody && prefix_len > 0 {
+            return Err(TtsError::InvalidModel(
+                "prosody_lm v1 does not support section 3 prefix_kv payloads".into(),
+            ));
+        }
+
+        // 2. Vocab section (validate structure, zero trailing bytes, identity remap for prosody_lm)
         let mut tokenizer_json = None;
         if vocab_len > 0 {
             file.seek(SeekFrom::Start(vocab_off))
@@ -783,23 +782,53 @@ impl QttsContainer {
             let mut vslice = vbytes.as_slice();
             let vhdr = take(&mut vslice, 16, "vocab header")?;
             let vocab_count = read_u32_le(vhdr, 0);
-            let _orig_vocab_size = read_u32_le(vhdr, 4);
+            let orig_vocab_size = read_u32_le(vhdr, 4);
             let tok_len = checked_size(read_u32_le(vhdr, 8).into())?;
             if tok_len > MAX_TOKENIZER_JSON_BYTES {
-                return Err(TtsError::InvalidModel("tokenizer JSON exceeds 32 MiB limit".into()));
+                return Err(TtsError::InvalidModel("tokenizer JSON exceeds 20 MiB limit".into()));
             }
             let remap_bytes = checked_size(vocab_count.into())?
                 .checked_mul(4)
                 .ok_or_else(size_error)?;
-            take(&mut vslice, remap_bytes, "vocab remap")?;
+            let remap_slice = take(&mut vslice, remap_bytes, "vocab remap")?;
+            if is_prosody {
+                if vocab_count == 0 || vocab_count != orig_vocab_size {
+                    return Err(TtsError::InvalidModel(format!(
+                        "prosody_lm requires unpruned identity vocab (vocab_count={vocab_count}, orig={orig_vocab_size})"
+                    )));
+                }
+                for (i, chunk) in remap_slice.chunks_exact(4).enumerate() {
+                    let mapped = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    if mapped != i as u32 {
+                        return Err(TtsError::InvalidModel(format!(
+                            "prosody_lm vocab remap must be identity (index {i} -> {mapped})"
+                        )));
+                    }
+                }
+            }
             let tok_bytes = take(&mut vslice, tok_len, "tokenizer JSON")?;
+            if !vslice.is_empty() {
+                return Err(TtsError::InvalidModel("trailing bytes in vocab section".into()));
+            }
             if tok_len > 0 {
                 tokenizer_json = Some(tok_bytes.to_vec());
             }
         }
 
         // 3. Prefix KV index (collect payload ranges in order)
-        let mut payload_ranges: Vec<(u64, u64)> = Vec::with_capacity(tensor_count);
+        enum PayloadCheck {
+            Raw,
+            F32Finite,
+            F16Finite,
+            Bf16Finite,
+            Q8ScalesFinite { scale_bytes: u64 },
+        }
+        struct StreamBlob {
+            off: u64,
+            len: u64,
+            check: PayloadCheck,
+        }
+        let mut blobs: Vec<StreamBlob> = Vec::with_capacity(tensor_count);
         if prefix_len > 0 {
             file.seek(SeekFrom::Start(prefix_off))
                 .map_err(|e| TtsError::InvalidModel(format!("seek prefix_kv failed: {e}")))?;
@@ -830,12 +859,15 @@ impl QttsContainer {
                 {
                     return Err(TtsError::InvalidModel("invalid prefix_kv payload range".into()));
                 }
-                payload_ranges.push((k_off, k_len));
-                payload_ranges.push((v_off, v_len));
+                blobs.push(StreamBlob { off: k_off, len: k_len, check: PayloadCheck::Raw });
+                blobs.push(StreamBlob { off: v_off, len: v_len, check: PayloadCheck::Raw });
+            }
+            if !slice.is_empty() {
+                return Err(TtsError::InvalidModel("trailing bytes in prefix_kv section".into()));
             }
         }
 
-        // 4. Tensor index (parse full descriptors, reject duplicates, invalid layout, trailing bytes)
+        // 4. Tensor index (parse full descriptors, reject duplicates, alignment violations, trailing bytes)
         file.seek(SeekFrom::Start(index_off))
             .map_err(|e| TtsError::InvalidModel(format!("seek tensor_index failed: {e}")))?;
         let mut ibytes = vec![0u8; index_len as usize];
@@ -862,6 +894,11 @@ impl QttsContainer {
                     "invalid tensor payload range for {name}"
                 )));
             }
+            if d_off % 64 != 0 {
+                return Err(TtsError::InvalidModel(format!(
+                    "tensor {name} payload offset {d_off} is not 64-byte aligned"
+                )));
+            }
             let tensor = QttsTensorEntry {
                 name,
                 module: TensorModule::from_u16(read_u16_le(entry, 0)),
@@ -878,22 +915,105 @@ impl QttsContainer {
                 data_len: checked_size(d_len)?,
             };
             tensor.validate_layout()?;
+            let check = if is_prosody {
+                match tensor.dtype {
+                    QuantDType::F32 => PayloadCheck::F32Finite,
+                    QuantDType::F16 => PayloadCheck::F16Finite,
+                    QuantDType::Bf16 => PayloadCheck::Bf16Finite,
+                    QuantDType::Q8_0G32 if tensor.ndim == 2 && tensor.group_size > 0 => {
+                        let blocks = tensor.shape[1] / u64::from(tensor.group_size);
+                        let scale_bytes = tensor
+                            .shape[0]
+                            .checked_mul(blocks)
+                            .and_then(|v| v.checked_mul(2))
+                            .ok_or_else(size_error)?;
+                        PayloadCheck::Q8ScalesFinite { scale_bytes }
+                    }
+                    _ => PayloadCheck::Raw,
+                }
+            } else {
+                PayloadCheck::Raw
+            };
             tensors.push(tensor);
-            payload_ranges.push((d_off, d_len));
+            blobs.push(StreamBlob { off: d_off, len: d_len, check });
         }
         if !islice.is_empty() {
             return Err(TtsError::InvalidModel("trailing tensor index data".into()));
         }
+        drop(ibytes);
 
-        // 5. Stream-hash all payload blobs in file order (matching qtts_packer/format.py)
-        payload_ranges.sort_unstable_by_key(|&(off, _)| off);
-        for pair in payload_ranges.windows(2) {
-            if pair[0].0 + pair[0].1 > pair[1].0 {
+        // 5. Stream-hash all payload blobs in file order AND validate numeric finiteness in-stream
+        blobs.sort_unstable_by_key(|b| b.off);
+        for pair in blobs.windows(2) {
+            if pair[0].off + pair[0].len > pair[1].off {
                 return Err(TtsError::InvalidModel("overlapping QTTS payloads".into()));
             }
         }
-        for (off, len) in payload_ranges {
-            hash_range(&mut file, &mut sha, off, len, &mut buf)?;
+        for blob in blobs {
+            if blob.len == 0 {
+                continue;
+            }
+            file.seek(SeekFrom::Start(blob.off))
+                .map_err(|e| TtsError::InvalidModel(format!("seek failed: {e}")))?;
+            let mut rem = blob.len;
+            let mut pos_in_blob = 0u64;
+            while rem > 0 {
+                // Keep chunk length a multiple of 4 bytes so F32/F16/BF16 checks never straddle chunks
+                let take_max = (buf.len() / 4) * 4;
+                let take_n = (rem as usize).min(take_max);
+                file.read_exact(&mut buf[..take_n])
+                    .map_err(|e| TtsError::InvalidModel(format!("read failed: {e}")))?;
+                sha.update(&buf[..take_n]);
+
+                match blob.check {
+                    PayloadCheck::Raw => {}
+                    PayloadCheck::F32Finite => {
+                        for c in buf[..take_n].chunks_exact(4) {
+                            if !f32::from_le_bytes([c[0], c[1], c[2], c[3]]).is_finite() {
+                                return Err(TtsError::InvalidModel(
+                                    "non-finite F32 weight detected during streaming verify".into(),
+                                ));
+                            }
+                        }
+                    }
+                    PayloadCheck::F16Finite => {
+                        for c in buf[..take_n].chunks_exact(2) {
+                            let bits = u16::from_le_bytes([c[0], c[1]]);
+                            if (bits & 0x7C00) == 0x7C00 {
+                                return Err(TtsError::InvalidModel(
+                                    "non-finite F16 weight detected during streaming verify".into(),
+                                ));
+                            }
+                        }
+                    }
+                    PayloadCheck::Bf16Finite => {
+                        for c in buf[..take_n].chunks_exact(2) {
+                            let bits = u16::from_le_bytes([c[0], c[1]]);
+                            if (bits & 0x7F80) == 0x7F80 {
+                                return Err(TtsError::InvalidModel(
+                                    "non-finite BF16 weight detected during streaming verify".into(),
+                                ));
+                            }
+                        }
+                    }
+                    PayloadCheck::Q8ScalesFinite { scale_bytes } => {
+                        // In CanonicalQ8G32 layout, scales_bf16 occupy [0..scale_bytes]
+                        if pos_in_blob < scale_bytes {
+                            let check_len = ((scale_bytes - pos_in_blob) as usize).min(take_n);
+                            for c in buf[..check_len].chunks_exact(2) {
+                                let bits = u16::from_le_bytes([c[0], c[1]]);
+                                if (bits & 0x7F80) == 0x7F80 {
+                                    return Err(TtsError::InvalidModel(
+                                        "non-finite BF16 scale in Q8_0_G32 tensor during streaming verify".into(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                pos_in_blob += take_n as u64;
+                rem -= take_n as u64;
+            }
         }
 
         let digest = sha.finalize();

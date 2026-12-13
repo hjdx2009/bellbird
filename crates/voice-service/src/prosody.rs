@@ -153,6 +153,10 @@ struct ProsodySlot {
     epoch_cancel: Arc<AtomicBool>,
     prefetch: Option<PendingJob>,
     active_leases: usize,
+    /// Counts taken `Arc<dyn ProsodyDirector>` instances currently being dropped outside `slot`.
+    /// Every load/unload/OFF settlement waits for `retiring_drops == 0` so an old model's `Drop`
+    /// can NEVER overlap with a new model's `mmap` load or let `OFF` settle prematurely.
+    retiring_drops: usize,
     loading_active: bool,
     auto_hits: u64,
     rules_hits: u64,
@@ -175,6 +179,7 @@ impl Default for ProsodySlot {
             epoch_cancel: Arc::new(AtomicBool::new(false)),
             prefetch: None,
             active_leases: 0,
+            retiring_drops: 0,
             loading_active: false,
             auto_hits: 0,
             rules_hits: 0,
@@ -186,7 +191,11 @@ impl Default for ProsodySlot {
 
 impl ProsodySlot {
     fn settle_idle_state_if_drained(&mut self) {
-        if self.director.is_none() && self.active_leases == 0 && !self.loading_active {
+        if self.director.is_none()
+            && self.active_leases == 0
+            && self.retiring_drops == 0
+            && !self.loading_active
+        {
             if self.state == ProsodyState::Unloading {
                 self.state = match self.mode {
                     ProsodyMode::Off => ProsodyState::Off,
@@ -194,6 +203,25 @@ impl ProsodySlot {
                     ProsodyMode::AutoModel => ProsodyState::Unloaded,
                 };
             }
+        }
+    }
+}
+
+/// Ensures a taken `Arc<dyn ProsodyDirector>` is dropped strictly OUTSIDE `slot` while keeping
+/// `slot.retiring_drops > 0` until the `Drop` finishes, then decrements and wakes all waiters.
+struct RetiringDropGuard {
+    slot: Arc<(Mutex<ProsodySlot>, Condvar)>,
+    director: Option<Arc<dyn ProsodyDirector>>,
+}
+
+impl Drop for RetiringDropGuard {
+    fn drop(&mut self) {
+        drop(self.director.take());
+        let mut s = self.slot.0.lock().unwrap_or_else(|e| e.into_inner());
+        s.retiring_drops = s.retiring_drops.saturating_sub(1);
+        s.settle_idle_state_if_drained();
+        if s.retiring_drops == 0 && s.active_leases == 0 {
+            self.slot.1.notify_all();
         }
     }
 }
@@ -236,7 +264,7 @@ impl ProsodyManager {
         let (lock, cv) = &*self.slot;
         let deadline = Instant::now() + Duration::from_millis(max_wait_ms);
         let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while s.active_leases > 0 || s.loading_active {
+        while s.active_leases > 0 || s.retiring_drops > 0 || s.loading_active {
             let now = Instant::now();
             if now >= deadline {
                 break;
@@ -247,6 +275,16 @@ impl ProsodyManager {
             s = g;
         }
         s.settle_idle_state_if_drained();
+    }
+
+    fn take_retiring_guard(&self, s: &mut ProsodySlot) -> Option<RetiringDropGuard> {
+        s.director.take().map(|dir| {
+            s.retiring_drops += 1;
+            RetiringDropGuard {
+                slot: Arc::clone(&self.slot),
+                director: Some(dir),
+            }
+        })
     }
 
     /// Update mode and intensity.
@@ -278,8 +316,12 @@ impl ProsodyManager {
                     s.active_path = None;
                     s.active_summary = None;
                     s.last_error = None;
-                    let taken = s.director.take();
-                    if taken.is_some() || s.active_leases > 0 || s.loading_active {
+                    let taken = self.take_retiring_guard(&mut s);
+                    if taken.is_some()
+                        || s.active_leases > 0
+                        || s.retiring_drops > 0
+                        || s.loading_active
+                    {
                         s.state = ProsodyState::Unloading;
                     } else if mode == ProsodyMode::Off {
                         s.state = ProsodyState::Off;
@@ -291,7 +333,7 @@ impl ProsodyManager {
                     // AutoModel
                     if s.director.is_some() {
                         s.state = ProsodyState::Ready;
-                    } else if s.active_leases > 0 || s.loading_active {
+                    } else if s.active_leases > 0 || s.retiring_drops > 0 || s.loading_active {
                         s.state = ProsodyState::Unloading;
                     } else {
                         s.state = ProsodyState::Unloaded;
@@ -325,12 +367,16 @@ impl ProsodyManager {
                 std::mem::replace(&mut s.epoch_cancel, Arc::new(AtomicBool::new(false)));
             prev_cancel.store(true, Ordering::Release);
             let old_pf = s.prefetch.take().map(|p| p.task_cancel);
-            let old_dir = s.director.take();
+            let old_dir = self.take_retiring_guard(&mut s);
             s.active_key = None;
             s.active_path = None;
             s.active_summary = None;
             s.last_error = None;
-            if old_dir.is_some() || s.active_leases > 0 || s.loading_active {
+            if old_dir.is_some()
+                || s.active_leases > 0
+                || s.retiring_drops > 0
+                || s.loading_active
+            {
                 s.state = ProsodyState::Unloading;
             } else {
                 s.state = match s.mode {
@@ -404,12 +450,16 @@ impl ProsodyManager {
             let prev_cancel = std::mem::replace(&mut s.epoch_cancel, Arc::clone(&new_cancel));
             prev_cancel.store(true, Ordering::Release);
             let old_pf = s.prefetch.take().map(|p| p.task_cancel);
-            let old_dir = s.director.take();
+            let old_dir = self.take_retiring_guard(&mut s);
             s.active_key = None;
             s.active_path = None;
             s.active_summary = None;
             s.last_error = None;
-            s.state = if old_dir.is_some() || s.active_leases > 0 || s.loading_active {
+            s.state = if old_dir.is_some()
+                || s.active_leases > 0
+                || s.retiring_drops > 0
+                || s.loading_active
+            {
                 ProsodyState::Unloading
             } else {
                 ProsodyState::Loading
@@ -426,12 +476,12 @@ impl ProsodyManager {
         // Phase 2: Acquire serialized load lock so only ONE loader runs at any time.
         let _load_guard = self.load_mutex.lock().unwrap_or_else(|e| e.into_inner());
 
-        // Phase 3: Wait WITHOUT timeout bypass until all active classifier workers have dropped
-        // their `Arc<dyn ProsodyDirector>` (guaranteed zero dual-residency).
+        // Phase 3: Wait WITHOUT timeout bypass until ALL active classifier workers AND any
+        // in-flight retiring director drops have finished (guaranteed zero dual-residency).
         {
             let (lock, cv) = &*self.slot;
             let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
-            while s.active_leases > 0 {
+            while s.active_leases > 0 || s.retiring_drops > 0 {
                 if s.epoch != my_epoch || s.mode != ProsodyMode::AutoModel {
                     return Err(TtsError::Cancelled);
                 }
@@ -649,17 +699,18 @@ impl ProsodyManager {
                 task_cancel.store(true, Ordering::Release);
                 return (None, false);
             }
+            let now = Instant::now();
+            if now >= deadline {
+                // Deadline expired BEFORE accepting result: cancel ONLY classifier job,
+                // NEVER the TTS stream CancelToken!
+                task_cancel.store(true, Ordering::Release);
+                return (None, true);
+            }
             if let Some(res) = guard.take() {
                 if epoch_cancel.load(Ordering::Acquire) || stream_cancel.is_cancelled() {
                     return (None, false);
                 }
                 return (res, false);
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                // Timeout: cancel ONLY the classifier job, NEVER the TTS stream CancelToken!
-                task_cancel.store(true, Ordering::Release);
-                return (None, true);
             }
             // Wake every <= 15ms to observe external CancelToken / epoch_cancel promptly
             let step = (deadline - now).min(Duration::from_millis(15));
@@ -743,6 +794,9 @@ impl ProsodyResolver for ServiceProsodyResolver {
                         epoch_cancel: Arc::clone(&s.epoch_cancel),
                         job,
                     }
+                } else if s.active_leases >= 1 {
+                    // Single-task admission control: do not stack concurrent classifier threads.
+                    ResolveAction::NoModel
                 } else if let Some(dir) = s.director.clone() {
                     // Acquire lease atomically under the same lock before returning director!
                     s.active_leases += 1;
@@ -846,7 +900,7 @@ impl ProsodyResolver for ServiceProsodyResolver {
         }
         let (epoch, intensity, director, epoch_cancel, old_pf) = {
             let mut s = self.mgr.slot.0.lock().unwrap_or_else(|e| e.into_inner());
-            if s.mode != ProsodyMode::AutoModel {
+            if s.mode != ProsodyMode::AutoModel || s.active_leases >= 1 {
                 return;
             }
             let Some(dir) = s.director.clone() else {
@@ -1211,5 +1265,126 @@ mod tests {
 
         mgr.unload();
         assert_eq!(dropped_a.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn retiring_director_drop_blocks_concurrent_load_c_and_off_settlement() {
+        let mgr = Arc::new(ProsodyManager::new());
+        mgr.set_config(ProsodyMode::AutoModel, ProsodyIntensity::Standard);
+
+        struct BlockingDropDirector {
+            summary: ProsodyModelSummary,
+            drop_entered: Arc<Barrier>,
+            drop_release: Arc<Barrier>,
+            drop_finished: Arc<AtomicBool>,
+        }
+        impl Drop for BlockingDropDirector {
+            fn drop(&mut self) {
+                self.drop_entered.wait();
+                self.drop_release.wait();
+                self.drop_finished.store(true, Ordering::SeqCst);
+            }
+        }
+        impl ProsodyDirector for BlockingDropDirector {
+            fn summary(&self) -> &ProsodyModelSummary {
+                &self.summary
+            }
+            fn direct_sentence(
+                &self,
+                _raw: &str,
+                _intensity: ProsodyIntensity,
+                _sc: &CancelToken,
+                _tc: &AtomicBool,
+            ) -> Result<Option<ProsodyDecision>, TtsError> {
+                Ok(None)
+            }
+        }
+
+        let drop_entered = Arc::new(Barrier::new(2));
+        let drop_release = Arc::new(Barrier::new(2));
+        let drop_finished = Arc::new(AtomicBool::new(false));
+
+        // Load A so slot is Ready with 0 active inference leases
+        mgr.load_with(Some("a.qtts".into()), {
+            let de = Arc::clone(&drop_entered);
+            let dr = Arc::clone(&drop_release);
+            let df = Arc::clone(&drop_finished);
+            move |_| {
+                Ok(Arc::new(BlockingDropDirector {
+                    summary: fake_summary("A"),
+                    drop_entered: de,
+                    drop_release: dr,
+                    drop_finished: df,
+                }) as Arc<dyn ProsodyDirector>)
+            }
+        })
+        .unwrap();
+
+        // Thread 1 starts switching A -> B: takes A from slot and blocks inside A::drop BEFORE load_mutex
+        let mgr_b = Arc::clone(&mgr);
+        let t_b = std::thread::spawn(move || {
+            let _ = mgr_b.load_with(Some("b.qtts".into()), |_| {
+                Ok(Arc::new(FakeDirector {
+                    summary: fake_summary("B"),
+                    delay_ms: 1,
+                    control: None,
+                    dropped: Arc::new(AtomicUsize::new(0)),
+                    entered: None,
+                    release: None,
+                }) as Arc<dyn ProsodyDirector>)
+            });
+        });
+
+        // Wait until A is definitely blocked mid-Drop
+        drop_entered.wait();
+
+        // Thread 2 concurrently attempts to load C: MUST NOT start loader C while A is still dropping!
+        let c_loader_started = Arc::new(AtomicBool::new(false));
+        let df_check = Arc::clone(&drop_finished);
+        let c_flag = Arc::clone(&c_loader_started);
+        let mgr_c = Arc::clone(&mgr);
+        let t_c = std::thread::spawn(move || {
+            let _ = mgr_c.load_with(Some("c.qtts".into()), move |_| {
+                c_flag.store(true, Ordering::SeqCst);
+                assert!(
+                    df_check.load(Ordering::SeqCst),
+                    "loader C must NEVER run before retiring A finishes Drop!"
+                );
+                Ok(Arc::new(FakeDirector {
+                    summary: fake_summary("C"),
+                    delay_ms: 1,
+                    control: None,
+                    dropped: Arc::new(AtomicUsize::new(0)),
+                    entered: None,
+                    release: None,
+                }) as Arc<dyn ProsodyDirector>)
+            });
+        });
+
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(
+            !c_loader_started.load(Ordering::SeqCst),
+            "loader C must wait for retiring A drop barrier"
+        );
+
+        // Thread 3 calls OFF while A is still mid-Drop: state MUST remain Unloading (NOT Off!)
+        let mgr_off = Arc::clone(&mgr);
+        let t_off = std::thread::spawn(move || {
+            mgr_off.set_config(ProsodyMode::Off, ProsodyIntensity::Standard);
+        });
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(
+            mgr.status().state,
+            ProsodyState::Unloading,
+            "OFF must stay Unloading until retiring A finishes Drop"
+        );
+
+        // Release A::drop -> all threads complete cleanly and final state settles to Off
+        drop_release.wait();
+        t_b.join().unwrap();
+        t_c.join().unwrap();
+        t_off.join().unwrap();
+        assert!(drop_finished.load(Ordering::SeqCst));
+        assert_eq!(mgr.status().state, ProsodyState::Off);
     }
 }

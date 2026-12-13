@@ -817,7 +817,7 @@ Java_io_bellbird_tts_EngineBridge_nativeProsodyStatusJson(
     if (!json) {
         return (*env)->NewStringUTF(env, "{}");
     }
-    jstring result = (*env)->NewStringUTF(env, json);
+    jstring result = utf8_to_jstring(env, json);
     voice_free_string(json);
     return result;
 }
@@ -841,7 +841,7 @@ Java_io_bellbird_tts_EngineBridge_nativeProsodyInspectJson(
     if (!json) {
         return (*env)->NewStringUTF(env, "{\"ok\":false,\"error\":\"internal\"}");
     }
-    jstring result = (*env)->NewStringUTF(env, json);
+    jstring result = utf8_to_jstring(env, json);
     voice_free_string(json);
     return result;
 }
@@ -865,7 +865,7 @@ Java_io_bellbird_tts_EngineBridge_nativeProsodyValidateFileJson(
     if (!json) {
         return (*env)->NewStringUTF(env, "{\"ok\":false,\"error\":\"internal\"}");
     }
-    jstring result = (*env)->NewStringUTF(env, json);
+    jstring result = utf8_to_jstring(env, json);
     voice_free_string(json);
     return result;
 }

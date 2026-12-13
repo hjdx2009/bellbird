@@ -1113,6 +1113,24 @@ impl<'a> VoxCpm15Engine<'a> {
         })
     }
 
+    /// Compute the exact prefill token length for a VoxCPM2 controlled utterance using the exact
+    /// same `encode_control_tag` + `encode_tts_prompt_after_control` encoding path as prefill.
+    pub fn exact_controlled_prefill_len(
+        &self,
+        ref_patches: usize,
+        sentence: &str,
+        control: &str,
+    ) -> usize {
+        let control_tokens = self.tokenizer.encode_control_tag(control);
+        let (target_tokens, _) = if control_tokens.is_empty() {
+            self.tokenizer.encode_tts_prompt(sentence)
+        } else {
+            self.tokenizer.encode_tts_prompt_after_control(sentence)
+        };
+        let ref_len = ref_patches.min(VOXCPM2_REF_PREFIX_MAX_PATCHES);
+        ref_len + 2 + control_tokens.len() + target_tokens.len()
+    }
+
     /// VoxCPM2 native reference-only prefill with in-place persistent HTP LM KV prefix reuse:
     /// `[103 (<|ref_audio_start|>), ref_audio_patches[0..ref_len], 104 (<|ref_audio_end|>), target_text..., 101 (<|audio_start|>)]`.
     #[allow(clippy::too_many_arguments)]

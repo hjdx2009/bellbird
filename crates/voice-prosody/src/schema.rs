@@ -238,11 +238,21 @@ impl ProsodyLmProfile {
             .checked_mul(per_tok_work_floats)
             .and_then(|v| v.checked_mul(std::mem::size_of::<f32>()))
             .ok_or_else(|| TtsError::InvalidModel("prosody_lm workspace size overflow".into()))?;
-        if prefix_kv_bytes.saturating_add(work_bytes) > MAX_PROSODY_RAM_BYTES {
+        let norm_and_head_bytes = d
+            .num_hidden_layers
+            .saturating_mul(d.hidden_size.saturating_mul(2).saturating_add(d.head_dim.saturating_mul(2)))
+            .saturating_add(self.labels.len().saturating_mul(d.hidden_size))
+            .saturating_add(d.hidden_size)
+            .saturating_mul(std::mem::size_of::<f32>());
+        // Reserve 48 MiB fixed ceiling for bounded BPE tokenizer maps inside the unified budget
+        const TOKENIZER_RAM_ALLOWANCE: usize = 48 * 1024 * 1024;
+        let total_ram = prefix_kv_bytes
+            .saturating_add(work_bytes)
+            .saturating_add(norm_and_head_bytes)
+            .saturating_add(TOKENIZER_RAM_ALLOWANCE);
+        if total_ram > MAX_PROSODY_RAM_BYTES {
             return Err(TtsError::InvalidModel(format!(
-                "prosody_lm memory budget {} bytes exceeds {} byte cap",
-                prefix_kv_bytes.saturating_add(work_bytes),
-                MAX_PROSODY_RAM_BYTES
+                "prosody_lm memory budget {total_ram} bytes exceeds {MAX_PROSODY_RAM_BYTES} byte cap",
             )));
         }
 

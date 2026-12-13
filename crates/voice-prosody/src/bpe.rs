@@ -6,10 +6,18 @@
 //! - NEVER matches `added_tokens` (e.g. `<|im_start|>`, `<think>`) inside body text; chat
 //!   template tokens are supplied exclusively from `ProsodyChatTemplate`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
 use unicode_normalization::UnicodeNormalization;
 use voice_contract::TtsError;
+
+pub const MAX_TOKENIZER_JSON_BYTES: usize = 20 * 1024 * 1024;
+pub const MAX_BPE_VOCAB_ENTRIES: usize = 262_144;
+pub const MAX_BPE_MERGES: usize = 300_000;
+pub const MAX_BPE_TOKEN_BYTES: usize = 256;
+pub const MAX_BPE_CUMULATIVE_STR_BYTES: usize = 24 * 1024 * 1024;
 
 #[derive(Deserialize)]
 struct HfTokenizerJson {
@@ -18,8 +26,10 @@ struct HfTokenizerJson {
 
 #[derive(Deserialize)]
 struct HfBpeModel {
+    #[serde(deserialize_with = "deserialize_bounded_vocab")]
     vocab: HashMap<String, u32>,
-    merges: Vec<MergeEntry>,
+    #[serde(deserialize_with = "deserialize_bounded_merges")]
+    merges: HashMap<(String, String), usize>,
 }
 
 #[derive(Deserialize)]
@@ -29,13 +39,101 @@ enum MergeEntry {
     Pair(String, String),
 }
 
+fn deserialize_bounded_vocab<'de, D>(deserializer: D) -> Result<HashMap<String, u32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct BoundedVocabVisitor;
+    impl<'de> Visitor<'de> for BoundedVocabVisitor {
+        type Value = HashMap<String, u32>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a bounded BPE vocab map")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let cap = map.size_hint().unwrap_or(0).min(MAX_BPE_VOCAB_ENTRIES);
+            let mut out = HashMap::with_capacity(cap);
+            let mut total_str_bytes = 0usize;
+            while let Some((k, v)) = map.next_entry::<String, u32>()? {
+                if out.len() >= MAX_BPE_VOCAB_ENTRIES {
+                    return Err(de::Error::custom(format!(
+                        "BPE vocab exceeds max entries ({MAX_BPE_VOCAB_ENTRIES})"
+                    )));
+                }
+                if k.len() > MAX_BPE_TOKEN_BYTES {
+                    return Err(de::Error::custom("BPE vocab token exceeds 256 byte limit"));
+                }
+                total_str_bytes = total_str_bytes.saturating_add(k.len());
+                if total_str_bytes > MAX_BPE_CUMULATIVE_STR_BYTES {
+                    return Err(de::Error::custom(
+                        "BPE vocab cumulative string bytes exceed budget",
+                    ));
+                }
+                out.insert(k, v);
+            }
+            Ok(out)
+        }
+    }
+    deserializer.deserialize_map(BoundedVocabVisitor)
+}
+
+fn deserialize_bounded_merges<'de, D>(
+    deserializer: D,
+) -> Result<HashMap<(String, String), usize>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct BoundedMergesVisitor;
+    impl<'de> Visitor<'de> for BoundedMergesVisitor {
+        type Value = HashMap<(String, String), usize>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a bounded BPE merges array")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let cap = seq.size_hint().unwrap_or(0).min(MAX_BPE_MERGES);
+            let mut out = HashMap::with_capacity(cap);
+            let mut rank = 0usize;
+            let mut total_str_bytes = 0usize;
+            while let Some(entry) = seq.next_element::<MergeEntry>()? {
+                if rank >= MAX_BPE_MERGES {
+                    return Err(de::Error::custom(format!(
+                        "BPE merges exceed max entries ({MAX_BPE_MERGES})"
+                    )));
+                }
+                let pair = match entry {
+                    MergeEntry::Str(s) => s
+                        .split_once(' ')
+                        .map(|(a, b)| (a.to_owned(), b.to_owned())),
+                    MergeEntry::Pair(a, b) => Some((a, b)),
+                };
+                if let Some((a, b)) = pair {
+                    if a.len() > MAX_BPE_TOKEN_BYTES || b.len() > MAX_BPE_TOKEN_BYTES {
+                        return Err(de::Error::custom("BPE merge token exceeds 256 byte limit"));
+                    }
+                    total_str_bytes = total_str_bytes.saturating_add(a.len() + b.len());
+                    if total_str_bytes > MAX_BPE_CUMULATIVE_STR_BYTES {
+                        return Err(de::Error::custom(
+                            "BPE merges cumulative string bytes exceed budget",
+                        ));
+                    }
+                    out.entry((a, b)).or_insert(rank);
+                }
+                rank += 1;
+            }
+            Ok(out)
+        }
+    }
+    deserializer.deserialize_seq(BoundedMergesVisitor)
+}
+
 pub struct ByteLevelBpeTokenizer {
     vocab: HashMap<String, u32>,
     merge_ranks: HashMap<(String, String), usize>,
     byte_to_char: [char; 256],
 }
-
-pub const MAX_TOKENIZER_JSON_BYTES: usize = 32 * 1024 * 1024;
 
 impl ByteLevelBpeTokenizer {
     pub fn from_tokenizer_json_bytes(json_bytes: &[u8]) -> Result<Self, TtsError> {
@@ -62,34 +160,28 @@ impl ByteLevelBpeTokenizer {
                 )));
             }
         }
-        let mut merge_ranks = HashMap::with_capacity(parsed.model.merges.len());
-        for (rank, entry) in parsed.model.merges.into_iter().enumerate() {
-            match entry {
-                MergeEntry::Str(s) => {
-                    if let Some((a, b)) = s.split_once(' ') {
-                        merge_ranks.insert((a.to_owned(), b.to_owned()), rank);
-                    }
-                }
-                MergeEntry::Pair(a, b) => {
-                    merge_ranks.insert((a, b), rank);
-                }
-            }
-        }
         Ok(Self {
             vocab: parsed.model.vocab,
-            merge_ranks,
+            merge_ranks: parsed.model.merges,
             byte_to_char,
         })
     }
 
-    /// Ensure every token ID present in the BPE vocabulary is strictly `< vocab_size`.
+    /// Ensure every token ID in the BPE vocabulary is strictly `< vocab_size` and unique.
     pub fn validate_vocab_bounds(&self, vocab_size: usize) -> Result<(), TtsError> {
         let max_id = u32::try_from(vocab_size).unwrap_or(u32::MAX);
-        for (&id, tok) in self.vocab.iter().map(|(k, v)| (v, k)) {
+        let mut seen = HashSet::with_capacity(self.vocab.len());
+        for (tok, &id) in &self.vocab {
             if id >= max_id {
                 return Err(TtsError::InvalidModel(format!(
                     "BPE vocab token '{}' id {} exceeds model vocab_size {}",
                     tok, id, vocab_size
+                )));
+            }
+            if !seen.insert(id) {
+                return Err(TtsError::InvalidModel(format!(
+                    "duplicate token id {} in BPE vocab",
+                    id
                 )));
             }
         }

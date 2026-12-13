@@ -161,8 +161,8 @@ fn check_q8_scales_finite(name: &str, view: &CanonicalQ8G32View<'_>) -> Result<(
 /// Falls back cleanly to available Perf cores if the device has fewer than 3 Perf cores.
 fn build_prosody_pool(profile: &DeviceProfile) -> ClusterThreadPool {
     let perf = profile.cooperative_mask(true);
-    let chosen: Vec<usize> = if perf.len() >= 4 {
-        // Reserve perf[0..2] for VoxCPM2 AR + AudioVAE; use up to 4 remaining Perf cores.
+    let chosen: Vec<usize> = if perf.len() >= 3 {
+        // Reserve perf[0..2] for VoxCPM2 AR + AudioVAE; use remaining Perf cores (1..=4 cores).
         perf[2..].iter().copied().take(4).collect()
     } else if !perf.is_empty() {
         perf.iter().copied().take(2).collect()

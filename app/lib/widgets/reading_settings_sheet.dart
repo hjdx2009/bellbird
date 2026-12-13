@@ -456,12 +456,13 @@ class _ProsodySettingsCardState extends State<_ProsodySettingsCard> {
 
   String _stateBadge() {
     if (_busy) return '处理中…';
+    if (_status.state == 'error') return '加载异常';
+    if (_status.state == 'unloading') return '正在释放内存…';
     if (!_status.isEnabled) return '已关闭（零占用）';
     if (_status.mode == 1) return '轻量规则就绪';
     return switch (_status.state) {
       'ready' => 'AI 导演就绪',
       'loading' => '正在加载…',
-      'error' => '加载异常',
       _ => _status.models.isEmpty ? '请导入导演模型' : '待加载',
     };
   }
