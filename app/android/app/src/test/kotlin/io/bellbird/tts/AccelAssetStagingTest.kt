@@ -592,24 +592,26 @@ class AccelAssetStagingTest {
             )
             assertEquals(3, copies)
 
-            // Mutate 1 byte in NPU graph sha256 inside manifest -> stamp MUST change & re-stage cleanly!
-            val mutatedSha = sha256(ctxBytesV1).let { s ->
-                (if (s[0] == '0') '1' else '0') + s.substring(1)
-            }
+            // Update NPU graph bytes & manifest sha256 -> stamp MUST change & re-stage cleanly!
+            val ctxBytesV2 = "LOCDIT_V79_GRAPH_BYTES_V2".toByteArray()
             val manifestV2 = buildValidBundleManifestJson(
                 backend = "qnn",
                 filesBySubgraph = mapOf(
                     "voxcpm2.locdit.b1" to mapOf(
-                        "voxcpm2.locdit.b1.ctx.onnx" to mutatedSha,
+                        "voxcpm2.locdit.b1.ctx.onnx" to sha256(ctxBytesV2),
                         "voxcpm2.locdit.b1.ctx_qnn.bin" to sha256(binBytesV1),
                     ),
                 ),
             )
-            val stampV6 = computeAccelContentStamp(assetsV1, { manifestV2 }, fallbackStamp = "6:1700015000")
+            val stampPlanV6 = resolveAccelContentStampAndDigests(assetsV1, { manifestV2 }, fallbackStamp = "6:1700015000")
+            val stampV6 = stampPlanV6.stamp
             assertTrue(stampV6.startsWith("content:"))
-            assertNotEquals("1-byte manifest mutation must produce a different content stamp", stampV4, stampV6)
+            assertNotEquals("manifest mutation must produce a different content stamp", stampV4, stampV6)
 
-            val payloadsV2 = payloadsV1 + (("qnn" to ACCEL_BUNDLE_MANIFEST_NAME) to manifestV2)
+            val payloadsV2 = payloadsV1 + mapOf(
+                ("qnn" to "voxcpm2.locdit.b1.ctx.onnx") to ctxBytesV2,
+                ("qnn" to ACCEL_BUNDLE_MANIFEST_NAME) to manifestV2,
+            )
             var restaged = 0
             assertTrue(
                 syncAccelAssets(
@@ -621,12 +623,14 @@ class AccelAssetStagingTest {
                         restaged += 1
                         tmp.writeBytes(payloadsV2.getValue(b to n))
                     },
+                    expectedDigests = stampPlanV6.expectedDigestsByBackend,
                 ),
             )
             assertEquals(3, restaged)
             val genV2 = generationDirName(stampV6)
             assertFalse("old generation dir must be pruned after content update", File(cache, "accel/qnn/$genV1").exists())
             assertTrue(File(cache, "accel/qnn/$genV2/voxcpm2.locdit.b1.ctx.onnx").isFile)
+            assertEquals("LOCDIT_V79_GRAPH_BYTES_V2", File(cache, "accel/qnn/$genV2/voxcpm2.locdit.b1.ctx.onnx").readText())
 
             // Upgrading to a CPU-only build (empty backendAssets) returns fallbackStamp and cleans up staged dir.
             val cpuStamp = computeAccelContentStamp(emptyMap(), { manifestV2 }, fallbackStamp = "7:1700020000")
@@ -707,5 +711,124 @@ class AccelAssetStagingTest {
                 fallback,
             ),
         )
+
+        // 9. Exact two-way coverage: manifest declares an EXTRA file missing from backendAssets -> fallback!
+        val manifestWithExtra = buildValidBundleManifestJson(
+            backend = "qnn",
+            filesBySubgraph = mapOf(
+                "voxcpm2.locdit.b1" to mapOf(
+                    "voxcpm2.locdit.b1.ctx.onnx" to validSha,
+                    "voxcpm2.locdit.b1.ctx_qnn.bin" to validSha,
+                ),
+            ),
+        )
+        assertEquals(
+            "manifest declaring missing asset must be rejected",
+            fallback,
+            computeAccelContentStamp(assets, { manifestWithExtra }, fallback),
+        )
+
+        // 10. Exact two-way coverage: backendAssets contains an EXTRA undeclared file -> fallback!
+        val assetsWithStray = mapOf(
+            "qnn" to listOf("voxcpm2.locdit.b1.ctx.onnx", "undeclared_stray.bin", ACCEL_BUNDLE_MANIFEST_NAME),
+        )
+        assertEquals(
+            "undeclared extra asset must be rejected",
+            fallback,
+            computeAccelContentStamp(assetsWithStray, { goodManifest }, fallback),
+        )
+    }
+
+    @Test
+    fun sameLengthMutationRejectedBeforePublishAndCorruptCacheSelfHealsOnValidPack() {
+        val cache = newTempDir("bellbird_accel_sha_verify_")
+        try {
+            val goodCtx = "GOOD_LOCDIT_V79_DATA_1234".toByteArray()
+            val badCtxSameLen = "EVIL_LOCDIT_V79_DATA_1234".toByteArray()
+            assertEquals(goodCtx.size, badCtxSameLen.size)
+
+            val manifest = buildValidBundleManifestJson(
+                backend = "qnn",
+                filesBySubgraph = mapOf(
+                    "voxcpm2.locdit.b1" to mapOf(
+                        "voxcpm2.locdit.b1.ctx.onnx" to sha256(goodCtx),
+                    ),
+                ),
+            )
+            val assets = mapOf("qnn" to listOf("voxcpm2.locdit.b1.ctx.onnx", ACCEL_BUNDLE_MANIFEST_NAME))
+            val plan = resolveAccelContentStampAndDigests(assets, { manifest }, fallbackStamp = "10:1000")
+            assertTrue(plan.stamp.startsWith("content:"))
+
+            // 1. Same-length mutated bytes with unchanged manifest MUST fail closed BEFORE atomic publish!
+            val badPayloads = mapOf(
+                ("qnn" to "voxcpm2.locdit.b1.ctx.onnx") to badCtxSameLen,
+                ("qnn" to ACCEL_BUNDLE_MANIFEST_NAME) to manifest,
+            )
+            val badOk = syncAccelAssets(
+                cacheDir = cache,
+                currentStamp = plan.stamp,
+                backendAssets = assets,
+                expectedLength = { b, n -> badPayloads.getValue(b to n).size.toLong() },
+                copyAsset = { b, n, tmp -> tmp.writeBytes(badPayloads.getValue(b to n)) },
+                expectedDigests = plan.expectedDigestsByBackend,
+            )
+            assertFalse("same-length mutated bytes must fail closed before publish", badOk)
+            assertFalse(File(cache, ".accel_staged_manifest").exists())
+            val gen = generationDirName(plan.stamp)
+            assertFalse("broken generation must not be published", File(cache, "accel/qnn/$gen/voxcpm2.locdit.b1.ctx.onnx").exists())
+
+            // 2. Simulate a pre-existing broken cache on disk whose `.accel_backend_manifest` AND
+            //    on-disk file BOTH record the bad same-length digest under the same content stamp.
+            //    When a valid pack arrives, cache-hit MUST reject the mismatched digest and self-heal!
+            val qnnDir = File(cache, "accel/qnn").apply { mkdirs() }
+            val genDir = File(qnnDir, gen).apply { mkdirs() }
+            File(genDir, "voxcpm2.locdit.b1.ctx.onnx").writeBytes(badCtxSameLen)
+            File(genDir, ACCEL_BUNDLE_MANIFEST_NAME).writeBytes(manifest)
+            File(qnnDir, ".accel_owned_gens").writeText("$gen\t${plan.stamp}\n")
+            File(qnnDir, ".accel_backend_manifest").writeText(
+                buildString {
+                    appendLine(plan.stamp)
+                    appendLine("gen=$gen")
+                    appendLine("$ACCEL_BUNDLE_MANIFEST_NAME\t${manifest.size}\t${sha256(manifest)}")
+                    appendLine("voxcpm2.locdit.b1.ctx.onnx\t${badCtxSameLen.size}\t${sha256(badCtxSameLen)}")
+                },
+            )
+            File(cache, ".accel_staged_manifest").writeText("${plan.stamp}\nqnn\n")
+
+            val goodPayloads = mapOf(
+                ("qnn" to "voxcpm2.locdit.b1.ctx.onnx") to goodCtx,
+                ("qnn" to ACCEL_BUNDLE_MANIFEST_NAME) to manifest,
+            )
+            var healCopies = 0
+            val healedOk = syncAccelAssets(
+                cacheDir = cache,
+                currentStamp = plan.stamp,
+                backendAssets = assets,
+                expectedLength = { b, n -> goodPayloads.getValue(b to n).size.toLong() },
+                copyAsset = { b, n, tmp ->
+                    healCopies += 1
+                    tmp.writeBytes(goodPayloads.getValue(b to n))
+                },
+                expectedDigests = plan.expectedDigestsByBackend,
+            )
+            assertTrue("corrupted cached generation must self-heal when corrected pack arrives", healedOk)
+            assertEquals("must re-stage both files to heal", 2, healCopies)
+            assertEquals("GOOD_LOCDIT_V79_DATA_1234", File(genDir, "voxcpm2.locdit.b1.ctx.onnx").readText())
+
+            // 3. Subsequent upgrade with different versionCode:lastUpdateTime hits repaired cache (0 copies)!
+            val planNextVersion = resolveAccelContentStampAndDigests(assets, { manifest }, fallbackStamp = "11:2000")
+            assertEquals(plan.stamp, planNextVersion.stamp)
+            val hitOk = syncAccelAssets(
+                cacheDir = cache,
+                currentStamp = planNextVersion.stamp,
+                backendAssets = assets,
+                expectedLength = { b, n -> goodPayloads.getValue(b to n).size.toLong() },
+                copyAsset = { _, _, _ -> throw AssertionError("repaired cache should hit with 0 copies") },
+                expectedDigests = planNextVersion.expectedDigestsByBackend,
+            )
+            assertTrue(hitOk)
+        } finally {
+            cache.deleteRecursively()
+        }
     }
 }

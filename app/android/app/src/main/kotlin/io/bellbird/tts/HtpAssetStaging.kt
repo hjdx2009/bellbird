@@ -217,59 +217,86 @@ private fun parseAndValidateBundleManifestFiles(
 }
 
 /**
- * Compute a deterministic content-addressed staging stamp (`content:<sha256_hex>`) from per-backend
- * `accel_bundle_manifest.json` files so code-only App upgrades (`versionCode` changes where NPU
- * graphs are unchanged) hit the existing staged `gen_<16hex>` cache with ZERO file recopying.
+ * Resolved staging plan pairing the deterministic [stamp] (either `content:<sha256>` or
+ * `fallbackStamp`) with exact per-backend file SHA-256 expectations (`fileName -> sha256Hex`)
+ * derived from validated `accel_bundle_manifest.json` files.
+ */
+internal data class AccelStampPlan(
+    val stamp: String,
+    val expectedDigestsByBackend: Map<String, Map<String, String>>,
+)
+
+private fun parseExactBundleManifestDigests(
+    backend: String,
+    nonManifestFiles: Set<String>,
+    rawBytes: ByteArray,
+): Map<String, String>? {
+    if (nonManifestFiles.isEmpty()) return null
+    val declared = parseAndValidateBundleManifestFiles(backend, rawBytes) ?: return null
+    // Exact two-way coverage: every non-manifest asset MUST be declared AND every declared file
+    // MUST be present in the backend asset set (zero missing files, zero undeclared stray files).
+    if (declared.keys != nonManifestFiles) {
+        return null
+    }
+    return declared
+}
+
+/**
+ * Compute a deterministic content-addressed staging stamp (`content:<sha256_hex>`) AND exact
+ * per-file SHA-256 verification expectations from per-backend `accel_bundle_manifest.json` files.
  *
  * Fail-closed fallback rules:
- * - Empty [backendAssets] returns [fallbackStamp] (preserving stale accel cleanup for CPU-only APKs).
+ * - Empty [backendAssets] returns [fallbackStamp] with empty digests (preserving stale accel cleanup).
  * - If ANY non-empty backend lacks a valid `accel_bundle_manifest.json` (readable, `<= 256 KiB`,
- *   valid UTF-8/JSON, matching optional `backend_id`, and covering every listed non-manifest file
- *   with a valid 64-char lowercase hex SHA-256), returns [fallbackStamp].
+ *   valid UTF-8/JSON, matching optional `backend_id`, and exact two-way coverage of every
+ *   non-manifest managed file with valid 64-char lowercase hex SHA-256), returns [fallbackStamp].
  */
-internal fun computeAccelContentStamp(
+internal fun resolveAccelContentStampAndDigests(
     backendAssets: Map<String, List<String>>,
     readManifestBytes: (backend: String) -> ByteArray?,
     fallbackStamp: String,
-): String {
+): AccelStampPlan {
     val nonEmptyBackends = backendAssets.filterValues { it.isNotEmpty() }
     if (nonEmptyBackends.isEmpty()) {
-        return fallbackStamp
+        return AccelStampPlan(fallbackStamp, emptyMap())
     }
     val outer = MessageDigest.getInstance("SHA-256")
     outer.update("bellbird-accel-content-v1\u0000".toByteArray(Charsets.UTF_8))
+    val expectedDigestsByBackend = linkedMapOf<String, Map<String, String>>()
 
     for (backend in nonEmptyBackends.keys.sorted()) {
         if (!isValidBackendId(backend)) {
-            return fallbackStamp
+            return AccelStampPlan(fallbackStamp, emptyMap())
         }
         val rawFiles = nonEmptyBackends.getValue(backend)
         val sortedFiles = rawFiles.distinct().sorted()
         if (sortedFiles.any { !isSafeManagedAssetName(it) }) {
-            return fallbackStamp
+            return AccelStampPlan(fallbackStamp, emptyMap())
         }
         if (ACCEL_BUNDLE_MANIFEST_NAME !in sortedFiles) {
-            return fallbackStamp
+            return AccelStampPlan(fallbackStamp, emptyMap())
         }
-        val nonManifestFiles = sortedFiles.filter { it != ACCEL_BUNDLE_MANIFEST_NAME }
-        if (nonManifestFiles.isEmpty()) {
-            return fallbackStamp
+        val nonManifestSet = sortedFiles.filterTo(linkedSetOf()) { it != ACCEL_BUNDLE_MANIFEST_NAME }
+        if (nonManifestSet.isEmpty()) {
+            return AccelStampPlan(fallbackStamp, emptyMap())
         }
 
         val manifestBytes = try {
             readManifestBytes(backend)
         } catch (_: Exception) {
             null
-        } ?: return fallbackStamp
+        } ?: return AccelStampPlan(fallbackStamp, emptyMap())
 
-        val declaredDigests = parseAndValidateBundleManifestFiles(backend, manifestBytes)
-            ?: return fallbackStamp
-
-        if (!nonManifestFiles.all { it in declaredDigests }) {
-            return fallbackStamp
-        }
+        val declaredDigests = parseExactBundleManifestDigests(backend, nonManifestSet, manifestBytes)
+            ?: return AccelStampPlan(fallbackStamp, emptyMap())
 
         val manifestSha = sha256HexBytes(manifestBytes)
+        val fullDigests = LinkedHashMap<String, String>(declaredDigests.size + 1).apply {
+            putAll(declaredDigests)
+            put(ACCEL_BUNDLE_MANIFEST_NAME, manifestSha)
+        }
+        expectedDigestsByBackend[backend] = fullDigests
+
         outer.update("backend\u0000".toByteArray(Charsets.UTF_8))
         outer.update(backend.toByteArray(Charsets.UTF_8))
         outer.update(0)
@@ -284,8 +311,17 @@ internal fun computeAccelContentStamp(
     }
 
     val digestHex = outer.digest().joinToString("") { "%02x".format(it) }
-    return "$CONTENT_STAMP_PREFIX$digestHex"
+    return AccelStampPlan("$CONTENT_STAMP_PREFIX$digestHex", expectedDigestsByBackend)
 }
+
+/**
+ * Convenience wrapper returning only the deterministic content-addressed stamp (or [fallbackStamp]).
+ */
+internal fun computeAccelContentStamp(
+    backendAssets: Map<String, List<String>>,
+    readManifestBytes: (backend: String) -> ByteArray?,
+    fallbackStamp: String,
+): String = resolveAccelContentStampAndDigests(backendAssets, readManifestBytes, fallbackStamp).stamp
 
 private fun sha256Hex(file: File): String? {
     if (!file.isFile || isSymlink(file)) return null
@@ -747,6 +783,7 @@ internal fun syncAccelAssets(
     copyAsset: (backend: String, name: String, tmpFile: File) -> Unit,
     logInfo: (String) -> Unit = {},
     logWarn: (String) -> Unit = {},
+    expectedDigests: Map<String, Map<String, String>> = emptyMap(),
 ): Boolean = synchronized(stagingLock) {
     if (!cacheDir.isDirectory || isSymlink(cacheDir)) {
         logWarn("Invalid or symlink cacheDir; failing closed to CPU")
@@ -945,9 +982,19 @@ internal fun syncAccelAssets(
             }
         }
         val activeSet = sortedAssets.toSet()
+        val nonManifestSet = sortedAssets.filterTo(linkedSetOf()) { it != ACCEL_BUNDLE_MANIFEST_NAME }
+        val isContentStamped = currentStamp.startsWith(CONTENT_STAMP_PREFIX)
+        val callerExpectedDigests = expectedDigests[backend]
+        if (callerExpectedDigests != null && callerExpectedDigests.keys != activeSet) {
+            return@synchronized failClosed(
+                "Manifest digest map for '$backend' does not exactly cover active assets; failing closed to CPU",
+                normalized.keys,
+            )
+        }
 
         // Fast-path cache hit: stamp matches, `prev.genDir` is an owned closed generation dir
-        // containing ONLY `activeSet`, and every file's length AND SHA-256 match!
+        // containing ONLY `activeSet`, and every file's length AND SHA-256 match both the
+        // `.accel_backend_manifest` record AND any declared `accel_bundle_manifest.json` digest!
         val stampMatches =
             !prev.corrupted &&
                 !prev.legacyFlat &&
@@ -958,15 +1005,54 @@ internal fun syncAccelAssets(
             val existingGenDir = File(backendDir, prev.genDir)
             if (existingGenDir.isDirectory && !isSymlink(existingGenDir)) {
                 val actualNames = existingGenDir.list()?.toSet()
-                val allVerified = actualNames == activeSet && sortedAssets.all { name ->
+                val cacheExpectedDigests: Map<String, String>? = when {
+                    callerExpectedDigests != null -> callerExpectedDigests
+                    isContentStamped -> {
+                        val onDiskManifest = File(existingGenDir, ACCEL_BUNDLE_MANIFEST_NAME)
+                        val rawBytes = if (onDiskManifest.isFile && !isSymlink(onDiskManifest)) {
+                            try {
+                                onDiskManifest.inputStream().use { readBoundedBytes(it, MAX_BUNDLE_MANIFEST_BYTES) }
+                            } catch (_: IOException) {
+                                null
+                            }
+                        } else {
+                            null
+                        }
+                        if (rawBytes != null) {
+                            parseExactBundleManifestDigests(backend, nonManifestSet, rawBytes)?.let { parsed ->
+                                LinkedHashMap<String, String>(parsed.size + 1).apply {
+                                    putAll(parsed)
+                                    put(ACCEL_BUNDLE_MANIFEST_NAME, sha256HexBytes(rawBytes))
+                                }
+                            }
+                        } else {
+                            null
+                        }
+                    }
+                    else -> null
+                }
+                val manifestConstraintOk = !isContentStamped || cacheExpectedDigests != null
+                val allVerified = manifestConstraintOk && actualNames == activeSet && sortedAssets.all { name ->
                     val dst = File(existingGenDir, name)
                     val rec = prev.entries[name] ?: return@all false
+                    val declaredSha = cacheExpectedDigests?.get(name)
+                    if (declaredSha != null && rec.sha256 != declaredSha) {
+                        return@all false
+                    }
                     val expLen = expectedLength(backend, name)
-                    dst.isFile &&
+                    val actualSha = if (
+                        dst.isFile &&
                         !isSymlink(dst) &&
                         dst.length() == rec.bytes &&
-                        (expLen <= 0L || dst.length() == expLen) &&
-                        sha256Hex(dst) == rec.sha256
+                        (expLen <= 0L || dst.length() == expLen)
+                    ) {
+                        sha256Hex(dst)
+                    } else {
+                        null
+                    }
+                    actualSha != null &&
+                        actualSha == rec.sha256 &&
+                        (declaredSha == null || actualSha == declaredSha)
                 }
                 if (allVerified) {
                     committedBackends.add(backend)
@@ -1039,12 +1125,51 @@ internal fun syncAccelAssets(
                 }
                 val sha = sha256Hex(tmp)
                     ?: throw IOException("failed to compute SHA-256 for $backend/$name")
+                val declaredSha = callerExpectedDigests?.get(name)
+                if (declaredSha != null && sha != declaredSha) {
+                    throw IOException(
+                        "staged asset $backend/$name SHA-256 mismatch: actual=$sha expected=$declaredSha",
+                    )
+                }
                 staged.add(StagedEntry(name, tmp.length(), sha) to tmp)
             } catch (e: Exception) {
                 return@synchronized failClosed(
                     "Failed to stage $backend/$name (${e.message}); failing closed to CPU",
                     normalized.keys,
                 )
+            }
+        }
+
+        // Phase 1.5: When content-stamped without explicit callerExpectedDigests, parse the staged
+        // `accel_bundle_manifest.json` temp file and verify every staged file's SHA-256 BEFORE publish.
+        if (callerExpectedDigests == null && isContentStamped) {
+            val manifestPair = staged.firstOrNull { it.first.name == ACCEL_BUNDLE_MANIFEST_NAME }
+                ?: return@synchronized failClosed(
+                    "Content-stamped backend '$backend' missing staged $ACCEL_BUNDLE_MANIFEST_NAME; failing closed to CPU",
+                    normalized.keys,
+                )
+            val rawManifestBytes = try {
+                manifestPair.second.inputStream().use { readBoundedBytes(it, MAX_BUNDLE_MANIFEST_BYTES) }
+            } catch (_: IOException) {
+                null
+            }
+            val parsedDigests = if (rawManifestBytes != null) {
+                parseExactBundleManifestDigests(backend, nonManifestSet, rawManifestBytes)
+            } else {
+                null
+            } ?: return@synchronized failClosed(
+                "Staged $ACCEL_BUNDLE_MANIFEST_NAME for '$backend' failed exact two-way validation; failing closed to CPU",
+                normalized.keys,
+            )
+            for ((entry, _) in staged) {
+                if (entry.name == ACCEL_BUNDLE_MANIFEST_NAME) continue
+                val expectedSha = parsedDigests[entry.name]
+                if (expectedSha == null || entry.sha256 != expectedSha) {
+                    return@synchronized failClosed(
+                        "Staged asset $backend/${entry.name} SHA-256 ${entry.sha256} != manifest $expectedSha; failing closed to CPU",
+                        normalized.keys,
+                    )
+                }
             }
         }
 
