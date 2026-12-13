@@ -32,7 +32,7 @@ class VoiceHeader extends StatelessWidget {
   Widget build(BuildContext context) {
     final showSettings = onSelect != null;
     const backendWidth = 64.0;
-    final backendRight = showSettings ? 74.0 : 26.0;
+    final backendRight = showSettings ? 80.0 : 26.0;
     final trailingWidth = htpActive != null
         ? backendRight + backendWidth
         : (showSettings ? 68.0 : 20.0);
@@ -74,17 +74,17 @@ class VoiceHeader extends StatelessWidget {
                     children: [
                       PlayerIcon(
                         active ? PlayerSymbol.npu : PlayerSymbol.cpu,
-                        size: 22,
+                        size: 23,
                         color: active ? palette.accent : palette.inkSecondary,
                       ),
-                      const SizedBox(width: 6),
+                      const SizedBox(width: 4),
                       Text(
                         active ? 'NPU' : 'CPU',
                         style: TextStyle(
-                          fontSize: 13,
+                          fontSize: 14,
                           fontWeight: FontWeight.w600,
                           letterSpacing: .5,
-                          color: palette.ink,
+                          color: active ? palette.accent : palette.inkSecondary,
                         ),
                       ),
                     ],

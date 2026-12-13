@@ -42,7 +42,6 @@ class _SymbolPainter extends CustomPainter {
         canvas.drawLine(Offset(x1, y1), Offset(x2, y2), stroke);
     switch (symbol) {
       case PlayerSymbol.cpu:
-      case PlayerSymbol.npu:
         canvas.drawRRect(
           RRect.fromRectAndRadius(
             const Rect.fromLTWH(4, 4, 16, 16),
@@ -56,27 +55,29 @@ class _SymbolPainter extends CustomPainter {
           line(1.5, pin, 4, pin);
           line(20, pin, 22.5, pin);
         }
-        if (symbol == PlayerSymbol.npu) {
-          canvas.drawPath(
-            Path()
-              ..moveTo(13.5, 5.9)
-              ..lineTo(7.7, 13)
-              ..lineTo(11.6, 13)
-              ..lineTo(10.5, 18.1)
-              ..lineTo(16.3, 10.8)
-              ..lineTo(12.5, 10.8)
-              ..close(),
-            Paint()..color = color,
-          );
-        } else {
-          canvas.drawRRect(
-            RRect.fromRectAndRadius(
-              const Rect.fromLTWH(8.5, 8.5, 7, 7),
-              const Radius.circular(1.2),
-            ),
-            stroke,
-          );
-        }
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            const Rect.fromLTWH(8, 8, 8, 8),
+            const Radius.circular(1.5),
+          ),
+          Paint()..color = color,
+        );
+      case PlayerSymbol.npu:
+        canvas.drawPath(
+          Path()
+            ..moveTo(14.3, 1.2)
+            ..quadraticBezierTo(15.6, 0.4, 15.2, 2.2)
+            ..lineTo(13.5, 9.5)
+            ..lineTo(19.4, 9.5)
+            ..quadraticBezierTo(20.8, 9.5, 19.9, 10.8)
+            ..lineTo(9.7, 22.8)
+            ..quadraticBezierTo(8.4, 23.6, 8.8, 21.8)
+            ..lineTo(10.5, 14.5)
+            ..lineTo(4.6, 14.5)
+            ..quadraticBezierTo(3.2, 14.5, 4.1, 13.2)
+            ..close(),
+          Paint()..color = color,
+        );
       case PlayerSymbol.edit:
         canvas.drawPath(
           Path()
