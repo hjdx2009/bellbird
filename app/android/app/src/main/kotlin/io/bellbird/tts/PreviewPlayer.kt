@@ -243,6 +243,7 @@ class PreviewPlayer(
                             totalMs = estimatedTotalMs,
                             completed = false,
                             amplitude = computeRmsAmplitude(pcmBytes, bytesWritten),
+                            htpActive = EngineBridge.isHtpActiveIfInitialized(),
                         )
                     }
                     if (isFinal) {
@@ -286,6 +287,7 @@ class PreviewPlayer(
                         totalMs = estimatedTotalMs,
                         completed = completed,
                         failed = !completed && !cancelled,
+                        htpActive = EngineBridge.isHtpActiveIfInitialized(),
                     )
                 }
             }
@@ -344,6 +346,7 @@ class PreviewPlayer(
         completed: Boolean,
         amplitude: Double = 0.0,
         failed: Boolean = false,
+        htpActive: Boolean? = null,
     ) {
         val payload = hashMapOf<String, Any>(
             "requestId" to requestId,
@@ -355,6 +358,7 @@ class PreviewPlayer(
             "completed" to completed,
             "amplitude" to amplitude,
         )
+        if (htpActive != null) payload["htpActive"] = htpActive
         mainHandler.post { if (generation.get() == owner) onEvent(payload) }
     }
 }

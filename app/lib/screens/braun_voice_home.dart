@@ -129,6 +129,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       (event) {
         if (!mounted || event.requestId != _requestId || !_phase.active) return;
         setState(() {
+          _engineStatus = _engineStatus.withAcceleration(event.htpActive);
           if (event.failed) {
             _setPreview(PreviewPhase.failed);
             return;
@@ -601,6 +602,9 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
                         VoiceHeader(
                           palette: pal,
                           voice: _currentVoice,
+                          htpActive: _engineStatus.ready
+                              ? _engineStatus.htpActive
+                              : null,
                           compact: compact,
                           playing: _phase == PreviewPhase.playing,
                           amplitude: _playback.value.amplitude,

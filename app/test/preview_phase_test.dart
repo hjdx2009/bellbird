@@ -29,6 +29,67 @@ bool _grillePlaying(WidgetTester tester) => tester
 
 void main() {
   testWidgets(
+    'Show only reported acceleration and ignore stale preview events',
+    (tester) async {
+      final ready = Completer<void>();
+      final fake = FakeVoicePlatformBridge(
+        initialization: ready.future,
+        engineStatus: EngineStatus.fromMap({'ready': true, 'htpActive': true}),
+      );
+      await _mount(tester, fake);
+      expect(find.text('CPU'), findsNothing);
+      expect(find.text('NPU 加速'), findsNothing);
+      ready.complete();
+      await tester.pumpAndSettle();
+      expect(find.text('NPU 加速'), findsOneWidget);
+      await _toggle(tester);
+      void report(int id, bool active, {bool failed = false}) {
+        fake.controller.add(
+          PreviewPlaybackEvent.fromMap({
+            'requestId': id,
+            'playing': !failed,
+            'failed': failed,
+            'htpActive': active,
+          }),
+        );
+      }
+
+      report(fake.lastRequest - 1, false);
+      await tester.pump();
+      expect(find.text('NPU 加速'), findsOneWidget);
+      report(fake.lastRequest, false);
+      await tester.pump();
+      expect(find.text('CPU'), findsOneWidget);
+      report(fake.lastRequest, false, failed: true);
+      await tester.pumpAndSettle();
+      expect(find.text('CPU'), findsOneWidget);
+      expect(find.text('重试'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Resume refreshes CPU status and hides unknown or unavailable backends',
+    (tester) async {
+      final fake = FakeVoicePlatformBridge();
+      await _mount(tester, fake);
+      expect(find.text('CPU'), findsNothing);
+      Future<void> refresh(EngineStatus status) async {
+        fake.engineStatus = status;
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+        tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        );
+        await tester.pumpAndSettle();
+      }
+
+      await refresh(EngineStatus.fromMap({'ready': true, 'htpActive': false}));
+      expect(find.text('CPU'), findsOneWidget);
+      await refresh(const EngineStatus(ready: false, htpActive: false));
+      expect(find.text('CPU'), findsNothing);
+    },
+  );
+
+  testWidgets(
     'One queued tap starts only after hydration with the saved voice at natural speed',
     (tester) async {
       final ready = Completer<void>();

@@ -426,6 +426,14 @@ void main() {
     }
 
     await snap('01-home');
+    for (final active in [true, false]) {
+      bridge.engineStatus = EngineStatus(ready: true, htpActive: active);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(find.text(active ? 'NPU 加速' : 'CPU'), findsOneWidget);
+      await snap(active ? 'backend-npu' : 'backend-cpu');
+    }
     expect(find.text('夜航'), findsOneWidget);
     expect(find.byKey(const Key('speed_cycle_btn')), findsNothing);
     await tap('voice_list_btn');

@@ -11,6 +11,7 @@ class VoiceHeader extends StatelessWidget {
     super.key,
     required this.palette,
     required this.voice,
+    required this.htpActive,
     required this.compact,
     required this.playing,
     required this.amplitude,
@@ -20,6 +21,7 @@ class VoiceHeader extends StatelessWidget {
 
   final MorandiPalette palette;
   final VoiceItem voice;
+  final bool? htpActive;
   final bool compact;
   final bool playing;
   final double amplitude;
@@ -45,6 +47,34 @@ class VoiceHeader extends StatelessWidget {
               settingsCenter: showSettings ? settingsTop + 24 : null,
             ),
           ),
+          if (htpActive case final active?)
+            Positioned(
+              left: 28,
+              top: settingsTop + 45,
+              child: Row(
+                children: [
+                  DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: active ? palette.accent : palette.inkSecondary,
+                      shape: BoxShape.circle,
+                    ),
+                    child: const SizedBox.square(dimension: 5),
+                  ),
+                  const SizedBox(width: 6),
+                  Text(
+                    active ? 'NPU 加速' : 'CPU',
+                    semanticsLabel: active ? '当前引擎使用 NPU 加速' : '当前引擎使用 CPU',
+                    style: TextStyle(
+                      fontSize: 12,
+                      height: 1.3,
+                      letterSpacing: .5,
+                      fontWeight: FontWeight.w500,
+                      color: palette.inkSecondary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
           if (showSettings)
             Positioned(
               right: 20,
