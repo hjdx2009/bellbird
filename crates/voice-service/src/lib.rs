@@ -2,8 +2,9 @@
 
 pub mod ffi;
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use voice_contract::{
     CancelToken, ChunkMeta, ModelSource, SynthesisRequest, ThermalLevel, TtsError, VoiceInfo,
@@ -18,6 +19,7 @@ use voice_models::qwen3_tts::Qwen3TtsPipeline;
 #[cfg(feature = "kleidiai-backend")]
 use voice_models::voxcpm15::VoxCpm15Pipeline;
 use voice_models::style::{builtin_style_presets, StylePreset};
+use voice_models::voice_store::StoredVoiceMeta;
 use voice_models::{PcmStream, VoicePipeline};
 
 /// Opaque Pull-mode stream handle exposed across the contract boundary.
@@ -88,7 +90,8 @@ impl SourceKey {
 
 static GLOBAL_ENGINE: OnceLock<EngineState> = OnceLock::new();
 static GLOBAL_THERMAL: OnceLock<Arc<AtomicU8>> = OnceLock::new();
-static INIT_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static GLOBAL_VOICES_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+static INIT_MUTEX: Mutex<()> = Mutex::new(());
 
 fn shared_thermal() -> Arc<AtomicU8> {
     GLOBAL_THERMAL
@@ -156,6 +159,15 @@ pub fn init_engine(source: ModelSource, cache_dir: String) -> Result<(), TtsErro
         ))?
     };
 
+    // Apply any voices_dir configured prior to init_engine so persisted characters load immediately.
+    let applied_voices_dir = GLOBAL_VOICES_DIR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(ref dir) = applied_voices_dir {
+        pipeline.set_voices_dir(dir)?;
+    }
+
     let engine = EngineState {
         profile,
         pipeline,
@@ -164,6 +176,17 @@ pub fn init_engine(source: ModelSource, cache_dir: String) -> Result<(), TtsErro
     };
     if let Err(loser) = GLOBAL_ENGINE.set(engine) {
         return check_source(current_engine()?, &loser.source);
+    }
+    // Close the init_engine vs concurrent set_voices_dir race: if another thread updated
+    // GLOBAL_VOICES_DIR between our snapshot above and GLOBAL_ENGINE.set, apply it now.
+    let latest_voices_dir = GLOBAL_VOICES_DIR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if latest_voices_dir != applied_voices_dir {
+        if let Some(dir) = latest_voices_dir {
+            current_engine()?.pipeline.set_voices_dir(&dir)?;
+        }
     }
     Ok(())
 }
@@ -193,6 +216,59 @@ pub fn list_style_presets() -> &'static [StylePreset] {
 /// Whether the currently initialized pipeline natively supports semantic style/pace control prompts.
 pub fn supports_style_control() -> bool {
     current_engine().is_ok_and(|eng| eng.pipeline.supports_style_control())
+}
+
+/// Configure durable storage directory for custom `.bbvoice` characters (order-independent wrt `init_engine`).
+pub fn set_voices_dir(dir: &Path) -> Result<(), TtsError> {
+    if dir.as_os_str().is_empty() {
+        return Err(TtsError::InvalidArgument("voices_dir must not be empty".into()));
+    }
+    *GLOBAL_VOICES_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir.to_path_buf());
+    if let Ok(eng) = current_engine() {
+        eng.pipeline.set_voices_dir(dir)?;
+    }
+    Ok(())
+}
+
+/// Whether the currently initialized pipeline supports zero-shot reference audio voice cloning.
+pub fn supports_voice_cloning() -> bool {
+    current_engine().is_ok_and(|eng| eng.pipeline.supports_voice_cloning())
+}
+
+/// List metadata for all enrolled/persisted custom character voices.
+pub fn list_custom_voices() -> Vec<StoredVoiceMeta> {
+    match current_engine() {
+        Ok(eng) => eng.pipeline.list_custom_voices(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Enroll and persist a new custom character voice from mono PCM16 audio.
+pub fn create_voice_from_pcm(
+    display_name: &str,
+    pcm_i16: &[i16],
+    sample_rate: u32,
+    language_tag: Option<&str>,
+    cancel: &CancelToken,
+) -> Result<StoredVoiceMeta, TtsError> {
+    let eng = current_engine()?;
+    eng.pipeline
+        .create_voice_from_pcm(display_name, pcm_i16, sample_rate, language_tag, cancel)
+}
+
+/// Delete a persisted custom character voice by ID.
+pub fn delete_custom_voice(voice_id: &str) -> Result<bool, TtsError> {
+    let eng = current_engine()?;
+    eng.pipeline.delete_custom_voice(voice_id)
+}
+
+/// Rename a persisted custom character voice by ID.
+pub fn rename_custom_voice(
+    voice_id: &str,
+    display_name: &str,
+) -> Result<StoredVoiceMeta, TtsError> {
+    let eng = current_engine()?;
+    eng.pipeline.rename_custom_voice(voice_id, display_name)
 }
 
 /// API #3: Open a non-blocking Pull-mode synthesis stream.

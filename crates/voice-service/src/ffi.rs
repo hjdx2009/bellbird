@@ -3,13 +3,16 @@
 
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_float};
+use std::path::Path;
 use std::ptr;
 
-use voice_contract::{CancelToken, ModelSource, SynthesisRequest, TtsError};
+use voice_contract::{CancelToken, ModelSource, SynthesisRequest, TtsError, VoiceInfo};
 
 use crate::{
-    cancel, init_engine, list_style_presets, list_voices, notify_thermal_status, read_pcm_into,
-    supports_style_control, synthesize_stream_with_control, StreamHandle,
+    cancel, create_voice_from_pcm, delete_custom_voice, init_engine, list_custom_voices,
+    list_style_presets, list_voices, notify_thermal_status, read_pcm_into, rename_custom_voice,
+    set_voices_dir, supports_style_control, supports_voice_cloning, synthesize_stream_with_control,
+    StreamHandle,
 };
 
 #[repr(C)]
@@ -107,10 +110,32 @@ fn escape_json(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
             c => out.push(c),
         }
     }
     out
+}
+
+fn format_voice_info_json(v: &VoiceInfo) -> String {
+    format!(
+        "{{\"voice_id\":\"{}\",\"display_name\":\"{}\",\"language_tag\":\"{}\",\"preview_text\":\"{}\"}}",
+        escape_json(&v.voice_id),
+        escape_json(&v.display_name),
+        escape_json(&v.language_tag),
+        escape_json(&v.preview_text),
+    )
+}
+
+fn format_custom_voice_json(v: &voice_models::voice_store::StoredVoiceMeta) -> String {
+    format!(
+        "{{\"voice_id\":\"{}\",\"display_name\":\"{}\",\"language_tag\":\"{}\",\"preview_text\":\"{}\",\"created_at_ms\":{}}}",
+        escape_json(&v.voice_id),
+        escape_json(&v.display_name),
+        escape_json(&v.language_tag),
+        escape_json(&v.preview_text),
+        v.created_at_ms,
+    )
 }
 
 #[no_mangle]
@@ -121,13 +146,7 @@ pub extern "C" fn voice_list_voices_json() -> *mut c_char {
         if idx > 0 {
             json.push(',');
         }
-        json.push_str(&format!(
-            "{{\"voice_id\":\"{}\",\"display_name\":\"{}\",\"language_tag\":\"{}\",\"preview_text\":\"{}\"}}",
-            escape_json(&v.voice_id),
-            escape_json(&v.display_name),
-            escape_json(&v.language_tag),
-            escape_json(&v.preview_text),
-        ));
+        json.push_str(&format_voice_info_json(v));
     }
     json.push(']');
     match CString::new(json) {
@@ -308,6 +327,160 @@ pub unsafe extern "C" fn bellbird_synthesize_stream_with_control(
         cancel_token,
         out_handle,
     )
+}
+
+/// Private adapter for the app bridge: configure the durable directory where custom `.bbvoice`
+/// characters are persisted and loaded from.
+///
+/// # Safety
+/// `voices_dir` must be a valid, non-null, NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn bellbird_set_voices_dir(voices_dir: *const c_char) -> VoiceStatus {
+    let dir = match cstr_to_string(voices_dir) {
+        Ok(s) => s,
+        Err(st) => return st,
+    };
+    match set_voices_dir(Path::new(&dir)) {
+        Ok(()) => VoiceStatus::Ok,
+        Err(e) => map_err(e),
+    }
+}
+
+/// Private adapter for the app bridge: returns `1` if the active model supports zero-shot
+/// reference audio voice cloning (`VoxCPM2` with bundled `AudioVAE V2` encoder weights).
+#[no_mangle]
+pub extern "C" fn bellbird_supports_voice_cloning() -> u8 {
+    u8::from(supports_voice_cloning())
+}
+
+/// Private adapter for the app bridge: list persisted custom voices as UTF-8 JSON array.
+/// Caller frees via [`voice_free_string`].
+#[no_mangle]
+pub extern "C" fn bellbird_list_custom_voices_json() -> *mut c_char {
+    let voices = list_custom_voices();
+    let mut json = String::from("[");
+    for (idx, v) in voices.iter().enumerate() {
+        if idx > 0 {
+            json.push(',');
+        }
+        json.push_str(&format_custom_voice_json(v));
+    }
+    json.push(']');
+    match CString::new(json) {
+        Ok(c) => c.into_raw(),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Private adapter for the app bridge: enroll and persist a new character voice from mono PCM16.
+/// On `VOICE_OK`, writes a newly allocated UTF-8 JSON object into `*out_voice_json` (caller frees
+/// via [`voice_free_string`]).
+///
+/// # Safety
+/// - `display_name` must be a valid non-null NUL-terminated UTF-8 C string.
+/// - `pcm_samples` must point to at least `sample_count` readable `i16` values.
+/// - `language_tag` may be null or a valid NUL-terminated UTF-8 C string.
+/// - `cancel_token` may be null or a live pointer from [`voice_cancel_token_new`].
+/// - `out_voice_json` must be a valid writable non-null pointer.
+#[no_mangle]
+pub unsafe extern "C" fn bellbird_create_voice_from_pcm(
+    display_name: *const c_char,
+    pcm_samples: *const i16,
+    sample_count: usize,
+    sample_rate: u32,
+    language_tag: *const c_char,
+    cancel_token: *const CancelToken,
+    out_voice_json: *mut *mut c_char,
+) -> VoiceStatus {
+    if out_voice_json.is_null() {
+        return VoiceStatus::ErrInvalidArg;
+    }
+    *out_voice_json = ptr::null_mut();
+    if pcm_samples.is_null()
+        || sample_count == 0
+        || sample_count > (isize::MAX as usize) / std::mem::size_of::<i16>()
+    {
+        return VoiceStatus::ErrInvalidArg;
+    }
+    let name = match cstr_to_string(display_name) {
+        Ok(s) => s,
+        Err(st) => return st,
+    };
+    let lang = if language_tag.is_null() {
+        None
+    } else {
+        match cstr_to_string(language_tag) {
+            Ok(s) => Some(s),
+            Err(st) => return st,
+        }
+    };
+    let tok = match cancel_token.as_ref() {
+        Some(t) => t.clone(),
+        None => CancelToken::new(),
+    };
+    let pcm = std::slice::from_raw_parts(pcm_samples, sample_count);
+    match create_voice_from_pcm(&name, pcm, sample_rate, lang.as_deref(), &tok) {
+        Ok(meta) => match CString::new(format_custom_voice_json(&meta)) {
+            Ok(c) => {
+                *out_voice_json = c.into_raw();
+                VoiceStatus::Ok
+            }
+            Err(_) => VoiceStatus::ErrInternal,
+        },
+        Err(e) => map_err(e),
+    }
+}
+
+/// Private adapter for the app bridge: delete a persisted custom character voice by `voice_id`.
+///
+/// # Safety
+/// `voice_id` must be a valid non-null NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn bellbird_delete_custom_voice(voice_id: *const c_char) -> VoiceStatus {
+    let id = match cstr_to_string(voice_id) {
+        Ok(s) => s,
+        Err(st) => return st,
+    };
+    match delete_custom_voice(&id) {
+        Ok(true) => VoiceStatus::Ok,
+        Ok(false) => VoiceStatus::ErrUnknownVoice,
+        Err(e) => map_err(e),
+    }
+}
+
+/// Private adapter for the app bridge: rename a persisted custom character voice.
+///
+/// # Safety
+/// - `voice_id` and `display_name` must be valid non-null NUL-terminated UTF-8 C strings.
+/// - `out_voice_json` must be a valid writable non-null pointer.
+#[no_mangle]
+pub unsafe extern "C" fn bellbird_rename_custom_voice(
+    voice_id: *const c_char,
+    display_name: *const c_char,
+    out_voice_json: *mut *mut c_char,
+) -> VoiceStatus {
+    if out_voice_json.is_null() {
+        return VoiceStatus::ErrInvalidArg;
+    }
+    *out_voice_json = ptr::null_mut();
+    let id = match cstr_to_string(voice_id) {
+        Ok(s) => s,
+        Err(st) => return st,
+    };
+    let name = match cstr_to_string(display_name) {
+        Ok(s) => s,
+        Err(st) => return st,
+    };
+    match rename_custom_voice(&id, &name) {
+        Ok(meta) => match CString::new(format_custom_voice_json(&meta)) {
+            Ok(c) => {
+                *out_voice_json = c.into_raw();
+                VoiceStatus::Ok
+            }
+            Err(_) => VoiceStatus::ErrInternal,
+        },
+        Err(e) => map_err(e),
+    }
 }
 
 /// Private adapter for the app bridge, outside the public voice_* API.
@@ -596,6 +769,97 @@ mod tests {
                 voice_stream_free(h2);
                 h2 = ptr::null_mut();
             }
+
+            // Private voice-cloning C adapters (null / bounds / unsupported checks on mock)
+            assert_eq!(bellbird_set_voices_dir(ptr::null()), VoiceStatus::ErrInvalidArg);
+            assert_eq!(
+                bellbird_set_voices_dir(bad_utf8.as_ptr().cast::<c_char>()),
+                VoiceStatus::ErrInvalidArg
+            );
+            assert_eq!(bellbird_set_voices_dir(c".".as_ptr()), VoiceStatus::Ok);
+            assert_eq!(bellbird_supports_voice_cloning(), 0);
+
+            let custom_ptr = bellbird_list_custom_voices_json();
+            assert!(!custom_ptr.is_null());
+            let custom_json = CStr::from_ptr(custom_ptr).to_str().expect("valid UTF-8");
+            assert_eq!(custom_json, "[]");
+            voice_free_string(custom_ptr);
+
+            let dummy_pcm: [i16; 16] = [1000; 16];
+            let mut created_json: *mut c_char = ptr::null_mut();
+            assert_eq!(
+                bellbird_create_voice_from_pcm(
+                    c"test".as_ptr(),
+                    dummy_pcm.as_ptr(),
+                    dummy_pcm.len(),
+                    16000,
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null_mut()
+                ),
+                VoiceStatus::ErrInvalidArg
+            );
+            assert_eq!(
+                bellbird_create_voice_from_pcm(
+                    c"test".as_ptr(),
+                    ptr::null(),
+                    16,
+                    16000,
+                    ptr::null(),
+                    ptr::null(),
+                    &mut created_json
+                ),
+                VoiceStatus::ErrInvalidArg
+            );
+            assert_eq!(
+                bellbird_create_voice_from_pcm(
+                    c"test".as_ptr(),
+                    dummy_pcm.as_ptr(),
+                    0,
+                    16000,
+                    ptr::null(),
+                    ptr::null(),
+                    &mut created_json
+                ),
+                VoiceStatus::ErrInvalidArg
+            );
+            assert_eq!(
+                bellbird_create_voice_from_pcm(
+                    c"test".as_ptr(),
+                    dummy_pcm.as_ptr(),
+                    dummy_pcm.len(),
+                    16000,
+                    ptr::null(),
+                    ptr::null(),
+                    &mut created_json
+                ),
+                VoiceStatus::ErrInvalidModel
+            );
+            assert!(created_json.is_null());
+
+            assert_eq!(
+                bellbird_delete_custom_voice(ptr::null()),
+                VoiceStatus::ErrInvalidArg
+            );
+            assert_eq!(
+                bellbird_delete_custom_voice(c"custom_nonexistent".as_ptr()),
+                VoiceStatus::ErrUnknownVoice
+            );
+
+            let mut renamed_json: *mut c_char = ptr::null_mut();
+            assert_eq!(
+                bellbird_rename_custom_voice(c"custom_x".as_ptr(), c"new".as_ptr(), ptr::null_mut()),
+                VoiceStatus::ErrInvalidArg
+            );
+            assert_eq!(
+                bellbird_rename_custom_voice(
+                    c"custom_nonexistent".as_ptr(),
+                    c"new".as_ptr(),
+                    &mut renamed_json
+                ),
+                VoiceStatus::ErrUnknownVoice
+            );
+            assert!(renamed_json.is_null());
         }
     }
 }

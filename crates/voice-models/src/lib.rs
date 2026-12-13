@@ -12,10 +12,14 @@ pub mod qtts_format;
 pub mod qwen3_ar;
 pub mod qwen3_tokenizer;
 pub mod qwen3_tts;
+pub mod ref_audio;
 pub mod runtime;
 pub mod style;
 mod text_frontend;
+pub mod voice_store;
 pub mod voxcpm15;
+
+use std::path::Path;
 
 use voice_contract::{CancelToken, ChunkMeta, SynthesisRequest, ThermalLevel, TtsError, VoiceInfo};
 
@@ -38,6 +42,53 @@ pub trait VoicePipeline: Send + Sync {
     /// (e.g. VoxCPM2 `({control})text` inside its reference-isolated KV prefix cache).
     fn supports_style_control(&self) -> bool {
         false
+    }
+
+    /// Whether this pipeline supports zero-shot reference-audio voice cloning & character creation
+    /// (requires VoxCPM2 + bundled `AudioVAE V2` encoder weights).
+    fn supports_voice_cloning(&self) -> bool {
+        false
+    }
+
+    /// Configure the durable directory for persisted custom character `.bbvoice` files and load
+    /// any existing compatible characters into memory.
+    fn set_voices_dir(&self, _dir: &Path) -> Result<(), TtsError> {
+        Ok(())
+    }
+
+    /// List metadata for all persisted/enrolled custom characters.
+    fn list_custom_voices(&self) -> Vec<voice_store::StoredVoiceMeta> {
+        Vec::new()
+    }
+
+    /// Enroll a new persistent character voice from raw mono PCM16 audio (imported file or
+    /// microphone recording). Runs VAD silence trimming, loudness normalization, on-demand
+    /// `AudioVAE` encoding, and atomic `.bbvoice` persistence.
+    fn create_voice_from_pcm(
+        &self,
+        _display_name: &str,
+        _pcm_i16: &[i16],
+        _sample_rate: u32,
+        _language_tag: Option<&str>,
+        _cancel: &CancelToken,
+    ) -> Result<voice_store::StoredVoiceMeta, TtsError> {
+        Err(TtsError::InvalidModel(
+            "voice cloning is not supported by the active model".into(),
+        ))
+    }
+
+    /// Delete a persisted custom character voice by ID (built-in voices cannot be deleted).
+    fn delete_custom_voice(&self, _voice_id: &str) -> Result<bool, TtsError> {
+        Ok(false)
+    }
+
+    /// Rename a persisted custom character voice by ID.
+    fn rename_custom_voice(
+        &self,
+        voice_id: &str,
+        _display_name: &str,
+    ) -> Result<voice_store::StoredVoiceMeta, TtsError> {
+        Err(TtsError::UnknownVoice(voice_id.to_owned()))
     }
 
     fn synthesize_stream(

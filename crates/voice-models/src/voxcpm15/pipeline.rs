@@ -1,8 +1,17 @@
 //! Vox streaming orchestration. AR and AudioVAE own independent thread pools.
 //! The bounded patch channel preserves ordering across sentence boundaries.
+use std::path::PathBuf;
+
+use super::audio_vae_encoder::AudioVaeEncoder;
 use super::*;
+use crate::ref_audio::preprocess_reference_pcm16;
 use crate::runtime::subgraph::{
     parse_android_staged_manifest, resolve_voxcpm_accel_bundle, AccelBackendHealth,
+};
+use crate::voice_store::{
+    decode_bbvoice, default_preview_text_for_lang, delete_bbvoice, generate_custom_voice_id,
+    is_valid_custom_voice_id, load_all_bbvoices, now_epoch_ms, sanitize_voice_display_name,
+    save_bbvoice_atomic, StoredVoiceMeta, StoredVoiceRecord, MAX_CUSTOM_VOICES, VOICE_ARCH_VOXCPM2,
 };
 
 /// Load-time telemetry for `VoxCpm15Pipeline`.
@@ -43,6 +52,10 @@ pub struct VoxCpm15Pipeline {
     shared: Arc<VoxCpmSharedCache>,
     profile: DeviceProfile,
     voices: Vec<VoiceInfo>,
+    has_audio_encoder: bool,
+    voices_dir: std::sync::RwLock<Option<PathBuf>>,
+    custom_voices: std::sync::RwLock<Vec<StoredVoiceMeta>>,
+    custom_voice_lock: std::sync::Mutex<()>,
     pub load_stats: VoxCpmLoadStats,
 }
 
@@ -142,6 +155,8 @@ impl VoxCpm15Pipeline {
             VoxCpmHtpBundle::cpu_only()
         };
         let htp_health = Arc::clone(&htp_bundle.health);
+        let has_audio_encoder =
+            dims_preview.is_v2 && AudioVaeEncoder::has_encoder_weights(&container);
         let mut voices = container.voices();
         let prepared = PreparedVox::try_new((container, repack), |(model, cache)| {
             VoxCpm15Engine::load_with_bundle_and_precision(
@@ -184,6 +199,10 @@ impl VoxCpm15Pipeline {
             shared,
             profile,
             voices,
+            has_audio_encoder,
+            voices_dir: std::sync::RwLock::new(None),
+            custom_voices: std::sync::RwLock::new(Vec::new()),
+            custom_voice_lock: std::sync::Mutex::new(()),
             load_stats,
         })
     }
@@ -203,11 +222,299 @@ impl VoicePipeline for VoxCpm15Pipeline {
     }
 
     fn list_voices(&self) -> Vec<VoiceInfo> {
-        self.voices.clone()
+        let mut out = self.voices.clone();
+        let customs = self.custom_voices.read().unwrap_or_else(|e| e.into_inner());
+        for meta in customs.iter() {
+            out.push(VoiceInfo {
+                voice_id: meta.voice_id.clone(),
+                display_name: meta.display_name.clone(),
+                language_tag: meta.language_tag.clone(),
+                preview_text: meta.preview_text.clone(),
+            });
+        }
+        out
     }
 
     fn supports_style_control(&self) -> bool {
         self.load_stats.dims.is_v2
+    }
+
+    fn supports_voice_cloning(&self) -> bool {
+        self.has_audio_encoder
+    }
+
+    fn set_voices_dir(&self, dir: &Path) -> Result<(), TtsError> {
+        let _guard = self
+            .custom_voice_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::fs::create_dir_all(dir)
+            .map_err(|e| TtsError::Internal(format!("create voices dir failed: {e}")))?;
+        *self.voices_dir.write().unwrap_or_else(|e| e.into_inner()) = Some(dir.to_path_buf());
+
+        if !self.load_stats.dims.is_v2 {
+            return Ok(());
+        }
+        let loaded = load_all_bbvoices(
+            dir,
+            VOICE_ARCH_VOXCPM2,
+            self.load_stats.dims.patch_size,
+            self.load_stats.dims.feat_dim,
+        );
+        let mut customs = self
+            .custom_voices
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        // Purge previously loaded custom voice prompts before replacing from the new directory.
+        for old in customs.iter() {
+            self.shared.remove_prompt(&old.voice_id);
+        }
+        customs.clear();
+        for rec in loaded {
+            if self.voices.iter().any(|v| v.voice_id == rec.meta.voice_id) {
+                continue;
+            }
+            if customs.len() >= MAX_CUSTOM_VOICES {
+                break;
+            }
+            self.shared.set_prompt(
+                &rec.meta.voice_id,
+                VoxCpmVoicePrompt {
+                    prompt_text: String::new(),
+                    prompt_patches: rec.prompt_patches,
+                    cached_feat_embeds: None,
+                },
+            );
+            customs.push(rec.meta);
+        }
+        Ok(())
+    }
+
+    fn list_custom_voices(&self) -> Vec<StoredVoiceMeta> {
+        self.custom_voices
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn create_voice_from_pcm(
+        &self,
+        display_name: &str,
+        pcm_i16: &[i16],
+        sample_rate: u32,
+        language_tag: Option<&str>,
+        cancel: &CancelToken,
+    ) -> Result<StoredVoiceMeta, TtsError> {
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        if !self.has_audio_encoder {
+            return Err(TtsError::InvalidModel(
+                "active VoxCPM model does not bundle AudioVAE encoder weights".into(),
+            ));
+        }
+        let clean_name = sanitize_voice_display_name(display_name)
+            .ok_or_else(|| TtsError::InvalidArgument("display_name must not be empty".into()))?;
+
+        // Fail fast before heavy encoding if store is already at capacity.
+        if self
+            .custom_voices
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+            >= MAX_CUSTOM_VOICES
+        {
+            return Err(TtsError::InvalidArgument(format!(
+                "maximum custom voices ({MAX_CUSTOM_VOICES}) reached; delete one before creating another"
+            )));
+        }
+
+        let dims = &self.load_stats.dims;
+        let patch_samples = dims.patch_size * dims.encoder_hop_length;
+        let (clean_pcm, ref_stats) = preprocess_reference_pcm16(
+            pcm_i16,
+            sample_rate,
+            dims.encode_sample_rate,
+            patch_samples,
+            super::VOXCPM2_REF_PREFIX_MAX_PATCHES,
+        )?;
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+
+        // Lazily bind AudioVAE V2 Encoder against the already-mmap'd `.qtts` container, encode on
+        // Perf cores, and drop immediately afterward (0 residual RSS during steady-state playback).
+        let container = {
+            let cur = self.prepared.read().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(&cur.borrow_owner().0)
+        };
+        let t_enc = Instant::now();
+        let encoder = AudioVaeEncoder::load(&container, dims)?;
+        let ar_threads = self
+            .profile
+            .cooperative_mask(true)
+            .len()
+            .clamp(1, 4);
+        let pool = ClusterThreadPool::for_role(&self.profile, ClusterRole::PerfSteady, Some(ar_threads));
+        let mut patches = encoder.encode_patches(&pool, &clean_pcm, dims.patch_size, cancel)?;
+        drop(pool);
+        drop(encoder);
+        let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
+        if patches.len() < crate::ref_audio::MIN_REF_PATCHES {
+            return Err(TtsError::InvalidArgument(
+                "encoded reference audio produced too few acoustic patches".into(),
+            ));
+        }
+        crate::voice_store::canonicalize_patches_f16(&mut patches);
+        crate::diagnostics::log(|| {
+            format!(
+                "stage=voice_enroll patches={} in={:.2}s trimmed={:.2}s out={:.2}s gain={:.2} enc_ms={:.1}",
+                patches.len(),
+                ref_stats.input_secs,
+                ref_stats.trimmed_secs,
+                ref_stats.output_secs,
+                ref_stats.gain_applied,
+                enc_ms,
+            )
+        });
+
+        let lang = language_tag
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 16 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+            .unwrap_or("zh-CN")
+            .to_owned();
+        let preview_text = default_preview_text_for_lang(&lang);
+
+        let _guard = self
+            .custom_voice_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        let mut customs = self
+            .custom_voices
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if customs.len() >= MAX_CUSTOM_VOICES {
+            return Err(TtsError::InvalidArgument(format!(
+                "maximum custom voices ({MAX_CUSTOM_VOICES}) reached"
+            )));
+        }
+        let voices_dir_guard = self.voices_dir.read().unwrap_or_else(|e| e.into_inner());
+        // Generate & deduplicate voice_id under custom_voice_lock so backward clock jumps
+        // across restarts can never collide with an existing custom voice in RAM or on disk.
+        let mut voice_id = generate_custom_voice_id();
+        while customs.iter().any(|v| v.voice_id == voice_id)
+            || self.voices.iter().any(|v| v.voice_id == voice_id)
+            || voices_dir_guard
+                .as_ref()
+                .is_some_and(|dir| dir.join(format!("{voice_id}.bbvoice")).exists())
+        {
+            voice_id = generate_custom_voice_id();
+        }
+        let meta = StoredVoiceMeta {
+            voice_id: voice_id.clone(),
+            display_name: clean_name,
+            language_tag: lang,
+            preview_text,
+            created_at_ms: now_epoch_ms(),
+        };
+        let record = StoredVoiceRecord {
+            meta: meta.clone(),
+            arch_tag: VOICE_ARCH_VOXCPM2,
+            patch_size: dims.patch_size,
+            feat_dim: dims.feat_dim,
+            prompt_patches: patches.clone(),
+        };
+        if let Some(dir) = voices_dir_guard.as_ref() {
+            save_bbvoice_atomic(dir, &record)?;
+        }
+        drop(voices_dir_guard);
+        self.shared.set_prompt(
+            &voice_id,
+            VoxCpmVoicePrompt {
+                prompt_text: String::new(),
+                prompt_patches: patches,
+                cached_feat_embeds: None,
+            },
+        );
+        customs.push(meta.clone());
+        Ok(meta)
+    }
+
+    fn delete_custom_voice(&self, voice_id: &str) -> Result<bool, TtsError> {
+        if !is_valid_custom_voice_id(voice_id) {
+            return Err(TtsError::InvalidArgument(format!(
+                "cannot delete non-custom voice_id: {voice_id}"
+            )));
+        }
+        let _guard = self
+            .custom_voice_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut customs = self
+            .custom_voices
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        // Delete on disk BEFORE mutating in-memory state so I/O failures never cause memory/disk divergence.
+        let removed_disk = if let Some(dir) = self
+            .voices_dir
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            delete_bbvoice(dir, voice_id)?
+        } else {
+            false
+        };
+        let before = customs.len();
+        customs.retain(|v| v.voice_id != voice_id);
+        let removed_mem = customs.len() != before;
+        self.shared.remove_prompt(voice_id);
+        Ok(removed_mem || removed_disk)
+    }
+
+    fn rename_custom_voice(
+        &self,
+        voice_id: &str,
+        display_name: &str,
+    ) -> Result<StoredVoiceMeta, TtsError> {
+        if !is_valid_custom_voice_id(voice_id) {
+            return Err(TtsError::InvalidArgument(format!(
+                "cannot rename non-custom voice_id: {voice_id}"
+            )));
+        }
+        let clean_name = sanitize_voice_display_name(display_name)
+            .ok_or_else(|| TtsError::InvalidArgument("display_name must not be empty".into()))?;
+        let _guard = self
+            .custom_voice_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut customs = self
+            .custom_voices
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = customs.iter_mut().find(|v| v.voice_id == voice_id) else {
+            return Err(TtsError::UnknownVoice(voice_id.to_owned()));
+        };
+        let mut updated_meta = entry.clone();
+        updated_meta.display_name = clean_name;
+
+        if let Some(dir) = self
+            .voices_dir
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            let path = dir.join(format!("{voice_id}.bbvoice"));
+            let bytes = crate::voice_store::read_bbvoice_bounded(&path)?;
+            let mut rec = decode_bbvoice(&bytes)?;
+            rec.meta.display_name = updated_meta.display_name.clone();
+            save_bbvoice_atomic(dir, &rec)?;
+        }
+        *entry = updated_meta.clone();
+        Ok(updated_meta)
     }
 
     fn synthesize_stream(
@@ -243,7 +550,14 @@ impl VoicePipeline for VoxCpm15Pipeline {
         };
         let speech_rate = req.clamped_rate();
         let voice_id = req.voice_id;
-        if !self.voices.iter().any(|voice| voice.voice_id == voice_id) {
+        let voice_exists = self.voices.iter().any(|voice| voice.voice_id == voice_id)
+            || self
+                .custom_voices
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|voice| voice.voice_id == voice_id);
+        if !voice_exists {
             return Err(TtsError::UnknownVoice(voice_id));
         }
         let decoder_factory = self.decoder_factory.clone();
@@ -579,6 +893,27 @@ impl VoicePipeline for VoxCpm15Pipeline {
                         } else {
                             PerfHint::from_thermal(level())
                         };
+                        // Lazily pre-encode `LocEnc` embeddings once for disk-loaded `.bbvoice`
+                        // characters so all subsequent sentences skip `LocEnc` and hit KV cache.
+                        if let Some(ref mut pr) = active_prompt {
+                            if pr.cached_feat_embeds.is_none() && !pr.prompt_patches.is_empty() {
+                                match eng.preencode_prompt_patches(
+                                    &ar_pool,
+                                    &pr.prompt_patches,
+                                    perf_hint,
+                                    &cancel_worker,
+                                ) {
+                                    Ok(embeds) => {
+                                        shared.update_cached_feat_embeds(&voice_id, embeds.clone());
+                                        pr.cached_feat_embeds = Some(embeds);
+                                    }
+                                    Err(err) => {
+                                        ar_res = Err(err);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                         let cfg = VoxCpmGenerateConfig {
                             text: sentence.clone(),
                             retry_badcase: false, // Streaming mode yields immediately

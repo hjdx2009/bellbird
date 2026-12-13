@@ -124,7 +124,13 @@ for sym in \
     bellbird_stream_enable_audiobook \
     bellbird_list_style_presets_json \
     bellbird_supports_style_control \
-    bellbird_synthesize_stream_with_control; do
+    bellbird_synthesize_stream_with_control \
+    bellbird_set_voices_dir \
+    bellbird_supports_voice_cloning \
+    bellbird_list_custom_voices_json \
+    bellbird_create_voice_from_pcm \
+    bellbird_delete_custom_voice \
+    bellbird_rename_custom_voice; do
     if ! grep -qx "${sym}" <<<"$engine_symbols"; then
         echo "ERROR: Missing private adapter symbol '${sym}' in engine" >&2
         exit 1

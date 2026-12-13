@@ -141,6 +141,11 @@ def fold_audiovae_state_dict(
             stripped_count += 1
             stripped_bytes += int(arr.size) * 2
             continue
+        # `fc_logvar` is training-only (inference `AudioVAE.encode()` returns `mu` only).
+        if name.startswith("encoder.fc_logvar."):
+            stripped_count += 1
+            stripped_bytes += int(arr.size) * 2
+            continue
         kept[name] = np.ascontiguousarray(arr, dtype=np.float32)
 
     folded: list[tuple[str, np.ndarray]] = []

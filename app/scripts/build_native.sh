@@ -47,7 +47,13 @@ for jni_sym in \
   Java_io_bellbird_tts_EngineBridge_nativeEnableAudiobookBuffer \
   Java_io_bellbird_tts_EngineBridge_nativeListStylePresetsJson \
   Java_io_bellbird_tts_EngineBridge_nativeSupportsStyleControl \
-  Java_io_bellbird_tts_EngineBridge_nativeSynthesizeStreamWithControl; do
+  Java_io_bellbird_tts_EngineBridge_nativeSynthesizeStreamWithControl \
+  Java_io_bellbird_tts_EngineBridge_nativeSetVoicesDir \
+  Java_io_bellbird_tts_EngineBridge_nativeSupportsVoiceCloning \
+  Java_io_bellbird_tts_EngineBridge_nativeListCustomVoicesJson \
+  Java_io_bellbird_tts_EngineBridge_nativeCreateVoiceFromPcm \
+  Java_io_bellbird_tts_EngineBridge_nativeDeleteCustomVoice \
+  Java_io_bellbird_tts_EngineBridge_nativeRenameCustomVoice; do
   "$TOOLCHAIN/llvm-nm" -D --defined-only "$JNILIBS_DIR/libvoice_jni.so" |
     awk '{print $3}' | grep -x "$jni_sym"
 done
