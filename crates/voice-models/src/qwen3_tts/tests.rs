@@ -85,7 +85,16 @@ fn thermal_thread_selection_scales_down_under_pressure() {
     let pool = make_ar_pool(&sm8750, 1, 6);
     let mut limited = None;
     let mut voc = ClusterThreadPool::for_role(&sm8750, ClusterRole::VocoderAsync, Some(2));
-    for (level, ar_threads, tail_threads) in [(0, 6, 6), (2, 4, 2), (4, 2, 1), (0, 6, 6)] {
+    // `ClusterThreadPool::for_role` intersects synthetic cores with live host `Cpus_allowed`,
+    // so cap the expected steady-perf thread count on small CI VMs (e.g. 4-vCPU runners).
+    let expected_tail_none = sm8750.cooperative_mask(true).len().clamp(1, 6);
+    let expected_tail_mod = expected_tail_none.min(2);
+    for (level, ar_threads, tail_threads) in [
+        (0, 6, expected_tail_none),
+        (2, 4, expected_tail_mod),
+        (4, 2, 1),
+        (0, 6, expected_tail_none),
+    ] {
         status.store(level, Ordering::Release);
         assert_eq!(
             frame_pool(&pool, &mut limited, Some(&status)).num_threads(),
@@ -442,6 +451,9 @@ fn qwen3_pipeline_streams_pcm_with_sonic_and_fast_cancel() {
         }
     }
     assert!(total_bytes > 0, "expected non-zero PCM output");
+    // Drop stream 1 so its worker thread joins and releases its WorkerPermit before
+    // opening stream 2 under ThermalLevel::Moderate (concurrency limit = 1).
+    drop(stream);
 
     // Verify <20ms cancellation latency
     let cancel_tok = CancelToken::new();
@@ -521,7 +533,6 @@ fn qwen3_pipeline_streams_pcm_with_sonic_and_fast_cancel() {
     // with zero rebinding and independent per-stream state.
     drop(para_stream);
     drop(stream2);
-    drop(stream);
     let drain_i16 = |mut s: Box<dyn PcmStream>| -> Vec<i16> {
         let mut local = vec![0u8; 4096];
         let mut out = Vec::new();
