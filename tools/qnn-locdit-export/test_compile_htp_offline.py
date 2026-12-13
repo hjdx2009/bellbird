@@ -371,3 +371,38 @@ def test_build_accel_bundle_manifest_binds_external_weights_and_migrates_legacy(
     trunc_path.write_bytes(_pb_int(1, 10) + _pb_bytes(7, bad_graph) + b"\x00" * 128)
     with pytest.raises(ValueError, match="truncated"):
         cho.inspect_onnx_ctx_file(trunc_path)
+
+    # Normal compile parameter chain: wheel `onnxruntime-qnn 2.4.0` maps to coarse family `2.48.0`,
+    # while compiled `.ctx.onnx` carries exact `v2.48.40.260702151143`. Passing `qnn_sdk_version=None`
+    # (as `execute_jobs` does) MUST succeed and record exact `2.48.40` (while explicit mismatch still fails!).
+    assert cho.map_ort_qnn_to_sdk_version("2.4.0") == "2.48.0"
+    bundle_auto = cho.build_accel_bundle_manifest(out_dir, target, jobs, fp, qnn_sdk_version=None)
+    assert bundle_auto["runtime_compat"]["qnn_sdk_version"] == "2.48.40"
+    with pytest.raises(ValueError, match="conflicts with explicit"):
+        cho.build_accel_bundle_manifest(out_dir, target, jobs, fp, qnn_sdk_version="2.48.0")
+
+    # Graph with ZERO EPContext nodes MUST be rejected even with explicit --qnn-sdk-version!
+    no_ep_dir = tmp_path / "mig_no_ep"
+    no_ep_dir.mkdir()
+    plain_node = _pb_bytes(4, b"Relu")
+    (no_ep_dir / "voxcpm2.locdit.b1.ctx.onnx").write_bytes(_pb_int(1, 10) + _pb_bytes(7, _pb_bytes(1, plain_node)))
+    no_ep_jobs = cho.plan_migration_jobs(no_ep_dir, target, ["voxcpm2.locdit.b1"])
+    with pytest.raises(ValueError, match="zero EPContext"):
+        cho.build_accel_bundle_manifest(no_ep_dir, target, no_ep_jobs, fp, qnn_sdk_version="2.48.40")
+
+    # Graph with TWO EPContext nodes where 2nd omits `ep_sdk_version` MUST be rejected!
+    two_ep_path = tmp_path / "two_ep_partial.ctx.onnx"
+    ep1 = (
+        _pb_bytes(4, b"EPContext")
+        + _pb_bytes(5, _pb_bytes(1, b"embed_mode") + _pb_int(3, 1))
+        + _pb_bytes(5, _pb_bytes(1, b"ep_cache_context") + _pb_bytes(4, b"embedded"))
+        + _pb_bytes(5, _pb_bytes(1, b"ep_sdk_version") + _pb_bytes(4, b"v2.48.40.260702151143"))
+    )
+    ep2 = (
+        _pb_bytes(4, b"EPContext")
+        + _pb_bytes(5, _pb_bytes(1, b"embed_mode") + _pb_int(3, 1))
+        + _pb_bytes(5, _pb_bytes(1, b"ep_cache_context") + _pb_bytes(4, b"embedded"))
+    )
+    two_ep_path.write_bytes(_pb_int(1, 10) + _pb_bytes(7, _pb_bytes(1, ep1) + _pb_bytes(1, ep2)))
+    with pytest.raises(ValueError, match="ep_sdk_version"):
+        cho.inspect_onnx_ctx_file(two_ep_path)

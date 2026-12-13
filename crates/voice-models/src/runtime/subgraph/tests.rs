@@ -1734,7 +1734,32 @@ const char* voice_accel_last_error_v3(void* a) { (void)a; return "graph not foun
         "CLI dual-dir layout (plugin/ + repack/) must find graphs in plugin/"
     );
 
-    // 2. Android staged discovery: MUST pass `android_gen_dir` (NOT plugin_dir or repack_dir)!
+    // 2. While `plugin_dir/voxcpm2.locdit.b1.ctx.onnx` STILL EXISTS on disk, explicit `--graph-dir`
+    //    pointing to an empty dir OR an empty string MUST stay isolated (NEVER fall back to plugin_dir)!
+    let cfg_empty_graph_dir = HtpOffloadConfig {
+        graph_dir: Some(repack_dir.clone()),
+        ..cfg.clone()
+    };
+    let b_empty_dir =
+        resolve_voxcpm_htp_bundle(&profile, &repack_dir, fp, true, false, &cfg_empty_graph_dir);
+    assert_eq!(
+        b_empty_dir.profile,
+        ExecutionProfile::CpuOnly,
+        "explicit empty --graph-dir must NOT fall back to plugin_dir even when plugin_dir has graphs"
+    );
+    let cfg_empty_str = HtpOffloadConfig {
+        graph_dir: Some(std::path::PathBuf::from("")),
+        ..cfg.clone()
+    };
+    let b_empty_str =
+        resolve_voxcpm_htp_bundle(&profile, &repack_dir, fp, true, false, &cfg_empty_str);
+    assert_eq!(
+        b_empty_str.profile,
+        ExecutionProfile::CpuOnly,
+        "explicit empty-string graph_dir must fail closed to CpuOnly"
+    );
+
+    // 3. Android staged discovery: MUST pass `android_gen_dir` (NOT plugin_dir or repack_dir)!
     std::fs::remove_file(plugin_dir.join("voxcpm2.locdit.b1.ctx.onnx")).unwrap();
     let staged = vec![("qnn".to_string(), android_gen_dir.clone())];
     let b_android = resolve_voxcpm_accel_bundle(
@@ -1751,14 +1776,6 @@ const char* voice_accel_last_error_v3(void* a) { (void)a; return "graph not foun
         ExecutionProfile::HybridAccel(AccelTarget::from_tag("qnn:v79").unwrap()),
         "Android staged discovery must resolve graphs strictly from gen_dir"
     );
-
-    // 3. Explicit CLI `--graph-dir` pointing to an empty dir must stay isolated (fail-closed to CpuOnly).
-    let cfg_empty_graph = HtpOffloadConfig {
-        graph_dir: Some(repack_dir.clone()),
-        ..cfg
-    };
-    let b_empty = resolve_voxcpm_htp_bundle(&profile, &repack_dir, fp, true, false, &cfg_empty_graph);
-    assert_eq!(b_empty.profile, ExecutionProfile::CpuOnly);
 
     let _ = std::fs::remove_dir_all(&root);
 }

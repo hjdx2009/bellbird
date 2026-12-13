@@ -367,6 +367,37 @@ class AccelAssetStagingTest {
             assertFalse(File(qnnDir, gen52).exists())
             assertEquals("USER_ROOT_DO_NOT_DELETE", userSameName.readText())
             assertEquals("KEEP_ME", unownedNote.readText())
+
+            // 4. Truncated/missing `gen=` line in `.accel_backend_manifest` (forged/corrupted into
+            //    legacyFlat shape) MUST NOT delete a root user file whose content/SHA-256 differs!
+            val bogusSha = "b".repeat(64)
+            File(qnnDir, ".accel_backend_manifest").writeText(
+                "54:1250\nvoxcpm2.locdit.b1.ctx.onnx\t23\t$bogusSha\n",
+            )
+            assertTrue(
+                syncAccelAssets(
+                    cacheDir = cache,
+                    currentStamp = "55:1300",
+                    backendAssets = emptyMap(),
+                    expectedLength = { _, _ -> -1L },
+                    copyAsset = { _, _, _ -> },
+                ),
+            )
+            assertEquals("USER_ROOT_DO_NOT_DELETE", userSameName.readText())
+
+            // 5. Corrupted `.accel_owned_gens` mixing a valid-looking line with a bad line MUST NOT
+            //    delete ANY `gen_<16hex>` directory and MUST fail closed on staging!
+            File(qnnDir, ".accel_owned_gens").writeText("gen_deadbeef01234567\tbad_stamp\nCORRUPT\n")
+            val corruptSync = syncAccelAssets(
+                cacheDir = cache,
+                currentStamp = "56:1350",
+                backendAssets = mapOf("qnn" to listOf("accel_bundle_manifest.json")),
+                expectedLength = { _, _ -> 2L },
+                copyAsset = { _, _, tmp -> tmp.writeText("{}") },
+            )
+            assertFalse("corrupted .accel_owned_gens must fail closed", corruptSync)
+            assertEquals("KEEP_ME", unownedNote.readText())
+            assertEquals("USER_ROOT_DO_NOT_DELETE", userSameName.readText())
         } finally {
             cache.deleteRecursively()
         }

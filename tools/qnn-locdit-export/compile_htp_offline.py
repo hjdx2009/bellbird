@@ -298,7 +298,7 @@ class OnnxCtxMetadata:
 
     ir_version: int
     ep_sdk_versions: Tuple[str, ...]
-    has_ep_context: bool
+    ep_context_count: int
     external_refs: Tuple[str, ...]
 
 
@@ -399,7 +399,7 @@ def _pb_scan_graph(
     end: int,
     refs: set[str],
     ep_sdks: List[str],
-    ep_seen: List[bool],
+    ep_count: List[int],
     depth: int,
 ) -> None:
     if depth > 8:
@@ -451,7 +451,7 @@ def _pb_scan_graph(
                             apos = t_end
                         elif af in (6, 11) and awt == 2:
                             g_start, g_end = _pb_read_len_bounds(buf, apos, aend)
-                            _pb_scan_graph(buf, g_start, g_end, refs, ep_sdks, ep_seen, depth + 1)
+                            _pb_scan_graph(buf, g_start, g_end, refs, ep_sdks, ep_count, depth + 1)
                             apos = g_end
                         elif af in (22, 23) and awt == 2:
                             st_start, st_end = _pb_read_len_bounds(buf, apos, aend)
@@ -469,7 +469,7 @@ def _pb_scan_graph(
                 else:
                     npos = _pb_skip(buf, npos, nend, nwt)
             if op_type == "EPContext":
-                ep_seen[0] = True
+                ep_count[0] += 1
                 if not has_embed or embed_mode == 0:
                     if (
                         ctx_slice is None
@@ -478,11 +478,18 @@ def _pb_scan_graph(
                     ):
                         raise ValueError("EPContext(embed_mode=0) missing or invalid ep_cache_context")
                     refs.add(bytes(buf[ctx_slice[0] : ctx_slice[1]]).decode("utf-8", errors="replace"))
-                if ep_sdk_slice is not None and 0 < (ep_sdk_slice[1] - ep_sdk_slice[0]) <= 128:
-                    raw_sdk = bytes(buf[ep_sdk_slice[0] : ep_sdk_slice[1]]).decode(
-                        "utf-8", errors="replace"
+                if (
+                    ep_sdk_slice is None
+                    or ep_sdk_slice[1] <= ep_sdk_slice[0]
+                    or (ep_sdk_slice[1] - ep_sdk_slice[0]) > 128
+                ):
+                    raise ValueError(
+                        "EPContext node missing or invalid ep_sdk_version attribute"
                     )
-                    ep_sdks.append(normalize_qnn_sdk_version(raw_sdk))
+                raw_sdk = bytes(buf[ep_sdk_slice[0] : ep_sdk_slice[1]]).decode(
+                    "utf-8", errors="replace"
+                )
+                ep_sdks.append(normalize_qnn_sdk_version(raw_sdk))
         elif gf == 5 and gwt == 2:
             t_start, t_end = _pb_read_len_bounds(buf, pos, end)
             _pb_scan_tensor(buf, t_start, t_end, refs)
@@ -515,7 +522,7 @@ def inspect_onnx_ctx_file(onnx_path: Path) -> OnnxCtxMetadata:
             try:
                 refs: set[str] = set()
                 ep_sdks: List[str] = []
-                ep_seen = [False]
+                ep_count = [0]
                 ir_version: Optional[int] = None
                 pos = 0
                 saw_graph = False
@@ -526,7 +533,7 @@ def inspect_onnx_ctx_file(onnx_path: Path) -> OnnxCtxMetadata:
                         ir_version, pos = _pb_read_varint(view, pos, size)
                     elif field == 7 and wt == 2:
                         g_start, g_end = _pb_read_len_bounds(view, pos, size)
-                        _pb_scan_graph(view, g_start, g_end, refs, ep_sdks, ep_seen, 0)
+                        _pb_scan_graph(view, g_start, g_end, refs, ep_sdks, ep_count, 0)
                         pos = g_end
                         saw_graph = True
                     else:
@@ -544,7 +551,7 @@ def inspect_onnx_ctx_file(onnx_path: Path) -> OnnxCtxMetadata:
     return OnnxCtxMetadata(
         ir_version=ir_version,
         ep_sdk_versions=tuple(sorted(set(ep_sdks))),
-        has_ep_context=ep_seen[0],
+        ep_context_count=ep_count[0],
         external_refs=tuple(sorted(refs)),
     )
 
@@ -649,30 +656,21 @@ def build_accel_bundle_manifest(
                     f"Re-export with capped ir_version <= {max_ir_version} before migrating."
                 )
             sg_ir_versions.add(meta.ir_version)
-            if meta.has_ep_context:
-                if not meta.ep_sdk_versions:
-                    raise ValueError(
-                        f"Graph {out_ctx.name} has EPContext node without ep_sdk_version; "
-                        f"refusing to fabricate QNN SDK version."
-                    )
-                if len(meta.ep_sdk_versions) != 1:
-                    raise ValueError(
-                        f"Graph {out_ctx.name} mixes multiple EPContext SDK versions: {meta.ep_sdk_versions}"
-                    )
-                actual_sdk = meta.ep_sdk_versions[0]
-                if explicit_sdk is not None and actual_sdk != explicit_sdk:
-                    raise ValueError(
-                        f"Graph {out_ctx.name} actual ep_sdk_version={actual_sdk} conflicts with "
-                        f"explicit --qnn-sdk-version={explicit_sdk}"
-                    )
-                sg_sdk_versions.add(actual_sdk)
-            elif explicit_sdk is not None:
-                sg_sdk_versions.add(explicit_sdk)
-            else:
+            if meta.ep_context_count <= 0:
                 raise ValueError(
-                    f"Graph {out_ctx.name} contains no EPContext.ep_sdk_version and no explicit "
-                    f"--qnn-sdk-version was supplied; refusing to fabricate a default SDK version."
+                    f"Graph {out_ctx.name} contains zero EPContext nodes; refusing non-compiled ONNX as QNN ctx bundle"
                 )
+            if len(meta.ep_sdk_versions) != 1:
+                raise ValueError(
+                    f"Graph {out_ctx.name} mixes multiple EPContext SDK versions: {meta.ep_sdk_versions}"
+                )
+            actual_sdk = meta.ep_sdk_versions[0]
+            if explicit_sdk is not None and actual_sdk != explicit_sdk:
+                raise ValueError(
+                    f"Graph {out_ctx.name} actual ep_sdk_version={actual_sdk} conflicts with "
+                    f"explicit --qnn-sdk-version={explicit_sdk}"
+                )
+            sg_sdk_versions.add(actual_sdk)
 
             for ext_name in meta.external_refs:
                 if not _is_safe_bundle_filename(ext_name):
@@ -929,6 +927,10 @@ def execute_jobs(
         raise
     print(f"Wrote manifest: {manifest_path} ({len(manifest['artifacts'])} artifacts)", flush=True)
     if model_fp:
+        # Note: `map_ort_qnn_to_sdk_version` is ONLY a coarse pre-compile wheel-family guard
+        # (e.g. onnxruntime-qnn 2.4.0 bundles QNN 2.48.40, not exact 2.48.0). Always let
+        # `build_accel_bundle_manifest` read the exact `EPContext.ep_sdk_version` emitted inside
+        # each compiled `.ctx.onnx` unless the caller explicitly passed `--qnn-sdk-version`.
         bundle = build_accel_bundle_manifest(
             out_dir=out_dir,
             target=target,
@@ -936,7 +938,7 @@ def execute_jobs(
             model_fp=model_fp,
             opt_mode=opt_mode,
             max_ir_version=ir_version,
-            qnn_sdk_version=qnn_sdk_ver,
+            qnn_sdk_version=None,
             allow_untested_qnn=allow_untested_qnn,
         )
         bundle_path = out_dir / "accel_bundle_manifest.json"

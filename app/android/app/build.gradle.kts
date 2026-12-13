@@ -135,13 +135,16 @@ androidComponents {
             ),
         )
 
-        // Post-merge verification: inspect final merged native libs (covering static jniLibs,
-        // generated tasks, AND AAR dependencies) so an AAR/generated plugin can NEVER be silently
-        // packaged with `useLegacyPackaging = false` or omitted from `PACKAGED_ACCEL_BACKENDS`.
+        // Post-merge verification: register expected backend set & legacy-packaging flag as
+        // explicit Gradle task inputs so changing `-Pbellbird.accelBackends` NEVER hits a stale
+        // UP-TO-DATE / FROM-CACHE skip!
         val capName = variant.name.replaceFirstChar { it.uppercaseChar() }
         val expectedSet = variantBackends.toSet()
+        val expectedProp = variantBackends.joinToString(",")
         afterEvaluate {
             tasks.matching { it.name == "merge${capName}NativeLibs" }.configureEach {
+                inputs.property("bellbirdExpectedAccelBackends", expectedProp)
+                inputs.property("bellbirdLegacyNativePackaging", legacyExtractEnabled)
                 doLast {
                     val discovered = mutableSetOf<String>()
                     outputs.files.asFileTree.matching {

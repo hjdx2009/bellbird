@@ -518,8 +518,10 @@ fn audit_elf64_bytes(bytes: &[u8]) -> Result<StaticElfAudit, String> {
                     let str_bytes = &bytes[s_start..s_end];
                     for off in needed_offs {
                         match read_cstr_bounded(str_bytes, off, 256) {
-                            Ok(lib) if !lib.is_empty() => dt_needed.push(lib),
-                            Ok(_) => errors.push("empty DT_NEEDED library name".to_string()),
+                            Ok(lib) if is_safe_dso_basename(&lib) => dt_needed.push(lib),
+                            Ok(lib) => errors.push(format!(
+                                "unsafe or empty DT_NEEDED library name `{lib}`"
+                            )),
                             Err(e) => errors.push(format!("invalid DT_NEEDED entry: {e}")),
                         }
                     }
@@ -1155,9 +1157,13 @@ struct ImmutablePluginSnapshot {
 }
 
 #[cfg(unix)]
-fn extract_elf64_dt_needed_and_machine(bytes: &[u8]) -> Result<(u16, Vec<String>), String> {
+fn parse_elf64_dynamic_needed_strict(bytes: &[u8]) -> Result<(u16, Vec<String>), String> {
     if bytes.len() < 64 || &bytes[0..4] != b"\x7fELF" || bytes[4] != 2 || bytes[5] != 1 {
         return Err("not a little-endian ELF64 binary".to_string());
+    }
+    let e_type = read_u16_le(bytes, 16)?;
+    if e_type != 3 {
+        return Err(format!("expected ET_DYN shared library, got e_type={e_type}"));
     }
     let machine = read_u16_le(bytes, 18)?;
     let e_phoff = usize::try_from(read_u64_le(bytes, 32)?).map_err(|_| "e_phoff overflow")?;
@@ -1178,57 +1184,83 @@ fn extract_elf64_dt_needed_and_machine(bytes: &[u8]) -> Result<(u16, Vec<String>
         let p_vaddr = read_u64_le(ph, 16)?;
         let p_filesz = read_u64_le(ph, 32)?;
         if p_type == PT_LOAD {
+            let seg_end = p_offset
+                .checked_add(p_filesz)
+                .ok_or("PT_LOAD offset+filesz overflow")?;
+            if seg_end > bytes.len() as u64 {
+                return Err("PT_LOAD segment extends past EOF".to_string());
+            }
             loads.push((p_offset, p_vaddr, p_filesz));
         } else if p_type == PT_DYNAMIC {
-            let s = usize::try_from(p_offset).map_err(|_| "dyn off")?;
-            let n = usize::try_from(p_filesz).map_err(|_| "dyn sz")?;
-            let e = s.checked_add(n).ok_or("dyn end")?;
-            if e <= bytes.len() {
-                dyn_range = Some((s, e));
+            if dyn_range.is_some() {
+                return Err("duplicate PT_DYNAMIC program headers".to_string());
             }
+            let s = usize::try_from(p_offset).map_err(|_| "PT_DYNAMIC offset overflow")?;
+            let n = usize::try_from(p_filesz).map_err(|_| "PT_DYNAMIC size overflow")?;
+            let e = s.checked_add(n).ok_or("PT_DYNAMIC range overflow")?;
+            if e > bytes.len() || !n.is_multiple_of(16) {
+                return Err("PT_DYNAMIC out of bounds or misaligned".to_string());
+            }
+            dyn_range = Some((s, e));
         }
     }
-    let mut needed = Vec::new();
-    if let Some((ds, de)) = dyn_range {
-        let mut offs = Vec::new();
-        let mut strtab_va = None;
-        let mut strsz = None;
-        for ent in bytes[ds..de].as_chunks::<16>().0 {
-            let tag = read_u64_le(ent, 0)? as i64;
-            let val = read_u64_le(ent, 8)?;
-            if tag == DT_NULL {
-                break;
-            } else if tag == DT_NEEDED && offs.len() < MAX_DT_NEEDED {
-                if let Ok(o) = usize::try_from(val) {
-                    offs.push(o);
-                }
-            } else if tag == DT_STRTAB {
-                strtab_va = Some(val);
-            } else if tag == DT_STRSZ {
-                strsz = Some(val);
+    if loads.is_empty() {
+        return Err("shared library missing PT_LOAD segments".to_string());
+    }
+    let (ds, de) = dyn_range.ok_or("shared library missing PT_DYNAMIC program header")?;
+    let mut offs = Vec::new();
+    let mut strtab_va: Option<u64> = None;
+    let mut strsz: Option<u64> = None;
+    for ent in bytes[ds..de].as_chunks::<16>().0 {
+        let tag = read_u64_le(ent, 0)? as i64;
+        let val = read_u64_le(ent, 8)?;
+        if tag == DT_NULL {
+            break;
+        } else if tag == DT_NEEDED {
+            if offs.len() >= MAX_DT_NEEDED {
+                return Err(format!("DT_NEEDED count exceeds cap {MAX_DT_NEEDED}"));
             }
+            offs.push(usize::try_from(val).map_err(|_| "DT_NEEDED offset overflow")?);
+        } else if tag == DT_STRTAB {
+            if strtab_va.is_some() {
+                return Err("duplicate DT_STRTAB entry".to_string());
+            }
+            strtab_va = Some(val);
+        } else if tag == DT_STRSZ {
+            if strsz.is_some() {
+                return Err("duplicate DT_STRSZ entry".to_string());
+            }
+            strsz = Some(val);
         }
-        if let (Some(va), Some(sz)) = (strtab_va, strsz) {
-            for &(off, vaddr, filesz) in &loads {
-                if va >= vaddr && (va - vaddr).saturating_add(sz) <= filesz {
-                    if let (Ok(fs), Ok(fn_sz)) = (
-                        usize::try_from(off + (va - vaddr)),
-                        usize::try_from(sz),
-                    ) {
-                        if let Some(str_bytes) = bytes.get(fs..fs.saturating_add(fn_sz)) {
-                            for o in offs {
-                                if let Ok(s) = read_cstr_bounded(str_bytes, o, 256) {
-                                    if !s.is_empty() {
-                                        needed.push(s);
-                                    }
-                                }
-                            }
-                        }
-                    }
+    }
+    let (va, sz) = match (strtab_va, strsz) {
+        (Some(va), Some(sz)) if sz > 0 && sz <= MAX_ELF_BYTES => (va, sz),
+        _ => return Err("missing valid DT_STRTAB/DT_STRSZ".to_string()),
+    };
+    let mut mapped_strtab: Option<&[u8]> = None;
+    for &(off, vaddr, filesz) in &loads {
+        if va >= vaddr {
+            let delta = va - vaddr;
+            if let Some(end_in_seg) = delta.checked_add(sz) {
+                if end_in_seg <= filesz {
+                    let file_off = off.checked_add(delta).ok_or("DT_STRTAB file offset overflow")?;
+                    let fs = usize::try_from(file_off).map_err(|_| "DT_STRTAB usize overflow")?;
+                    let fn_sz = usize::try_from(sz).map_err(|_| "DT_STRSZ usize overflow")?;
+                    let fe = fs.checked_add(fn_sz).ok_or("DT_STRTAB end overflow")?;
+                    mapped_strtab = Some(bytes.get(fs..fe).ok_or("DT_STRTAB extends past EOF")?);
                     break;
                 }
             }
         }
+    }
+    let str_bytes = mapped_strtab.ok_or("DT_STRTAB does not map inside any PT_LOAD segment")?;
+    let mut needed = Vec::with_capacity(offs.len());
+    for o in offs {
+        let lib = read_cstr_bounded(str_bytes, o, 256)?;
+        if !is_safe_dso_basename(&lib) {
+            return Err(format!("unsafe DT_NEEDED library name `{lib}`"));
+        }
+        needed.push(lib);
     }
     Ok((machine, needed))
 }
@@ -1312,17 +1344,29 @@ impl ImmutablePluginSnapshot {
         // `RUNPATH=$ORIGIN` plugins like QNN) preserving exact basenames inside the snapshot dir.
         let mut staged_deps = Vec::new();
         if let Some(src_dir) = canonical_so.parent() {
-            let canon_src_dir = std::fs::canonicalize(src_dir).ok();
+            let canon_src_dir = match std::fs::canonicalize(src_dir) {
+                Ok(p) => p,
+                Err(e) => {
+                    cleanup(&files);
+                    return Err(format!("failed canonicalizing plugin source dir: {e}"));
+                }
+            };
             let mut seen: HashSet<String> = HashSet::new();
             seen.insert(so_basename.to_string());
             let mut queue: VecDeque<String> = initial_dt_needed.iter().cloned().collect();
             while let Some(dep_name) = queue.pop_front() {
-                if !is_safe_dso_basename(&dep_name) || !seen.insert(dep_name.clone()) {
+                if !is_safe_dso_basename(&dep_name) {
+                    cleanup(&files);
+                    return Err(format!(
+                        "refusing unsafe DT_NEEDED library name `{dep_name}`"
+                    ));
+                }
+                if !seen.insert(dep_name.clone()) {
                     continue;
                 }
                 let candidate = src_dir.join(&dep_name);
                 if !candidate.exists() {
-                    continue; // System library (e.g. libc.so.6, libm.so.6) — resolved by loader.
+                    continue; // Standard system library (e.g. libc.so.6, libm.so.6) — resolved by loader.
                 }
                 if staged_deps.len() >= MAX_STAGED_DEPS {
                     cleanup(&files);
@@ -1337,13 +1381,11 @@ impl ImmutablePluginSnapshot {
                         return Err(format!("failed canonicalizing sibling dep `{dep_name}`: {e}"));
                     }
                 };
-                if let Some(ref csrc) = canon_src_dir {
-                    if !canon_dep.starts_with(csrc) {
-                        cleanup(&files);
-                        return Err(format!(
-                            "refusing sibling dep `{dep_name}` resolving outside plugin directory"
-                        ));
-                    }
+                if !canon_dep.starts_with(&canon_src_dir) {
+                    cleanup(&files);
+                    return Err(format!(
+                        "refusing sibling dep `{dep_name}` resolving outside plugin directory"
+                    ));
                 }
                 let dep_meta = match std::fs::metadata(&canon_dep) {
                     Ok(m) if m.is_file() && m.len() > 0 && m.len() <= MAX_ELF_BYTES => m,
@@ -1360,7 +1402,7 @@ impl ImmutablePluginSnapshot {
                         return Err(format!("failed reading sibling dep `{dep_name}`: {e}"));
                     }
                 };
-                let (dep_machine, sub_needed) = match extract_elf64_dt_needed_and_machine(&dep_bytes)
+                let (dep_machine, sub_needed) = match parse_elf64_dynamic_needed_strict(&dep_bytes)
                 {
                     Ok(v) => v,
                     Err(e) => {

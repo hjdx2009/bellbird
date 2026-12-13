@@ -1175,12 +1175,22 @@ pub fn resolve_voxcpm_accel_bundle(
 
         // Android staged discovery passes the per-backend immutable generation directory (`gen_dir`);
         // explicit CLI (`--plugin-dir`) passes the unique bundle directory (`config.graph_dir` or
-        // `plugin_dir` by default, NEVER CPU `repack_dir`), preserving QNN's isolated-cache rule.
+        // `plugin_dir` by default, NEVER CPU `repack_dir`), failing closed if `graph_dir` is empty.
         let backend_cache_dir = if let Some(gdir) = staged_gen_dir {
             gdir.clone()
         } else {
             let _ = cache_dir;
-            config.graph_dir.as_deref().unwrap_or(dir).to_path_buf()
+            match config.graph_dir.as_deref() {
+                Some(p) if p.as_os_str().is_empty() => {
+                    crate::diagnostics::log(|| {
+                        "[voice-hetero] empty explicit graph_dir rejected; staying on CpuOnly"
+                            .into()
+                    });
+                    return VoxCpmHtpBundle::cpu_only();
+                }
+                Some(p) => p.to_path_buf(),
+                None => dir.to_path_buf(),
+            }
         };
 
         match AccelSubgraphHandle::open_with_perf(

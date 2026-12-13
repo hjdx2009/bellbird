@@ -194,24 +194,53 @@ private fun readBackendManifest(manifestFile: File): BackendManifest {
     return BackendManifest(stamp, genDir, entries, corrupted = false, legacyFlat = legacyFlat)
 }
 
-private fun readOwnedGens(backendDir: File): Set<String> {
+private data class OwnedGensRecord(
+    val exists: Boolean,
+    val gens: Map<String, String>, // genDirName -> stamp (verified genDirName == generationDirName(stamp))
+    val corrupted: Boolean,
+)
+
+private fun readOwnedGens(backendDir: File): OwnedGensRecord {
     val ownerFile = File(backendDir, ACCEL_OWNED_GENS_NAME)
-    if (!ownerFile.exists() || !ownerFile.isFile || isSymlink(ownerFile)) {
-        return emptySet()
+    if (!ownerFile.exists()) {
+        return OwnedGensRecord(exists = false, gens = emptyMap(), corrupted = false)
     }
-    return try {
+    if (!ownerFile.isFile || isSymlink(ownerFile)) {
+        return OwnedGensRecord(exists = true, gens = emptyMap(), corrupted = true)
+    }
+    val lines = try {
         ownerFile.readLines()
-            .map { it.trim() }
-            .filter { GEN_DIR_REGEX.matches(it) }
-            .toSet()
     } catch (_: IOException) {
-        emptySet()
+        return OwnedGensRecord(exists = true, gens = emptyMap(), corrupted = true)
     }
+    val out = linkedMapOf<String, String>()
+    for (raw in lines) {
+        if (raw.isBlank()) continue
+        val parts = raw.split('\t')
+        if (parts.size != 2) {
+            return OwnedGensRecord(exists = true, gens = emptyMap(), corrupted = true)
+        }
+        val gen = parts[0].trim()
+        val stamp = parts[1].trim()
+        if (
+            !GEN_DIR_REGEX.matches(gen) ||
+            stamp.isEmpty() ||
+            stamp == INCOMPLETE_STAMP ||
+            gen != generationDirName(stamp) ||
+            out.containsKey(gen)
+        ) {
+            return OwnedGensRecord(exists = true, gens = emptyMap(), corrupted = true)
+        }
+        out[gen] = stamp
+    }
+    return OwnedGensRecord(exists = true, gens = out, corrupted = false)
 }
 
-private fun writeOwnedGensAtomic(backendDir: File, gens: Set<String>): Boolean {
+private fun writeOwnedGensAtomic(backendDir: File, gens: Map<String, String>): Boolean {
     val ownerFile = File(backendDir, ACCEL_OWNED_GENS_NAME)
-    val valid = gens.filter { GEN_DIR_REGEX.matches(it) }.sorted()
+    val valid = gens.entries
+        .filter { (g, s) -> GEN_DIR_REGEX.matches(g) && s.isNotEmpty() && s != INCOMPLETE_STAMP && g == generationDirName(s) }
+        .sortedBy { it.key }
     if (valid.isEmpty()) {
         return deleteIfExists(ownerFile)
     }
@@ -219,8 +248,15 @@ private fun writeOwnedGensAtomic(backendDir: File, gens: Set<String>): Boolean {
         backendDir,
         ownerFile,
         "$ACCEL_OWNED_GENS_NAME.tmp",
-        valid.joinToString("\n") + "\n",
+        valid.joinToString("\n") { (g, s) -> "$g\t$s" } + "\n",
     )
+}
+
+private fun matchesVerifiedEntry(file: File, entry: StagedEntry): Boolean {
+    return file.isFile &&
+        !isSymlink(file) &&
+        file.length() == entry.bytes &&
+        sha256Hex(file) == entry.sha256
 }
 
 private fun writeTextAtomic(dir: File, targetFile: File, tmpName: String, content: String): Boolean {
@@ -342,21 +378,32 @@ private fun deleteBackendTreeManaged(backendDir: File): Boolean {
     val manifestFile = File(backendDir, ACCEL_BACKEND_MANIFEST_NAME)
     val ownerFile = File(backendDir, ACCEL_OWNED_GENS_NAME)
     val prev = readBackendManifest(manifestFile)
+    val ownerRec = readOwnedGens(backendDir)
 
     // Strict ownership separation:
-    // 1. Only delete generation directories explicitly tracked in `.accel_owned_gens` or `prev.genDir`
-    //    (NEVER touch arbitrary user directories even if their name matches `gen_<16hex>`).
-    // 2. Only delete flat root files if migrating/cleaning an intact pre-generation `legacyFlat`
-    //    manifest (NEVER add generation-scoped asset names to the backend root deletion set, so
-    //    user files in `accel/<backend>/<same-name>` always survive revocation and failure!).
-    val ownedGens = buildSet {
-        addAll(readOwnedGens(backendDir))
-        if (!prev.corrupted && GEN_DIR_REGEX.matches(prev.genDir)) {
-            add(prev.genDir)
+    // 1. Only delete generation directories backed by an INTACT stamp-bound `.accel_owned_gens`
+    //    entry or an INTACT stamp-verified `prev.genDir` (if `.accel_owned_gens` is corrupted,
+    //    NEVER delete any directory from partial/corrupted lines!).
+    // 2. Forbid `legacyFlat` downgrade whenever `.accel_owned_gens` exists; and even for genuine
+    //    pre-generation `legacyFlat` cleanup, verify BOTH exact length AND SHA-256 before deleting!
+    val ownedGens: Set<String> = if (ownerRec.corrupted) {
+        emptySet()
+    } else {
+        buildSet {
+            addAll(ownerRec.gens.keys)
+            if (
+                !prev.corrupted &&
+                !prev.legacyFlat &&
+                prev.stamp.isNotEmpty() &&
+                prev.stamp != INCOMPLETE_STAMP &&
+                prev.genDir == generationDirName(prev.stamp)
+            ) {
+                add(prev.genDir)
+            }
         }
     }
-    val legacyFlatOwnedFiles: Set<String> =
-        if (!prev.corrupted && prev.legacyFlat) prev.entries.keys else emptySet()
+    val legacyFlatOwnedEntries: Map<String, StagedEntry> =
+        if (!ownerRec.exists && !prev.corrupted && prev.legacyFlat) prev.entries else emptyMap()
 
     backendDir.listFiles()?.forEach { child ->
         if (
@@ -367,13 +414,16 @@ private fun deleteBackendTreeManaged(backendDir: File): Boolean {
             if (!isSymlink(child)) child.delete()
         } else if (child.name in ownedGens && child.isDirectory && !isSymlink(child)) {
             if (!deleteManagedGenDir(child)) ok = false
-        } else if (child.name in legacyFlatOwnedFiles && child.isFile && !isSymlink(child)) {
-            if (!child.delete()) ok = false
+        } else {
+            val legacyEntry = legacyFlatOwnedEntries[child.name]
+            if (legacyEntry != null && matchesVerifiedEntry(child, legacyEntry)) {
+                if (!child.delete()) ok = false
+            }
         }
     }
     if (ok) {
         if (!deleteIfExists(manifestFile)) ok = false
-        if (!deleteIfExists(ownerFile)) ok = false
+        if (!ownerRec.corrupted && !deleteIfExists(ownerFile)) ok = false
         if (backendDir.list()?.isEmpty() == true) {
             backendDir.delete()
         }
@@ -577,10 +627,23 @@ internal fun syncAccelAssets(
 
         val manifestFile = File(backendDir, ACCEL_BACKEND_MANIFEST_NAME)
         val prev = readBackendManifest(manifestFile)
-        val priorOwnedGens = buildSet {
-            addAll(readOwnedGens(backendDir))
-            if (!prev.corrupted && GEN_DIR_REGEX.matches(prev.genDir)) {
-                add(prev.genDir)
+        val ownerRec = readOwnedGens(backendDir)
+        if (ownerRec.corrupted) {
+            return@synchronized failClosed(
+                "Corrupted .accel_owned_gens for '$backend'; preserving user files and failing closed to CPU",
+                normalized.keys,
+            )
+        }
+        val priorOwnedGens = linkedMapOf<String, String>().apply {
+            putAll(ownerRec.gens)
+            if (
+                !prev.corrupted &&
+                !prev.legacyFlat &&
+                prev.stamp.isNotEmpty() &&
+                prev.stamp != INCOMPLETE_STAMP &&
+                prev.genDir == generationDirName(prev.stamp)
+            ) {
+                put(prev.genDir, prev.stamp)
             }
         }
         val activeSet = sortedAssets.toSet()
@@ -609,15 +672,15 @@ internal fun syncAccelAssets(
         }
 
         // Refuse to overwrite/delete an existing generation directory that Bellbird does NOT own!
-        if (genDir.exists() && genName !in priorOwnedGens) {
+        if (genDir.exists() && !priorOwnedGens.containsKey(genName)) {
             return@synchronized failClosed(
                 "Refusing to overwrite unowned directory $backend/$genName; failing closed to CPU",
                 normalized.keys,
             )
         }
 
-        // Record generation ownership + INCOMPLETE manifest BEFORE creating/mutating `genDir`.
-        val updatedOwnedGens = priorOwnedGens + genName
+        // Record stamp-bound generation ownership + INCOMPLETE manifest BEFORE creating/mutating `genDir`.
+        val updatedOwnedGens = LinkedHashMap(priorOwnedGens).apply { put(genName, currentStamp) }
         if (!writeOwnedGensAtomic(backendDir, updatedOwnedGens)) {
             return@synchronized failClosed(
                 "Failed to record generation ownership for '$backend'; failing closed to CPU",
@@ -700,18 +763,19 @@ internal fun syncAccelAssets(
         }
 
         // Phase 4: Prune ONLY previously Bellbird-owned obsolete `gen_*` dirs (and intact legacyFlat
-        // root entries on one-time upgrade), strictly preserving user files and unowned dirs!
-        for (oldGen in priorOwnedGens - genName) {
+        // root entries ONLY when no `.accel_owned_gens` existed AND exact length+SHA-256 match!),
+        // strictly preserving user files and unowned dirs!
+        for (oldGen in priorOwnedGens.keys - genName) {
             val oldDir = File(backendDir, oldGen)
             if (oldDir.isDirectory && !isSymlink(oldDir)) {
                 deleteManagedGenDir(oldDir)
             }
         }
-        writeOwnedGensAtomic(backendDir, setOf(genName))
-        if (!prev.corrupted && prev.legacyFlat) {
-            for (legacyName in prev.entries.keys) {
+        writeOwnedGensAtomic(backendDir, mapOf(genName to currentStamp))
+        if (!ownerRec.exists && !prev.corrupted && prev.legacyFlat) {
+            for ((legacyName, legacyEntry) in prev.entries) {
                 val legacyFile = File(backendDir, legacyName)
-                if (legacyFile.isFile && !isSymlink(legacyFile)) {
+                if (matchesVerifiedEntry(legacyFile, legacyEntry)) {
                     legacyFile.delete()
                 }
             }

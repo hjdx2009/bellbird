@@ -590,7 +590,7 @@ inline bool normalize_qnn_sdk_version(
 
 struct OnnxCtxMetadata {
     int64_t ir_version = 0;
-    bool has_ep_context = false;
+    size_t ep_context_count = 0;
     std::set<std::string> ep_sdk_versions;
     std::set<std::string> external_refs;
 };
@@ -797,20 +797,19 @@ inline bool scan_node_proto(const uint8_t* data, size_t len, OnnxCtxMetadata* me
         }
     }
     if (op_type == "EPContext") {
-        meta->has_ep_context = true;
+        meta->ep_context_count += 1;
         if (!has_embed_mode || embed_mode == 0) {
             if (!has_ctx_str || ctx_len == 0 || ctx_len > 256) return false;
             meta->external_refs.insert(std::string(reinterpret_cast<const char*>(ctx_ptr), ctx_len));
         }
-        if (has_sdk_str) {
-            if (sdk_len == 0 || sdk_len > 128) return false;
-            std::string norm_sdk;
-            if (!normalize_qnn_sdk_version(
-                    std::string(reinterpret_cast<const char*>(sdk_ptr), sdk_len), &norm_sdk)) {
-                return false;
-            }
-            meta->ep_sdk_versions.insert(norm_sdk);
+        // Every single EPContext node MUST declare a valid, parseable `ep_sdk_version`.
+        if (!has_sdk_str || sdk_len == 0 || sdk_len > 128) return false;
+        std::string norm_sdk;
+        if (!normalize_qnn_sdk_version(
+                std::string(reinterpret_cast<const char*>(sdk_ptr), sdk_len), &norm_sdk)) {
+            return false;
         }
+        meta->ep_sdk_versions.insert(norm_sdk);
     }
     return true;
 }
@@ -1114,31 +1113,36 @@ inline bool verify_precompiled_bundle_manifest(
             }
             return false;
         }
-        if (meta.has_ep_context) {
-            if (meta.ep_sdk_versions.size() != 1) {
-                if (err_out) {
-                    *err_out = "accel_bundle_manifest.json: graph '" + ctx_fname +
-                               "' missing or ambiguous EPContext.ep_sdk_version";
-                }
-                return false;
+        if (meta.ep_context_count == 0) {
+            if (err_out) {
+                *err_out = "accel_bundle_manifest.json: graph '" + ctx_fname +
+                           "' contains zero EPContext nodes (refusing non-QNN ONNX as ctx bundle)";
             }
-            const std::string& actual_sdk = *meta.ep_sdk_versions.begin();
-            int amaj = 0, amin = 0;
-            if (!normalize_qnn_sdk_version(actual_sdk, nullptr, &amaj, &amin)) {
-                if (err_out) *err_out = "accel_bundle_manifest.json: unrecognized actual ep_sdk_version";
-                return false;
+            return false;
+        }
+        if (meta.ep_sdk_versions.size() != 1) {
+            if (err_out) {
+                *err_out = "accel_bundle_manifest.json: graph '" + ctx_fname +
+                           "' missing or ambiguous EPContext.ep_sdk_version";
             }
-            if (is_lm_sg && amaj == 2 && amin == 53) {
-                if (err_out) *err_out = "accel_bundle_manifest.json: graph '" + ctx_fname + "' uses known-broken QNN 2.53.x SDK";
-                return false;
+            return false;
+        }
+        const std::string& actual_sdk = *meta.ep_sdk_versions.begin();
+        int amaj = 0, amin = 0;
+        if (!normalize_qnn_sdk_version(actual_sdk, nullptr, &amaj, &amin)) {
+            if (err_out) *err_out = "accel_bundle_manifest.json: unrecognized actual ep_sdk_version";
+            return false;
+        }
+        if (is_lm_sg && amaj == 2 && amin == 53) {
+            if (err_out) *err_out = "accel_bundle_manifest.json: graph '" + ctx_fname + "' uses known-broken QNN 2.53.x SDK";
+            return false;
+        }
+        if (actual_sdk != expected_sg_sdk) {
+            if (err_out) {
+                *err_out = "accel_bundle_manifest.json: graph '" + ctx_fname + "' actual ep_sdk_version=" +
+                           actual_sdk + " conflicts with manifest=" + expected_sg_sdk;
             }
-            if (actual_sdk != expected_sg_sdk) {
-                if (err_out) {
-                    *err_out = "accel_bundle_manifest.json: graph '" + ctx_fname + "' actual ep_sdk_version=" +
-                               actual_sdk + " conflicts with manifest=" + expected_sg_sdk;
-                }
-                return false;
-            }
+            return false;
         }
         required_external_refs.insert(meta.external_refs.begin(), meta.external_refs.end());
         return true;

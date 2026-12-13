@@ -1103,10 +1103,14 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
             return VOICE_ACCEL_ERR_RUNTIME;
         }
 
-        const bool isolated_cache_dir = (!cdir.empty() && cdir != rdir);
-        const std::string cdir_manifest = cdir.empty() ? std::string() : join_path(cdir, "accel_bundle_manifest.json");
+        if (cdir.empty()) {
+            set_global_error("voice_accel_open_v3: empty cache_dir is not permitted");
+            return VOICE_ACCEL_ERR_INVALID;
+        }
+        const bool isolated_cache_dir = (cdir != rdir);
+        const std::string cdir_manifest = join_path(cdir, "accel_bundle_manifest.json");
         const std::string rdir_manifest = join_path(rdir, "accel_bundle_manifest.json");
-        const std::string cdir_ctx = cdir.empty() ? std::string() : join_path(cdir, sg + ".ctx.onnx");
+        const std::string cdir_ctx = join_path(cdir, sg + ".ctx.onnx");
         const std::string rt_ctx = join_path(rdir, sg + ".ctx.onnx");
 
         // Manifest-verified precompiled `.ctx.onnx` ALWAYS takes strict priority.
@@ -1114,7 +1118,7 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
         // `cacheDir/accel/qnn/gen_<hash>`), NEVER fall back to scanning `runtime_dir` for stale graphs!
         std::string load_path;
         std::string pf16_path;
-        const bool has_precompiled_cdir = (!cdir.empty() && (file_nonempty(cdir_manifest) || file_nonempty(cdir_ctx)));
+        const bool has_precompiled_cdir = (file_nonempty(cdir_manifest) || file_nonempty(cdir_ctx));
         const bool has_precompiled_rdir = (!isolated_cache_dir && (file_nonempty(rdir_manifest) || file_nonempty(rt_ctx)));
 
         if (has_precompiled_cdir || has_precompiled_rdir) {

@@ -239,15 +239,50 @@ int main() {
     ::unlink((bdir + "/" + bin_name).c_str());
 
     // 3f. TensorProto EXTERNAL `.onnx.data` inside a NESTED subgraph attribute `g` MUST be caught!
+    //     And a graph with ZERO EPContext nodes OR 2 EPContext nodes where one omits `ep_sdk_version` MUST FAIL!
     const std::string ext_data = sg + ".onnx.data";
     std::string inner_entry = pb_bytes(1, "location") + pb_bytes(2, ext_data);
     std::string inner_tensor = pb_bytes(13, inner_entry) + pb_int(14, 1);
     std::string inner_graph = pb_bytes(5, inner_tensor);
     std::string attr_g = pb_bytes(1, "body") + pb_bytes(6, inner_graph);
     std::string outer_node = pb_bytes(4, "If") + pb_bytes(5, attr_g);
-    std::string outer_model = pb_int(1, 10) + pb_bytes(7, pb_bytes(1, outer_node));
-    write_file(bdir + "/" + ctx_name, outer_model);
+    std::string ep_node_ok =
+        pb_bytes(4, "EPContext") +
+        pb_bytes(5, pb_bytes(1, "embed_mode") + pb_int(3, 1)) +
+        pb_bytes(5, pb_bytes(1, "ep_cache_context") + pb_bytes(4, "embedded")) +
+        pb_bytes(5, pb_bytes(1, "ep_sdk_version") + pb_bytes(4, "v2.48.40.260702151143"));
+    std::string ep_node_nosdk =
+        pb_bytes(4, "EPContext") +
+        pb_bytes(5, pb_bytes(1, "embed_mode") + pb_int(3, 1)) +
+        pb_bytes(5, pb_bytes(1, "ep_cache_context") + pb_bytes(4, "embedded"));
+    // 0 EPContext nodes -> MUST FAIL even if manifest lists all external data!
+    std::string no_ep_model = pb_int(1, 10) + pb_bytes(7, pb_bytes(1, outer_node));
+    write_file(bdir + "/" + ctx_name, no_ep_model);
     write_file(bdir + "/" + ext_data, "NESTED_EXTERNAL_DATA");
+    {
+        const std::string c_sha = voice_qnn::sha256_file_hex(bdir + "/" + ctx_name);
+        const std::string d_sha = voice_qnn::sha256_file_hex(bdir + "/" + ext_data);
+        const std::string m =
+            "{\"schema_version\":1,\"runtime_abi\":3,\"backend_id\":\"qnn\",\"target_tag\":\"qnn:v79\","
+            "\"model_fp\":\"" + fp_hex + "\"," + copts_ok + ","
+            "\"subgraphs\":{\"" + sg + "\":{\"files\":{\"" + ctx_name + "\":\"" + c_sha + "\",\"" +
+            ext_data + "\":\"" + d_sha + "\"}}}}";
+        write_file(bdir + "/accel_bundle_manifest.json", m);
+        assert(!voice_qnn::verify_precompiled_bundle_manifest(
+            bdir, fp, "qnn", "qnn:v79", sg, ctx_name, "", &merr));
+    }
+    // 2 EPContext nodes where 2nd omits `ep_sdk_version` -> MUST FAIL!
+    std::string partial_ep_model =
+        pb_int(1, 10) + pb_bytes(7, pb_bytes(1, ep_node_ok) + pb_bytes(1, ep_node_nosdk));
+    write_file(bdir + "/" + ctx_name, partial_ep_model);
+    {
+        voice_qnn::OnnxCtxMetadata partial_meta;
+        assert(!voice_qnn::inspect_onnx_ctx_file(bdir + "/" + ctx_name, &partial_meta, &merr));
+    }
+    // Valid EPContext + nested `If` subgraph with external tensor -> missing ext_data FAILS, present PASSES!
+    std::string outer_model =
+        pb_int(1, 10) + pb_bytes(7, pb_bytes(1, ep_node_ok) + pb_bytes(1, outer_node));
+    write_file(bdir + "/" + ctx_name, outer_model);
     const std::string ext_ctx_sha = voice_qnn::sha256_file_hex(bdir + "/" + ctx_name);
     const std::string ext_data_sha = voice_qnn::sha256_file_hex(bdir + "/" + ext_data);
     const std::string ext_missing =
@@ -273,11 +308,12 @@ int main() {
         const std::string big_path = bdir + "/" + big_name;
         const size_t payload_sz = 72u * 1024u * 1024u;
         std::string attr_embed = pb_bytes(1, "embed_mode") + pb_int(3, 1);
+        std::string attr_sdk = pb_bytes(1, "ep_sdk_version") + pb_bytes(4, "v2.42.0.251225135753");
         std::string attr_ctx_hdr =
             pb_bytes(1, "ep_cache_context") + pb_varint((4u << 3) | 2u) + pb_varint(payload_sz);
         const size_t attr_ctx_total = attr_ctx_hdr.size() + payload_sz;
         std::string node_prefix =
-            pb_bytes(4, "EPContext") + pb_bytes(5, attr_embed) +
+            pb_bytes(4, "EPContext") + pb_bytes(5, attr_embed) + pb_bytes(5, attr_sdk) +
             pb_varint((5u << 3) | 2u) + pb_varint(attr_ctx_total) + attr_ctx_hdr;
         const size_t node_total = node_prefix.size() + payload_sz;
         std::string graph_prefix = pb_varint((1u << 3) | 2u) + pb_varint(node_total) + node_prefix;
