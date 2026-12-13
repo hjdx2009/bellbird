@@ -59,8 +59,11 @@ class VoiceRecorder(
                 return Result.failure(IllegalStateException("Device microphone does not support 16kHz mono PCM"))
             }
             val bufferBytes = (minBufBytes * 2).coerceAtLeast(SAMPLE_RATE * 2 / 4) // >= 250ms
-            val record = createAudioRecord(bufferBytes)
-                ?: return Result.failure(IllegalStateException("Failed to initialize AudioRecord"))
+            val record = try {
+                createAudioRecord(bufferBytes)
+            } catch (e: Exception) {
+                return Result.failure(e)
+            } ?: return Result.failure(IllegalStateException("Failed to initialize AudioRecord"))
 
             stopRequested.set(false)
             cancelled.set(false)
@@ -73,7 +76,22 @@ class VoiceRecorder(
                 captureLoop(record)
             }, "BellbirdVoiceRecord")
             activeThread = worker
-            worker.start()
+            try {
+                worker.start()
+            } catch (e: Throwable) {
+                activeRecord = null
+                activeThread = null
+                recording = false
+                capturedSamples = ShortArray(0)
+                try {
+                    record.release()
+                } catch (_: Exception) {
+                    // Best-effort cleanup
+                }
+                return Result.failure(
+                    if (e is Exception) e else IllegalStateException("Failed to start capture thread", e),
+                )
+            }
             return Result.success(Unit)
         }
     }
@@ -116,6 +134,29 @@ class VoiceRecorder(
             capturedLength = 0
             capturedSamples = ShortArray(0)
             return DecodedPcm(out, SAMPLE_RATE)
+        }
+    }
+
+    /**
+     * Non-blocking cancellation safe to call from Android UI lifecycle callbacks (`onPause` /
+     * `onDestroy`) without risking an ANR from joining the capture thread on the main thread.
+     */
+    fun cancelAsync() {
+        val shouldEmit: Boolean
+        synchronized(lock) {
+            shouldEmit = recording || activeThread != null
+            cancelled.set(true)
+            stopRequested.set(true)
+            try {
+                activeRecord?.stop()
+            } catch (_: Exception) {
+                // Best-effort unblock of blocking AudioRecord.read
+            }
+            capturedLength = 0
+            capturedSamples = ShortArray(0)
+        }
+        if (shouldEmit) {
+            emit("cancelled", 0, -60.0, 0.0, false)
         }
     }
 
@@ -181,6 +222,9 @@ class VoiceRecorder(
         var limitReached = false
         var lastProgressAt = 0L
         try {
+            if (stopRequested.get()) {
+                return
+            }
             record.startRecording()
             emit("recording", 0, -60.0, 0.0, false)
 
@@ -245,6 +289,15 @@ class VoiceRecorder(
                 emit("error", 0, -60.0, 0.0, false)
             }
         } finally {
+            // Detach activeRecord under lock BEFORE calling stop()/release() so a concurrent
+            // stop()/cancel() can never call activeRecord.stop() concurrently with release().
+            val finalElapsedMs: Int
+            synchronized(lock) {
+                activeRecord = null
+                activeThread = null
+                recording = false
+                finalElapsedMs = (capturedLength.toLong() * 1_000L / SAMPLE_RATE.toLong()).toInt()
+            }
             try {
                 if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                     record.stop()
@@ -256,13 +309,6 @@ class VoiceRecorder(
                 record.release()
             } catch (_: Exception) {
                 // Best-effort cleanup
-            }
-            val finalElapsedMs: Int
-            synchronized(lock) {
-                activeRecord = null
-                activeThread = null
-                recording = false
-                finalElapsedMs = (capturedLength.toLong() * 1_000L / SAMPLE_RATE.toLong()).toInt()
             }
             if (!cancelled.get() && !limitReached) {
                 emit("stopped", finalElapsedMs, -60.0, 0.0, false)

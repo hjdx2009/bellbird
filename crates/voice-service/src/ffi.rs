@@ -127,6 +127,17 @@ fn format_voice_info_json(v: &VoiceInfo) -> String {
     )
 }
 
+fn format_custom_voice_json(v: &voice_models::voice_store::StoredVoiceMeta) -> String {
+    format!(
+        "{{\"voice_id\":\"{}\",\"display_name\":\"{}\",\"language_tag\":\"{}\",\"preview_text\":\"{}\",\"created_at_ms\":{}}}",
+        escape_json(&v.voice_id),
+        escape_json(&v.display_name),
+        escape_json(&v.language_tag),
+        escape_json(&v.preview_text),
+        v.created_at_ms,
+    )
+}
+
 #[no_mangle]
 pub extern "C" fn voice_list_voices_json() -> *mut c_char {
     let voices = list_voices();
@@ -352,14 +363,7 @@ pub extern "C" fn bellbird_list_custom_voices_json() -> *mut c_char {
         if idx > 0 {
             json.push(',');
         }
-        json.push_str(&format!(
-            "{{\"voice_id\":\"{}\",\"display_name\":\"{}\",\"language_tag\":\"{}\",\"preview_text\":\"{}\",\"created_at_ms\":{}}}",
-            escape_json(&v.voice_id),
-            escape_json(&v.display_name),
-            escape_json(&v.language_tag),
-            escape_json(&v.preview_text),
-            v.created_at_ms,
-        ));
+        json.push_str(&format_custom_voice_json(v));
     }
     json.push(']');
     match CString::new(json) {
@@ -416,7 +420,7 @@ pub unsafe extern "C" fn bellbird_create_voice_from_pcm(
     };
     let pcm = std::slice::from_raw_parts(pcm_samples, sample_count);
     match create_voice_from_pcm(&name, pcm, sample_rate, lang.as_deref(), &tok) {
-        Ok(info) => match CString::new(format_voice_info_json(&info)) {
+        Ok(meta) => match CString::new(format_custom_voice_json(&meta)) {
             Ok(c) => {
                 *out_voice_json = c.into_raw();
                 VoiceStatus::Ok
@@ -468,7 +472,7 @@ pub unsafe extern "C" fn bellbird_rename_custom_voice(
         Err(st) => return st,
     };
     match rename_custom_voice(&id, &name) {
-        Ok(info) => match CString::new(format_voice_info_json(&info)) {
+        Ok(meta) => match CString::new(format_custom_voice_json(&meta)) {
             Ok(c) => {
                 *out_voice_json = c.into_raw();
                 VoiceStatus::Ok

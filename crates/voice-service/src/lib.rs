@@ -160,12 +160,12 @@ pub fn init_engine(source: ModelSource, cache_dir: String) -> Result<(), TtsErro
     };
 
     // Apply any voices_dir configured prior to init_engine so persisted characters load immediately.
-    if let Some(dir) = GLOBAL_VOICES_DIR
+    let applied_voices_dir = GLOBAL_VOICES_DIR
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .clone()
-    {
-        let _ = pipeline.set_voices_dir(&dir);
+        .clone();
+    if let Some(ref dir) = applied_voices_dir {
+        pipeline.set_voices_dir(dir)?;
     }
 
     let engine = EngineState {
@@ -176,6 +176,17 @@ pub fn init_engine(source: ModelSource, cache_dir: String) -> Result<(), TtsErro
     };
     if let Err(loser) = GLOBAL_ENGINE.set(engine) {
         return check_source(current_engine()?, &loser.source);
+    }
+    // Close the init_engine vs concurrent set_voices_dir race: if another thread updated
+    // GLOBAL_VOICES_DIR between our snapshot above and GLOBAL_ENGINE.set, apply it now.
+    let latest_voices_dir = GLOBAL_VOICES_DIR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if latest_voices_dir != applied_voices_dir {
+        if let Some(dir) = latest_voices_dir {
+            current_engine()?.pipeline.set_voices_dir(&dir)?;
+        }
     }
     Ok(())
 }
@@ -239,7 +250,7 @@ pub fn create_voice_from_pcm(
     sample_rate: u32,
     language_tag: Option<&str>,
     cancel: &CancelToken,
-) -> Result<VoiceInfo, TtsError> {
+) -> Result<StoredVoiceMeta, TtsError> {
     let eng = current_engine()?;
     eng.pipeline
         .create_voice_from_pcm(display_name, pcm_i16, sample_rate, language_tag, cancel)
@@ -252,7 +263,10 @@ pub fn delete_custom_voice(voice_id: &str) -> Result<bool, TtsError> {
 }
 
 /// Rename a persisted custom character voice by ID.
-pub fn rename_custom_voice(voice_id: &str, display_name: &str) -> Result<VoiceInfo, TtsError> {
+pub fn rename_custom_voice(
+    voice_id: &str,
+    display_name: &str,
+) -> Result<StoredVoiceMeta, TtsError> {
     let eng = current_engine()?;
     eng.pipeline.rename_custom_voice(voice_id, display_name)
 }

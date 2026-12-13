@@ -6,7 +6,7 @@
 //! persisted voices survive app upgrades and seamlessly work across CPU and QNN HTP backends.
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,6 +20,10 @@ const BBVOICE_VERSION: u32 = 1;
 const BBVOICE_HEADER_LEN: usize = 32;
 const MAX_META_JSON_BYTES: usize = 16 * 1024;
 const MAX_STORED_PATCHES: usize = 64;
+const MAX_PATCH_SIZE: usize = 64;
+const MAX_FEAT_DIM: usize = 1024;
+/// Hard ceiling on `.bbvoice` file size read from disk (256 KiB; typical 32-patch voice is ~16 KiB).
+pub const MAX_BBVOICE_FILE_BYTES: usize = 256 * 1024;
 
 /// Maximum number of persisted custom voices allowed per device store.
 pub const MAX_CUSTOM_VOICES: usize = 32;
@@ -111,11 +115,15 @@ fn f32_to_f16(value: f32) -> u16 {
     let h_exp = ((unbiased + 15) as u16) << 10;
     let h_frac = (frac >> 13) as u16;
     let rem = frac & 0x1FFF;
-    let mut res = sign | h_exp | h_frac;
-    if rem > 0x1000 || (rem == 0x1000 && (res & 1) != 0) {
-        res = res.wrapping_add(1);
+    let mut mag = h_exp | h_frac;
+    if rem > 0x1000 || (rem == 0x1000 && (mag & 1) != 0) {
+        mag = mag.wrapping_add(1);
     }
-    res
+    if mag >= 0x7C00 {
+        // Finite f32 in [65520.0, 65536.0) must clamp to max finite f16, never ±Inf.
+        mag = 0x7BFF;
+    }
+    sign | mag
 }
 
 fn crc32_ieee(bytes: &[u8]) -> u32 {
@@ -132,9 +140,11 @@ fn crc32_ieee(bytes: &[u8]) -> u32 {
 
 /// Validate a custom `voice_id` so it is strictly safe as a filename stem (no path traversal).
 pub fn is_valid_custom_voice_id(id: &str) -> bool {
+    const PREFIX: &str = "custom_";
     let len = id.len();
-    (3..=48).contains(&len)
-        && id.starts_with("custom_")
+    len > PREFIX.len()
+        && len <= 48
+        && id.starts_with(PREFIX)
         && id
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
@@ -224,14 +234,42 @@ pub fn encode_bbvoice(record: &StoredVoiceRecord) -> Result<Vec<u8>, TtsError> {
         }
     }
 
+    if record.patch_size == 0
+        || record.patch_size > MAX_PATCH_SIZE
+        || record.feat_dim == 0
+        || record.feat_dim > MAX_FEAT_DIM
+    {
+        return Err(TtsError::InvalidArgument(
+            "voice patch dimensions out of supported bounds".into(),
+        ));
+    }
+    let patch_size_u16 = u16::try_from(record.patch_size)
+        .map_err(|_| TtsError::InvalidArgument("patch_size exceeds u16".into()))?;
+    let feat_dim_u16 = u16::try_from(record.feat_dim)
+        .map_err(|_| TtsError::InvalidArgument("feat_dim exceeds u16".into()))?;
+    let num_patches_u16 = u16::try_from(num_patches)
+        .map_err(|_| TtsError::InvalidArgument("num_patches exceeds u16".into()))?;
+
     let meta_bytes = serde_json::to_vec(&record.meta)
         .map_err(|e| TtsError::Internal(format!("serialize voice meta failed: {e}")))?;
     if meta_bytes.len() > MAX_META_JSON_BYTES {
         return Err(TtsError::InvalidArgument("voice metadata too large".into()));
     }
 
-    let latent_bytes = num_patches * pd * 2;
-    let mut payload = Vec::with_capacity(meta_bytes.len() + latent_bytes);
+    let latent_bytes = num_patches
+        .checked_mul(pd)
+        .and_then(|n| n.checked_mul(2))
+        .ok_or_else(|| TtsError::InvalidArgument("latent payload size overflow".into()))?;
+    let payload_len = meta_bytes
+        .len()
+        .checked_add(latent_bytes)
+        .ok_or_else(|| TtsError::InvalidArgument("bbvoice payload size overflow".into()))?;
+    if BBVOICE_HEADER_LEN.saturating_add(payload_len) > MAX_BBVOICE_FILE_BYTES {
+        return Err(TtsError::InvalidArgument(
+            "encoded .bbvoice exceeds maximum allowed size".into(),
+        ));
+    }
+    let mut payload = Vec::with_capacity(payload_len);
     payload.extend_from_slice(&meta_bytes);
     for p in &record.prompt_patches {
         for &v in p {
@@ -244,9 +282,9 @@ pub fn encode_bbvoice(record: &StoredVoiceRecord) -> Result<Vec<u8>, TtsError> {
     out.extend_from_slice(BBVOICE_MAGIC);
     out.extend_from_slice(&BBVOICE_VERSION.to_le_bytes());
     out.extend_from_slice(&record.arch_tag.to_le_bytes());
-    out.extend_from_slice(&(record.patch_size as u16).to_le_bytes());
-    out.extend_from_slice(&(record.feat_dim as u16).to_le_bytes());
-    out.extend_from_slice(&(num_patches as u16).to_le_bytes());
+    out.extend_from_slice(&patch_size_u16.to_le_bytes());
+    out.extend_from_slice(&feat_dim_u16.to_le_bytes());
+    out.extend_from_slice(&num_patches_u16.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(&crc.to_le_bytes());
@@ -256,6 +294,9 @@ pub fn encode_bbvoice(record: &StoredVoiceRecord) -> Result<Vec<u8>, TtsError> {
 }
 
 pub fn decode_bbvoice(bytes: &[u8]) -> Result<StoredVoiceRecord, TtsError> {
+    if bytes.len() > MAX_BBVOICE_FILE_BYTES {
+        return Err(TtsError::InvalidModel(".bbvoice exceeds maximum file size".into()));
+    }
     if bytes.len() < BBVOICE_HEADER_LEN || &bytes[0..8] != BBVOICE_MAGIC {
         return Err(TtsError::InvalidModel("invalid .bbvoice magic or truncated header".into()));
     }
@@ -269,10 +310,19 @@ pub fn decode_bbvoice(bytes: &[u8]) -> Result<StoredVoiceRecord, TtsError> {
     let patch_size = usize::from(u16::from_le_bytes(bytes[16..18].try_into().unwrap()));
     let feat_dim = usize::from(u16::from_le_bytes(bytes[18..20].try_into().unwrap()));
     let num_patches = usize::from(u16::from_le_bytes(bytes[20..22].try_into().unwrap()));
+    let reserved = u16::from_le_bytes(bytes[22..24].try_into().unwrap());
     let meta_len = u32::from_le_bytes(bytes[24..28].try_into().unwrap()) as usize;
     let stored_crc = u32::from_le_bytes(bytes[28..32].try_into().unwrap());
 
-    if num_patches == 0 || num_patches > MAX_STORED_PATCHES || meta_len > MAX_META_JSON_BYTES {
+    if reserved != 0
+        || patch_size == 0
+        || patch_size > MAX_PATCH_SIZE
+        || feat_dim == 0
+        || feat_dim > MAX_FEAT_DIM
+        || num_patches == 0
+        || num_patches > MAX_STORED_PATCHES
+        || meta_len > MAX_META_JSON_BYTES
+    {
         return Err(TtsError::InvalidModel("invalid .bbvoice bounds".into()));
     }
     let pd = patch_size
@@ -298,11 +348,13 @@ pub fn decode_bbvoice(bytes: &[u8]) -> Result<StoredVoiceRecord, TtsError> {
         return Err(TtsError::InvalidModel(".bbvoice CRC32 checksum mismatch".into()));
     }
 
-    let meta: StoredVoiceMeta = serde_json::from_slice(&payload[..meta_len])
+    let mut meta: StoredVoiceMeta = serde_json::from_slice(&payload[..meta_len])
         .map_err(|e| TtsError::InvalidModel(format!("corrupt .bbvoice metadata JSON: {e}")))?;
     if !is_valid_custom_voice_id(&meta.voice_id) {
         return Err(TtsError::InvalidModel("invalid voice_id inside .bbvoice".into()));
     }
+    meta.display_name = sanitize_voice_display_name(&meta.display_name)
+        .ok_or_else(|| TtsError::InvalidModel("empty display_name inside .bbvoice".into()))?;
 
     let raw_f16 = &payload[meta_len..];
     let mut prompt_patches = Vec::with_capacity(num_patches);
@@ -378,6 +430,23 @@ pub fn delete_bbvoice(dir: &Path, voice_id: &str) -> Result<bool, TtsError> {
     }
 }
 
+/// Read a `.bbvoice` file with a strict [`MAX_BBVOICE_FILE_BYTES`] upper bound to prevent OOM
+/// from malformed or oversized files on disk.
+pub fn read_bbvoice_bounded(path: &Path) -> Result<Vec<u8>, TtsError> {
+    let file = fs::File::open(path)
+        .map_err(|e| TtsError::Internal(format!("open .bbvoice failed: {e}")))?;
+    let mut buf = Vec::new();
+    file.take((MAX_BBVOICE_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| TtsError::Internal(format!("read .bbvoice failed: {e}")))?;
+    if buf.len() > MAX_BBVOICE_FILE_BYTES {
+        return Err(TtsError::InvalidModel(
+            ".bbvoice exceeds maximum allowed file size".into(),
+        ));
+    }
+    Ok(buf)
+}
+
 /// Load all valid `.bbvoice` records matching `(arch_tag, patch_size, feat_dim)` from `dir`.
 /// Corrupt or mismatched files are skipped safely so one bad file never breaks engine startup.
 pub fn load_all_bbvoices(
@@ -395,7 +464,7 @@ pub fn load_all_bbvoices(
         if path.extension().and_then(|s| s.to_str()) != Some("bbvoice") {
             continue;
         }
-        let Ok(bytes) = fs::read(&path) else {
+        let Ok(bytes) = read_bbvoice_bounded(&path) else {
             continue;
         };
         let Ok(rec) = decode_bbvoice(&bytes) else {
@@ -463,14 +532,32 @@ mod tests {
         bad[last] ^= 0x01;
         assert!(decode_bbvoice(&bad).is_err());
 
-        // Reject path-traversal voice IDs
+        // Reject bare prefix, path-traversal, and built-in voice IDs
+        assert!(!is_valid_custom_voice_id("custom_"));
         assert!(!is_valid_custom_voice_id("../evil"));
         assert!(!is_valid_custom_voice_id("voxcpm_default"));
         assert!(is_valid_custom_voice_id("custom_abc123"));
 
-        // Save, load, and delete roundtrip on disk
+        // Finite f32 values in [65520.0, 65536.0) must clamp to max finite f16, never ±Inf
+        for edge in [65520.0f32, 65535.0, -65520.0, -65535.0, 1e9, -1e9] {
+            let h = f32_to_f16(edge);
+            assert!(
+                f16_to_f32(h).is_finite(),
+                "f32_to_f16({edge}) produced non-finite {h:#x}"
+            );
+        }
+
+        // Reject non-zero reserved header bytes
+        let mut bad_reserved = encoded.clone();
+        bad_reserved[22] = 1;
+        assert!(decode_bbvoice(&bad_reserved).is_err());
+
+        // Save, load, and delete roundtrip on disk (including oversized file skip)
         save_bbvoice_atomic(&dir, &rec).expect("save ok");
         fs::write(dir.join("corrupt.bbvoice"), b"junk").unwrap();
+        let oversized_path = dir.join("custom_oversized.bbvoice");
+        fs::write(&oversized_path, vec![0u8; MAX_BBVOICE_FILE_BYTES + 16]).unwrap();
+        assert!(read_bbvoice_bounded(&oversized_path).is_err());
         let loaded = load_all_bbvoices(&dir, VOICE_ARCH_VOXCPM2, 4, 64);
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].meta.voice_id, "custom_narrator_01");

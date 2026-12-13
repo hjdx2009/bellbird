@@ -304,7 +304,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
         sample_rate: u32,
         language_tag: Option<&str>,
         cancel: &CancelToken,
-    ) -> Result<VoiceInfo, TtsError> {
+    ) -> Result<StoredVoiceMeta, TtsError> {
         if cancel.is_cancelled() {
             return Err(TtsError::Cancelled);
         }
@@ -384,21 +384,6 @@ impl VoicePipeline for VoxCpm15Pipeline {
             .unwrap_or("zh-CN")
             .to_owned();
         let preview_text = default_preview_text_for_lang(&lang);
-        let voice_id = generate_custom_voice_id();
-        let meta = StoredVoiceMeta {
-            voice_id: voice_id.clone(),
-            display_name: clean_name,
-            language_tag: lang,
-            preview_text,
-            created_at_ms: now_epoch_ms(),
-        };
-        let record = StoredVoiceRecord {
-            meta: meta.clone(),
-            arch_tag: VOICE_ARCH_VOXCPM2,
-            patch_size: dims.patch_size,
-            feat_dim: dims.feat_dim,
-            prompt_patches: patches.clone(),
-        };
 
         let _guard = self
             .custom_voice_lock
@@ -416,14 +401,36 @@ impl VoicePipeline for VoxCpm15Pipeline {
                 "maximum custom voices ({MAX_CUSTOM_VOICES}) reached"
             )));
         }
-        if let Some(dir) = self
-            .voices_dir
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
+        let voices_dir_guard = self.voices_dir.read().unwrap_or_else(|e| e.into_inner());
+        // Generate & deduplicate voice_id under custom_voice_lock so backward clock jumps
+        // across restarts can never collide with an existing custom voice in RAM or on disk.
+        let mut voice_id = generate_custom_voice_id();
+        while customs.iter().any(|v| v.voice_id == voice_id)
+            || self.voices.iter().any(|v| v.voice_id == voice_id)
+            || voices_dir_guard
+                .as_ref()
+                .is_some_and(|dir| dir.join(format!("{voice_id}.bbvoice")).exists())
         {
+            voice_id = generate_custom_voice_id();
+        }
+        let meta = StoredVoiceMeta {
+            voice_id: voice_id.clone(),
+            display_name: clean_name,
+            language_tag: lang,
+            preview_text,
+            created_at_ms: now_epoch_ms(),
+        };
+        let record = StoredVoiceRecord {
+            meta: meta.clone(),
+            arch_tag: VOICE_ARCH_VOXCPM2,
+            patch_size: dims.patch_size,
+            feat_dim: dims.feat_dim,
+            prompt_patches: patches.clone(),
+        };
+        if let Some(dir) = voices_dir_guard.as_ref() {
             save_bbvoice_atomic(dir, &record)?;
         }
+        drop(voices_dir_guard);
         self.shared.set_prompt(
             &voice_id,
             VoxCpmVoicePrompt {
@@ -433,7 +440,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
             },
         );
         customs.push(meta.clone());
-        Ok(record.to_voice_info())
+        Ok(meta)
     }
 
     fn delete_custom_voice(&self, voice_id: &str) -> Result<bool, TtsError> {
@@ -450,10 +457,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
             .custom_voices
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        let before = customs.len();
-        customs.retain(|v| v.voice_id != voice_id);
-        let removed_mem = customs.len() != before;
-        self.shared.remove_prompt(voice_id);
+        // Delete on disk BEFORE mutating in-memory state so I/O failures never cause memory/disk divergence.
         let removed_disk = if let Some(dir) = self
             .voices_dir
             .read()
@@ -464,6 +468,10 @@ impl VoicePipeline for VoxCpm15Pipeline {
         } else {
             false
         };
+        let before = customs.len();
+        customs.retain(|v| v.voice_id != voice_id);
+        let removed_mem = customs.len() != before;
+        self.shared.remove_prompt(voice_id);
         Ok(removed_mem || removed_disk)
     }
 
@@ -471,7 +479,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
         &self,
         voice_id: &str,
         display_name: &str,
-    ) -> Result<VoiceInfo, TtsError> {
+    ) -> Result<StoredVoiceMeta, TtsError> {
         if !is_valid_custom_voice_id(voice_id) {
             return Err(TtsError::InvalidArgument(format!(
                 "cannot rename non-custom voice_id: {voice_id}"
@@ -500,19 +508,13 @@ impl VoicePipeline for VoxCpm15Pipeline {
             .as_ref()
         {
             let path = dir.join(format!("{voice_id}.bbvoice"));
-            let bytes = std::fs::read(&path)
-                .map_err(|e| TtsError::Internal(format!("read .bbvoice for rename failed: {e}")))?;
+            let bytes = crate::voice_store::read_bbvoice_bounded(&path)?;
             let mut rec = decode_bbvoice(&bytes)?;
             rec.meta.display_name = updated_meta.display_name.clone();
             save_bbvoice_atomic(dir, &rec)?;
         }
         *entry = updated_meta.clone();
-        Ok(VoiceInfo {
-            voice_id: updated_meta.voice_id,
-            display_name: updated_meta.display_name,
-            language_tag: updated_meta.language_tag,
-            preview_text: updated_meta.preview_text,
-        })
+        Ok(updated_meta)
     }
 
     fn synthesize_stream(

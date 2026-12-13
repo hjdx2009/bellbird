@@ -29,7 +29,14 @@ impl<'a> StridedCausalConv1d<'a> {
     fn load(container: &'a QttsContainer, prefix: &str, stride: usize) -> Result<Self, TtsError> {
         let weight = FloatWeightView::from_qtts(container, &format!("{prefix}.weight"))?;
         let bias = container.tensor_f32_vec(&format!("{prefix}.bias"))?;
-        if weight.ndim != 3 || weight.shape[0] != bias.len() || weight.shape[2] < stride || stride == 0 {
+        if weight.ndim != 3
+            || weight.shape[0] == 0
+            || weight.shape[1] == 0
+            || weight.shape[2] == 0
+            || weight.shape[0] != bias.len()
+            || stride == 0
+            || weight.shape[2] < stride
+        {
             return Err(TtsError::InvalidModel(format!(
                 "invalid encoder conv at {prefix}: shape={:?} bias={} stride={stride}",
                 weight.shape,
@@ -262,7 +269,8 @@ impl<'a> AudioVaeEncoder<'a> {
             && container.tensor_bytes("audio_vae.encoder.fc_mu.weight").is_some()
     }
 
-    /// Lazily bind `AudioVAE V2` encoder views directly against the `mmap`'d `.qtts` container.
+    /// Lazily bind `AudioVAE V2` encoder views directly against the `mmap`'d `.qtts` container,
+    /// validating every layer's channel and stride invariants before any tensor computation runs.
     pub fn load(container: &'a QttsContainer, dims: &VoxCpm15Dims) -> Result<Self, TtsError> {
         if !Self::has_encoder_weights(container) {
             return Err(TtsError::InvalidModel(
@@ -270,7 +278,34 @@ impl<'a> AudioVaeEncoder<'a> {
                     .into(),
             ));
         }
+        if dims.encoder_rates.is_empty() || dims.encoder_dim == 0 || dims.feat_dim == 0 {
+            return Err(TtsError::InvalidModel(
+                "invalid AudioVAE encoder dimensions in model metadata".into(),
+            ));
+        }
+        let expected_hop = dims
+            .encoder_rates
+            .iter()
+            .try_fold(1usize, |acc, &r| (r > 0).then(|| acc.checked_mul(r)).flatten())
+            .ok_or_else(|| {
+                TtsError::InvalidModel("invalid or overflowing AudioVAE encoder_rates".into())
+            })?;
+        if expected_hop != dims.encoder_hop_length {
+            return Err(TtsError::InvalidModel(format!(
+                "AudioVAE encoder hop_length={} != product(encoder_rates)={expected_hop}",
+                dims.encoder_hop_length
+            )));
+        }
+
         let conv_in = StridedCausalConv1d::load(container, "audio_vae.encoder.block.0", 1)?;
+        if conv_in.c_in != 1 || conv_in.c_out != dims.encoder_dim {
+            return Err(TtsError::InvalidModel(format!(
+                "AudioVAE encoder conv_in shape mismatch: c_in={} c_out={} (expected 1 -> {})",
+                conv_in.c_in, conv_in.c_out, dims.encoder_dim
+            )));
+        }
+
+        let mut cur_c = conv_in.c_out;
         let mut stages = Vec::with_capacity(dims.encoder_rates.len());
         for (idx, &stride) in dims.encoder_rates.iter().enumerate() {
             let stage_prefix = format!("audio_vae.encoder.block.{}", idx + 1);
@@ -289,12 +324,37 @@ impl<'a> AudioVaeEncoder<'a> {
                 &format!("{stage_prefix}.block.2"),
                 RESUNIT_DILATIONS[2],
             )?;
+            for (u_idx, unit) in [&res0, &res1, &res2].iter().enumerate() {
+                if unit.snake1.alpha.len() != cur_c
+                    || unit.conv1_dw.channels != cur_c
+                    || unit.snake2.alpha.len() != cur_c
+                    || unit.conv2_pw.c_in != cur_c
+                    || unit.conv2_pw.c_out != cur_c
+                {
+                    return Err(TtsError::InvalidModel(format!(
+                        "AudioVAE encoder stage {idx} res_unit {u_idx} channel mismatch (expected {cur_c})"
+                    )));
+                }
+            }
             let snake_down = Snake1dParams::load(container, &format!("{stage_prefix}.block.3.alpha"))?;
+            if snake_down.alpha.len() != cur_c {
+                return Err(TtsError::InvalidModel(format!(
+                    "AudioVAE encoder stage {idx} snake_down channels={} != {cur_c}",
+                    snake_down.alpha.len()
+                )));
+            }
             let down_conv = StridedCausalConv1d::load(
                 container,
                 &format!("{stage_prefix}.block.4"),
                 stride,
             )?;
+            if down_conv.c_in != cur_c {
+                return Err(TtsError::InvalidModel(format!(
+                    "AudioVAE encoder stage {idx} down_conv c_in={} != {cur_c}",
+                    down_conv.c_in
+                )));
+            }
+            cur_c = down_conv.c_out;
             stages.push(EncoderStage {
                 res_units: [res0, res1, res2],
                 snake_down,
@@ -302,10 +362,10 @@ impl<'a> AudioVaeEncoder<'a> {
             });
         }
         let fc_mu = StridedCausalConv1d::load(container, "audio_vae.encoder.fc_mu", 1)?;
-        if fc_mu.c_out != dims.feat_dim {
+        if fc_mu.c_in != cur_c || fc_mu.c_out != dims.feat_dim {
             return Err(TtsError::InvalidModel(format!(
-                "AudioVAE encoder fc_mu c_out={} != feat_dim={}",
-                fc_mu.c_out, dims.feat_dim
+                "AudioVAE encoder fc_mu mismatch: {} -> {} (expected {} -> {})",
+                fc_mu.c_in, fc_mu.c_out, cur_c, dims.feat_dim
             )));
         }
 
@@ -338,12 +398,17 @@ impl<'a> AudioVaeEncoder<'a> {
             return Err(TtsError::Cancelled);
         }
 
-        let patch_samples = patch_size * self.hop_length;
+        let patch_samples = patch_size
+            .checked_mul(self.hop_length)
+            .ok_or_else(|| TtsError::InvalidArgument("patch_samples overflow".into()))?;
         let rem = pcm_mono.len() % patch_samples;
         let padded_len = if rem == 0 {
             pcm_mono.len()
         } else {
-            pcm_mono.len() + (patch_samples - rem)
+            pcm_mono
+                .len()
+                .checked_add(patch_samples - rem)
+                .ok_or_else(|| TtsError::InvalidArgument("padded audio length overflow".into()))?
         };
         let mut padded = vec![0.0f32; padded_len];
         padded[..pcm_mono.len()].copy_from_slice(pcm_mono);
@@ -351,7 +416,10 @@ impl<'a> AudioVaeEncoder<'a> {
         // Stem: [padded_len, 1] -> [padded_len, encoder_dim]
         let mut cur_t = padded_len;
         let mut cur_c = self.conv_in.c_out;
-        let mut cur = vec![0.0f32; cur_t * cur_c];
+        let stem_len = cur_t
+            .checked_mul(cur_c)
+            .ok_or_else(|| TtsError::InvalidArgument("encoder stem buffer overflow".into()))?;
+        let mut cur = vec![0.0f32; stem_len];
         self.conv_in.forward(pool, &padded, cur_t, &mut cur, cancel)?;
         drop(padded);
 
@@ -362,7 +430,9 @@ impl<'a> AudioVaeEncoder<'a> {
             if cancel.is_cancelled() {
                 return Err(TtsError::Cancelled);
             }
-            let cur_len = cur_t * cur_c;
+            let cur_len = cur_t
+                .checked_mul(cur_c)
+                .ok_or_else(|| TtsError::InvalidArgument("encoder stage buffer overflow".into()))?;
             if scratch_a.len() < cur_len {
                 scratch_a.resize(cur_len, 0.0);
                 scratch_b.resize(cur_len, 0.0);
@@ -376,7 +446,10 @@ impl<'a> AudioVaeEncoder<'a> {
             stage.snake_down.apply_inplace(pool, &mut cur, cur_t);
             let next_t = cur_t / stage.down_conv.stride;
             let next_c = stage.down_conv.c_out;
-            let mut next = vec![0.0f32; next_t * next_c];
+            let next_len = next_t
+                .checked_mul(next_c)
+                .ok_or_else(|| TtsError::InvalidArgument("encoder downsample buffer overflow".into()))?;
+            let mut next = vec![0.0f32; next_len];
             stage.down_conv.forward(pool, &cur, cur_t, &mut next, cancel)?;
             cur = next;
             cur_t = next_t;
@@ -387,12 +460,230 @@ impl<'a> AudioVaeEncoder<'a> {
             return Err(TtsError::Cancelled);
         }
         // Final projection `fc_mu`: [cur_t, cur_c] -> [cur_t, latent_dim]
-        let mut mu = vec![0.0f32; cur_t * self.latent_dim];
+        let mu_len = cur_t
+            .checked_mul(self.latent_dim)
+            .ok_or_else(|| TtsError::InvalidArgument("encoder latent buffer overflow".into()))?;
+        let mut mu = vec![0.0f32; mu_len];
         self.fc_mu.forward(pool, &cur, cur_t, &mut mu, cancel)?;
 
-        let pd = patch_size * self.latent_dim;
-        debug_assert_eq!(mu.len() % pd, 0);
+        let pd = patch_size
+            .checked_mul(self.latent_dim)
+            .ok_or_else(|| TtsError::InvalidArgument("encoder patch dim overflow".into()))?;
+        if mu.len() % pd != 0 {
+            return Err(TtsError::InvalidModel(
+                "AudioVAE encoder output not divisible by patch dimension".into(),
+            ));
+        }
         let patches: Vec<Vec<f32>> = mu.chunks_exact(pd).map(|c| c.to_vec()).collect();
         Ok(patches)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use voice_contract::ModelSource;
+    use voice_hal::{ClusterRole, DeviceProfile};
+
+    fn crc32_ieee_test(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn write_test_qtts(tensors: &[(&str, Vec<u64>, Vec<f32>)]) -> std::path::PathBuf {
+        let meta = br#"{"model_arch":"voxcpm15","model_id":"test","preset":"test","sample_rate":48000,"frame_rate_hz":6.25,"num_codebooks":0}"#;
+        let align64 = |n: usize| (n + 63) & !63;
+        let meta_off = 128usize;
+        let index_off = align64(meta_off + meta.len());
+        let mut index = Vec::new();
+        // Pre-compute index size first to know payload start offset
+        let mut payload_rel_offsets = Vec::with_capacity(tensors.len());
+        let mut cur_payload = 0usize;
+        for (name, _, vals) in tensors {
+            payload_rel_offsets.push(cur_payload);
+            cur_payload = align64(cur_payload + vals.len() * 4);
+            index.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            index.extend_from_slice(name.as_bytes());
+            index.resize(index.len() + 56, 0);
+        }
+        let data_base = align64(index_off + index.len());
+        index.clear();
+        for ((name, shape, vals), rel_off) in tensors.iter().zip(payload_rel_offsets.iter()) {
+            index.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            index.extend_from_slice(name.as_bytes());
+            index.extend_from_slice(&0u16.to_le_bytes()); // module
+            index.extend_from_slice(&0u16.to_le_bytes()); // dtype F32 = 0
+            index.extend_from_slice(&0u16.to_le_bytes()); // group_size
+            index.extend_from_slice(&(shape.len() as u16).to_le_bytes()); // ndim
+            for d in 0..4 {
+                let v = shape.get(d).copied().unwrap_or(0);
+                index.extend_from_slice(&v.to_le_bytes());
+            }
+            index.extend_from_slice(&((data_base + *rel_off) as u64).to_le_bytes());
+            index.extend_from_slice(&((vals.len() * 4) as u64).to_le_bytes());
+        }
+        let total_len = data_base + cur_payload;
+        let mut buf = vec![0u8; total_len];
+        buf[0..8].copy_from_slice(b"QTTS0001");
+        buf[8..12].copy_from_slice(&1u32.to_le_bytes());
+        buf[32..40].copy_from_slice(&(meta_off as u64).to_le_bytes());
+        buf[40..48].copy_from_slice(&(meta.len() as u64).to_le_bytes());
+        buf[80..88].copy_from_slice(&(index_off as u64).to_le_bytes());
+        buf[88..96].copy_from_slice(&(index.len() as u64).to_le_bytes());
+        buf[96..100].copy_from_slice(&(tensors.len() as u32).to_le_bytes());
+        let header_crc = crc32_ieee_test(&buf[0..100]);
+        buf[100..104].copy_from_slice(&header_crc.to_le_bytes());
+        buf[meta_off..meta_off + meta.len()].copy_from_slice(meta);
+        buf[index_off..index_off + index.len()].copy_from_slice(&index);
+        for ((_, _, vals), rel_off) in tensors.iter().zip(payload_rel_offsets.iter()) {
+            let off = data_base + *rel_off;
+            for (i, &f) in vals.iter().enumerate() {
+                buf[off + i * 4..off + (i + 1) * 4].copy_from_slice(&f.to_le_bytes());
+            }
+        }
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "bellbird_enc_test_{}_{}.qtts",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(&buf).unwrap();
+        path
+    }
+
+    fn synthetic_dims() -> VoxCpm15Dims {
+        VoxCpm15Dims {
+            is_v2: true,
+            residual_lm_no_rope: false,
+            hidden_size: 16,
+            intermediate_size: 32,
+            num_heads: 2,
+            num_kv_heads: 2,
+            head_dim: 8,
+            enc_hidden_size: 16,
+            enc_intermediate_size: 32,
+            enc_num_heads: 2,
+            enc_head_dim: 8,
+            dit_hidden_size: 16,
+            dit_intermediate_size: 32,
+            dit_num_heads: 2,
+            dit_head_dim: 8,
+            base_lm_layers: 1,
+            residual_lm_layers: 1,
+            encoder_layers: 1,
+            dit_layers: 1,
+            vocab_size: 32,
+            rms_norm_eps: 1e-5,
+            rope_theta: 10000.0,
+            max_position_embeddings: 64,
+            original_max_position_embeddings: 64,
+            short_factor: vec![1.0; 4],
+            long_factor: vec![1.0; 4],
+            use_mup: false,
+            scale_emb: 1.0,
+            scale_depth: 1.0,
+            patch_size: 2,
+            feat_dim: 2,
+            fsq_latent_dim: 4,
+            fsq_scale: 1.0,
+            dit_mean_mode: false,
+            default_cfg_value: 2.0,
+            sample_rate: 48_000,
+            encode_sample_rate: 16_000,
+            sr_bin_boundaries: Vec::new(),
+            encoder_dim: 4,
+            encoder_rates: vec![2],
+            encoder_hop_length: 2,
+            decoder_dim: 4,
+            decoder_rates: vec![2],
+            hop_length: 2,
+            max_length: 64,
+        }
+    }
+
+    fn build_valid_encoder_tensors() -> Vec<(String, Vec<u64>, Vec<f32>)> {
+        let mut t = Vec::new();
+        let c0 = 4usize;
+        let c1 = 8usize;
+        let mut push = |name: String, shape: Vec<u64>, val: f32| {
+            let n: usize = shape.iter().map(|&x| x as usize).product();
+            t.push((name, shape, vec![val; n]));
+        };
+        push("audio_vae.encoder.block.0.weight".into(), vec![c0 as u64, 1, 3], 0.05);
+        push("audio_vae.encoder.block.0.bias".into(), vec![c0 as u64], 0.0);
+        for u in 0..3 {
+            let p = format!("audio_vae.encoder.block.1.block.{u}");
+            push(format!("{p}.block.0.alpha"), vec![1, c0 as u64, 1], 1.0);
+            push(format!("{p}.block.1.weight"), vec![c0 as u64, 1, 7], 0.02);
+            push(format!("{p}.block.1.bias"), vec![c0 as u64], 0.0);
+            push(format!("{p}.block.2.alpha"), vec![1, c0 as u64, 1], 1.0);
+            push(format!("{p}.block.3.weight"), vec![c0 as u64, c0 as u64, 1], 0.02);
+            push(format!("{p}.block.3.bias"), vec![c0 as u64], 0.0);
+        }
+        push("audio_vae.encoder.block.1.block.3.alpha".into(), vec![1, c0 as u64, 1], 1.0);
+        push("audio_vae.encoder.block.1.block.4.weight".into(), vec![c1 as u64, c0 as u64, 4], 0.03);
+        push("audio_vae.encoder.block.1.block.4.bias".into(), vec![c1 as u64], 0.0);
+        push("audio_vae.encoder.fc_mu.weight".into(), vec![2, c1 as u64, 3], 0.04);
+        push("audio_vae.encoder.fc_mu.bias".into(), vec![2], 0.0);
+        t
+    }
+
+    #[test]
+    fn encoder_loads_encodes_cancels_and_rejects_malformed_shapes() {
+        let dims = synthetic_dims();
+        let owned = build_valid_encoder_tensors();
+        let refs: Vec<(&str, Vec<u64>, Vec<f32>)> = owned
+            .iter()
+            .map(|(n, s, v)| (n.as_str(), s.clone(), v.clone()))
+            .collect();
+        let path = write_test_qtts(&refs);
+        let container = QttsContainer::open(&ModelSource::FilePath(path.to_string_lossy().into())).unwrap();
+        let enc = AudioVaeEncoder::load(&container, &dims).expect("valid synthetic encoder should load");
+
+        let profile = DeviceProfile::probe();
+        let pool = ClusterThreadPool::for_role(&profile, ClusterRole::PerfSteady, Some(1));
+        let pcm: Vec<f32> = (0..12).map(|i| (i as f32 * 0.3).sin() * 0.25).collect();
+        let patches = enc
+            .encode_patches(&pool, &pcm, dims.patch_size, &CancelToken::new())
+            .expect("encode should succeed");
+        assert_eq!(patches.len(), 3); // 12 samples / (patch_size=2 * hop=2) = 3 patches
+        assert!(patches.iter().all(|p| p.len() == 4 && p.iter().all(|v| v.is_finite())));
+
+        let cancelled = CancelToken::new();
+        cancelled.cancel();
+        assert!(matches!(
+            enc.encode_patches(&pool, &pcm, dims.patch_size, &cancelled),
+            Err(TtsError::Cancelled)
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        // Malformed shape: wrong fc_mu.c_in must fail cleanly in load() without panicking.
+        let mut bad = build_valid_encoder_tensors();
+        for (name, shape, vals) in &mut bad {
+            if name == "audio_vae.encoder.fc_mu.weight" {
+                *shape = vec![2, 6, 3];
+                *vals = vec![0.04; 2 * 6 * 3];
+            }
+        }
+        let bad_refs: Vec<(&str, Vec<u64>, Vec<f32>)> = bad
+            .iter()
+            .map(|(n, s, v)| (n.as_str(), s.clone(), v.clone()))
+            .collect();
+        let bad_path = write_test_qtts(&bad_refs);
+        let bad_container = QttsContainer::open(&ModelSource::FilePath(bad_path.to_string_lossy().into())).unwrap();
+        assert!(matches!(
+            AudioVaeEncoder::load(&bad_container, &dims),
+            Err(TtsError::InvalidModel(_))
+        ));
+        let _ = std::fs::remove_file(&bad_path);
     }
 }

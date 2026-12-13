@@ -71,7 +71,7 @@ pub trait VoicePipeline: Send + Sync {
         _sample_rate: u32,
         _language_tag: Option<&str>,
         _cancel: &CancelToken,
-    ) -> Result<VoiceInfo, TtsError> {
+    ) -> Result<voice_store::StoredVoiceMeta, TtsError> {
         Err(TtsError::InvalidModel(
             "voice cloning is not supported by the active model".into(),
         ))
@@ -87,7 +87,7 @@ pub trait VoicePipeline: Send + Sync {
         &self,
         voice_id: &str,
         _display_name: &str,
-    ) -> Result<VoiceInfo, TtsError> {
+    ) -> Result<voice_store::StoredVoiceMeta, TtsError> {
         Err(TtsError::UnknownVoice(voice_id.to_owned()))
     }
 

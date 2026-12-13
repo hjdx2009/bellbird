@@ -54,7 +54,10 @@ pub fn preprocess_reference_pcm16(
             "unsupported reference audio sample rate: {input_sample_rate} Hz (expected {MIN_INPUT_SAMPLE_RATE}..={MAX_INPUT_SAMPLE_RATE})"
         )));
     }
-    if target_sample_rate < MIN_INPUT_SAMPLE_RATE || patch_samples == 0 || max_patches < MIN_REF_PATCHES {
+    if !(MIN_INPUT_SAMPLE_RATE..=MAX_INPUT_SAMPLE_RATE).contains(&target_sample_rate)
+        || patch_samples == 0
+        || max_patches < MIN_REF_PATCHES
+    {
         return Err(TtsError::InvalidArgument(
             "invalid reference audio target parameters".into(),
         ));

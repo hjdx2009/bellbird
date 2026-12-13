@@ -12,6 +12,7 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : FlutterActivity() {
     companion object {
@@ -35,6 +36,9 @@ class MainActivity : FlutterActivity() {
     private lateinit var voiceRecorder: VoiceRecorder
     private var pendingRecordStartResult: MethodChannel.Result? = null
     private var pendingAudioPick: PendingAudioPick? = null
+    private val activityDestroyed = AtomicBoolean(false)
+    private val enrollCancelLock = Any()
+    private val activeEnrollTokens = HashSet<Long>()
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -275,15 +279,16 @@ class MainActivity : FlutterActivity() {
                         if (displayName.isEmpty() || filePath.isEmpty()) {
                             result.error("INVALID_ARG", "displayName and filePath must not be empty", null)
                         } else {
-                            Thread({
-                                val op = EngineBridge.createVoiceFromAudioFile(
+                            runVoiceEnrollAsync("BellbirdImportFile", setAsDefault, result) { token ->
+                                EngineBridge.createVoiceFromAudioFile(
                                     context = applicationContext,
                                     displayName = displayName,
                                     filePath = filePath,
                                     languageTag = languageTag,
+                                    isCancelled = { activityDestroyed.get() },
+                                    cancelTokenPtr = token,
                                 )
-                                finishVoiceOperation(op, setAsDefault, result)
-                            }, "BellbirdImportFile").start()
+                            }
                         }
                     }
                     "pickAndImportVoice" -> {
@@ -339,29 +344,37 @@ class MainActivity : FlutterActivity() {
                         if (displayName.isEmpty()) {
                             result.error("INVALID_ARG", "displayName must not be empty", null)
                         } else {
-                            Thread({
+                            runVoiceEnrollAsync("BellbirdEnrollRecording", setAsDefault, result) { token ->
                                 val recorded = voiceRecorder.stop()
                                 if (recorded == null || recorded.samples.isEmpty()) {
-                                    runOnUiThread {
-                                        result.error("INVALID_ARG", "No voice recording captured", null)
-                                    }
-                                    return@Thread
+                                    VoiceOperationResult(
+                                        status = EngineBridge.STATUS_ERR_INVALID_ARG,
+                                        errorCode = "INVALID_ARG",
+                                        errorMessage = "No voice recording captured",
+                                    )
+                                } else {
+                                    EngineBridge.createVoiceFromPcm(
+                                        context = applicationContext,
+                                        displayName = displayName,
+                                        pcm = recorded.samples,
+                                        sampleRate = recorded.sampleRate,
+                                        languageTag = languageTag,
+                                        cancelTokenPtr = token,
+                                    )
                                 }
-                                val op = EngineBridge.createVoiceFromPcm(
-                                    context = applicationContext,
-                                    displayName = displayName,
-                                    pcm = recorded.samples,
-                                    sampleRate = recorded.sampleRate,
-                                    languageTag = languageTag,
-                                )
-                                finishVoiceOperation(op, setAsDefault, result)
-                            }, "BellbirdEnrollRecording").start()
+                            }
                         }
                     }
                     "cancelVoiceRecording" -> {
                         Thread({
-                            voiceRecorder.cancel()
-                            runOnUiThread { result.success(true) }
+                            try {
+                                voiceRecorder.cancel()
+                                runOnUiThread { result.success(true) }
+                            } catch (e: Throwable) {
+                                runOnUiThread {
+                                    result.error("INTERNAL", e.message ?: "Failed to cancel recording", null)
+                                }
+                            }
                         }, "BellbirdCancelRecording").start()
                     }
                     "deleteCustomVoice" -> {
@@ -370,16 +383,22 @@ class MainActivity : FlutterActivity() {
                             result.error("INVALID_ARG", "voiceId must not be empty", null)
                         } else {
                             Thread({
-                                val status = EngineBridge.deleteCustomVoice(applicationContext, voiceId)
-                                runOnUiThread {
-                                    if (status == EngineBridge.STATUS_OK) {
-                                        result.success(true)
-                                    } else {
-                                        result.error(
-                                            EngineBridge.mapStatusToErrorCode(status),
-                                            EngineBridge.mapStatusToMessage(status),
-                                            null,
-                                        )
+                                try {
+                                    val status = EngineBridge.deleteCustomVoice(applicationContext, voiceId)
+                                    runOnUiThread {
+                                        if (status == EngineBridge.STATUS_OK) {
+                                            result.success(true)
+                                        } else {
+                                            result.error(
+                                                EngineBridge.mapStatusToErrorCode(status),
+                                                EngineBridge.mapStatusToMessage(status),
+                                                null,
+                                            )
+                                        }
+                                    }
+                                } catch (e: Throwable) {
+                                    runOnUiThread {
+                                        result.error("INTERNAL", e.message ?: "Failed to delete custom voice", null)
                                     }
                                 }
                             }, "BellbirdDeleteVoice").start()
@@ -392,18 +411,58 @@ class MainActivity : FlutterActivity() {
                             result.error("INVALID_ARG", "voiceId and displayName must not be empty", null)
                         } else {
                             Thread({
-                                val op = EngineBridge.renameCustomVoice(
-                                    context = applicationContext,
-                                    voiceId = voiceId,
-                                    displayName = displayName,
-                                )
-                                finishVoiceOperation(op, setAsDefault = false, result = result)
+                                try {
+                                    val op = EngineBridge.renameCustomVoice(
+                                        context = applicationContext,
+                                        voiceId = voiceId,
+                                        displayName = displayName,
+                                    )
+                                    finishVoiceOperation(op, setAsDefault = false, result = result)
+                                } catch (e: Throwable) {
+                                    runOnUiThread {
+                                        result.error("INTERNAL", e.message ?: "Failed to rename custom voice", null)
+                                    }
+                                }
                             }, "BellbirdRenameVoice").start()
                         }
                     }
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    private fun runVoiceEnrollAsync(
+        threadName: String,
+        setAsDefault: Boolean,
+        result: MethodChannel.Result,
+        block: (cancelTokenPtr: Long) -> VoiceOperationResult,
+    ) {
+        Thread({
+            var token = 0L
+            try {
+                token = EngineBridge.nativeCancelTokenNew()
+                synchronized(enrollCancelLock) {
+                    if (activityDestroyed.get()) {
+                        if (token != 0L) EngineBridge.nativeCancel(token)
+                    } else if (token != 0L) {
+                        activeEnrollTokens.add(token)
+                    }
+                }
+                val op = block(token)
+                finishVoiceOperation(op, setAsDefault, result)
+            } catch (e: Throwable) {
+                runOnUiThread {
+                    result.error("INTERNAL", e.message ?: "Voice enrollment failed", null)
+                }
+            } finally {
+                if (token != 0L) {
+                    synchronized(enrollCancelLock) {
+                        activeEnrollTokens.remove(token)
+                        EngineBridge.nativeCancelTokenFree(token)
+                    }
+                }
+            }
+        }, threadName).start()
     }
 
     private fun startVoiceRecordingNow(result: MethodChannel.Result) {
@@ -476,15 +535,16 @@ class MainActivity : FlutterActivity() {
                 if (uri == null) {
                     pending.result.error("CANCELLED", "Audio file selection cancelled", null)
                 } else {
-                    Thread({
-                        val op = EngineBridge.createVoiceFromAudioUri(
+                    runVoiceEnrollAsync("BellbirdImportUri", pending.setAsDefault, pending.result) { token ->
+                        EngineBridge.createVoiceFromAudioUri(
                             context = applicationContext,
                             displayName = pending.displayName,
                             uri = uri,
                             languageTag = pending.languageTag,
+                            isCancelled = { activityDestroyed.get() },
+                            cancelTokenPtr = token,
                         )
-                        finishVoiceOperation(op, pending.setAsDefault, pending.result)
-                    }, "BellbirdImportUri").start()
+                    }
                 }
             }
             return
@@ -498,17 +558,23 @@ class MainActivity : FlutterActivity() {
             previewPlayer.stop(emitIdle = true)
         }
         if (::voiceRecorder.isInitialized && voiceRecorder.isRecording()) {
-            voiceRecorder.cancel()
+            voiceRecorder.cancelAsync()
         }
     }
 
     override fun onDestroy() {
+        activityDestroyed.set(true)
+        synchronized(enrollCancelLock) {
+            for (tok in activeEnrollTokens) {
+                EngineBridge.nativeCancel(tok)
+            }
+        }
         pendingRecordStartResult?.error("CANCELLED", "Activity destroyed", null)
         pendingRecordStartResult = null
         pendingAudioPick?.result?.error("CANCELLED", "Activity destroyed", null)
         pendingAudioPick = null
         if (::voiceRecorder.isInitialized) {
-            voiceRecorder.cancel()
+            voiceRecorder.cancelAsync()
         }
         if (::previewPlayer.isInitialized) {
             previewPlayer.stop(emitIdle = false)

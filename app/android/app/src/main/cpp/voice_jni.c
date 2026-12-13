@@ -204,6 +204,17 @@ Java_io_bellbird_tts_EngineBridge_nativeEnableAudiobookBuffer(
     return (jint)bellbird_stream_enable_audiobook((VoiceStreamHandle*)(uintptr_t)stream_ptr);
 }
 
+static jstring utf8_json_array_to_jstring(JNIEnv* env, const char* json) {
+    if (!json) {
+        return (*env)->NewStringUTF(env, "[]");
+    }
+    jstring result = utf8_to_jstring(env, json);
+    if (!result && !(*env)->ExceptionCheck(env)) {
+        return (*env)->NewStringUTF(env, "[]");
+    }
+    return result;
+}
+
 JNIEXPORT jstring JNICALL
 Java_io_bellbird_tts_EngineBridge_nativeListStylePresetsJson(
     JNIEnv* env,
@@ -211,10 +222,7 @@ Java_io_bellbird_tts_EngineBridge_nativeListStylePresetsJson(
 ) {
     (void)clazz;
     char* json = bellbird_list_style_presets_json();
-    if (!json) {
-        return (*env)->NewStringUTF(env, "[]");
-    }
-    jstring result = utf8_to_jstring(env, json);
+    jstring result = utf8_json_array_to_jstring(env, json);
     voice_free_string(json);
     return result;
 }
@@ -266,10 +274,7 @@ Java_io_bellbird_tts_EngineBridge_nativeListCustomVoicesJson(
 ) {
     (void)clazz;
     char* json = bellbird_list_custom_voices_json();
-    if (!json) {
-        return (*env)->NewStringUTF(env, "[]");
-    }
-    jstring result = utf8_to_jstring(env, json);
+    jstring result = utf8_json_array_to_jstring(env, json);
     voice_free_string(json);
     return result;
 }
@@ -468,10 +473,7 @@ Java_io_bellbird_tts_EngineBridge_nativeListVoicesJson(
 ) {
     (void)clazz;
     char* json = voice_list_voices_json();
-    if (!json) {
-        return (*env)->NewStringUTF(env, "[]");
-    }
-    jstring result = utf8_to_jstring(env, json);
+    jstring result = utf8_json_array_to_jstring(env, json);
     voice_free_string(json);
     return result;
 }

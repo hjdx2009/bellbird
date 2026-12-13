@@ -511,10 +511,11 @@ object EngineBridge {
         )
         val status = outStatus[0]
         if (status != STATUS_OK || rawJson.isNullOrBlank()) {
+            val effectiveStatus = if (status != STATUS_OK) status else STATUS_ERR_INTERNAL
             return VoiceOperationResult(
-                status = if (status != STATUS_OK) status else STATUS_ERR_INTERNAL,
-                errorCode = mapStatusToErrorCode(status),
-                errorMessage = mapStatusToMessage(status),
+                status = effectiveStatus,
+                errorCode = mapStatusToErrorCode(effectiveStatus),
+                errorMessage = mapStatusToMessage(effectiveStatus, isAudioCreate = true),
             )
         }
         val parsed = try {
@@ -539,9 +540,11 @@ object EngineBridge {
         displayName: String,
         uri: Uri,
         languageTag: String? = "zh-CN",
+        isCancelled: () -> Boolean = { false },
+        cancelTokenPtr: Long = 0L,
     ): VoiceOperationResult {
         val decoded = try {
-            AudioImportDecoder.decodeUri(context, uri)
+            AudioImportDecoder.decodeUri(context, uri, isCancelled)
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
             return VoiceOperationResult(
@@ -562,6 +565,7 @@ object EngineBridge {
             pcm = decoded.samples,
             sampleRate = decoded.sampleRate,
             languageTag = languageTag,
+            cancelTokenPtr = cancelTokenPtr,
         )
     }
 
@@ -570,9 +574,11 @@ object EngineBridge {
         displayName: String,
         filePath: String,
         languageTag: String? = "zh-CN",
+        isCancelled: () -> Boolean = { false },
+        cancelTokenPtr: Long = 0L,
     ): VoiceOperationResult {
         val decoded = try {
-            AudioImportDecoder.decodeFile(filePath)
+            AudioImportDecoder.decodeFile(filePath, isCancelled)
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
             return VoiceOperationResult(
@@ -593,6 +599,7 @@ object EngineBridge {
             pcm = decoded.samples,
             sampleRate = decoded.sampleRate,
             languageTag = languageTag,
+            cancelTokenPtr = cancelTokenPtr,
         )
     }
 
@@ -635,10 +642,11 @@ object EngineBridge {
         val rawJson = nativeRenameCustomVoice(cleanId, cleanName, outStatus)
         val status = outStatus[0]
         if (status != STATUS_OK || rawJson.isNullOrBlank()) {
+            val effectiveStatus = if (status != STATUS_OK) status else STATUS_ERR_INTERNAL
             return VoiceOperationResult(
-                status = if (status != STATUS_OK) status else STATUS_ERR_INTERNAL,
-                errorCode = mapStatusToErrorCode(status),
-                errorMessage = mapStatusToMessage(status),
+                status = effectiveStatus,
+                errorCode = mapStatusToErrorCode(effectiveStatus),
+                errorMessage = mapStatusToMessage(effectiveStatus, isAudioCreate = false),
             )
         }
         val parsed = try {
@@ -679,9 +687,13 @@ object EngineBridge {
         else -> "INTERNAL"
     }
 
-    internal fun mapStatusToMessage(status: Int): String = when (status) {
+    internal fun mapStatusToMessage(status: Int, isAudioCreate: Boolean = false): String = when (status) {
         STATUS_ERR_NOT_INIT -> "Voice engine is not initialized"
-        STATUS_ERR_INVALID_ARG -> "Reference audio is too short, too quiet, or invalid (provide >= 1.5s of clear speech)"
+        STATUS_ERR_INVALID_ARG -> if (isAudioCreate) {
+            "Invalid voice input: check display name, voice limit, or provide >= 1.5s of clear speech"
+        } else {
+            "Invalid argument for custom voice operation"
+        }
         STATUS_ERR_INVALID_MODEL -> "Active model does not support voice cloning"
         STATUS_ERR_UNKNOWN_VOICE -> "Custom voice not found"
         STATUS_ERR_CANCELLED -> "Operation cancelled"

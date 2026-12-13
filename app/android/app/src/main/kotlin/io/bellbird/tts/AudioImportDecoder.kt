@@ -144,27 +144,37 @@ object AudioImportDecoder {
                     throw InterruptedException("Audio import cancelled")
                 }
 
+                var madeProgress = false
                 if (!sawInputEos) {
                     val inIndex = codec.dequeueInputBuffer(DEQUEUE_TIMEOUT_US)
                     if (inIndex >= 0) {
                         val inBuf = codec.getInputBuffer(inIndex)
-                        if (inBuf != null) {
-                            val sampleSize = extractor.readSampleData(inBuf, 0)
-                            if (sampleSize < 0) {
-                                codec.queueInputBuffer(
-                                    inIndex,
-                                    0,
-                                    0,
-                                    0L,
-                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM,
-                                )
-                                sawInputEos = true
-                            } else {
-                                val ptsUs = extractor.sampleTime.coerceAtLeast(0L)
-                                codec.queueInputBuffer(inIndex, 0, sampleSize, ptsUs, 0)
-                                extractor.advance()
-                            }
+                        if (inBuf == null) {
+                            codec.queueInputBuffer(
+                                inIndex,
+                                0,
+                                0,
+                                0L,
+                                MediaCodec.BUFFER_FLAG_END_OF_STREAM,
+                            )
+                            throw IllegalArgumentException("Audio decoder returned null input buffer")
                         }
+                        val sampleSize = extractor.readSampleData(inBuf, 0)
+                        if (sampleSize < 0) {
+                            codec.queueInputBuffer(
+                                inIndex,
+                                0,
+                                0,
+                                0L,
+                                MediaCodec.BUFFER_FLAG_END_OF_STREAM,
+                            )
+                            sawInputEos = true
+                        } else {
+                            val ptsUs = extractor.sampleTime.coerceAtLeast(0L)
+                            codec.queueInputBuffer(inIndex, 0, sampleSize, ptsUs, 0)
+                            extractor.advance()
+                        }
+                        madeProgress = true
                     }
                 }
 
@@ -182,22 +192,28 @@ object AudioImportDecoder {
                             throw IllegalArgumentException("Unsupported audio channel count: $channels")
                         }
                         pcmEncoding = readPcmEncoding(newFmt)
-                        stallCount = 0
+                        madeProgress = true
                     }
                     outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                        stallCount += 1
-                        if (stallCount > MAX_STALL_ITERATIONS && sawInputEos) {
-                            break
-                        }
+                        // Checked against bounded stallCount below.
                     }
                     outIndex >= 0 -> {
-                        stallCount = 0
+                        madeProgress = true
                         try {
                             val outByteBuf = codec.getOutputBuffer(outIndex)
                             if (outByteBuf != null && bufferInfo.size > 0) {
                                 val slice = outByteBuf.duplicate()
-                                slice.position(bufferInfo.offset)
-                                slice.limit(bufferInfo.offset + bufferInfo.size)
+                                val offset = bufferInfo.offset
+                                val size = bufferInfo.size
+                                val end = offset.toLong() + size.toLong()
+                                if (offset < 0 || size < 0 || end > slice.capacity().toLong()) {
+                                    throw IllegalArgumentException(
+                                        "Invalid MediaCodec output buffer slice: offset=$offset size=$size cap=${slice.capacity()}",
+                                    )
+                                }
+                                slice.clear()
+                                slice.limit(end.toInt())
+                                slice.position(offset)
                                 slice.order(ByteOrder.LITTLE_ENDIAN)
 
                                 val limit = maxMonoSamples()
@@ -265,6 +281,18 @@ object AudioImportDecoder {
                         } finally {
                             codec.releaseOutputBuffer(outIndex, false)
                         }
+                    }
+                }
+
+                if (madeProgress) {
+                    stallCount = 0
+                } else {
+                    stallCount += 1
+                    if (stallCount > MAX_STALL_ITERATIONS) {
+                        if (sawInputEos && outLen > 0) {
+                            break
+                        }
+                        throw IllegalArgumentException("Audio decoder stalled on malformed stream")
                     }
                 }
             }
