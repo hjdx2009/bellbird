@@ -531,6 +531,52 @@ impl LmSessionGate {
     }
 }
 
+/// Stateful prefix-cache metadata guarding persistent HTP LM KV buffers across utterances.
+#[derive(Debug, Default)]
+pub(super) struct LmPrefixCacheState {
+    cached: Mutex<Option<(u64, usize)>>,
+}
+
+impl LmPrefixCacheState {
+    pub(super) fn has(
+        &self,
+        prefix_hash: u64,
+        prefix_len: usize,
+        max_seq: usize,
+        poisoned: bool,
+    ) -> bool {
+        if prefix_len == 0 || prefix_len >= max_seq || poisoned {
+            return false;
+        }
+        matches!(
+            *self.cached.lock().unwrap_or_else(|e| e.into_inner()),
+            Some((h, l)) if h == prefix_hash && l == prefix_len
+        )
+    }
+
+    pub(super) fn mark(&self, prefix_hash: u64, prefix_len: usize, max_seq: usize) {
+        let mut g = self.cached.lock().unwrap_or_else(|e| e.into_inner());
+        if prefix_len == 0 || prefix_len >= max_seq {
+            *g = None;
+        } else {
+            *g = Some((prefix_hash, prefix_len));
+        }
+    }
+
+    pub(super) fn clear(&self) {
+        *self.cached.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Invalidate cached prefix metadata whenever a write starts at `pos == 0` or overlaps
+    /// any position inside `[0..cached_len)`, preventing KV drift on partial rewinds.
+    pub(super) fn invalidate_if_overwritten(&self, pos: usize) {
+        let mut g = self.cached.lock().unwrap_or_else(|e| e.into_inner());
+        if pos == 0 || matches!(*g, Some((_, cached_len)) if pos < cached_len) {
+            *g = None;
+        }
+    }
+}
+
 /// Plugin-backed 3-shard W4A16 LM accelerator (`base_lm.p0` + `base_lm.p1` + `res_lm`).
 pub struct PluginLmBackbone {
     base_p0: AccelSubgraphHandle,
@@ -540,6 +586,7 @@ pub struct PluginLmBackbone {
     max_seq: usize,
     health: Arc<AccelBackendHealth>,
     session_gate: LmSessionGate,
+    cached_prefix: LmPrefixCacheState,
 }
 
 impl PluginLmBackbone {
@@ -563,6 +610,7 @@ impl PluginLmBackbone {
             max_seq: Self::STATIC_MAX_SEQ,
             health,
             session_gate: LmSessionGate::default(),
+            cached_prefix: LmPrefixCacheState::default(),
         }
     }
 }
@@ -600,6 +648,25 @@ impl LmBackboneSession for PluginLmSession<'_> {
         self.parent.max_seq
     }
 
+    fn has_cached_prefix(&self, prefix_hash: u64, prefix_len: usize) -> bool {
+        self.parent.cached_prefix.has(
+            prefix_hash,
+            prefix_len,
+            self.parent.max_seq,
+            self.parent.health.is_poisoned(),
+        )
+    }
+
+    fn mark_prefix_cached(&mut self, prefix_hash: u64, prefix_len: usize) {
+        self.parent
+            .cached_prefix
+            .mark(prefix_hash, prefix_len, self.parent.max_seq);
+    }
+
+    fn clear_cached_prefix(&mut self) {
+        self.parent.cached_prefix.clear();
+    }
+
     fn step_base(
         &mut self,
         x_in: &[f32],
@@ -629,11 +696,12 @@ impl LmBackboneSession for PluginLmSession<'_> {
             ));
         }
 
+        self.parent.cached_prefix.invalidate_if_overwritten(pos);
         let params = AccelRunParams::for_lm_step(pos as u32, perf_hint.to_abi());
         let h_dim = PluginLmBackbone::HIDDEN_DIM as u32;
         let hd = PluginLmBackbone::HEAD_DIM as u32;
 
-        self.parent
+        let res = self.parent
             .health
             .execute_guarded("BaseLM", &self.parent.info.backend_name, cancel, || {
                 let mut h_mid = [f32::NAN; PluginLmBackbone::HIDDEN_DIM];
@@ -666,7 +734,11 @@ impl LmBackboneSession for PluginLmSession<'_> {
                         .map_err(|e| e.to_string())?;
                 }
                 Ok(x_out.iter().all(|v| v.is_finite()))
-            })
+            });
+        if res.is_err() {
+            self.clear_cached_prefix();
+        }
+        res
     }
 
     fn step_res(
@@ -694,10 +766,11 @@ impl LmBackboneSession for PluginLmSession<'_> {
             ));
         }
 
+        self.parent.cached_prefix.invalidate_if_overwritten(pos);
         let params = AccelRunParams::for_lm_step(pos as u32, perf_hint.to_abi());
         let h_dim = PluginLmBackbone::HIDDEN_DIM as u32;
 
-        self.parent
+        let res = self.parent
             .health
             .execute_guarded("ResLM", &self.parent.info.backend_name, cancel, || {
                 x_out.fill(f32::NAN);
@@ -710,7 +783,11 @@ impl LmBackboneSession for PluginLmSession<'_> {
                         .map_err(|e| e.to_string())?;
                 }
                 Ok(x_out.iter().all(|v| v.is_finite()))
-            })
+            });
+        if res.is_err() {
+            self.clear_cached_prefix();
+        }
+        res
     }
 
     fn prefill_base(
@@ -751,12 +828,16 @@ impl LmBackboneSession for PluginLmSession<'_> {
             ));
         }
 
+        self.parent
+            .cached_prefix
+            .invalidate_if_overwritten(start_pos);
         let h_dim = PluginLmBackbone::HIDDEN_DIM as u32;
         let hd = PluginLmBackbone::HEAD_DIM as u32;
         let mut h_mid = vec![0.0f32; PluginLmBackbone::PREFILL_CHUNK * PluginLmBackbone::HIDDEN_DIM];
         let mut offset = 0usize;
         while offset < seq_len {
             if cancel.is_cancelled() {
+                self.clear_cached_prefix();
                 return Err(TtsError::Cancelled);
             }
             let chunk = (seq_len - offset).min(PluginLmBackbone::PREFILL_CHUNK);
@@ -773,7 +854,7 @@ impl LmBackboneSession for PluginLmSession<'_> {
             let mid_slice = &mut h_mid[..chunk * PluginLmBackbone::HIDDEN_DIM];
             let c_u32 = chunk as u32;
 
-            self.parent.health.execute_guarded(
+            let step_res = self.parent.health.execute_guarded(
                 "BaseLM",
                 &self.parent.info.backend_name,
                 cancel,
@@ -811,7 +892,11 @@ impl LmBackboneSession for PluginLmSession<'_> {
                     }
                     Ok(out_slice.iter().all(|v| v.is_finite()))
                 },
-            )?;
+            );
+            if let Err(err) = step_res {
+                self.clear_cached_prefix();
+                return Err(err);
+            }
             offset += chunk;
         }
         Ok(())
@@ -848,10 +933,14 @@ impl LmBackboneSession for PluginLmSession<'_> {
             ));
         }
 
+        self.parent
+            .cached_prefix
+            .invalidate_if_overwritten(start_pos);
         let h_dim = PluginLmBackbone::HIDDEN_DIM as u32;
         let mut offset = 0usize;
         while offset < seq_len {
             if cancel.is_cancelled() {
+                self.clear_cached_prefix();
                 return Err(TtsError::Cancelled);
             }
             let chunk = (seq_len - offset).min(PluginLmBackbone::PREFILL_CHUNK);
@@ -863,7 +952,7 @@ impl LmBackboneSession for PluginLmSession<'_> {
                 ..(offset + chunk) * PluginLmBackbone::HIDDEN_DIM];
             let c_u32 = chunk as u32;
 
-            self.parent.health.execute_guarded(
+            let step_res = self.parent.health.execute_guarded(
                 "ResLM",
                 &self.parent.info.backend_name,
                 cancel,
@@ -880,7 +969,11 @@ impl LmBackboneSession for PluginLmSession<'_> {
                     }
                     Ok(out_slice.iter().all(|v| v.is_finite()))
                 },
-            )?;
+            );
+            if let Err(err) = step_res {
+                self.clear_cached_prefix();
+                return Err(err);
+            }
             offset += chunk;
         }
         Ok(())

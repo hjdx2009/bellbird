@@ -8,8 +8,8 @@ use std::ptr;
 use voice_contract::{CancelToken, ModelSource, SynthesisRequest, TtsError};
 
 use crate::{
-    cancel, init_engine, list_voices, notify_thermal_status, read_pcm_into, synthesize_stream,
-    StreamHandle,
+    cancel, init_engine, list_style_presets, list_voices, notify_thermal_status, read_pcm_into,
+    supports_style_control, synthesize_stream_with_control, StreamHandle,
 };
 
 #[repr(C)]
@@ -177,17 +177,11 @@ pub unsafe extern "C" fn voice_cancel_token_free(token: *mut CancelToken) {
     }
 }
 
-/// Start a pull-based PCM16 synthesis stream for `text` using `voice_id` and `speech_rate`.
-///
-/// # Safety
-/// - `text` and `voice_id` must be valid, non-null, NUL-terminated UTF-8 C strings.
-/// - `cancel_token` must be either null or a live pointer from [`voice_cancel_token_new`].
-/// - `out_handle` must be a valid, writable, non-null pointer to `*mut StreamHandle`.
-#[no_mangle]
-pub unsafe extern "C" fn voice_synthesize_stream(
+unsafe fn synthesize_stream_ffi(
     text: *const c_char,
     voice_id: *const c_char,
     speech_rate: c_float,
+    control_prompt: *const c_char,
     cancel_token: *const CancelToken,
     out_handle: *mut *mut StreamHandle,
 ) -> VoiceStatus {
@@ -203,16 +197,25 @@ pub unsafe extern "C" fn voice_synthesize_stream(
         Ok(s) => s,
         Err(st) => return st,
     };
+    let control_prompt = if control_prompt.is_null() {
+        None
+    } else {
+        match cstr_to_string(control_prompt) {
+            Ok(s) => Some(s),
+            Err(st) => return st,
+        }
+    };
     let tok = match cancel_token.as_ref() {
         Some(t) => t.clone(),
         None => CancelToken::new(),
     };
-    match synthesize_stream(
+    match synthesize_stream_with_control(
         SynthesisRequest {
             text,
             voice_id,
             speech_rate,
         },
+        control_prompt,
         tok,
     ) {
         Ok(handle) => {
@@ -221,6 +224,90 @@ pub unsafe extern "C" fn voice_synthesize_stream(
         }
         Err(e) => map_err(e),
     }
+}
+
+/// Start a pull-based PCM16 synthesis stream for `text` using `voice_id` and `speech_rate`.
+///
+/// # Safety
+/// - `text` and `voice_id` must be valid, non-null, NUL-terminated UTF-8 C strings.
+/// - `cancel_token` must be either null or a live pointer from [`voice_cancel_token_new`].
+/// - `out_handle` must be a valid, writable, non-null pointer to `*mut StreamHandle`.
+#[no_mangle]
+pub unsafe extern "C" fn voice_synthesize_stream(
+    text: *const c_char,
+    voice_id: *const c_char,
+    speech_rate: c_float,
+    cancel_token: *const CancelToken,
+    out_handle: *mut *mut StreamHandle,
+) -> VoiceStatus {
+    synthesize_stream_ffi(
+        text,
+        voice_id,
+        speech_rate,
+        ptr::null(),
+        cancel_token,
+        out_handle,
+    )
+}
+
+/// Private adapter for the app bridge, outside the frozen public `voice_*` C-ABI.
+/// Lists curated built-in style/pace presets as a UTF-8 JSON array.
+/// Caller frees the returned pointer via [`voice_free_string`].
+#[no_mangle]
+pub extern "C" fn bellbird_list_style_presets_json() -> *mut c_char {
+    let presets = list_style_presets();
+    let mut json = String::from("[");
+    for (idx, p) in presets.iter().enumerate() {
+        if idx > 0 {
+            json.push(',');
+        }
+        json.push_str(&format!(
+            "{{\"id\":\"{}\",\"display_name\":\"{}\",\"control_prompt\":\"{}\",\"description\":\"{}\"}}",
+            escape_json(p.id),
+            escape_json(p.display_name),
+            escape_json(p.control_prompt),
+            escape_json(p.description),
+        ));
+    }
+    json.push(']');
+    match CString::new(json) {
+        Ok(c) => c.into_raw(),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Private adapter for the app bridge: returns `1` if the active model natively supports
+/// semantic style/pace control prompts, `0` otherwise.
+#[no_mangle]
+pub extern "C" fn bellbird_supports_style_control() -> u8 {
+    u8::from(supports_style_control())
+}
+
+/// Private adapter for the app bridge: open a pull-based synthesis stream with an optional
+/// UTF-8 `control_prompt` (nullable or empty for neutral delivery).
+///
+/// # Safety
+/// - `text` and `voice_id` must be valid, non-null, NUL-terminated UTF-8 C strings.
+/// - `control_prompt` must be either null or a valid NUL-terminated UTF-8 C string.
+/// - `cancel_token` must be either null or a live pointer from [`voice_cancel_token_new`].
+/// - `out_handle` must be a valid, writable, non-null pointer to `*mut StreamHandle`.
+#[no_mangle]
+pub unsafe extern "C" fn bellbird_synthesize_stream_with_control(
+    text: *const c_char,
+    voice_id: *const c_char,
+    speech_rate: c_float,
+    control_prompt: *const c_char,
+    cancel_token: *const CancelToken,
+    out_handle: *mut *mut StreamHandle,
+) -> VoiceStatus {
+    synthesize_stream_ffi(
+        text,
+        voice_id,
+        speech_rate,
+        control_prompt,
+        cancel_token,
+        out_handle,
+    )
 }
 
 /// Private adapter for the app bridge, outside the public voice_* API.
@@ -452,6 +539,63 @@ mod tests {
                 VoiceStatus::ErrCancelled
             );
             voice_stream_free(handle);
+
+            // Private style preset & control-prompt C adapters
+            let presets_ptr = bellbird_list_style_presets_json();
+            assert!(!presets_ptr.is_null());
+            let presets_json = CStr::from_ptr(presets_ptr).to_str().expect("valid UTF-8");
+            assert!(presets_json.starts_with('[') && presets_json.ends_with(']'));
+            assert!(presets_json.contains("\"id\":\"natural\""));
+            assert!(presets_json.contains("\"id\":\"fast_crisp\""));
+            voice_free_string(presets_ptr);
+
+            assert_eq!(bellbird_supports_style_control(), 0); // mock backend reports false
+
+            // Null out_handle rejected cleanly
+            assert_eq!(
+                bellbird_synthesize_stream_with_control(
+                    c"text".as_ptr(),
+                    c"zh_story_warm".as_ptr(),
+                    1.0,
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null_mut()
+                ),
+                VoiceStatus::ErrInvalidArg
+            );
+
+            let mut h2 = ptr::null_mut();
+            let bad_utf8: [u8; 2] = [0xFF, 0x00];
+            assert_eq!(
+                bellbird_synthesize_stream_with_control(
+                    c"text".as_ptr(),
+                    c"zh_story_warm".as_ptr(),
+                    1.0,
+                    bad_utf8.as_ptr().cast::<c_char>(),
+                    ptr::null(),
+                    &mut h2
+                ),
+                VoiceStatus::ErrInvalidArg
+            );
+            assert!(h2.is_null());
+
+            // Null, empty, and UTF-8 Chinese control prompts all succeed cleanly
+            for ctrl in [ptr::null(), c"".as_ptr(), c"语速很快，紧凑利落".as_ptr()] {
+                assert_eq!(
+                    bellbird_synthesize_stream_with_control(
+                        c"text".as_ptr(),
+                        c"zh_story_warm".as_ptr(),
+                        1.0,
+                        ctrl,
+                        ptr::null(),
+                        &mut h2
+                    ),
+                    VoiceStatus::Ok
+                );
+                assert!(!h2.is_null());
+                voice_stream_free(h2);
+                h2 = ptr::null_mut();
+            }
         }
     }
 }

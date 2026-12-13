@@ -43,7 +43,6 @@ from export_real_locdit import (
     collect_real_calibration_trajectories,
     compute_act_qparams,
     make_int4_initializer,
-    quantize_weight_int4_block32,
     quantize_weight_per_channel,
     rms_norm_pt,
     save_calib_cache,
@@ -310,10 +309,15 @@ def export_locenc_qdq_onnx(
         nonlocal idx
         idx += 1
         w_np = enc_ref.w[w_key].numpy()
-        use_w4 = (weight_bits == 4) and (w_np.shape[1] % 32 == 0) and (w_np.size >= 262_144)
+        use_w4 = (weight_bits == 4) and (w_np.size >= 262_144)
         wdq = f"{tag}_wdq_{idx}"
         if use_w4:
-            w_q, w_s, w_z = quantize_weight_int4_block32(w_np, block_size=32)
+            # Per-channel symmetric INT4 (axis=1) avoids ORT QNN EP 1.29 block_size=32 miscompilation on v79.
+            w_t = w_np.T.astype(np.float32)  # [K, N]
+            max_abs = np.max(np.abs(w_t), axis=0)
+            w_s = np.maximum(max_abs / 7.0, 1e-8).astype(np.float32)
+            w_q = np.clip(np.round(w_t / w_s[None, :]), -8, 7).astype(np.int8)
+            w_z = np.zeros(w_t.shape[1], dtype=np.int8)
             wn = f"{tag}_w_{idx}"
             wz = f"{tag}_wz_{idx}"
             assert wn not in used_names and wz not in used_names
@@ -322,7 +326,7 @@ def export_locenc_qdq_onnx(
             inits.append(make_int4_initializer(wn, w_q))
             ws = add_const(f"{tag}_ws_{idx}", w_s)
             inits.append(make_int4_initializer(wz, w_z))
-            nodes.append(helper.make_node("DequantizeLinear", [wn, ws, wz], [wdq], axis=0, block_size=32))
+            nodes.append(helper.make_node("DequantizeLinear", [wn, ws, wz], [wdq], axis=1))
         else:
             w_q, w_s, w_z = quantize_weight_per_channel(w_np)
             wn = add_const(f"{tag}_w_{idx}", w_q)
@@ -638,7 +642,7 @@ def main():
         type=int,
         choices=[4, 8],
         default=8,
-        help="Weight quantization bit-width: 8 (W8A16 for v69+) or 4 (group-32 W4A16 for v73+/v79)",
+        help="Weight quantization bit-width: 8 (W8A16 for v69+) or 4 (per-channel W4A16 for v73+/v79)",
     )
     args = parser.parse_args()
 

@@ -79,8 +79,18 @@ static char* jstring_to_utf8(JNIEnv* env, jstring jstr) {
     return out;
 }
 
-// Private companion to voice_engine.h, linked with the matching engine build.
+// Private companions to voice_engine.h, linked with the matching engine build.
 extern VoiceStatus bellbird_stream_enable_audiobook(VoiceStreamHandle* handle);
+extern char* bellbird_list_style_presets_json(void);
+extern uint8_t bellbird_supports_style_control(void);
+extern VoiceStatus bellbird_synthesize_stream_with_control(
+    const char* text,
+    const char* voice_id,
+    float speech_rate,
+    const char* control_prompt,
+    const VoiceCancelToken* cancel_token,
+    VoiceStreamHandle** out_handle
+);
 
 JNIEXPORT jint JNICALL
 Java_io_bellbird_tts_EngineBridge_nativeEnableAudiobookBuffer(
@@ -89,6 +99,31 @@ Java_io_bellbird_tts_EngineBridge_nativeEnableAudiobookBuffer(
     (void)env;
     (void)clazz;
     return (jint)bellbird_stream_enable_audiobook((VoiceStreamHandle*)(uintptr_t)stream_ptr);
+}
+
+JNIEXPORT jstring JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeListStylePresetsJson(
+    JNIEnv* env,
+    jclass clazz
+) {
+    (void)clazz;
+    char* json = bellbird_list_style_presets_json();
+    if (!json) {
+        return (*env)->NewStringUTF(env, "[]");
+    }
+    jstring result = (*env)->NewStringUTF(env, json);
+    voice_free_string(json);
+    return result;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeSupportsStyleControl(
+    JNIEnv* env,
+    jclass clazz
+) {
+    (void)env;
+    (void)clazz;
+    return bellbird_supports_style_control() != 0 ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jint JNICALL
@@ -190,17 +225,16 @@ Java_io_bellbird_tts_EngineBridge_nativeCancelTokenFree(
     }
 }
 
-JNIEXPORT jlong JNICALL
-Java_io_bellbird_tts_EngineBridge_nativeSynthesizeStream(
+static jlong synthesize_stream_impl(
     JNIEnv* env,
-    jclass clazz,
     jstring j_text,
     jstring j_voice_id,
     jfloat speech_rate,
+    jstring j_control_prompt,
     jlong cancel_token_ptr,
-    jintArray j_out_status
+    jintArray j_out_status,
+    int use_control_entry
 ) {
-    (void)clazz;
     if (!j_text || !j_voice_id) {
         if (j_out_status && (*env)->GetArrayLength(env, j_out_status) >= 1) {
             jint err = (jint)VOICE_ERR_INVALID_ARG;
@@ -220,9 +254,25 @@ Java_io_bellbird_tts_EngineBridge_nativeSynthesizeStream(
         return 0;
     }
 
+    char* control_prompt = NULL;
+    if (use_control_entry && j_control_prompt != NULL) {
+        control_prompt = jstring_to_utf8(env, j_control_prompt);
+        if (!control_prompt || (*env)->ExceptionCheck(env)) {
+            free(text);
+            free(control_prompt);
+            if (!(*env)->ExceptionCheck(env) && j_out_status &&
+                (*env)->GetArrayLength(env, j_out_status) >= 1) {
+                jint err = (jint)VOICE_ERR_INTERNAL;
+                (*env)->SetIntArrayRegion(env, j_out_status, 0, 1, &err);
+            }
+            return 0;
+        }
+    }
+
     const char* voice_id = (*env)->GetStringUTFChars(env, j_voice_id, NULL);
     if (!voice_id || (*env)->ExceptionCheck(env)) {
         free(text);
+        free(control_prompt);
         if (voice_id) {
             (*env)->ReleaseStringUTFChars(env, j_voice_id, voice_id);
         }
@@ -235,15 +285,28 @@ Java_io_bellbird_tts_EngineBridge_nativeSynthesizeStream(
     }
 
     VoiceStreamHandle* handle = NULL;
-    VoiceStatus status = voice_synthesize_stream(
-        text,
-        voice_id,
-        (float)speech_rate,
-        (const VoiceCancelToken*)(uintptr_t)cancel_token_ptr,
-        &handle
-    );
+    VoiceStatus status;
+    if (use_control_entry) {
+        status = bellbird_synthesize_stream_with_control(
+            text,
+            voice_id,
+            (float)speech_rate,
+            control_prompt,
+            (const VoiceCancelToken*)(uintptr_t)cancel_token_ptr,
+            &handle
+        );
+    } else {
+        status = voice_synthesize_stream(
+            text,
+            voice_id,
+            (float)speech_rate,
+            (const VoiceCancelToken*)(uintptr_t)cancel_token_ptr,
+            &handle
+        );
+    }
 
     free(text);
+    free(control_prompt);
     (*env)->ReleaseStringUTFChars(env, j_voice_id, voice_id);
 
     if (!(*env)->ExceptionCheck(env) && j_out_status &&
@@ -252,6 +315,39 @@ Java_io_bellbird_tts_EngineBridge_nativeSynthesizeStream(
         (*env)->SetIntArrayRegion(env, j_out_status, 0, 1, &st);
     }
     return (status == VOICE_OK) ? (jlong)(uintptr_t)handle : 0;
+}
+
+JNIEXPORT jlong JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeSynthesizeStream(
+    JNIEnv* env,
+    jclass clazz,
+    jstring j_text,
+    jstring j_voice_id,
+    jfloat speech_rate,
+    jlong cancel_token_ptr,
+    jintArray j_out_status
+) {
+    (void)clazz;
+    return synthesize_stream_impl(
+        env, j_text, j_voice_id, speech_rate, NULL, cancel_token_ptr, j_out_status, 0
+    );
+}
+
+JNIEXPORT jlong JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeSynthesizeStreamWithControl(
+    JNIEnv* env,
+    jclass clazz,
+    jstring j_text,
+    jstring j_voice_id,
+    jfloat speech_rate,
+    jstring j_control_prompt,
+    jlong cancel_token_ptr,
+    jintArray j_out_status
+) {
+    (void)clazz;
+    return synthesize_stream_impl(
+        env, j_text, j_voice_id, speech_rate, j_control_prompt, cancel_token_ptr, j_out_status, 1
+    );
 }
 
 JNIEXPORT jint JNICALL

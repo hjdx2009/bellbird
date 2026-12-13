@@ -86,7 +86,7 @@ fn main() {
             eprintln!("  voice-cli synth-codes --qtts <file.qtts> --repack-dir <dir> --text <text> [--speaker uncle_fu] [--language chinese] [--max-frames 80] [--threads N] [--out-codes <file.bin>] [--greedy] [--streaming-text] [--seed 42]");
             eprintln!("  voice-cli synth --qtts <file.qtts> --repack-dir <dir> --text <text> [--speaker uncle_fu] [--language auto] [--mode auto|single|paragraph] [--batch-size N] [--rate 1.0] [--max-frames 120] [--threads N] [--batch-threads N] [--vocoder-threads N] [--vocoder-precision fp16|auto] [--plugin-dir <dir>] [--htp-perf burst|sustained|balanced|eco] [--no-locenc-htp] [--no-htp-lm] --out <file.wav>");
             eprintln!("  voice-cli bench-paragraph --qtts <file.qtts> --repack-dir <dir> [--text <paragraph>] [--speaker uncle_fu] [--batch-size 4] [--threads N] [--batch-threads 4] [--vocoder-threads N] [--vocoder-precision fp16|auto] [--max-frames 120] [--compare-b1] --out <file.wav>");
-            eprintln!("  voice-cli bench-vox2-batch --qtts <voxcpm2.qtts> --repack-dir <dir> [--plugin-dir <dir>] [--htp-perf sustained|balanced|burst|eco] [--vocoder-precision fp16|auto] [--no-locenc-htp] [--batch-size 1|2|4] [--timesteps 6] [--threads 4] [--vocoder-threads 1] [--seed 42] [--text <paragraph>] [--out <file.wav>]");
+            eprintln!("  voice-cli bench-vox2-batch --qtts <voxcpm2.qtts> --repack-dir <dir> [--plugin-dir <dir>] [--htp-perf sustained|balanced|burst|eco] [--vocoder-precision fp16|auto] [--no-locenc-htp] [--batch-size 1|2|4] [--htp-lm] [--lock-voice] [--no-kv-prefix-cache] [--legado] [--rounds 1] [--pace-rate 0.0] [--timesteps 6] [--threads 4] [--vocoder-threads 1] [--seed 42] [--text <paragraph>] [--out <file.wav>]");
             eprintln!("  voice-cli stream-sim --qtts <file.qtts> --repack-dir <dir> [--text <text>] [--speaker <id>] [--rate 1.0] [--rounds 1] [--pace-ms 0] [--pcm-budget-secs 3..60] [--vocoder-precision fp16|auto] [--plugin-dir <dir>] [--htp-perf balanced|sustained|burst|eco] [--no-locenc-htp] [--no-htp-lm] [--out <file.wav>]");
             std::process::exit(2);
         }
@@ -1683,9 +1683,25 @@ fn run_bench_vox2_batch(args: &[String]) {
     let seed = parse_string_flag(args, "--seed")
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(42);
+    let rounds = parse_usize_flag(args, "--rounds", 1).max(1);
+    let pace_rate = parse_string_flag(args, "--pace-rate")
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    let enable_htp_lm = has_flag(args, "--htp-lm") && batch_size == 1;
+    let lock_voice = has_flag(args, "--lock-voice");
+    let use_kv_prefix_cache = !has_flag(args, "--no-kv-prefix-cache");
+    let use_legado_corpus = has_flag(args, "--legado");
     let out_wav = parse_string_flag(args, "--out").map(PathBuf::from);
     let sentences: Vec<String> = match parse_string_flag(args, "--text") {
         Some(t) => split_balanced_sentences(&t),
+        None if use_legado_corpus => vec![
+            "推开木门，微凉的夜风迎面吹了进来。".to_string(),
+            "他低头看了眼掌心的铜钥匙，没有说话。".to_string(),
+            "走廊尽头的油灯轻轻晃动，影子拉得很长。".to_string(),
+            "远处钟楼敲响了三下，街道彻底安静下来。".to_string(),
+            "她把旧信折叠好，轻轻放进外套内侧口袋。".to_string(),
+            "明天清晨的第一班火车，绝不能再错过了。".to_string(),
+        ],
         None => DEFAULT_VOX2_BATCH_SENTENCES
             .iter()
             .map(|s| (*s).to_string())
@@ -1720,7 +1736,7 @@ fn run_bench_vox2_batch(args: &[String]) {
         graph_dir: parse_optional_nonempty_path_flag(args, "--graph-dir"),
         enable_locenc,
         enable_batch4: batch_size > 1,
-        enable_lm: false, // `synthesize_sentences_batch` requires per-lane CPU LM KV caches
+        enable_lm: enable_htp_lm,
         initial_perf_hint: htp_perf,
     };
     let htp_bundle = resolve_voxcpm_htp_bundle(
@@ -1751,22 +1767,195 @@ fn run_bench_vox2_batch(args: &[String]) {
         retry_badcase: false,
         seed,
         perf_hint: htp_perf,
+        use_ref_audio_prefix_cache: use_kv_prefix_cache,
         ..Default::default()
     };
 
-    let (pcm_f32, stats) = vox
-        .synthesize_sentences_batch(
-            &sentences,
-            batch_size,
-            &vox_cfg,
-            &profile,
-            ar_threads_override,
-            voc_threads_override,
-            &CancelToken::new(),
-        )
-        .expect("VoxCPM batch synthesis failed");
+    let mut locked_prompt: Option<voice_models::voxcpm15::VoxCpmVoicePrompt> = None;
 
     let native_sr = vox.dims.sample_rate;
+    let mut last_pcm = Vec::new();
+    let mut last_stats = voice_models::voxcpm15::VoxCpmBatchStats::default();
+    let mut total_active_ms = 0.0f64;
+    let mut total_sleep_ms = 0.0f64;
+    let mut total_audio_sec = 0.0f64;
+    let mut total_prefill_ms = 0.0f64;
+    let mut total_lm_ms = 0.0f64;
+    let mut total_locdit_ms = 0.0f64;
+    let mut total_locenc_ms = 0.0f64;
+    let mut total_vae_ms = 0.0f64;
+    let t_session = Instant::now();
+
+    for round_idx in 0..rounds {
+        let t_round = Instant::now();
+        let (pcm_f32, stats) = if enable_htp_lm {
+            let mut all_pcm = Vec::new();
+            let mut st = voice_models::voxcpm15::VoxCpmBatchStats {
+                sentences: sentences.len(),
+                batch_size: 1,
+                execution_profile: vox.execution_profile().to_string(),
+                loc_dit_backend: vox.loc_dit_backend_name().to_string(),
+                loc_enc_backend: vox.loc_enc_backend_name().to_string(),
+                cpu_loc_dit_loaded: vox.has_cpu_loc_dit(),
+                cpu_loc_enc_loaded: vox.has_cpu_loc_enc(),
+                ..Default::default()
+            };
+            let mut per_sentence_prefill_ms = Vec::with_capacity(sentences.len());
+            for (s_idx, s) in sentences.iter().enumerate() {
+                let mut scfg = vox_cfg.clone();
+                scfg.text = s.clone();
+                scfg.seed = seed.wrapping_add(s_idx as u64);
+                scfg.prompt = locked_prompt.clone();
+                let out = vox
+                    .synthesize_native_44k_with_patches(
+                        &profile,
+                        &scfg,
+                        ar_threads_override,
+                        voc_threads_override,
+                        &CancelToken::new(),
+                    )
+                    .expect("VoxCPM Full-NPU B=1 synthesis failed");
+                let (spcm, spatches, sstats) = (out.pcm, out.patches, out.stats);
+                if lock_voice
+                    && locked_prompt.is_none()
+                    && sstats.stopped_by_head
+                    && spatches.len() >= 6
+                {
+                    let keep_n = spatches
+                        .len()
+                        .min(voice_models::voxcpm15::VOXCPM2_REF_PREFIX_MAX_PATCHES);
+                    let ref_patches = spatches[..keep_n].to_vec();
+                    let ar_pool = ClusterThreadPool::for_role(
+                        &profile,
+                        ClusterRole::PerfSteady,
+                        ar_threads_override.or(Some(4)),
+                    );
+                    let cached_embeds = vox
+                        .preencode_prompt_patches(
+                            &ar_pool,
+                            &ref_patches,
+                            htp_perf,
+                            &CancelToken::new(),
+                        )
+                        .ok();
+                    locked_prompt = Some(voice_models::voxcpm15::VoxCpmVoicePrompt {
+                        prompt_text: s.clone(),
+                        prompt_patches: ref_patches,
+                        cached_feat_embeds: cached_embeds,
+                    });
+                }
+                per_sentence_prefill_ms.push(sstats.prefill_ms);
+                st.per_sentence_patches.push(sstats.patches_generated);
+                st.total_patches += sstats.patches_generated;
+                st.prefill_ms += sstats.prefill_ms;
+                st.lm_ms += sstats.lm_ms;
+                st.locdit_ms += sstats.locdit_ms;
+                st.locenc_ms += sstats.locenc_ms;
+                st.vae_ms += sstats.vae_ms;
+                if s_idx == 0 {
+                    st.ttfa_ms = sstats.ttfa_ms;
+                }
+                all_pcm.extend_from_slice(&spcm);
+            }
+            if round_idx == 0 || rounds == 1 {
+                println!(
+                    "  [prefill_per_sentence_ms] {:?} (lock_voice={} kv_prefix_cache={})",
+                    per_sentence_prefill_ms
+                        .iter()
+                        .map(|v| format!("{v:.1}"))
+                        .collect::<Vec<_>>(),
+                    lock_voice,
+                    use_kv_prefix_cache,
+                );
+            }
+            st.wall_ms = t_round.elapsed().as_secs_f64() * 1000.0;
+            st.audio_sec = all_pcm.len() as f64 / native_sr as f64;
+            st.rtf = if st.audio_sec > 0.0 {
+                (st.wall_ms / 1000.0) / st.audio_sec
+            } else {
+                0.0
+            };
+            st.peak_rss_mb = read_peak_rss_mb();
+            (all_pcm, st)
+        } else {
+            vox.synthesize_sentences_batch(
+                &sentences,
+                batch_size,
+                &vox_cfg,
+                &profile,
+                ar_threads_override,
+                voc_threads_override,
+                &CancelToken::new(),
+            )
+            .expect("VoxCPM batch synthesis failed")
+        };
+
+        let round_active_ms = t_round.elapsed().as_secs_f64() * 1000.0;
+        let mut round_sleep_ms = 0.0f64;
+        if pace_rate > 0.0 && round_idx + 1 < rounds {
+            let target_ms = (stats.audio_sec / pace_rate) * 1000.0;
+            if target_ms > round_active_ms {
+                round_sleep_ms = target_ms - round_active_ms;
+                std::thread::sleep(std::time::Duration::from_secs_f64(round_sleep_ms / 1000.0));
+            }
+        }
+        total_active_ms += round_active_ms;
+        total_sleep_ms += round_sleep_ms;
+        total_audio_sec += stats.audio_sec;
+        total_prefill_ms += stats.prefill_ms;
+        total_lm_ms += stats.lm_ms;
+        total_locdit_ms += stats.locdit_ms;
+        total_locenc_ms += stats.locenc_ms;
+        total_vae_ms += stats.vae_ms;
+        if rounds > 1 {
+            println!(
+                "  [round {:02}/{}] audio={:.2}s | active={:.2}s | sleep={:.2}s | rtf={:.4} | lm={:.0}ms dit={:.0}ms enc={:.0}ms pre={:.0}ms",
+                round_idx + 1,
+                rounds,
+                stats.audio_sec,
+                round_active_ms / 1000.0,
+                round_sleep_ms / 1000.0,
+                stats.rtf,
+                stats.lm_ms,
+                stats.locdit_ms,
+                stats.locenc_ms,
+                stats.prefill_ms,
+            );
+        }
+        last_pcm = pcm_f32;
+        last_stats = stats;
+    }
+    let session_wall_sec = t_session.elapsed().as_secs_f64();
+    let (pcm_f32, stats) = (last_pcm, last_stats);
+    if rounds > 1 {
+        let duty_pct = if session_wall_sec > 0.0 {
+            (total_active_ms / 1000.0) / session_wall_sec * 100.0
+        } else {
+            0.0
+        };
+        println!(
+            "\n=== Steady-State Power Loop Summary (rounds={}, pace={:.2}x, batch={}, htp_lm={}) ===\n  \
+             session_wall={:.2}s | active={:.2}s ({:.1}% duty) | sleep={:.2}s | total_audio={:.2}s | avg_rtf={:.4}\n  \
+             sum_ms: prefill={:.0} lm={:.0} locdit={:.0} locenc={:.0} vae={:.0} | peak_rss={:.1} MB",
+            rounds,
+            pace_rate,
+            batch_size,
+            enable_htp_lm,
+            session_wall_sec,
+            total_active_ms / 1000.0,
+            duty_pct,
+            total_sleep_ms / 1000.0,
+            total_audio_sec,
+            (total_active_ms / 1000.0) / total_audio_sec.max(1e-6),
+            total_prefill_ms,
+            total_lm_ms,
+            total_locdit_ms,
+            total_locenc_ms,
+            total_vae_ms,
+            read_peak_rss_mb(),
+        );
+    }
+
     let (rms_db, peak, non_finite) = compute_pcm_quality(&pcm_f32);
     if let Some(wav_path) = out_wav.as_ref() {
         write_wav_pcm16_mono(wav_path, native_sr, &pcm_f32).expect("write WAV file");

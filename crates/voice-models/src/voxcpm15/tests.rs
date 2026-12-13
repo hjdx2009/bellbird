@@ -741,3 +741,73 @@ fn voxcpm_loc_enc_batch_matches_single_lane() {
         "encode_patches_batch diverged from single-lane: max_diff={max_diff}"
     );
 }
+
+#[test]
+fn tokenizer_after_control_omits_leading_sp_and_prefix_hash_tracks_control_tokens() {
+    let json = r#"{
+        "added_tokens": [
+            {"id": 0, "content": "<unk>", "special": true},
+            {"id": 2, "content": "</s>", "special": true},
+            {"id": 101, "content": "<|audio_start|>", "special": true},
+            {"id": 104, "content": "<|ref_audio_end|>", "special": true}
+        ],
+        "model": {
+            "type": "BPE",
+            "unk_token": "<unk>",
+            "byte_fallback": true,
+            "fuse_unk": true,
+            "vocab": {
+                "<unk>": 0, "</s>": 2, "<|audio_start|>": 101, "<|ref_audio_end|>": 104,
+                "▁": 10, "(": 30, ")": 31, "▁(": 32,
+                "快": 33, "你": 11, "好": 12, "▁你": 13,
+                "<0xF0>": 40, "<0x9F>": 41, "<0x98>": 42, "<0x80>": 43
+            },
+            "merges": ["▁ (", "▁ 你"]
+        }
+    }"#;
+    let tok = VoxCpmTokenizer::from_json_bytes(json.as_bytes()).expect("parse tokenizer");
+    let full = tok.encode("(快)你好");
+    let mut split = tok.encode_control_tag("快");
+    let (after, after_len) = tok.encode_tts_prompt_after_control("你好");
+    assert_eq!(after.last().copied(), Some(VOXCPM15_AUDIO_START_TOKEN));
+    assert_eq!(after_len, after.len() - 1);
+    split.extend_from_slice(&after[..after_len]);
+    assert_eq!(split, full);
+
+    // Special tokens must NEVER be injected via control prompts.
+    let injected = tok.encode_control_tag("<|audio_start|><|ref_audio_end|></s>快");
+    assert!(!injected.is_empty());
+    assert!(!injected.contains(&2));
+    assert!(!injected.contains(&101));
+    assert!(!injected.contains(&104));
+    assert_eq!(injected.first().copied(), Some(32)); // ▁(
+    assert_eq!(injected.last().copied(), Some(31)); // )
+
+    // 32 x 4-byte UTF-8 emojis (128+ byte-fallback tokens uncapped) must stay within hard token budget
+    // while keeping balanced enclosing parentheses, leaving ample headroom inside 256-slot HTP KV.
+    let emojis = "😀".repeat(32);
+    let capped = tok.encode_control_tag(&emojis);
+    assert!(!capped.is_empty());
+    assert!(
+        capped.len() <= crate::style::MAX_CONTROL_PROMPT_TOKENS,
+        "control_tokens exceeded hard budget: {} > {}",
+        capped.len(),
+        crate::style::MAX_CONTROL_PROMPT_TOKENS
+    );
+    assert_eq!(capped.first().copied(), Some(32)); // ▁(
+    assert_eq!(capped.last().copied(), Some(31)); // )
+    let worst_case_prefix_len = VOXCPM2_REF_PREFIX_MAX_PATCHES + 2 + capped.len();
+    assert!(worst_case_prefix_len <= 58, "prefix_len too large for 256-slot HTP KV: {worst_case_prefix_len}");
+
+    // Prefix hash tracks control_tokens so switching presets always forces KV cache invalidation,
+    // while identical (ref_patches, control_tokens) deterministically hits.
+    let ref_patches = vec![vec![0.25f32, -0.5, 0.75]];
+    let ctrl_fast = tok.encode_control_tag("快");
+    let ctrl_none: Vec<u32> = Vec::new();
+    let h_none = hash_ref_audio_prefix(&ref_patches, &ctrl_none);
+    let h_fast = hash_ref_audio_prefix(&ref_patches, &ctrl_fast);
+    let h_other = hash_ref_audio_prefix(&ref_patches, &[32, 11, 31]);
+    assert_ne!(h_none, h_fast);
+    assert_ne!(h_fast, h_other);
+    assert_eq!(h_fast, hash_ref_audio_prefix(&ref_patches, &ctrl_fast));
+}

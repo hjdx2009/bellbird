@@ -86,6 +86,11 @@ use local_modules::{
 pub const VOXCPM15_SAMPLE_RATE: u32 = 44_100;
 pub const VOXCPM15_AUDIO_START_TOKEN: u32 = 101;
 pub const VOXCPM15_AUDIO_END_TOKEN: u32 = 102;
+pub const VOXCPM2_REF_AUDIO_START_TOKEN: u32 = 103;
+pub const VOXCPM2_REF_AUDIO_END_TOKEN: u32 = 104;
+/// Maximum reference audio patches kept in the VoxCPM2 reference-only prefix
+/// (`103 + <=30 ref patches + 104` => `<= 32` tokens, aligned with two `m=16` HTP prefill chunks).
+pub const VOXCPM2_REF_PREFIX_MAX_PATCHES: usize = 30;
 pub const VOXCPM15_DEFAULT_PATCH_SIZE: usize = 4;
 pub const VOXCPM15_DEFAULT_FEAT_DIM: usize = 64;
 pub const VOXCPM15_DEFAULT_HOP_LENGTH: usize = 1764;
@@ -438,6 +443,30 @@ pub struct VoxCpmVoicePrompt {
     pub cached_feat_embeds: Option<Vec<f32>>,
 }
 
+/// Deterministic FNV-1a 64-bit fingerprint over reference audio patches + optional style control
+/// tokens for in-place HTP LM KV prefix caching.
+fn hash_ref_audio_prefix(patches: &[Vec<f32>], control_tokens: &[u32]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x100000001b3);
+        }
+    };
+    mix(&mut h, &(patches.len() as u64).to_le_bytes());
+    for p in patches {
+        mix(&mut h, &(p.len() as u64).to_le_bytes());
+        for &v in p {
+            mix(&mut h, &v.to_bits().to_le_bytes());
+        }
+    }
+    mix(&mut h, &(control_tokens.len() as u64).to_le_bytes());
+    for &tok in control_tokens {
+        mix(&mut h, &tok.to_le_bytes());
+    }
+    h
+}
+
 /// Persistent process-wide VoxCPM state shared across `VoxCpm15Pipeline::synthesize_stream` calls
 /// so 73K-vocab Llama BPE tokenizer parsing (~95 ms) happens ONCE and speaker voice locking
 /// persists across every sentence and utterance!
@@ -480,6 +509,14 @@ pub struct VoxCpmGenerateConfig {
     pub perf_hint: PerfHint,
     /// Optional acoustic prompt for zero-shot voice locking across sentences/utterances.
     pub prompt: Option<VoxCpmVoicePrompt>,
+    /// On VoxCPM2, use native reference-only isolation `[103, ref_audio, 104, target_text, 101]`
+    /// combined with in-place persistent HTP LM KV prefix caching across utterances.
+    pub use_ref_audio_prefix_cache: bool,
+    /// Optional semantic style/pace control instruction (e.g. `"语速很快，紧凑利落"`).
+    /// Sanitized and formatted as `({control})` inside the cached KV prefix
+    /// `[103, ref_audio, 104, control_tokens...]` on VoxCPM2 for 0 extra warm prefill latency.
+    /// Ignored on VoxCPM 1.5 and when `prompt` is `None`.
+    pub style_control: Option<String>,
 }
 
 impl Default for VoxCpmGenerateConfig {
@@ -498,8 +535,19 @@ impl Default for VoxCpmGenerateConfig {
             seed: 42,
             perf_hint: PerfHint::Sustained,
             prompt: None,
+            use_ref_audio_prefix_cache: true,
+            style_control: None,
         }
     }
+}
+
+/// Result of native-rate VoxCPM synthesis when callers also capture raw acoustic patches
+/// (e.g. for building a voice-locking `VoxCpmVoicePrompt`).
+#[derive(Debug, Clone)]
+pub struct VoxCpmNativeSynthOutput {
+    pub pcm: Vec<f32>,
+    pub patches: Vec<Vec<f32>>,
+    pub stats: VoxCpmSynthStats,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -998,6 +1046,352 @@ impl<'a> VoxCpm15Engine<'a> {
         }
     }
 
+    fn resolve_active_prompt<'c>(&self, cfg: &'c VoxCpmGenerateConfig) -> Option<&'c VoxCpmVoicePrompt> {
+        let ref_only_ok = self.dims.is_v2 && cfg.use_ref_audio_prefix_cache;
+        cfg.prompt.as_ref().filter(|pr| {
+            !pr.prompt_patches.is_empty() && (ref_only_ok || !pr.prompt_text.trim().is_empty())
+        })
+    }
+
+    /// VoxCPM2 native reference-only prefill with in-place persistent HTP LM KV prefix reuse:
+    /// `[103 (<|ref_audio_start|>), ref_audio_patches[0..ref_len], 104 (<|ref_audio_end|>), target_text..., 101 (<|audio_start|>)]`.
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_sentence_ref_isolated(
+        &self,
+        pool: &ClusterThreadPool,
+        arena: &StaticArena,
+        sentence: &str,
+        pr: &VoxCpmVoicePrompt,
+        cfg: &VoxCpmGenerateConfig,
+        mut ext_lm: Option<&mut (dyn LmBackboneSession + '_)>,
+        enc_seq: &mut [f32],
+        fsq_latent: &mut [f32],
+        scratch: &mut MiniCpmScratch,
+        cancel: &CancelToken,
+    ) -> Result<Option<PrefilledSentence>, TtsError> {
+        let h = self.dims.hidden_size;
+        let pd = self.dims.patch_size * self.dims.feat_dim;
+        let kv_dim = self.dims.num_kv_heads * self.dims.head_dim;
+
+        let control_tokens: Vec<u32> = cfg
+            .style_control
+            .as_deref()
+            .map(|raw| self.tokenizer.encode_control_tag(raw))
+            .unwrap_or_default();
+        let (target_tokens, target_text_len) = if control_tokens.is_empty() {
+            self.tokenizer.encode_tts_prompt(sentence)
+        } else {
+            self.tokenizer.encode_tts_prompt_after_control(sentence)
+        };
+        if target_tokens.is_empty() {
+            return Ok(None);
+        }
+        let ref_len = pr.prompt_patches.len().min(VOXCPM2_REF_PREFIX_MAX_PATCHES);
+        let prefix_len = ref_len + 2 + control_tokens.len(); // 103 + ref_len + 104 + control_tokens
+        let prefill_len = prefix_len + target_tokens.len();
+
+        let effective_max_len = {
+            let cap = ((target_text_len.max(1) as f32) * cfg.retry_badcase_ratio_threshold + 10.0)
+                as usize;
+            let base = cap.min(cfg.max_len).max(cfg.min_len + 1);
+            if let Some(ext_lm) = ext_lm.as_deref() {
+                if prefill_len + 1 >= ext_lm.max_seq() {
+                    return Err(TtsError::InvalidArgument(format!(
+                        "VoxCPM HTP LM prefill_len={prefill_len} exceeds static KV max_seq={}",
+                        ext_lm.max_seq()
+                    )));
+                }
+                base.min(ext_lm.max_seq() - prefill_len)
+            } else {
+                base
+            }
+        };
+        let total_max_seq = (prefill_len + effective_max_len + 2).min(self.rope.max_seq);
+        let (mut base_kv, mut res_kv) = if ext_lm.is_some() {
+            (
+                BackboneKvCache::new(0, kv_dim, 1),
+                BackboneKvCache::new(0, kv_dim, 1),
+            )
+        } else {
+            (
+                BackboneKvCache::new(self.dims.base_lm_layers, kv_dim, total_max_seq),
+                BackboneKvCache::new(self.dims.residual_lm_layers, kv_dim, total_max_seq),
+            )
+        };
+
+        let scale_emb = if self.dims.use_mup {
+            self.dims.scale_emb
+        } else {
+            1.0f32
+        };
+        let prefix_cond = vec![0.0f32; pd];
+        let prefix_hash = hash_ref_audio_prefix(&pr.prompt_patches[..ref_len], &control_tokens);
+        let prefix_hit = ext_lm
+            .as_deref()
+            .is_some_and(|lm| lm.has_cached_prefix(prefix_hash, prefix_len));
+
+        if prefix_hit {
+            // FAST PATH: KV[0..prefix_len] is already populated in HTP for both base_lm & res_lm.
+            // Only prefill the target text tokens `[prefix_len..prefill_len)` (all text_mask=1, feat_mask=0).
+            let ext_lm = ext_lm.expect("prefix_hit implies ext_lm");
+            let seq_len = target_tokens.len();
+            let mut hidden = vec![0.0f32; seq_len * h];
+            for (idx, &tok) in target_tokens.iter().enumerate() {
+                self.embed_tokens.lookup_scaled(
+                    tok as usize,
+                    scale_emb,
+                    &mut hidden[idx * h..(idx + 1) * h],
+                );
+            }
+            let hd = self.dims.head_dim;
+            let mut rope_cos_buf = vec![0.0f32; seq_len * hd];
+            let mut rope_sin_buf = vec![0.0f32; seq_len * hd];
+            for i in 0..seq_len {
+                let pos_idx = prefix_len + i;
+                self.rope.fill_cos_sin_full(
+                    pos_idx,
+                    &mut rope_cos_buf[i * hd..(i + 1) * hd],
+                    &mut rope_sin_buf[i * hd..(i + 1) * hd],
+                );
+            }
+            let mut prefill_out = vec![0.0f32; seq_len * h];
+            ext_lm.prefill_base(
+                &hidden,
+                prefix_len,
+                seq_len,
+                &rope_cos_buf,
+                &rope_sin_buf,
+                cfg.perf_hint,
+                &mut prefill_out,
+                cancel,
+            )?;
+            // Target tokens all have feat_mask == 0 => skip FSQ & zero feat_embed half.
+            let lm_hidden = prefill_out[(seq_len - 1) * h..seq_len * h].to_vec();
+            let mut res_in = vec![0.0f32; seq_len * h];
+            if let Some(fusion_proj) = self.fusion_concat_proj.as_ref() {
+                let mut cat_buf = vec![0.0f32; seq_len * 2 * h];
+                for i in 0..seq_len {
+                    cat_buf[i * 2 * h..i * 2 * h + h]
+                        .copy_from_slice(&prefill_out[i * h..(i + 1) * h]);
+                }
+                fusion_proj.forward(&self.backend, pool, arena, seq_len, &cat_buf, &mut res_in);
+            } else {
+                res_in.copy_from_slice(&prefill_out);
+            }
+            let mut res_out = vec![0.0f32; seq_len * h];
+            ext_lm.prefill_res(
+                &res_in,
+                prefix_len,
+                seq_len,
+                cfg.perf_hint,
+                &mut res_out,
+                cancel,
+            )?;
+            let res_hidden = res_out[(seq_len - 1) * h..seq_len * h].to_vec();
+            crate::diagnostics::log(|| {
+                format!(
+                    "stage=vox_prefill mode=ref_iso_kv_hit prefix_len={prefix_len} target_len={seq_len}"
+                )
+            });
+            return Ok(Some(PrefilledSentence {
+                target_text_len,
+                prefill_len,
+                effective_max_len,
+                base_kv,
+                res_kv,
+                lm_hidden,
+                res_hidden,
+                prefix_cond,
+            }));
+        }
+
+        // COLD PATH: Build `[103, ref_patches[..ref_len], 104, target_tokens...]`
+        let mut hidden = vec![0.0f32; prefill_len * h];
+        self.embed_tokens.lookup_scaled(
+            VOXCPM2_REF_AUDIO_START_TOKEN as usize,
+            scale_emb,
+            &mut hidden[0..h],
+        );
+        let mut prompt_feat_embeds = vec![0.0f32; ref_len * h];
+        if let Some(cached) = pr.cached_feat_embeds.as_ref().filter(|c| {
+            c.len() == pr.prompt_patches.len() * h || c.len() == ref_len * h
+        }) {
+            prompt_feat_embeds.copy_from_slice(&cached[..ref_len * h]);
+            hidden[h..(1 + ref_len) * h].copy_from_slice(&prompt_feat_embeds);
+        } else {
+            for (a, patch) in pr.prompt_patches[..ref_len].iter().enumerate() {
+                if patch.len() != pd {
+                    return Err(TtsError::InvalidArgument(format!(
+                        "VoxCPM prompt patch dim mismatch: got {}, expected {pd}",
+                        patch.len()
+                    )));
+                }
+                let feat_dst = &mut prompt_feat_embeds[a * h..(a + 1) * h];
+                self.encode_single_patch(
+                    pool,
+                    arena,
+                    patch,
+                    cfg.perf_hint,
+                    enc_seq,
+                    scratch,
+                    feat_dst,
+                    cancel,
+                )?;
+                let pos_idx = 1 + a;
+                hidden[pos_idx * h..(pos_idx + 1) * h].copy_from_slice(feat_dst);
+            }
+        }
+        self.embed_tokens.lookup_scaled(
+            VOXCPM2_REF_AUDIO_END_TOKEN as usize,
+            scale_emb,
+            &mut hidden[(1 + ref_len) * h..(2 + ref_len) * h],
+        );
+        for (idx, &tok) in control_tokens.iter().enumerate() {
+            let pos_idx = (2 + ref_len) + idx;
+            self.embed_tokens.lookup_scaled(
+                tok as usize,
+                scale_emb,
+                &mut hidden[pos_idx * h..(pos_idx + 1) * h],
+            );
+        }
+        for (idx, &tok) in target_tokens.iter().enumerate() {
+            let pos_idx = prefix_len + idx;
+            self.embed_tokens.lookup_scaled(
+                tok as usize,
+                scale_emb,
+                &mut hidden[pos_idx * h..(pos_idx + 1) * h],
+            );
+        }
+
+        if let Some(ext_lm) = ext_lm.as_deref_mut() {
+            let hd = self.dims.head_dim;
+            let mut rope_cos_buf = vec![0.0f32; prefill_len * hd];
+            let mut rope_sin_buf = vec![0.0f32; prefill_len * hd];
+            for pos_idx in 0..prefill_len {
+                self.rope.fill_cos_sin_full(
+                    pos_idx,
+                    &mut rope_cos_buf[pos_idx * hd..(pos_idx + 1) * hd],
+                    &mut rope_sin_buf[pos_idx * hd..(pos_idx + 1) * hd],
+                );
+            }
+            let mut prefill_out = vec![0.0f32; prefill_len * h];
+            ext_lm.prefill_base(
+                &hidden,
+                0,
+                prefill_len,
+                &rope_cos_buf,
+                &rope_sin_buf,
+                cfg.perf_hint,
+                &mut prefill_out,
+                cancel,
+            )?;
+            hidden.copy_from_slice(&prefill_out);
+        } else {
+            let base_lm = self.base_lm.as_ref().ok_or_else(|| {
+                TtsError::InvalidArgument(
+                    "VoxCPM CPU base_lm missing (disable FullHtpVox2 for batched mode)".into(),
+                )
+            })?;
+            base_lm.forward_prefill_causal(
+                &self.backend,
+                pool,
+                arena,
+                &self.rope,
+                &mut hidden,
+                prefill_len,
+                &mut base_kv,
+                scratch,
+                cancel,
+            )?;
+        }
+
+        // Apply FSQ ONLY on ref audio positions (`1..1+ref_len`).
+        let mut fsq_out = vec![0.0f32; h];
+        for a in 0..ref_len {
+            let pos_idx = 1 + a;
+            let row = &mut hidden[pos_idx * h..(pos_idx + 1) * h];
+            self.fsq_layer.forward_one(
+                &self.backend,
+                pool,
+                arena,
+                row,
+                fsq_latent,
+                &mut fsq_out,
+            );
+            row.copy_from_slice(&fsq_out);
+        }
+        let lm_hidden = hidden[(prefill_len - 1) * h..prefill_len * h].to_vec();
+
+        if let Some(fusion_proj) = self.fusion_concat_proj.as_ref() {
+            let mut cat_buf = vec![0.0f32; prefill_len * 2 * h];
+            for pos_idx in 0..prefill_len {
+                let dst = &mut cat_buf[pos_idx * 2 * h..(pos_idx + 1) * 2 * h];
+                dst[..h].copy_from_slice(&hidden[pos_idx * h..(pos_idx + 1) * h]);
+                if (1..1 + ref_len).contains(&pos_idx) {
+                    let a = pos_idx - 1;
+                    dst[h..2 * h].copy_from_slice(&prompt_feat_embeds[a * h..(a + 1) * h]);
+                }
+            }
+            fusion_proj.forward(&self.backend, pool, arena, prefill_len, &cat_buf, &mut hidden);
+        } else {
+            for a in 0..ref_len {
+                let pos_idx = 1 + a;
+                let row = &mut hidden[pos_idx * h..(pos_idx + 1) * h];
+                let feat = &prompt_feat_embeds[a * h..(a + 1) * h];
+                for j in 0..h {
+                    row[j] += feat[j];
+                }
+            }
+        }
+        if let Some(ext_lm) = ext_lm {
+            let mut prefill_out = vec![0.0f32; prefill_len * h];
+            ext_lm.prefill_res(
+                &hidden,
+                0,
+                prefill_len,
+                cfg.perf_hint,
+                &mut prefill_out,
+                cancel,
+            )?;
+            hidden.copy_from_slice(&prefill_out);
+            ext_lm.mark_prefix_cached(prefix_hash, prefix_len);
+        } else {
+            let residual_lm = self.residual_lm.as_ref().ok_or_else(|| {
+                TtsError::InvalidArgument(
+                    "VoxCPM CPU residual_lm missing (disable FullHtpVox2 for batched mode)".into(),
+                )
+            })?;
+            residual_lm.forward_prefill_causal(
+                &self.backend,
+                pool,
+                arena,
+                &self.rope,
+                &mut hidden,
+                prefill_len,
+                &mut res_kv,
+                scratch,
+                cancel,
+            )?;
+        }
+        let res_hidden = hidden[(prefill_len - 1) * h..prefill_len * h].to_vec();
+        crate::diagnostics::log(|| {
+            format!(
+                "stage=vox_prefill mode=ref_iso_kv_miss prefix_len={prefix_len} target_len={}",
+                target_tokens.len()
+            )
+        });
+        Ok(Some(PrefilledSentence {
+            target_text_len,
+            prefill_len,
+            effective_max_len,
+            base_kv,
+            res_kv,
+            lm_hidden,
+            res_hidden,
+            prefix_cond,
+        }))
+    }
+
     /// Prefill one sentence (text tokens + optional voice prompt patches) into fresh
     /// `(base_kv, res_kv)` caches, returning `Ok(None)` when the text encodes to 0 tokens.
     #[allow(clippy::too_many_arguments)]
@@ -1014,6 +1408,18 @@ impl<'a> VoxCpm15Engine<'a> {
         scratch: &mut MiniCpmScratch,
         cancel: &CancelToken,
     ) -> Result<Option<PrefilledSentence>, TtsError> {
+        if let (true, true, Some(pr)) = (
+            self.dims.is_v2,
+            cfg.use_ref_audio_prefix_cache,
+            active_prompt,
+        ) {
+            if !pr.prompt_patches.is_empty() {
+                return self.prefill_sentence_ref_isolated(
+                    pool, arena, sentence, pr, cfg, ext_lm, enc_seq, fsq_latent, scratch, cancel,
+                );
+            }
+        }
+
         let h = self.dims.hidden_size;
         let pd = self.dims.patch_size * self.dims.feat_dim;
         let kv_dim = self.dims.num_kv_heads * self.dims.head_dim;
@@ -1409,10 +1815,7 @@ impl<'a> VoxCpm15Engine<'a> {
         let enc_h = self.dims.enc_hidden_size;
         let dit_h = self.dims.dit_hidden_size;
 
-        let active_prompt = cfg
-            .prompt
-            .as_ref()
-            .filter(|pr| !pr.prompt_patches.is_empty() && !pr.prompt_text.trim().is_empty());
+        let active_prompt = self.resolve_active_prompt(cfg);
 
         // Arena sized for up to PREFILL_CHUNK=32 (H=2048) or LocDiT m=22 KleidiAI LHS packing
         let arena = StaticArena::new(8 * 1024 * 1024);
@@ -1679,8 +2082,7 @@ impl<'a> VoxCpm15Engine<'a> {
         ))
     }
 
-    /// Synthesize native `44.1 kHz` mono `f32` audio using dual-cluster async streaming
-    /// (Perf cores run AR+LocDiT while Prime cores run stateful causal `AudioVAE` patch-by-patch!).
+    /// Synthesize native `44.1 kHz` / `48 kHz` mono `f32` audio using dual-cluster async streaming.
     pub fn synthesize_native_44k(
         &self,
         profile: &DeviceProfile,
@@ -1689,6 +2091,26 @@ impl<'a> VoxCpm15Engine<'a> {
         voc_threads_override: Option<usize>,
         cancel: &CancelToken,
     ) -> Result<(Vec<f32>, VoxCpmSynthStats), TtsError> {
+        let out = self.synthesize_native_44k_with_patches(
+            profile,
+            cfg,
+            ar_threads_override,
+            voc_threads_override,
+            cancel,
+        )?;
+        Ok((out.pcm, out.stats))
+    }
+
+    /// Synthesize native audio and also return generated acoustic patches (`[P][patch_size * feat_dim]`)
+    /// so CLI benchmarks can build a voice-locking `VoxCpmVoicePrompt` identical to streaming playback.
+    pub fn synthesize_native_44k_with_patches(
+        &self,
+        profile: &DeviceProfile,
+        cfg: &VoxCpmGenerateConfig,
+        ar_threads_override: Option<usize>,
+        voc_threads_override: Option<usize>,
+        cancel: &CancelToken,
+    ) -> Result<VoxCpmNativeSynthOutput, TtsError> {
         let ar_threads = ar_threads_override
             .unwrap_or_else(|| profile.ar_worker_cores().len().clamp(1, 6));
         let voc_threads = voc_threads_override
@@ -1824,9 +2246,12 @@ impl<'a> VoxCpm15Engine<'a> {
                 0.0
             };
 
-            return Ok((
+            let pd = (self.dims.patch_size * self.dims.feat_dim).max(1);
+            let patch_vecs: Vec<Vec<f32>> = latents.chunks_exact(pd).map(|c| c.to_vec()).collect();
+            return Ok(VoxCpmNativeSynthOutput {
                 pcm,
-                VoxCpmSynthStats {
+                patches: patch_vecs,
+                stats: VoxCpmSynthStats {
                     text_tokens,
                     patches_generated: patches,
                     stopped_by_head,
@@ -1845,7 +2270,7 @@ impl<'a> VoxCpm15Engine<'a> {
                     loc_enc_backend: self.loc_enc_backend_name().to_string(),
                     cpu_loc_enc_loaded: self.has_cpu_loc_enc(),
                 },
-            ));
+            });
         }
 
         Err(TtsError::Internal("VoxCPM synthesis attempts exhausted".into()))
@@ -2012,10 +2437,7 @@ impl<'a> VoxCpm15Engine<'a> {
                     None
                 };
 
-                let active_prompt = cfg
-                    .prompt
-                    .as_ref()
-                    .filter(|pr| !pr.prompt_patches.is_empty() && !pr.prompt_text.trim().is_empty());
+                let active_prompt = self.resolve_active_prompt(cfg);
 
                 // Reusable per-step batched scratch buffers (sized for max wave width = 4)
                 let mut lm_hiddens_act = vec![0.0f32; 4 * h];

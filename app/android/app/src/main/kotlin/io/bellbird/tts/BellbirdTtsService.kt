@@ -124,7 +124,22 @@ class BellbirdTtsService : TextToSpeechService() {
         }
 
         val voiceId = resolveVoiceId(request)
-        val speechRate = (request.speechRate / 100f).coerceIn(0.5f, 2.5f)
+        val supportsStyleControl = EngineBridge.supportsStyleControl(applicationContext)
+        val controlPrompt = if (supportsStyleControl) {
+            VoicePreferences.resolveActiveControlPrompt(
+                applicationContext,
+                EngineBridge.listBuiltinStylePresets(),
+            )
+        } else {
+            null
+        }
+        // Native style-control models (VoxCPM2) govern pace/delivery solely through curated or
+        // user-created control prompts without WSOLA stacking, keeping duty cycle and power low.
+        val speechRate = if (supportsStyleControl) {
+            1.0f
+        } else {
+            (request.speechRate / 100f).coerceIn(0.5f, 2.5f)
+        }
         if (generation.get() != myGen) {
             callback.done()
             return
@@ -162,13 +177,24 @@ class BellbirdTtsService : TextToSpeechService() {
                 callback.done()
                 return
             }
-            streamHandle = EngineBridge.nativeSynthesizeStream(
-                text,
-                voiceId,
-                speechRate,
-                cancelToken,
-                statusBuf,
-            )
+            streamHandle = if (supportsStyleControl) {
+                EngineBridge.nativeSynthesizeStreamWithControl(
+                    text,
+                    voiceId,
+                    speechRate,
+                    controlPrompt,
+                    cancelToken,
+                    statusBuf,
+                )
+            } else {
+                EngineBridge.nativeSynthesizeStream(
+                    text,
+                    voiceId,
+                    speechRate,
+                    cancelToken,
+                    statusBuf,
+                )
+            }
             if (profile) openedUs = (System.nanoTime() - started) / 1000
             if (statusBuf[0] == EngineBridge.STATUS_ERR_CANCELLED) {
                 outcome = "cancel"

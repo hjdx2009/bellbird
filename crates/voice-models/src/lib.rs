@@ -13,6 +13,7 @@ pub mod qwen3_ar;
 pub mod qwen3_tokenizer;
 pub mod qwen3_tts;
 pub mod runtime;
+pub mod style;
 mod text_frontend;
 pub mod voxcpm15;
 
@@ -32,10 +33,29 @@ pub trait PcmStream: Send {
 pub trait VoicePipeline: Send + Sync {
     fn pipeline_name(&self) -> &'static str;
     fn list_voices(&self) -> Vec<VoiceInfo>;
+
+    /// Whether this pipeline natively supports semantic style/pace control prompts
+    /// (e.g. VoxCPM2 `({control})text` inside its reference-isolated KV prefix cache).
+    fn supports_style_control(&self) -> bool {
+        false
+    }
+
     fn synthesize_stream(
         &self,
         req: SynthesisRequest,
         cancel: CancelToken,
         thermal: ThermalLevel,
     ) -> Result<Box<dyn PcmStream>, TtsError>;
+
+    /// Open a synthesis stream with an optional semantic style/pace control prompt.
+    /// Pipelines that do not natively support style control fall back to [`Self::synthesize_stream`].
+    fn synthesize_stream_with_control(
+        &self,
+        req: SynthesisRequest,
+        _control_prompt: Option<String>,
+        cancel: CancelToken,
+        thermal: ThermalLevel,
+    ) -> Result<Box<dyn PcmStream>, TtsError> {
+        self.synthesize_stream(req, cancel, thermal)
+    }
 }

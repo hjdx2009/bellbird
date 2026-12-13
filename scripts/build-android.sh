@@ -120,8 +120,18 @@ verify_16kb_alignment "${DIST_DIR}/voice-cli"
 echo ""
 echo "==> Checking private stream adapter and JNI separation"
 engine_symbols=$("${LLVM_NM}" -D --defined-only "${DIST_DIR}/libvoice_engine.so" | awk '{print $3}')
-if ! grep -qx bellbird_stream_enable_audiobook <<<"$engine_symbols" || grep -q '^Java_' <<<"$engine_symbols"; then
-    echo "ERROR: Missing stream adapter or JNI symbols in engine" >&2
+for sym in \
+    bellbird_stream_enable_audiobook \
+    bellbird_list_style_presets_json \
+    bellbird_supports_style_control \
+    bellbird_synthesize_stream_with_control; do
+    if ! grep -qx "${sym}" <<<"$engine_symbols"; then
+        echo "ERROR: Missing private adapter symbol '${sym}' in engine" >&2
+        exit 1
+    fi
+done
+if grep -q '^Java_' <<<"$engine_symbols"; then
+    echo "ERROR: Unexpected Java_* JNI symbols in libvoice_engine.so" >&2
     exit 1
 fi
 
