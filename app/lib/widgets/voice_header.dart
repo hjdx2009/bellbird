@@ -11,6 +11,7 @@ class VoiceHeader extends StatelessWidget {
     super.key,
     required this.palette,
     required this.voice,
+    required this.htpActive,
     required this.compact,
     required this.playing,
     required this.amplitude,
@@ -20,6 +21,7 @@ class VoiceHeader extends StatelessWidget {
 
   final MorandiPalette palette;
   final VoiceItem voice;
+  final bool? htpActive;
   final bool compact;
   final bool playing;
   final double amplitude;
@@ -29,9 +31,13 @@ class VoiceHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final showSettings = onSelect != null;
+    const backendWidth = 64.0;
+    final backendRight = showSettings ? 80.0 : 26.0;
+    final trailingWidth = htpActive != null
+        ? backendRight + backendWidth
+        : (showSettings ? 68.0 : 20.0);
     final height = compact ? 106.0 : 134.0;
-    const titleAlignment = Alignment(-1, 0.19);
-    final settingsTop = (height - 48) * (1 + titleAlignment.y) / 2;
+    final settingsTop = (height - 48) * 0.595;
     return SizedBox(
       height: height,
       child: Stack(
@@ -42,9 +48,50 @@ class VoiceHeader extends StatelessWidget {
               palette: palette,
               isPlaying: playing,
               amplitude: amplitude,
-              settingsCenter: showSettings ? settingsTop + 24 : null,
+              controlBounds: showSettings || htpActive != null
+                  ? Rect.fromLTRB(
+                      38,
+                      settingsTop,
+                      trailingWidth - 10,
+                      settingsTop + 48,
+                    )
+                  : null,
             ),
           ),
+          if (htpActive case final active?)
+            Positioned(
+              right: backendRight,
+              top: settingsTop,
+              height: 48,
+              width: backendWidth,
+              child: Tooltip(
+                message: active ? '当前引擎使用 NPU 加速' : '当前引擎使用 CPU',
+                triggerMode: TooltipTriggerMode.tap,
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      PlayerIcon(
+                        active ? PlayerSymbol.npu : PlayerSymbol.cpu,
+                        size: 23,
+                        color: active ? palette.accent : palette.inkSecondary,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        active ? 'NPU' : 'CPU',
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                          letterSpacing: .5,
+                          color: active ? palette.accent : palette.inkSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
           if (showSettings)
             Positioned(
               right: 20,
@@ -63,15 +110,11 @@ class VoiceHeader extends StatelessWidget {
                 ),
               ),
             ),
-          Align(
-            alignment: titleAlignment,
-            child: FractionallySizedBox(
-              widthFactor: 0.79,
-              child: Padding(
-                padding: const EdgeInsets.only(left: 27),
-                child: _title(),
-              ),
-            ),
+          Positioned(
+            left: 27,
+            right: trailingWidth + 8,
+            top: settingsTop,
+            child: _title(),
           ),
         ],
       ),

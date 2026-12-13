@@ -2,7 +2,7 @@ import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
-enum PlayerSymbol { edit, settings, list, waveform }
+enum PlayerSymbol { edit, settings, list, waveform, cpu, npu }
 
 /// Secondary controls use a shared 24-unit grid and round stroke ends.
 class PlayerIcon extends StatelessWidget {
@@ -41,6 +41,43 @@ class _SymbolPainter extends CustomPainter {
     void line(double x1, double y1, double x2, double y2) =>
         canvas.drawLine(Offset(x1, y1), Offset(x2, y2), stroke);
     switch (symbol) {
+      case PlayerSymbol.cpu:
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            const Rect.fromLTWH(4, 4, 16, 16),
+            const Radius.circular(3.5),
+          ),
+          stroke,
+        );
+        for (final pin in [8.0, 12.0, 16.0]) {
+          line(pin, 1.5, pin, 4);
+          line(pin, 20, pin, 22.5);
+          line(1.5, pin, 4, pin);
+          line(20, pin, 22.5, pin);
+        }
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            const Rect.fromLTWH(8, 8, 8, 8),
+            const Radius.circular(1.5),
+          ),
+          Paint()..color = color,
+        );
+      case PlayerSymbol.npu:
+        canvas.drawPath(
+          Path()
+            ..moveTo(14.3, 1.2)
+            ..quadraticBezierTo(15.6, 0.4, 15.2, 2.2)
+            ..lineTo(13.5, 9.5)
+            ..lineTo(19.4, 9.5)
+            ..quadraticBezierTo(20.8, 9.5, 19.9, 10.8)
+            ..lineTo(9.7, 22.8)
+            ..quadraticBezierTo(8.4, 23.6, 8.8, 21.8)
+            ..lineTo(10.5, 14.5)
+            ..lineTo(4.6, 14.5)
+            ..quadraticBezierTo(3.2, 14.5, 4.1, 13.2)
+            ..close(),
+          Paint()..color = color,
+        );
       case PlayerSymbol.edit:
         canvas.drawPath(
           Path()

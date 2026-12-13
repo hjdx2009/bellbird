@@ -548,6 +548,7 @@ object EngineBridge {
             "error" to lastInitError,
             "supportsStyleControl" to (initialized && nativeSupportsStyleControl()),
             "supportsVoiceCloning" to (initialized && nativeSupportsVoiceCloning()),
+            "htpActive" to isHtpActiveIfInitialized(),
         )
     }
 

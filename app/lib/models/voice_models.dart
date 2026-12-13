@@ -279,6 +279,7 @@ class PreviewPlaybackEvent {
   const PreviewPlaybackEvent({
     required this.requestId,
     this.failed = false,
+    this.htpActive,
     required this.playing,
     required this.progress,
     required this.elapsedMs,
@@ -289,6 +290,7 @@ class PreviewPlaybackEvent {
 
   final int requestId;
   final bool failed;
+  final bool? htpActive;
   final bool playing;
   final double progress;
   final int elapsedMs;
@@ -300,6 +302,7 @@ class PreviewPlaybackEvent {
     return PreviewPlaybackEvent(
       requestId: (map['requestId'] as num?)?.toInt() ?? -1,
       failed: map['failed'] == true,
+      htpActive: map['htpActive'] as bool?,
       playing: map['playing'] == true,
       progress: (map['progress'] as num?)?.toDouble() ?? -1.0,
       elapsedMs: (map['elapsedMs'] as num?)?.toInt() ?? -1,
@@ -311,15 +314,34 @@ class PreviewPlaybackEvent {
 }
 
 class EngineStatus {
-  const EngineStatus({required this.ready, this.modelName = '', this.error});
+  const EngineStatus({
+    required this.ready,
+    this.modelName = '',
+    this.error,
+    this.htpActive,
+  });
 
   final bool ready;
   final String modelName;
   final String? error;
 
+  // Missing on older native bridges. Unknown must not be presented as CPU.
+  final bool? htpActive;
+
+  EngineStatus withAcceleration(bool? active) {
+    if (!ready || active == null || active == htpActive) return this;
+    return EngineStatus(
+      ready: ready,
+      modelName: modelName,
+      error: error,
+      htpActive: active,
+    );
+  }
+
   factory EngineStatus.fromMap(Map<dynamic, dynamic> map) {
     return EngineStatus(
       ready: map['ready'] == true,
+      htpActive: map['htpActive'] as bool?,
       modelName: (map['modelName'] as String?) ?? '',
       error: map['error'] as String?,
     );
