@@ -227,7 +227,23 @@ impl VoicePipeline for VoxCpm15Pipeline {
             .unwrap_or_else(|| Arc::new(AtomicU8::new(thermal as u8)));
         let cancel_worker = cancel.clone();
 
-        let permit = WorkerPermit::acquire(&status)?;
+        // Full-NPU LM handles own a single stateful KV cache; enforce exclusive admission
+        // synchronously before spawning workers so contending streams fail fast instead of
+        // blocking behind a slow consumer.
+        let max_concurrent = if self
+            .prepared
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .borrow_dependent()
+            .execution_profile()
+            .offloads_lm()
+            && !self.htp_health.is_poisoned()
+        {
+            1
+        } else {
+            2
+        };
+        let permit = WorkerPermit::acquire_with_cap(&status, max_concurrent)?;
         let (tx, rx) = mpsc::sync_channel::<StreamItem>(STREAM_CHANNEL_CAPACITY);
         let tx = StreamSender::new(tx);
         let budget = tx.budget();

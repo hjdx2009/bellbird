@@ -191,6 +191,44 @@ if [[ ! -f "$KEY_PROPERTIES" ]]; then
     exit 1
 fi
 
+read_key_prop() {
+    local key="$1"
+    awk -F= -v k="$key" '$1 == k { sub(/^[^=]*=/, ""); gsub(/\r$/, ""); print; exit }' "$KEY_PROPERTIES"
+}
+
+EXPECTED_CERT_SHA256="${EXPECTED_CERT_SHA256:-}"
+if [[ -z "$EXPECTED_CERT_SHA256" ]]; then
+    STORE_FILE="$(read_key_prop storeFile)"
+    STORE_PASS="$(read_key_prop storePassword)"
+    KEY_ALIAS="$(read_key_prop keyAlias)"
+    if [[ -z "$STORE_FILE" || -z "$STORE_PASS" || -z "$KEY_ALIAS" ]]; then
+        echo "ERROR: Incomplete signing properties in $KEY_PROPERTIES (need storeFile, storePassword, keyAlias)." >&2
+        exit 1
+    fi
+    if [[ "$STORE_FILE" != /* ]]; then
+        STORE_FILE="$REPO_ROOT/app/android/$STORE_FILE"
+    fi
+    if [[ ! -f "$STORE_FILE" ]]; then
+        echo "ERROR: Release keystore file not found: $STORE_FILE" >&2
+        exit 1
+    fi
+    KEYTOOL_CMD="${JAVA_HOME:+$JAVA_HOME/bin/keytool}"
+    if [[ -z "$KEYTOOL_CMD" || ! -x "$KEYTOOL_CMD" ]]; then
+        KEYTOOL_CMD="$(command -v keytool 2>/dev/null || true)"
+    fi
+    if [[ -n "$KEYTOOL_CMD" && -x "$KEYTOOL_CMD" ]]; then
+        EXPECTED_CERT_SHA256="$(
+            "$KEYTOOL_CMD" -list -v -keystore "$STORE_FILE" -alias "$KEY_ALIAS" -storepass "$STORE_PASS" 2>/dev/null \
+                | awk '/SHA256:/ { gsub(/:/, "", $2); print tolower($2); exit }'
+        )"
+    fi
+fi
+if [[ -z "$EXPECTED_CERT_SHA256" ]]; then
+    echo "ERROR: Could not derive expected release certificate SHA-256 (ensure keytool is on PATH or set EXPECTED_CERT_SHA256)." >&2
+    exit 1
+fi
+EXPECTED_CERT_SHA256="$(tr '[:upper:]' '[:lower:]' <<< "${EXPECTED_CERT_SHA256//:/}")"
+
 mkdir -p "$ASSETS_DIR" "$OUT_DIR"
 
 echo "==> Bellbird Release Pipeline"
@@ -259,6 +297,18 @@ build_apk_variant() {
     echo "$cert_info"
     if grep -q 'CN=Android Debug' <<< "$cert_info"; then
         echo "ERROR: Refusing to package debug-signed APK ($out_apk_name)!" >&2
+        exit 1
+    fi
+    local actual_sha256=""
+    actual_sha256="$(awk '/Signer #1 certificate SHA-256 digest:/ { print tolower($NF); exit }' <<< "$cert_info")"
+    if [[ -z "$actual_sha256" ]]; then
+        echo "ERROR: Could not extract Signer #1 SHA-256 digest from apksigner output for $out_apk_name!" >&2
+        exit 1
+    fi
+    if [[ "$actual_sha256" != "$EXPECTED_CERT_SHA256" ]]; then
+        echo "ERROR: APK signer SHA-256 mismatch for $out_apk_name!" >&2
+        echo "       Expected: $EXPECTED_CERT_SHA256" >&2
+        echo "       Actual  : $actual_sha256" >&2
         exit 1
     fi
 

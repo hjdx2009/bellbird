@@ -15,16 +15,29 @@ pub(crate) struct WorkerPermit(&'static AtomicUsize);
 
 impl WorkerPermit {
     pub(crate) fn acquire(status: &AtomicU8) -> Result<Self, TtsError> {
-        static ACTIVE: AtomicUsize = AtomicUsize::new(0);
-        Self::reserve(&ACTIVE, ThermalLevel::from(status.load(Ordering::Acquire)))
+        Self::acquire_with_cap(status, 2)
     }
 
-    fn reserve(active: &'static AtomicUsize, level: ThermalLevel) -> Result<Self, TtsError> {
-        let limit = if level >= ThermalLevel::Moderate {
+    pub(crate) fn acquire_with_cap(status: &AtomicU8, max_concurrent: usize) -> Result<Self, TtsError> {
+        static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+        Self::reserve(
+            &ACTIVE,
+            ThermalLevel::from(status.load(Ordering::Acquire)),
+            max_concurrent.max(1),
+        )
+    }
+
+    fn reserve(
+        active: &'static AtomicUsize,
+        level: ThermalLevel,
+        max_concurrent: usize,
+    ) -> Result<Self, TtsError> {
+        let thermal_limit = if level >= ThermalLevel::Moderate {
             1
         } else {
             2
         };
+        let limit = thermal_limit.min(max_concurrent.max(1));
         let mut n = active.load(Ordering::Acquire);
         while n < limit {
             match active.compare_exchange_weak(n, n + 1, Ordering::AcqRel, Ordering::Acquire) {
@@ -371,12 +384,14 @@ mod tests {
     #[test]
     fn admission_releases_worker_slot_and_respects_heat() {
         static COUNT: AtomicUsize = AtomicUsize::new(0);
-        let one = WorkerPermit::reserve(&COUNT, ThermalLevel::None).unwrap();
-        assert!(WorkerPermit::reserve(&COUNT, ThermalLevel::Moderate).is_err());
-        let two = WorkerPermit::reserve(&COUNT, ThermalLevel::Light).unwrap();
-        assert!(WorkerPermit::reserve(&COUNT, ThermalLevel::None).is_err());
+        let one = WorkerPermit::reserve(&COUNT, ThermalLevel::None, 2).unwrap();
+        assert!(WorkerPermit::reserve(&COUNT, ThermalLevel::Moderate, 2).is_err());
+        // Exclusive cap (e.g. Full-NPU stateful LM) rejects a second stream even while cool.
+        assert!(WorkerPermit::reserve(&COUNT, ThermalLevel::None, 1).is_err());
+        let two = WorkerPermit::reserve(&COUNT, ThermalLevel::Light, 2).unwrap();
+        assert!(WorkerPermit::reserve(&COUNT, ThermalLevel::None, 2).is_err());
         drop((one, two));
-        assert!(WorkerPermit::reserve(&COUNT, ThermalLevel::Critical).is_ok());
+        assert!(WorkerPermit::reserve(&COUNT, ThermalLevel::Critical, 2).is_ok());
         assert_eq!(COUNT.load(Ordering::Acquire), 0);
     }
 

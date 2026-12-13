@@ -667,15 +667,14 @@ impl PatchEncoder for PluginPatchEncoder {
     }
 }
 
-/// Exclusive utterance-level permit guarding stateful accelerator KV buffers.
+/// Exclusive non-blocking utterance permit guarding stateful accelerator KV buffers.
 ///
-/// Concurrent streams sharing a resident `PluginLmBackbone` must acquire a permit for the full
-/// sentence (`prefill` through final decode step) so `pos == 0` KV resets and scatter writes
-/// never interleave across streams.
+/// Full-NPU LM handles own a single mutable KV buffer whose lifetime spans an entire utterance
+/// (including caller-provided streaming callbacks). Failing fast on contention guarantees a slow
+/// consumer or re-entrant callback can never deadlock another stream or corrupt KV state.
 #[derive(Debug, Default)]
 struct LmSessionGate {
-    busy: std::sync::Mutex<bool>,
-    free: std::sync::Condvar,
+    busy: AtomicBool,
 }
 
 struct LmSessionPermit<'a> {
@@ -684,39 +683,35 @@ struct LmSessionPermit<'a> {
 
 impl Drop for LmSessionPermit<'_> {
     fn drop(&mut self) {
-        let mut busy = self.gate.busy.lock().unwrap_or_else(|e| e.into_inner());
-        *busy = false;
-        self.gate.free.notify_all();
+        self.gate.busy.store(false, Ordering::Release);
     }
 }
 
 impl LmSessionGate {
-    fn acquire<'a>(
+    fn try_acquire<'a>(
         &'a self,
         backend_name: &str,
         health: &AccelBackendHealth,
         cancel: &CancelToken,
     ) -> Result<LmSessionPermit<'a>, TtsError> {
-        let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            if cancel.is_cancelled() {
-                return Err(TtsError::Cancelled);
-            }
-            if health.is_poisoned() {
-                return Err(TtsError::Internal(format!(
-                    "HTP LM ({backend_name}) disabled after prior backend failure"
-                )));
-            }
-            if !*busy {
-                *busy = true;
-                return Ok(LmSessionPermit { gate: self });
-            }
-            let (guard, _) = self
-                .free
-                .wait_timeout(busy, std::time::Duration::from_millis(10))
-                .unwrap_or_else(|e| e.into_inner());
-            busy = guard;
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
         }
+        if health.is_poisoned() {
+            return Err(TtsError::Internal(format!(
+                "HTP LM ({backend_name}) disabled after prior backend failure"
+            )));
+        }
+        if self
+            .busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(TtsError::Internal(format!(
+                "HTP LM ({backend_name}) busy with another active synthesis stream"
+            )));
+        }
+        Ok(LmSessionPermit { gate: self })
     }
 }
 
@@ -818,7 +813,7 @@ impl LmBackboneAccel for PluginLmBackbone {
     ) -> Result<Box<dyn LmBackboneSession + 'a>, TtsError> {
         let permit = self
             .session_gate
-            .acquire(&self.info.backend_name, &self.health, cancel)?;
+            .try_acquire(&self.info.backend_name, &self.health, cancel)?;
         Ok(Box::new(PluginLmSession {
             parent: self,
             _permit: permit,
@@ -1611,83 +1606,134 @@ mod tests {
     }
 
     #[test]
-    fn lm_session_gate_serializes_full_utterances_and_cancels_waiters_promptly() {
+    fn lm_session_gate_rejects_contending_stream_and_recovers_after_drop() {
         use std::sync::Barrier;
 
-        let gate = Arc::new(LmSessionGate::default());
-        let health = Arc::new(AccelBackendHealth::new());
-        let trace = Arc::new(std::sync::Mutex::new(Vec::<(char, usize)>::new()));
-        let entered = Arc::new(Barrier::new(2));
+        struct MockStatefulLm {
+            gate: LmSessionGate,
+            health: Arc<AccelBackendHealth>,
+            trace: Arc<std::sync::Mutex<Vec<(char, usize)>>>,
+        }
 
-        let g1 = Arc::clone(&gate);
-        let h1 = Arc::clone(&health);
-        let tr1 = Arc::clone(&trace);
-        let e1 = Arc::clone(&entered);
-        let tok1 = CancelToken::new();
-        let t1 = std::thread::spawn(move || {
-            let _permit = g1.acquire("mock-htp", &h1, &tok1).unwrap();
-            e1.wait();
-            for step in 0..4 {
-                tr1.lock().unwrap().push(('A', step));
-                std::thread::sleep(std::time::Duration::from_millis(8));
+        struct MockStatefulSession<'a> {
+            _permit: LmSessionPermit<'a>,
+            trace: Arc<std::sync::Mutex<Vec<(char, usize)>>>,
+            tag: char,
+        }
+
+        impl LmBackboneSession for MockStatefulSession<'_> {
+            fn max_seq(&self) -> usize {
+                16
             }
-        });
 
-        // Wait until stream A owns the stateful LM KV session.
-        entered.wait();
-
-        // Stream B must block until A finishes all 4 steps, then execute B0..B3 contiguously.
-        let g2 = Arc::clone(&gate);
-        let h2 = Arc::clone(&health);
-        let tr2 = Arc::clone(&trace);
-        let tok2 = CancelToken::new();
-        let t2 = std::thread::spawn(move || {
-            let _permit = g2.acquire("mock-htp", &h2, &tok2).unwrap();
-            for step in 0..4 {
-                tr2.lock().unwrap().push(('B', step));
+            fn step_base(
+                &mut self,
+                _x_in: &[f32],
+                pos: usize,
+                _cos_t: &[f32],
+                _sin_t: &[f32],
+                _perf_hint: PerfHint,
+                x_out: &mut [f32],
+                _cancel: &CancelToken,
+            ) -> Result<(), TtsError> {
+                self.trace.lock().unwrap().push((self.tag, pos));
+                x_out.fill(pos as f32);
+                Ok(())
             }
+
+            fn step_res(
+                &mut self,
+                _x_in: &[f32],
+                pos: usize,
+                _perf_hint: PerfHint,
+                x_out: &mut [f32],
+                _cancel: &CancelToken,
+            ) -> Result<(), TtsError> {
+                x_out.fill(pos as f32);
+                Ok(())
+            }
+        }
+
+        let lm = Arc::new(MockStatefulLm {
+            gate: LmSessionGate::default(),
+            health: Arc::new(AccelBackendHealth::new()),
+            trace: Arc::new(std::sync::Mutex::new(Vec::new())),
+        });
+        let acquired = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+
+        // Stream A holds the stateful LM session while blocked in a slow downstream callback.
+        let lm_a = Arc::clone(&lm);
+        let acq_a = Arc::clone(&acquired);
+        let rel_a = Arc::clone(&release);
+        let tok_a = CancelToken::new();
+        let t_a = std::thread::spawn(move || -> Result<(), TtsError> {
+            let permit = lm_a.gate.try_acquire("mock-htp", &lm_a.health, &tok_a)?;
+            let mut sess = MockStatefulSession {
+                _permit: permit,
+                trace: Arc::clone(&lm_a.trace),
+                tag: 'A',
+            };
+            let mut out = [0.0f32; 4];
+            sess.step_base(&[0.0; 4], 0, &[0.0; 2], &[0.0; 2], PerfHint::Balanced, &mut out, &tok_a)?;
+            acq_a.wait();
+            // Simulate slow consumer backpressure; re-entrant attempt from same thread also fails fast.
+            assert!(matches!(
+                lm_a.gate.try_acquire("mock-htp", &lm_a.health, &tok_a),
+                Err(TtsError::Internal(ref m)) if m.contains("busy")
+            ));
+            rel_a.wait();
+            sess.step_base(&[0.0; 4], 1, &[0.0; 2], &[0.0; 2], PerfHint::Balanced, &mut out, &tok_a)?;
+            sess.step_res(&[0.0; 4], 1, PerfHint::Balanced, &mut out, &tok_a)?;
+            Ok(())
         });
 
-        // Stream C is cancelled while waiting and must bail out promptly without running.
-        let g3 = Arc::clone(&gate);
-        let h3 = Arc::clone(&health);
-        let tok3 = CancelToken::new();
-        let tok3_cancel = tok3.clone();
-        let t3 = std::thread::spawn(move || {
-            let start = std::time::Instant::now();
-            let res = g3.acquire("mock-htp", &h3, &tok3);
-            (res.err(), start.elapsed())
-        });
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        tok3_cancel.cancel();
+        // Wait deterministically until Stream A owns the lease (zero timing assumptions).
+        acquired.wait();
 
-        let (err3, wait3) = t3.join().unwrap();
-        assert_eq!(err3, Some(TtsError::Cancelled));
-        assert!(wait3 < std::time::Duration::from_millis(200));
+        // Stream B requests synthesis while A is stalled -> immediate bounded busy rejection.
+        let tok_b = CancelToken::new();
+        assert!(matches!(
+            lm.gate.try_acquire("mock-htp", &lm.health, &tok_b),
+            Err(TtsError::Internal(ref m)) if m.contains("busy")
+        ));
 
-        t1.join().unwrap();
-        t2.join().unwrap();
-        let seq = trace.lock().unwrap().clone();
+        // Pre-cancelled caller reports Cancelled rather than busy.
+        let tok_c = CancelToken::new();
+        tok_c.cancel();
         assert_eq!(
-            seq,
-            vec![
-                ('A', 0),
-                ('A', 1),
-                ('A', 2),
-                ('A', 3),
-                ('B', 0),
-                ('B', 1),
-                ('B', 2),
-                ('B', 3),
-            ],
+            lm.gate.try_acquire("mock-htp", &lm.health, &tok_c).err(),
+            Some(TtsError::Cancelled)
+        );
+
+        // Release Stream A -> permit drops cleanly and subsequent Stream D acquires and runs.
+        release.wait();
+        t_a.join().unwrap().unwrap();
+
+        let tok_d = CancelToken::new();
+        {
+            let permit = lm.gate.try_acquire("mock-htp", &lm.health, &tok_d).unwrap();
+            let mut sess = MockStatefulSession {
+                _permit: permit,
+                trace: Arc::clone(&lm.trace),
+                tag: 'D',
+            };
+            let mut out = [0.0f32; 4];
+            sess.step_base(&[0.0; 4], 0, &[0.0; 2], &[0.0; 2], PerfHint::Balanced, &mut out, &tok_d)
+                .unwrap();
+        }
+
+        assert_eq!(
+            *lm.trace.lock().unwrap(),
+            vec![('A', 0), ('A', 1), ('D', 0)],
             "stateful LM utterances must never interleave KV writes"
         );
 
-        // Poisoned health must reject session acquisition immediately.
-        health.poison();
-        let tok4 = CancelToken::new();
+        // Poisoned health must reject subsequent acquisition immediately.
+        lm.health.poison();
+        let tok_e = CancelToken::new();
         assert!(matches!(
-            gate.acquire("mock-htp", &health, &tok4),
+            lm.gate.try_acquire("mock-htp", &lm.health, &tok_e),
             Err(TtsError::Internal(ref m)) if m.contains("disabled after prior backend failure")
         ));
     }

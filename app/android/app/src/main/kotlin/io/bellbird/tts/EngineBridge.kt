@@ -16,6 +16,146 @@ data class VoiceEntry(
     val previewText: String,
 )
 
+private const val HTP_MANIFEST_NAME = ".htp_staged_manifest"
+private const val HTP_STAGE_TMP_SUFFIX = ".htp_stage.tmp"
+
+/**
+ * Pure fail-closed HTP asset synchronization operating ONLY on filenames managed by Bellbird's
+ * `.htp_staged_manifest` (plus the current APK's `assets/htp/` entries).
+ *
+ * Guarantees:
+ * 1. Unrelated `.onnx`, `.qnnctx`, `.repack`, and `.c2wi8` files in `cacheDir` are never deleted.
+ * 2. All new graphs are staged to temporary files first; existing destinations are only replaced
+ *    after every graph copies cleanly.
+ * 3. On ANY enumeration, copy, or rename failure, every previously managed and newly touched
+ *    graph is removed (fail-closed) so native init can never load stale or mixed-release graphs
+ *    and instead cleanly falls back to CPU.
+ */
+internal fun syncHtpAssets(
+    cacheDir: File,
+    currentStamp: String,
+    htpAssets: List<String>?,
+    expectedLength: (String) -> Long,
+    copyAsset: (String, File) -> Unit,
+    logInfo: (String) -> Unit = {},
+    logWarn: (String) -> Unit = {},
+): Boolean {
+    val manifestFile = File(cacheDir, HTP_MANIFEST_NAME)
+    val manifestLines = try {
+        if (manifestFile.isFile) manifestFile.readLines() else emptyList()
+    } catch (_: IOException) {
+        emptyList()
+    }
+    val previousStamp = manifestLines.firstOrNull().orEmpty()
+    val previousManaged = manifestLines.drop(1).filter { it.isNotBlank() }.toSet()
+
+    fun failClosed(reason: String, touched: Set<String>): Boolean {
+        logWarn(reason)
+        for (name in previousManaged + touched) {
+            File(cacheDir, "$name$HTP_STAGE_TMP_SUFFIX").delete()
+            File(cacheDir, name).delete()
+        }
+        File(cacheDir, "$HTP_MANIFEST_NAME.tmp").delete()
+        manifestFile.delete()
+        return false
+    }
+
+    // Distinguish asset enumeration failure (`null`) from a legitimate empty list (CPU build).
+    if (htpAssets == null) {
+        return failClosed(
+            "HTP asset enumeration failed; cleared managed HTP graphs to fail closed to CPU",
+            emptySet(),
+        )
+    }
+
+    val sortedAssets = htpAssets.distinct().sorted()
+    val activeSet = sortedAssets.toSet()
+
+    if (sortedAssets.isEmpty()) {
+        for (stale in previousManaged) {
+            File(cacheDir, "$stale$HTP_STAGE_TMP_SUFFIX").delete()
+            if (File(cacheDir, stale).delete()) {
+                logInfo("Pruned obsolete managed HTP graph: $stale")
+            }
+        }
+        manifestFile.delete()
+        return true
+    }
+
+    val stampMatches = currentStamp.isNotEmpty() && currentStamp == previousStamp
+    if (stampMatches && previousManaged == activeSet) {
+        val allIntact = sortedAssets.all { name ->
+            val dst = File(cacheDir, name)
+            val expectedLen = expectedLength(name)
+            dst.isFile && expectedLen > 0L && dst.length() == expectedLen
+        }
+        if (allIntact) {
+            return true
+        }
+    }
+
+    // Phase 1: Stage every graph into a temporary file without modifying active destinations.
+    val stagedTemps = mutableListOf<Pair<String, File>>()
+    for (name in sortedAssets) {
+        val tmp = File(cacheDir, "$name$HTP_STAGE_TMP_SUFFIX")
+        try {
+            tmp.delete()
+            copyAsset(name, tmp)
+            if (!tmp.isFile || tmp.length() <= 0L) {
+                throw IOException("staged graph $name is empty")
+            }
+            stagedTemps.add(name to tmp)
+        } catch (e: Exception) {
+            return failClosed(
+                "Failed to stage HTP graph $name (${e.message}); cleared managed graphs to fail closed to CPU",
+                activeSet,
+            )
+        }
+    }
+
+    // Phase 2: All copies succeeded; invalidate manifest before publishing, then swap files.
+    manifestFile.delete()
+    for ((name, tmp) in stagedTemps) {
+        val dst = File(cacheDir, name)
+        if (dst.exists() && !dst.delete()) {
+            return failClosed(
+                "Failed to replace old HTP graph $name; cleared managed graphs to fail closed to CPU",
+                activeSet,
+            )
+        }
+        if (!tmp.renameTo(dst)) {
+            return failClosed(
+                "Failed to publish staged HTP graph $name; cleared managed graphs to fail closed to CPU",
+                activeSet,
+            )
+        }
+        logInfo("Staged HTP graph asset: ${dst.absolutePath} (${dst.length()} bytes)")
+    }
+
+    // Phase 3: Prune managed graphs removed in this APK version.
+    for (stale in previousManaged - activeSet) {
+        File(cacheDir, "$stale$HTP_STAGE_TMP_SUFFIX").delete()
+        if (File(cacheDir, stale).delete()) {
+            logInfo("Pruned obsolete managed HTP graph: $stale")
+        }
+    }
+
+    // Phase 4: Record manifest atomically so subsequent launches verify exact stamp + file set.
+    val tmpManifest = File(cacheDir, "$HTP_MANIFEST_NAME.tmp")
+    try {
+        tmpManifest.writeText((listOf(currentStamp) + sortedAssets).joinToString("\n"))
+        if (manifestFile.exists()) manifestFile.delete()
+        if (!tmpManifest.renameTo(manifestFile)) {
+            tmpManifest.delete()
+            logWarn("Failed to commit HTP manifest stamp; will re-verify on next launch")
+        }
+    } catch (e: IOException) {
+        tmpManifest.delete()
+        logWarn("Failed to write HTP manifest stamp: ${e.message}")
+    }
+    return true
+}
+
 /**
  * Singleton JNI bridge to the frozen 6-API Rust C-ABI (`libvoice_engine.so` via `libvoice_jni.so`).
  * Shared by both pure-native `BellbirdTtsService` (background, zero Flutter Engine) and foreground UI preview.
@@ -113,8 +253,6 @@ object EngineBridge {
         return preferred + remaining
     }
 
-    private const val HTP_MANIFEST_NAME = ".htp_staged_manifest"
-
     @Suppress("DEPRECATION")
     private fun appInstallStamp(appCtx: Context): String {
         return try {
@@ -136,16 +274,12 @@ object EngineBridge {
     /**
      * Synchronize optional bundled HTP `.onnx` graphs under `assets/htp/` into `cacheDir`,
      * bound to the current APK `(longVersionCode, lastUpdateTime)` stamp.
-     *
-     * Always prunes orphaned `.onnx` / `.onnx.tmp` files left by previous APK versions (while
-     * preserving `.repack`, `.c2wi8`, and content-addressed `.qnnctx` caches) so upgrades never
-     * silently run stale precompiled HTP subgraphs.
      */
     private fun configureOptionalHtpPlugin(appCtx: Context) {
         val nativeDir = appCtx.applicationInfo.nativeLibraryDir
         val hasPlugin = nativeDir != null && File(nativeDir, "libvoice_plugin_qnn.so").isFile
 
-        val htpAssets = if (hasPlugin) {
+        val htpAssets: List<String>? = if (hasPlugin) {
             try {
                 appCtx.assets.list("htp")
                     ?.filter { it.endsWith(".onnx", ignoreCase = true) }
@@ -153,84 +287,31 @@ object EngineBridge {
                     .orEmpty()
             } catch (e: IOException) {
                 Log.w(TAG, "Failed to list assets/htp: ${e.message}")
-                emptyList()
+                null
             }
         } else {
             emptyList()
         }
-        val activeSet = htpAssets.toSet()
 
-        // Remove stale/orphaned staged `.onnx` or temp files from earlier APK installs.
-        appCtx.cacheDir.listFiles()?.forEach { file ->
-            if (!file.isFile) return@forEach
-            val n = file.name
-            val isStagedGraph = n.endsWith(".onnx", ignoreCase = true) ||
-                n.endsWith(".onnx.tmp", ignoreCase = true)
-            if (isStagedGraph && n !in activeSet) {
-                if (file.delete()) {
-                    Log.i(TAG, "Pruned stale HTP graph asset: $n")
+        syncHtpAssets(
+            cacheDir = appCtx.cacheDir,
+            currentStamp = appInstallStamp(appCtx),
+            htpAssets = htpAssets,
+            expectedLength = { name ->
+                try {
+                    appCtx.assets.openFd("htp/$name").use { it.length }
+                } catch (_: IOException) {
+                    -1L
                 }
-            }
-        }
-
-        val manifestFile = File(appCtx.cacheDir, HTP_MANIFEST_NAME)
-        if (htpAssets.isEmpty()) {
-            if (manifestFile.exists()) manifestFile.delete()
-            return
-        }
-
-        val currentStamp = appInstallStamp(appCtx)
-        val previousStamp = try {
-            if (manifestFile.isFile) manifestFile.readLines().firstOrNull().orEmpty() else ""
-        } catch (_: IOException) {
-            ""
-        }
-        val stampMatches = currentStamp.isNotEmpty() && currentStamp == previousStamp
-
-        var allOk = true
-        for (name in htpAssets) {
-            val dst = File(appCtx.cacheDir, name)
-            val expectedLen = try {
-                appCtx.assets.openFd("htp/$name").use { it.length }
-            } catch (_: IOException) {
-                -1L
-            }
-            if (stampMatches && dst.isFile && expectedLen > 0L && dst.length() == expectedLen) {
-                continue
-            }
-            val tmp = File(appCtx.cacheDir, "$name.tmp")
-            try {
+            },
+            copyAsset = { name, tmp ->
                 appCtx.assets.open("htp/$name").use { input ->
                     tmp.outputStream().use { output -> input.copyTo(output, 1024 * 1024) }
                 }
-                if (dst.exists()) dst.delete()
-                if (!tmp.renameTo(dst)) {
-                    tmp.delete()
-                    allOk = false
-                    Log.w(TAG, "Failed to rename staged HTP graph $name")
-                } else {
-                    Log.i(TAG, "Staged HTP graph asset: ${dst.absolutePath} (${dst.length()} bytes)")
-                }
-            } catch (e: IOException) {
-                tmp.delete()
-                allOk = false
-                Log.w(TAG, "Failed to stage HTP graph $name: ${e.message}")
-            }
-        }
-
-        if (allOk && currentStamp.isNotEmpty()) {
-            val tmpManifest = File(appCtx.cacheDir, "$HTP_MANIFEST_NAME.tmp")
-            try {
-                tmpManifest.writeText((listOf(currentStamp) + htpAssets).joinToString("\n"))
-                if (manifestFile.exists()) manifestFile.delete()
-                if (!tmpManifest.renameTo(manifestFile)) {
-                    tmpManifest.delete()
-                }
-            } catch (e: IOException) {
-                tmpManifest.delete()
-                Log.w(TAG, "Failed to write HTP manifest stamp: ${e.message}")
-            }
-        }
+            },
+            logInfo = { Log.i(TAG, it) },
+            logWarn = { Log.w(TAG, it) },
+        )
     }
 
     fun ensureInitialized(context: Context): Boolean {

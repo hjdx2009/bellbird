@@ -752,8 +752,9 @@ impl<'a> Code2WavDecoder<'a> {
         check_cancel(cancel)?;
 
         // Always run through the zero-overlap stateful causal pipeline in bounded chunks
-        // (<= 64 frames = 5.12s per step) so whole-sentence and streaming decode share one
-        // single implementation with bounded mobile RAM and bit-exact continuity.
+        // (<= 64 frames = 5.12s per step). Fresh states borrow the first chunk with zero
+        // history allocation (`eff_hist = 0`), keeping single-chunk peak RAM minimal while
+        // sharing one single implementation across whole-sentence and streaming decode.
         const MAX_CHUNK_FRAMES: usize = 64;
         let up = self.dims.total_upsample_rate;
         let mut pcm_out = Vec::with_capacity(frames.len() * up);
@@ -773,7 +774,7 @@ impl<'a> Code2WavDecoder<'a> {
         let pt = &self.pre_transformer;
         let num_layers = pt.layers.len();
         Code2WavStreamState {
-            pre_conv: CausalConvState::new(self.pre_conv.kernel, 1, self.pre_conv.c_in),
+            pre_conv: FrameHistory::for_conv(self.pre_conv.kernel, 1, self.pre_conv.c_in),
             pre_transformer: PreTransformerState {
                 abs_pos: 0,
                 k_caches: (0..num_layers).map(|_| Vec::new()).collect(),
@@ -783,19 +784,19 @@ impl<'a> Code2WavDecoder<'a> {
                 .upsample_stages
                 .iter()
                 .map(|s| UpsampleStageState {
-                    transconv: CausalTransConvState::new(
+                    transconv: FrameHistory::for_trans_conv(
                         s.transconv.kernel,
                         s.transconv.stride,
                         s.transconv.c_in,
                     ),
-                    convnext_dw: CausalConvState::new(
+                    convnext_dw: FrameHistory::for_conv(
                         s.convnext.dwconv_kernel,
                         1,
                         s.convnext.channels,
                     ),
                 })
                 .collect(),
-            dec_init_conv: CausalConvState::new(
+            dec_init_conv: FrameHistory::for_conv(
                 self.dec_init_conv.kernel,
                 1,
                 self.dec_init_conv.c_in,
@@ -804,7 +805,7 @@ impl<'a> Code2WavDecoder<'a> {
                 .dec_blocks
                 .iter()
                 .map(|b| DecoderBlockState {
-                    transconv: CausalTransConvState::new(
+                    transconv: FrameHistory::for_trans_conv(
                         b.transconv.kernel,
                         b.transconv.stride,
                         b.transconv.c_in,
@@ -812,11 +813,11 @@ impl<'a> Code2WavDecoder<'a> {
                     res_conv1: b
                         .res_units
                         .iter()
-                        .map(|ru| CausalConvState::new(ru.conv1.kernel, ru.dilation, ru.conv1.c_in))
+                        .map(|ru| FrameHistory::for_conv(ru.conv1.kernel, ru.dilation, ru.conv1.c_in))
                         .collect(),
                 })
                 .collect(),
-            dec_final_conv: CausalConvState::new(
+            dec_final_conv: FrameHistory::for_conv(
                 self.dec_final_conv.kernel,
                 1,
                 self.dec_final_conv.c_in,
@@ -826,7 +827,7 @@ impl<'a> Code2WavDecoder<'a> {
 
     /// Incrementally decode `new_frames` (`[T, 16]`) using persistent causal convolution + sliding-window
     /// Transformer KV state, returning `T * 1920` 24 kHz mono PCM samples with **0% overlap recompute**
-    /// and bit-exact continuity to whole-sentence `decode_codes`.
+    /// matching whole-sentence `decode_codes` within float/INT8 rounding tolerance.
     pub fn decode_step_cancellable(
         &self,
         state: &mut Code2WavStreamState,
@@ -1218,73 +1219,67 @@ impl Code2WavStreamState {
     }
 }
 
-struct CausalConvState {
+struct FrameHistory {
     hist_len: usize,
     c_in: usize,
     history: Vec<f32>,
+    has_history: bool,
 }
 
-impl CausalConvState {
-    fn new(kernel: usize, dilation: usize, c_in: usize) -> Self {
+impl FrameHistory {
+    fn for_conv(kernel: usize, dilation: usize, c_in: usize) -> Self {
         let hist_len = kernel.saturating_sub(1) * dilation;
         Self {
             hist_len,
             c_in,
             history: vec![0.0f32; hist_len * c_in],
+            has_history: false,
         }
     }
 
-    fn reset(&mut self) {
-        self.history.fill(0.0);
-    }
-
-    fn push_and_build_ext(&mut self, input: &[f32], t_len: usize) -> Vec<f32> {
-        let total_frames = self.hist_len + t_len;
-        let mut ext = Vec::with_capacity(total_frames * self.c_in);
-        ext.extend_from_slice(&self.history);
-        ext.extend_from_slice(&input[..t_len * self.c_in]);
-        if self.hist_len > 0 {
-            let tail_start = t_len * self.c_in;
-            self.history
-                .copy_from_slice(&ext[tail_start..tail_start + self.hist_len * self.c_in]);
-        }
-        ext
-    }
-}
-
-struct CausalTransConvState {
-    hist_len: usize,
-    c_in: usize,
-    history: Vec<f32>,
-}
-
-impl CausalTransConvState {
-    fn new(kernel: usize, stride: usize, c_in: usize) -> Self {
+    fn for_trans_conv(kernel: usize, stride: usize, c_in: usize) -> Self {
         let hist_len = kernel.saturating_sub(1).checked_div(stride).unwrap_or(0);
         Self {
             hist_len,
             c_in,
             history: vec![0.0f32; hist_len * c_in],
+            has_history: false,
         }
     }
 
     fn reset(&mut self) {
         self.history.fill(0.0);
+        self.has_history = false;
     }
 
-    fn push_and_build_ext(&mut self, input: &[f32], t_in: usize) -> Vec<f32> {
-        let total_frames = self.hist_len + t_in;
-        let mut ext = Vec::with_capacity(total_frames * self.c_in);
-        ext.extend_from_slice(&self.history);
-        ext.extend_from_slice(&input[..t_in * self.c_in]);
-        if self.hist_len > 0 {
-            let tail_start = t_in * self.c_in;
-            self.history
-                .copy_from_slice(&ext[tail_start..tail_start + self.hist_len * self.c_in]);
+    /// Borrow `input` without allocating (`effective_history = 0`) on the first chunk after
+    /// creation or `reset()`, or prepend carried-over history (`effective_history = hist_len`)
+    /// on subsequent chunks. Always updates `self.history` with the latest tail frames.
+    fn push<'a>(&mut self, input: &'a [f32], t_len: usize) -> (std::borrow::Cow<'a, [f32]>, usize) {
+        let len = t_len * self.c_in;
+        if self.hist_len == 0 {
+            return (std::borrow::Cow::Borrowed(&input[..len]), 0);
         }
-        ext
+        if !self.has_history {
+            self.has_history = true;
+            let keep = t_len.min(self.hist_len);
+            let dst_off = (self.hist_len - keep) * self.c_in;
+            self.history[..dst_off].fill(0.0);
+            let src_off = (t_len - keep) * self.c_in;
+            self.history[dst_off..].copy_from_slice(&input[src_off..len]);
+            return (std::borrow::Cow::Borrowed(&input[..len]), 0);
+        }
+        let mut ext = Vec::with_capacity((self.hist_len + t_len) * self.c_in);
+        ext.extend_from_slice(&self.history);
+        ext.extend_from_slice(&input[..len]);
+        self.history
+            .copy_from_slice(&ext[len..len + self.hist_len * self.c_in]);
+        (std::borrow::Cow::Owned(ext), self.hist_len)
     }
 }
+
+type CausalConvState = FrameHistory;
+type CausalTransConvState = FrameHistory;
 
 struct PreTransformerState {
     abs_pos: usize,
@@ -1584,13 +1579,12 @@ fn causal_conv1d_tm_stateful(
         return;
     }
 
-    let hist_len = state.hist_len;
-    debug_assert_eq!(hist_len, (k_size - 1) * dilation);
-    let ext = state.push_and_build_ext(input, t_len);
+    debug_assert_eq!(state.hist_len, (k_size - 1) * dilation);
+    let (ext, eff_hist) = state.push(input, t_len);
     let init_beta = if add_to_out { 1.0f32 } else { 0.0f32 };
 
     if let Some(taps) = conv.packed {
-        taps.convolve(pool, &ext, conv, dilation, hist_len, w_scratch, out, add_to_out);
+        taps.convolve(pool, &ext, conv, dilation, eff_hist, w_scratch, out, add_to_out);
         return;
     }
 
@@ -1598,20 +1592,25 @@ fn causal_conv1d_tm_stateful(
         w_scratch.f16_buf.resize(c_out * c_in, 0);
         for k in (0..k_size).rev() {
             let tap = (k_size - 1 - k) * dilation;
+            let skip = tap.saturating_sub(eff_hist);
+            if skip >= t_len {
+                continue;
+            }
             extract_conv1d_tap_f16(pool, w_all_f16, c_out, c_in, k_size, k, &mut w_scratch.f16_buf);
-            let in_start = (hist_len - tap) * c_in;
+            let in_start = eff_hist.saturating_sub(tap) * c_in;
+            let m = t_len - skip;
             let is_first = k == k_size - 1;
             sgemm_nt_f32_f16(
                 pool,
-                t_len,
+                m,
                 c_out,
                 c_in,
-                &ext[in_start..in_start + t_len * c_in],
+                &ext[in_start..in_start + m * c_in],
                 c_in,
                 &w_scratch.f16_buf,
                 c_in,
                 if is_first { Some(&conv.bias) } else { None },
-                out,
+                &mut out[skip * c_out..],
                 c_out,
                 if is_first { init_beta } else { 1.0 },
             );
@@ -1622,6 +1621,10 @@ fn causal_conv1d_tm_stateful(
     w_scratch.f32_buf.resize(c_out * c_in, 0.0);
     for k in (0..k_size).rev() {
         let tap = (k_size - 1 - k) * dilation;
+        let skip = tap.saturating_sub(eff_hist);
+        if skip >= t_len {
+            continue;
+        }
         for oc in 0..c_out {
             let w_base = oc * c_in * k_size;
             let dst_row = &mut w_scratch.f32_buf[oc * c_in..(oc + 1) * c_in];
@@ -1629,19 +1632,20 @@ fn causal_conv1d_tm_stateful(
                 *slot = conv.weight.get_f32(w_base + ic * k_size + k);
             }
         }
-        let in_start = (hist_len - tap) * c_in;
+        let in_start = eff_hist.saturating_sub(tap) * c_in;
+        let m = t_len - skip;
         let is_first = k == k_size - 1;
         sgemm_nt_f32_f32(
             pool,
-            t_len,
+            m,
             c_out,
             c_in,
-            &ext[in_start..in_start + t_len * c_in],
+            &ext[in_start..in_start + m * c_in],
             c_in,
             &w_scratch.f32_buf,
             c_in,
             if is_first { Some(&conv.bias) } else { None },
-            out,
+            &mut out[skip * c_out..],
             c_out,
             if is_first { init_beta } else { 1.0 },
         );
@@ -1669,18 +1673,11 @@ fn causal_trans_conv1d_tm_stateful(
         return;
     }
 
-    let hist_len = state.hist_len;
-    let ext_buf;
-    let ext: &[f32] = if hist_len == 0 {
-        input
-    } else {
-        ext_buf = state.push_and_build_ext(input, t_in);
-        &ext_buf
-    };
+    let (ext, eff_hist) = state.push(input, t_in);
     let ldc = stride * c_out;
 
     if let Some(taps) = tc.packed {
-        taps.transpose(pool, ext, tc, hist_len, w_scratch, out);
+        taps.transpose(pool, &ext, tc, eff_hist, w_scratch, out);
         return;
     }
 
@@ -1701,7 +1698,7 @@ fn causal_trans_conv1d_tm_stateful(
                 t_in,
                 c_out,
                 c_in,
-                &ext[hist_len * c_in..(hist_len + t_in) * c_in],
+                &ext[eff_hist * c_in..(eff_hist + t_in) * c_in],
                 c_in,
                 &w_scratch.f16_buf,
                 c_in,
@@ -1713,31 +1710,36 @@ fn causal_trans_conv1d_tm_stateful(
 
             let mut lag = 1usize;
             while lag * stride + phase < k_size {
-                let k = lag * stride + phase;
-                extract_trans_conv1d_tap_f16(
-                    pool,
-                    w_all_f16,
-                    c_in,
-                    c_out,
-                    k_size,
-                    k,
-                    &mut w_scratch.f16_buf,
-                );
-                let in_start = (hist_len - lag) * c_in;
-                sgemm_nt_f32_f16(
-                    pool,
-                    t_in,
-                    c_out,
-                    c_in,
-                    &ext[in_start..in_start + t_in * c_in],
-                    c_in,
-                    &w_scratch.f16_buf,
-                    c_in,
-                    None,
-                    &mut out[phase * c_out..],
-                    ldc,
-                    1.0,
-                );
+                let skip = lag.saturating_sub(eff_hist);
+                if skip < t_in {
+                    let k = lag * stride + phase;
+                    extract_trans_conv1d_tap_f16(
+                        pool,
+                        w_all_f16,
+                        c_in,
+                        c_out,
+                        k_size,
+                        k,
+                        &mut w_scratch.f16_buf,
+                    );
+                    let in_start = eff_hist.saturating_sub(lag) * c_in;
+                    let m = t_in - skip;
+                    let out_start = (skip * stride + phase) * c_out;
+                    sgemm_nt_f32_f16(
+                        pool,
+                        m,
+                        c_out,
+                        c_in,
+                        &ext[in_start..in_start + m * c_in],
+                        c_in,
+                        &w_scratch.f16_buf,
+                        c_in,
+                        None,
+                        &mut out[out_start..],
+                        ldc,
+                        1.0,
+                    );
+                }
                 lag += 1;
             }
         }
@@ -1757,7 +1759,7 @@ fn causal_trans_conv1d_tm_stateful(
             t_in,
             c_out,
             c_in,
-            &ext[hist_len * c_in..(hist_len + t_in) * c_in],
+            &ext[eff_hist * c_in..(eff_hist + t_in) * c_in],
             c_in,
             &w_scratch.f32_buf,
             c_in,
@@ -1769,28 +1771,33 @@ fn causal_trans_conv1d_tm_stateful(
 
         let mut lag = 1usize;
         while lag * stride + phase < k_size {
-            let k = lag * stride + phase;
-            for oc in 0..c_out {
-                let dst_row = &mut w_scratch.f32_buf[oc * c_in..(oc + 1) * c_in];
-                for (ic, slot) in dst_row.iter_mut().enumerate() {
-                    *slot = tc.weight.get_f32((ic * c_out + oc) * k_size + k);
+            let skip = lag.saturating_sub(eff_hist);
+            if skip < t_in {
+                let k = lag * stride + phase;
+                for oc in 0..c_out {
+                    let dst_row = &mut w_scratch.f32_buf[oc * c_in..(oc + 1) * c_in];
+                    for (ic, slot) in dst_row.iter_mut().enumerate() {
+                        *slot = tc.weight.get_f32((ic * c_out + oc) * k_size + k);
+                    }
                 }
+                let in_start = eff_hist.saturating_sub(lag) * c_in;
+                let m = t_in - skip;
+                let out_start = (skip * stride + phase) * c_out;
+                sgemm_nt_f32_f32(
+                    pool,
+                    m,
+                    c_out,
+                    c_in,
+                    &ext[in_start..in_start + m * c_in],
+                    c_in,
+                    &w_scratch.f32_buf,
+                    c_in,
+                    None,
+                    &mut out[out_start..],
+                    ldc,
+                    1.0,
+                );
             }
-            let in_start = (hist_len - lag) * c_in;
-            sgemm_nt_f32_f32(
-                pool,
-                t_in,
-                c_out,
-                c_in,
-                &ext[in_start..in_start + t_in * c_in],
-                c_in,
-                &w_scratch.f32_buf,
-                c_in,
-                None,
-                &mut out[phase * c_out..],
-                ldc,
-                1.0,
-            );
             lag += 1;
         }
     }
@@ -1861,11 +1868,9 @@ fn run_convnext_block_stateful(
 ) {
     let c = block.channels;
     let k_size = block.dwconv_kernel;
-    let hist_len = dw_state.hist_len;
-    debug_assert_eq!(x.len(), t_len * c);
-    debug_assert_eq!(hist_len, k_size - 1);
+    debug_assert_eq!(dw_state.hist_len, k_size - 1);
 
-    let ext = dw_state.push_and_build_ext(x, t_len);
+    let (ext, eff_hist) = dw_state.push(x, t_len);
     let mut normed = vec![0.0f32; t_len * c];
     let dw_w = &block.dwconv_weight;
     let dw_b = &block.dwconv_bias;
@@ -1879,11 +1884,13 @@ fn run_convnext_block_stateful(
             row.copy_from_slice(dw_b);
             for k in 0..k_size {
                 let tap = k_size - 1 - k;
-                let src_idx = hist_len + t - tap;
-                let src = &ext[src_idx * c..(src_idx + 1) * c];
-                let w = &dw_w[k * c..(k + 1) * c];
-                for ch in 0..c {
-                    row[ch] += src[ch] * w[ch];
+                if eff_hist + t >= tap {
+                    let src_idx = eff_hist + t - tap;
+                    let src = &ext[src_idx * c..(src_idx + 1) * c];
+                    let w = &dw_w[k * c..(k + 1) * c];
+                    for ch in 0..c {
+                        row[ch] += src[ch] * w[ch];
+                    }
                 }
             }
             layernorm_convnext_row(row, ln_w, ln_b);
@@ -2015,7 +2022,7 @@ mod tests {
         };
         let mut scratch = WeightScratch::default();
         let mut got = vec![0.0f32; t_in * stride * c_out];
-        let mut tc_state = CausalTransConvState::new(kernel, stride, c_in);
+        let mut tc_state = FrameHistory::for_trans_conv(kernel, stride, c_in);
         causal_trans_conv1d_tm_stateful(
             &pool,
             &input,
@@ -2051,7 +2058,7 @@ mod tests {
             packed: None,
         };
         let mut got_f16 = vec![0.0f32; t_in * stride * c_out];
-        let mut tc_f16_state = CausalTransConvState::new(kernel, stride, c_in);
+        let mut tc_f16_state = FrameHistory::for_trans_conv(kernel, stride, c_in);
         causal_trans_conv1d_tm_stateful(
             &pool,
             &input,
@@ -2117,7 +2124,7 @@ mod tests {
 
         let mut scratch = WeightScratch::default();
         let mut got = vec![99.0f32; t_len * c_out]; // sentinel values verify beta=0 overwrite
-        let mut conv_state = CausalConvState::new(kernel, dilation, c_in);
+        let mut conv_state = FrameHistory::for_conv(kernel, dilation, c_in);
         causal_conv1d_tm_stateful(
             &pool,
             &input,
@@ -2590,6 +2597,54 @@ mod tests {
             assert!(
                 max_chunk_diff < 1e-4,
                 "Code2WavTapCache stateful vs full diverged: max_diff={max_chunk_diff}"
+            );
+        }
+
+        // Verify fresh-history zero-copy fast path and edge lengths (1, 3, 4, 5, 65) against
+        // chunked multi-step decode so both `eff_hist == 0` and `eff_hist > 0` paths are checked.
+        let mut hist = FrameHistory::for_conv(7, 1, 4);
+        let first_in = vec![1.0f32; 3 * 4];
+        let (first_view, first_eff) = hist.push(&first_in, 3);
+        assert!(matches!(first_view, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(first_eff, 0);
+        let second_in = vec![2.0f32; 2 * 4];
+        let (second_view, second_eff) = hist.push(&second_in, 2);
+        assert!(matches!(second_view, std::borrow::Cow::Owned(_)));
+        assert_eq!(second_eff, 6);
+        hist.reset();
+        let (after_reset, reset_eff) = hist.push(&first_in, 3);
+        assert!(matches!(after_reset, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(reset_eff, 0);
+
+        for n_frames in [1usize, 3, 4, 5, 65] {
+            let seq: Vec<[u16; NUM_CODEBOOKS]> = (0..n_frames)
+                .map(|t| {
+                    let mut row = [0u16; NUM_CODEBOOKS];
+                    for (q, slot) in row.iter_mut().enumerate() {
+                        *slot = ((t * 7 + q * 3 + 1) % cb_size) as u16;
+                    }
+                    row
+                })
+                .collect();
+            let whole = decoder.decode_codes(&pool, &seq).expect("whole decode ok");
+            let mut st = decoder.new_stream_state();
+            let mut streamed = Vec::with_capacity(whole.len());
+            for frame in &seq {
+                streamed.extend_from_slice(
+                    &decoder
+                        .decode_step_cancellable(&mut st, &pool, std::slice::from_ref(frame), None)
+                        .expect("1-frame step ok"),
+                );
+            }
+            assert_eq!(whole.len(), streamed.len());
+            let diff = whole
+                .iter()
+                .zip(streamed.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                diff < 1e-4,
+                "n_frames={n_frames} whole vs 1-frame streamed diverged: max_diff={diff}"
             );
         }
 
