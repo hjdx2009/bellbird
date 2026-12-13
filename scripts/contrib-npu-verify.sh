@@ -59,6 +59,10 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+mkdir -p "${OUT_DIR}"
+# Invalidate any stale PASS artifacts from previous runs immediately before preflight checks.
+rm -f "${OUT_DIR}/verify-summary.json" "${OUT_DIR}/verify-summary.md" "${OUT_DIR}/cpu.log" "${OUT_DIR}/npu.log" "${OUT_DIR}/cpu.wav" "${OUT_DIR}/npu.wav"
+
 if [[ -z "${QTTS_PATH}" || ! -f "${QTTS_PATH}" ]]; then
     echo "ERROR: --qtts <file.qtts> is required and must be a regular file." >&2
     exit 2
@@ -77,10 +81,6 @@ if [[ "$("${ADB[@]}" get-state 2>/dev/null || true)" != "device" ]]; then
     echo "ERROR: No authorized ADB device found. Specify --adb-serial if multiple devices are attached." >&2
     exit 1
 fi
-
-mkdir -p "${OUT_DIR}"
-# Remove any stale PASS artifacts from previous runs before executing this run.
-rm -f "${OUT_DIR}/verify-summary.json" "${OUT_DIR}/verify-summary.md" "${OUT_DIR}/cpu.log" "${OUT_DIR}/npu.log" "${OUT_DIR}/cpu.wav" "${OUT_DIR}/npu.wav"
 
 CLI_BIN="${REPO_ROOT}/target/android-dist/arm64-v8a/voice-cli"
 if [[ ! -x "${CLI_BIN}" ]]; then

@@ -68,18 +68,27 @@ class MainActivity : Activity() {
 
     private val replyMessenger = Messenger(object : Handler(Looper.getMainLooper()) {
         override fun handleMessage(msg: Message) {
-            if (msg.what != ProbeWorkerService.MSG_STAGE_RESULT || !running) return
+            if (!running) return
             val msgRunId = msg.data.getInt(ProbeWorkerService.KEY_RUN_ID, -1)
             val msgToken = msg.data.getInt(ProbeWorkerService.KEY_STAGE_TOKEN, -1)
             val expected = stageOrder.getOrNull(currentStageIdx)?.first ?: return
             if (msgRunId != runId || msgToken != stageToken || msg.arg1 != expected) {
                 return
             }
-            cancelWatchdog()
-            val payloadStr = msg.data.getString(ProbeWorkerService.KEY_PAYLOAD)
-                ?: NativeProbe.fallbackStage(expected, "empty_reply")
-            stageResults[expected] = NativeProbe.unpackStage(payloadStr)
-            advanceStage()
+            when (msg.what) {
+                ProbeWorkerService.MSG_STAGE_RESULT -> {
+                    cancelWatchdog()
+                    val payloadStr = msg.data.getString(ProbeWorkerService.KEY_PAYLOAD)
+                        ?: NativeProbe.fallbackStage(expected, "empty_reply")
+                    stageResults[expected] = NativeProbe.unpackStage(payloadStr)
+                    advanceStage()
+                }
+                ProbeWorkerService.MSG_STAGE_TIMEOUT -> {
+                    // `:probe` watchdog fired and is self-terminating; record as `"timeout"`
+                    // before `onServiceDisconnected` arrives.
+                    failCurrentStageAndAdvance("timeout")
+                }
+            }
         }
     })
 

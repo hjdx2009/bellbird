@@ -11,20 +11,20 @@ import android.os.Message
 import android.os.Messenger
 import android.os.Process
 import android.os.RemoteException
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Same-UID, non-exported worker service running in `android:process=":probe"`.
  *
- * Enforces an in-process kill watchdog for every native probe stage: if a buggy OEM driver
- * hangs inside JNI, `:probe` self-terminates via `Process.killProcess(Process.myPid())` so
- * the main UI process observes `onServiceDisconnected`, records `"timeout"` / `"crashed"`,
- * and continues cleanly with zero zombie JNI threads.
+ * Enforces a serialized in-process kill watchdog for every native probe stage: if a buggy OEM
+ * driver hangs inside JNI, `:probe` first emits a token-stamped `MSG_STAGE_TIMEOUT` to distinguish
+ * timeout self-termination from a driver crash, then calls `Process.killProcess(Process.myPid())`
+ * so the main UI process never accumulates zombie JNI threads.
  */
 class ProbeWorkerService : Service() {
     companion object {
         const val MSG_RUN_STAGE = 100
         const val MSG_STAGE_RESULT = 101
+        const val MSG_STAGE_TIMEOUT = 102
         const val KEY_RUN_ID = "run_id"
         const val KEY_STAGE_TOKEN = "stage_token"
         const val KEY_STAGE_ID = "stage_id"
@@ -37,7 +37,9 @@ class ProbeWorkerService : Service() {
     private lateinit var watchdogThread: HandlerThread
     private lateinit var watchdogHandler: Handler
     private lateinit var messenger: Messenger
-    private val inFlightJni = AtomicBoolean(false)
+    private val lifecycleLock = Any()
+    private var destroyed = false
+    private var inFlightJni = false
 
     override fun onCreate() {
         super.onCreate()
@@ -56,11 +58,57 @@ class ProbeWorkerService : Service() {
                 val replyTo = msg.replyTo ?: return
 
                 val killer = Runnable {
-                    // Terminate only this isolated `:probe` process if JNI hung past watchdog.
+                    // Best-effort token-stamped timeout notice before terminating `:probe`,
+                    // distinguishing watchdog self-kill from a driver SIGSEGV/SIGABRT crash.
+                    val timeoutNotice = Message.obtain(null, MSG_STAGE_TIMEOUT, stageId, 0).apply {
+                        data = Bundle().apply {
+                            putInt(KEY_RUN_ID, runId)
+                            putInt(KEY_STAGE_TOKEN, stageToken)
+                            putInt(KEY_STAGE_ID, stageId)
+                        }
+                    }
+                    try {
+                        replyTo.send(timeoutNotice)
+                    } catch (_: RemoteException) {
+                        // Caller unbound or already timed out.
+                    }
+                    try {
+                        // Brief grace window so the main process handles MSG_STAGE_TIMEOUT
+                        // before Binder death fires onServiceDisconnected("crashed").
+                        Thread.sleep(25L)
+                    } catch (_: InterruptedException) {
+                        // Proceed directly to termination.
+                    }
                     Process.killProcess(Process.myPid())
                 }
-                inFlightJni.set(true)
-                watchdogHandler.postDelayed(killer, watchdogMs)
+
+                // Serialize shutdown vs JNI entry and require the watchdog timer to arm first.
+                val armed = synchronized(lifecycleLock) {
+                    if (destroyed) {
+                        false
+                    } else if (watchdogHandler.postDelayed(killer, watchdogMs)) {
+                        inFlightJni = true
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (!armed) {
+                    val reply = Message.obtain(null, MSG_STAGE_RESULT, stageId, 0).apply {
+                        data = Bundle().apply {
+                            putInt(KEY_RUN_ID, runId)
+                            putInt(KEY_STAGE_TOKEN, stageToken)
+                            putInt(KEY_STAGE_ID, stageId)
+                            putString(KEY_PAYLOAD, NativeProbe.fallbackStage(stageId, "watchdog_unavailable"))
+                        }
+                    }
+                    try {
+                        replyTo.send(reply)
+                    } catch (_: RemoteException) {
+                        // Caller unbound.
+                    }
+                    return
+                }
 
                 val payload = try {
                     when (stageId) {
@@ -73,8 +121,14 @@ class ProbeWorkerService : Service() {
                 } catch (_: Throwable) {
                     NativeProbe.fallbackStage(stageId, "exception")
                 } finally {
-                    inFlightJni.set(false)
-                    watchdogHandler.removeCallbacks(killer)
+                    synchronized(lifecycleLock) {
+                        inFlightJni = false
+                        watchdogHandler.removeCallbacks(killer)
+                        if (destroyed) {
+                            watchdogHandler.removeCallbacksAndMessages(null)
+                            watchdogThread.quitSafely()
+                        }
+                    }
                 }
 
                 val reply = Message.obtain(null, MSG_STAGE_RESULT, stageId, 0)
@@ -97,11 +151,14 @@ class ProbeWorkerService : Service() {
     override fun onBind(intent: Intent?): IBinder = messenger.binder
 
     override fun onDestroy() {
-        // If a native JNI call is still hung in-flight when the UI unbinds (e.g. rotation or
-        // client timeout), keep the watchdog killer armed so `:probe` still terminates cleanly!
-        if (!inFlightJni.get()) {
-            watchdogHandler.removeCallbacksAndMessages(null)
-            watchdogThread.quitSafely()
+        // Serialize destruction with JNI entry: if JNI is currently in-flight, keep the watchdog
+        // killer armed; if JNI returns normally afterward, its finally block will quit watchdogThread.
+        synchronized(lifecycleLock) {
+            destroyed = true
+            if (!inFlightJni) {
+                watchdogHandler.removeCallbacksAndMessages(null)
+                watchdogThread.quitSafely()
+            }
         }
         workerThread.quitSafely()
         super.onDestroy()

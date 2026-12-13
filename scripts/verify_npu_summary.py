@@ -22,10 +22,11 @@ import wave
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
+_HTP_PROFILE_RE = re.compile(r"^(HybridHtpLocDiT|FullHtpVox2)\((v[0-9]+)\)$")
 _ACCEL_PROFILE_RE = re.compile(
-    r"^(HybridHtpLocDiT|FullHtpVox2|HybridAccel|FullAccel)\(([^)]+)\)$"
+    r"^(HybridAccel|FullAccel)\(([a-z0-9_]+):([a-z0-9_.-]+)\)$"
 )
-_PROFILE_FIND_RE = re.compile(r"\b(?:execution_profile|profile)=([A-Za-z0-9_():.-]+)")
+_PROFILE_FIND_RE = re.compile(r"\bexecution_profile=([A-Za-z0-9_():.-]+)")
 _LOCDIT_FIND_RE = re.compile(r"\bloc_dit_backend=([A-Za-z0-9_.:-]+)")
 
 
@@ -66,24 +67,22 @@ def parse_strict_log(log_text: str, label: str) -> Dict[str, str]:
     profiles = _PROFILE_FIND_RE.findall(log_text)
     if not profiles:
         raise ValueError(f"{label}: missing required execution_profile in log")
-    unique_profiles = list(dict.fromkeys(profiles))
-    if len(unique_profiles) != 1:
+    if len(profiles) != 1:
         raise ValueError(
-            f"{label}: conflicting execution_profile entries in log: {unique_profiles!r}"
+            f"{label}: expected exactly 1 execution_profile entry in log, got {len(profiles)}: {profiles!r}"
         )
 
     backends = _LOCDIT_FIND_RE.findall(log_text)
     if not backends:
         raise ValueError(f"{label}: missing required loc_dit_backend in log")
-    unique_backends = list(dict.fromkeys(backends))
-    if len(unique_backends) != 1:
+    if len(backends) != 1:
         raise ValueError(
-            f"{label}: conflicting loc_dit_backend entries in log: {unique_backends!r}"
+            f"{label}: expected exactly 1 loc_dit_backend entry in log, got {len(backends)}: {backends!r}"
         )
 
     out: Dict[str, str] = {
-        "execution_profile": unique_profiles[0],
-        "loc_dit_backend": unique_backends[0],
+        "execution_profile": profiles[0],
+        "loc_dit_backend": backends[0],
     }
     for key in ("ttfa_ms", "rtf", "peak_rss_mb", "wall_ms", "audio_sec"):
         matches = re.findall(rf"\b{key}=([0-9.]+)", log_text)
@@ -103,30 +102,49 @@ def verify_profile_and_backend(cpu_m: Dict[str, str], npu_m: Dict[str, str]) -> 
     cpu_dit = cpu_m["loc_dit_backend"].lower()
     if cpu_prof != "CpuOnly":
         raise ValueError(f"CPU baseline must run on CpuOnly (got {cpu_prof!r})")
-    if not (cpu_dit.startswith("cpu") or cpu_dit.startswith("kleidiai")):
-        raise ValueError(f"CPU baseline must use a CPU LocDiT backend (got {cpu_dit!r})")
+    if not cpu_dit.startswith("cpu"):
+        raise ValueError(f"CPU baseline must use a cpu* LocDiT backend (got {cpu_dit!r})")
 
     npu_prof = npu_m["execution_profile"]
     npu_dit = npu_m["loc_dit_backend"]
-    m = _ACCEL_PROFILE_RE.match(npu_prof)
-    if not m:
-        raise ValueError(
-            f"NPU run did NOT activate an accelerated profile (got {npu_prof!r}, "
-            f"loc_dit_backend={npu_dit!r})"
-        )
-    if npu_dit.lower().startswith("cpu") or npu_dit.lower().startswith("kleidiai"):
+    npu_dit_l = npu_dit.lower()
+    if npu_dit_l.startswith("cpu"):
         raise ValueError(f"NPU run fell back to CPU LocDiT backend ({npu_dit!r})")
 
-    # Verify target token inside profile matches backend label when Hexagon vNN is specified.
-    prof_target = m.group(2).lower()
-    v_match = re.search(r"v\d+", prof_target)
-    if v_match:
-        expected_v = v_match.group(0)
-        backend_vs = re.findall(r"v\d+", npu_dit.lower())
-        if backend_vs and expected_v not in backend_vs:
+    htp_m = _HTP_PROFILE_RE.fullmatch(npu_prof)
+    if htp_m:
+        target_v = htp_m.group(2)
+        expected_backend = f"qnn-htp-{target_v}"
+        if npu_dit_l != expected_backend:
             raise ValueError(
-                f"NPU target mismatch: profile={npu_prof!r} vs loc_dit_backend={npu_dit!r}"
+                f"NPU backend mismatch for {npu_prof!r}: expected {expected_backend!r}, got {npu_dit!r}"
             )
+        return
+
+    accel_m = _ACCEL_PROFILE_RE.fullmatch(npu_prof)
+    if accel_m:
+        backend_id = accel_m.group(2)
+        target_sub = accel_m.group(3)
+        if backend_id == "qnn":
+            if not re.fullmatch(r"v[0-9]+", target_sub):
+                raise ValueError(f"Invalid qnn target in profile: {npu_prof!r}")
+            expected_backend = f"qnn-htp-{target_sub}"
+            if npu_dit_l != expected_backend:
+                raise ValueError(
+                    f"NPU backend mismatch for {npu_prof!r}: expected {expected_backend!r}, got {npu_dit!r}"
+                )
+            return
+        allowed = {f"{backend_id}-{target_sub}", f"{backend_id}:{target_sub}"}
+        if npu_dit_l not in allowed:
+            raise ValueError(
+                f"NPU backend mismatch for {npu_prof!r}: expected one of {sorted(allowed)!r}, got {npu_dit!r}"
+            )
+        return
+
+    raise ValueError(
+        f"NPU run did NOT activate a recognized accelerated profile (got {npu_prof!r}, "
+        f"loc_dit_backend={npu_dit!r})"
+    )
 
 
 def evaluate_run(
