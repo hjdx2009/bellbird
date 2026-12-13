@@ -1,0 +1,558 @@
+use std::path::Path;
+
+use super::plugin::{LmSessionGate, LmSessionPermit};
+use super::*;
+use voice_hal::{ClusterRole, DeviceProfile, IsaFeatures, NpuCapability, NpuVendor};
+
+struct MockSolver {
+    emit_nan: bool,
+    batches: Vec<usize>,
+}
+
+impl PatchDiffusionSolver for MockSolver {
+    fn backend_name(&self) -> &str {
+        "mock-htp"
+    }
+
+    fn supported_batches(&self) -> &[usize] {
+        &self.batches
+    }
+
+    fn solve_patches(
+        &self,
+        input: &PatchSolveInput<'_>,
+        out_patches: &mut [f32],
+        _pool: &ClusterThreadPool,
+        cancel: &CancelToken,
+    ) -> Result<(), TtsError> {
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        for (dst, &n) in out_patches.iter_mut().zip(input.init_noise.iter()) {
+            *dst = if self.emit_nan { f32::NAN } else { n * 0.5 + 1.0 };
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn execution_profile_offload_flag_and_display() {
+    let cpu = ExecutionProfile::CpuOnly;
+    assert!(!cpu.offloads_loc_dit());
+    assert!(!cpu.offloads_lm());
+    assert_eq!(cpu.to_string(), "CpuOnly");
+
+    let htp = ExecutionProfile::HybridHtpLocDiT { hexagon_arch: 69 };
+    assert!(htp.offloads_loc_dit());
+    assert!(!htp.offloads_lm());
+    assert_eq!(htp.to_string(), "HybridHtpLocDiT(v69)");
+
+    let full = ExecutionProfile::FullHtpVox2 { hexagon_arch: 79 };
+    assert!(full.offloads_loc_dit());
+    assert!(full.offloads_lm());
+    assert_eq!(full.to_string(), "FullHtpVox2(v79)");
+}
+
+#[test]
+fn checked_solver_validates_shapes_nan_and_cancellation() {
+    let pool = ClusterThreadPool::with_cores(ClusterRole::AllNonLittle, vec![0]);
+    let cancel = CancelToken::new();
+    let mu = vec![0.1f32; 16];
+    let cond = vec![0.2f32; 8]; // B=1, P=2, D=4
+    let noise = vec![0.3f32; 8];
+    let mut out = vec![0.0f32; 8];
+
+    let good_solver = MockSolver {
+        emit_nan: false,
+        batches: vec![1],
+    };
+    let input = PatchSolveInput {
+        batch_size: 1,
+        patch_size: 2,
+        feat_dim: 4,
+        mu: &mu,
+        prefix_cond: &cond,
+        init_noise: &noise,
+        steps: 6,
+        cfg_scale: 2.0,
+        use_cfg_zero_star: true,
+        perf_hint: PerfHint::Balanced,
+    };
+    solve_patches_checked(&good_solver, &input, &mut out, &pool, &cancel).unwrap();
+    assert!((out[0] - 1.15).abs() < 1e-6);
+
+    // Shape mismatch rejected
+    let mut short_out = vec![0.0f32; 4];
+    assert!(matches!(
+        solve_patches_checked(&good_solver, &input, &mut short_out, &pool, &cancel),
+        Err(TtsError::InvalidArgument(_))
+    ));
+
+    // Unsupported batch rejected
+    let bad_batch = PatchSolveInput {
+        batch_size: 2,
+        ..input
+    };
+    assert!(matches!(
+        solve_patches_checked(&good_solver, &bad_batch, &mut out, &pool, &cancel),
+        Err(TtsError::InvalidArgument(_))
+    ));
+
+    // NaN output rejected
+    let nan_solver = MockSolver {
+        emit_nan: true,
+        batches: vec![1],
+    };
+    assert!(matches!(
+        solve_patches_checked(&nan_solver, &input, &mut out, &pool, &cancel),
+        Err(TtsError::Internal(_))
+    ));
+
+    // Cancelled token rejected
+    cancel.cancel();
+    assert_eq!(
+        solve_patches_checked(&good_solver, &input, &mut out, &pool, &cancel),
+        Err(TtsError::Cancelled)
+    );
+}
+
+struct MockPatchEncoder {
+    emit_nan: bool,
+    max_b: usize,
+}
+
+impl PatchEncoder for MockPatchEncoder {
+    fn backend_name(&self) -> &str {
+        "mock-htp-locenc"
+    }
+
+    fn max_batch(&self) -> usize {
+        self.max_b
+    }
+
+    fn encode_patches(
+        &self,
+        input: &PatchEncodeInput<'_>,
+        out_lm_embed: &mut [f32],
+        cancel: &CancelToken,
+    ) -> Result<(), TtsError> {
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        let h_lm = out_lm_embed.len() / input.batch_size;
+        let pd = input.patch_size * input.feat_dim;
+        for b in 0..input.batch_size {
+            let sum: f32 = input.patch_feat[b * pd..(b + 1) * pd].iter().sum();
+            for j in 0..h_lm {
+                out_lm_embed[b * h_lm + j] = if self.emit_nan {
+                    f32::NAN
+                } else {
+                    sum + j as f32
+                };
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn checked_patch_encoder_validates_shapes_batch_nan_and_cancellation() {
+    let cancel = CancelToken::new();
+    let good_enc = MockPatchEncoder {
+        emit_nan: false,
+        max_b: 4,
+    };
+    let feats = vec![1.0f32; 2 * 4 * 3]; // B=2, P=4, D=3 (sum per batch = 12.0)
+    let mut out = vec![0.0f32; 2 * 8]; // B=2, H_lm=8
+    let input = PatchEncodeInput {
+        batch_size: 2,
+        patch_size: 4,
+        feat_dim: 3,
+        patch_feat: &feats,
+        perf_hint: PerfHint::Sustained,
+    };
+    encode_patches_checked(&good_enc, &input, &mut out, &cancel).unwrap();
+    assert!((out[0] - 12.0).abs() < 1e-6);
+    assert!((out[8 + 3] - 15.0).abs() < 1e-6);
+
+    // Batch exceeding max_batch rejected
+    let big_feats = vec![1.0f32; 5 * 4 * 3];
+    let mut big_out = vec![0.0f32; 5 * 8];
+    let bad_batch = PatchEncodeInput {
+        batch_size: 5,
+        patch_feat: &big_feats,
+        ..input
+    };
+    assert!(matches!(
+        encode_patches_checked(&good_enc, &bad_batch, &mut big_out, &cancel),
+        Err(TtsError::InvalidArgument(_))
+    ));
+
+    // Input length mismatch rejected
+    let bad_in = PatchEncodeInput {
+        patch_feat: &feats[..10],
+        ..input
+    };
+    assert!(matches!(
+        encode_patches_checked(&good_enc, &bad_in, &mut out, &cancel),
+        Err(TtsError::InvalidArgument(_))
+    ));
+
+    // Output length not multiple of batch_size rejected
+    let mut bad_out = vec![0.0f32; 7];
+    assert!(matches!(
+        encode_patches_checked(&good_enc, &input, &mut bad_out, &cancel),
+        Err(TtsError::InvalidArgument(_))
+    ));
+
+    // NaN rejected
+    let nan_enc = MockPatchEncoder {
+        emit_nan: true,
+        max_b: 4,
+    };
+    assert!(matches!(
+        encode_patches_checked(&nan_enc, &input, &mut out, &cancel),
+        Err(TtsError::Internal(_))
+    ));
+
+    // Cancelled token rejected
+    cancel.cancel();
+    assert_eq!(
+        encode_patches_checked(&good_enc, &input, &mut out, &cancel),
+        Err(TtsError::Cancelled)
+    );
+}
+
+#[test]
+fn resolve_htp_bundle_falls_back_gracefully_to_cpu_only() {
+    let cache = Path::new("/tmp");
+    let fp = [9u8; 16];
+    let host_profile = DeviceProfile::from_classified("x86_64", IsaFeatures::default(), 4, vec![]);
+
+    // 1. plugin_dir = None -> silent CpuOnly
+    let b1 = resolve_voxcpm_htp_bundle(
+        &host_profile,
+        cache,
+        fp,
+        true,
+        &HtpOffloadConfig {
+            plugin_dir: None,
+            enable_locenc: true,
+            enable_batch4: true,
+            ..HtpOffloadConfig::default()
+        },
+    );
+    assert_eq!(b1.profile, ExecutionProfile::CpuOnly);
+    assert!(b1.loc_dit_b1.is_none());
+    assert!(b1.loc_dit_b4.is_none());
+    assert!(b1.loc_enc_b1.is_none());
+    assert!(b1.loc_enc_b4.is_none());
+
+    // 2. plugin_dir = Some(missing) on non-NPU host -> CpuOnly
+    let missing = PathBuf::from("/tmp/voice-models-missing-plugin-9999");
+    let b2 = resolve_voxcpm_htp_bundle(
+        &host_profile,
+        cache,
+        fp,
+        true,
+        &HtpOffloadConfig {
+            plugin_dir: Some(missing.clone()),
+            enable_locenc: false,
+            enable_batch4: false,
+            ..HtpOffloadConfig::default()
+        },
+    );
+    assert_eq!(b2.profile, ExecutionProfile::CpuOnly);
+    assert!(b2.loc_dit_b1.is_none());
+
+    // 3. plugin_dir = Some(missing) on simulated Qualcomm NPU -> exercises dlopen path & falls back
+    let qcom_profile = host_profile.with_npu(NpuCapability {
+        vendor: NpuVendor::QualcommHexagon { arch: 69 },
+        fast_rpc_accessible: true,
+    });
+    let b3 = resolve_voxcpm_htp_bundle(
+        &qcom_profile,
+        cache,
+        fp,
+        true,
+        &HtpOffloadConfig {
+            plugin_dir: Some(missing),
+            enable_locenc: true,
+            enable_batch4: true,
+            ..HtpOffloadConfig::default()
+        },
+    );
+    assert_eq!(b3.profile, ExecutionProfile::CpuOnly);
+    assert!(b3.loc_dit_b1.is_none());
+    assert!(b3.loc_enc_b1.is_none());
+}
+
+#[test]
+fn pr1_device_compatibility_and_poison_regression_matrix() {
+    // Case 1: v69 device identified via Android SoC property (sysfs unreadable) + v69/v81 bundle -> selects v69, never v81.
+    let hal_v69_arch = NpuCapability::resolve_qualcomm_arch(Some("SM8475"), None, None);
+    assert_eq!(hal_v69_arch, Some(69));
+    let hal_v69 = NpuCapability {
+        vendor: NpuVendor::QualcommHexagon { arch: 69 },
+        fast_rpc_accessible: true,
+    };
+    let (ep, reason) = select_execution_profile(hal_v69, Ok(69), true, false);
+    assert_eq!(ep, ExecutionProfile::HybridHtpLocDiT { hexagon_arch: 69 });
+    assert_eq!(reason, "ok");
+
+    // Case 2: v69 device + v81-only bundle -> probe mismatch / conflict -> CpuOnly.
+    let (ep, reason) = select_execution_profile(hal_v69, Err("missing v69 pair"), true, false);
+    assert_eq!(ep, ExecutionProfile::CpuOnly);
+    assert_eq!(reason, "plugin_probe_failed");
+
+    // Case 3: Conflicting probe results (HAL v69 vs plugin v81) -> CpuOnly (never trust newer bundled lib).
+    let (ep, reason) = select_execution_profile(hal_v69, Ok(81), true, false);
+    assert_eq!(ep, ExecutionProfile::CpuOnly);
+    assert_eq!(reason, "arch_conflict");
+
+    // Case 4: Unknown / non-Qualcomm device (e.g. MediaTek / x86) -> CpuOnly.
+    let unknown = NpuCapability {
+        vendor: NpuVendor::None,
+        fast_rpc_accessible: true,
+    };
+    let (ep, reason) = select_execution_profile(unknown, Ok(79), true, false);
+    assert_eq!(ep, ExecutionProfile::CpuOnly);
+    assert_eq!(reason, "unknown_or_non_qualcomm_device");
+
+    // Case 5: Failed graph initialization -> CpuOnly.
+    let (ep, reason) = select_execution_profile(hal_v69, Ok(69), false, false);
+    assert_eq!(ep, ExecutionProfile::CpuOnly);
+    assert_eq!(reason, "graph_init_failed");
+
+    // Case 6: Poisoned backend after runtime error -> CpuOnly on subsequent request.
+    let health = AccelBackendHealth::new();
+    assert!(!health.is_poisoned());
+    health.poison();
+    assert!(health.is_poisoned());
+    let (ep, reason) = select_execution_profile(hal_v69, Ok(69), true, health.is_poisoned());
+    assert_eq!(ep, ExecutionProfile::CpuOnly);
+    assert_eq!(reason, "backend_poisoned");
+}
+
+#[test]
+fn guarded_execution_serializes_poison_and_cancellation_for_queued_streams() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Barrier;
+
+    let health = Arc::new(AccelBackendHealth::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+
+    let h1 = Arc::clone(&health);
+    let c1 = Arc::clone(&calls);
+    let e1 = Arc::clone(&entered);
+    let r1 = Arc::clone(&release);
+    let tok1 = CancelToken::new();
+    let t1 = std::thread::spawn(move || {
+        h1.execute_guarded("LocDiT", "mock-htp", &tok1, || {
+            c1.fetch_add(1, Ordering::SeqCst);
+            e1.wait();
+            r1.wait();
+            Err("simulated device fault".into())
+        })
+    });
+
+    // Wait until stream A holds exec_lock inside the failing device call.
+    entered.wait();
+
+    // Stream B queues behind exec_lock while health still looks healthy, then must see
+    // poisoned immediately upon acquiring exec_lock without invoking the failing backend.
+    let h2 = Arc::clone(&health);
+    let c2 = Arc::clone(&calls);
+    let tok2 = CancelToken::new();
+    let t2 = std::thread::spawn(move || {
+        h2.execute_guarded("LocDiT", "mock-htp", &tok2, || {
+            c2.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
+        })
+    });
+
+    // Give stream B a moment to block on exec_lock before releasing stream A.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    release.wait();
+
+    let res1 = t1.join().unwrap();
+    let res2 = t2.join().unwrap();
+    assert!(matches!(res1, Err(TtsError::Internal(ref m)) if m.contains("simulated device fault")));
+    assert!(matches!(res2, Err(TtsError::Internal(ref m)) if m.contains("disabled after prior backend failure")));
+    assert!(health.is_poisoned());
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "queued stream B must never re-enter failing handle");
+
+    // Also verify a cancelled caller waiting on a healthy backend does not invoke the device.
+    let healthy = Arc::new(AccelBackendHealth::new());
+    let calls2 = Arc::new(AtomicUsize::new(0));
+    let entered2 = Arc::new(Barrier::new(2));
+    let release2 = Arc::new(Barrier::new(2));
+    let ha = Arc::clone(&healthy);
+    let ca = Arc::clone(&calls2);
+    let ea = Arc::clone(&entered2);
+    let ra = Arc::clone(&release2);
+    let toka = CancelToken::new();
+    let ta = std::thread::spawn(move || {
+        ha.execute_guarded("LocEnc", "mock-htp", &toka, || {
+            ca.fetch_add(1, Ordering::SeqCst);
+            ea.wait();
+            ra.wait();
+            Ok(true)
+        })
+    });
+    entered2.wait();
+
+    let hb = Arc::clone(&healthy);
+    let cb = Arc::clone(&calls2);
+    let tokb = CancelToken::new();
+    let tokb_cancel = tokb.clone();
+    let tb = std::thread::spawn(move || {
+        hb.execute_guarded("LocEnc", "mock-htp", &tokb, || {
+            cb.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
+        })
+    });
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    tokb_cancel.cancel();
+    release2.wait();
+
+    assert!(ta.join().unwrap().is_ok());
+    assert_eq!(tb.join().unwrap(), Err(TtsError::Cancelled));
+    assert!(!healthy.is_poisoned());
+    assert_eq!(calls2.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn lm_session_gate_rejects_contending_stream_and_recovers_after_drop() {
+    use std::sync::Barrier;
+
+    struct MockStatefulLm {
+        gate: LmSessionGate,
+        health: Arc<AccelBackendHealth>,
+        trace: Arc<std::sync::Mutex<Vec<(char, usize)>>>,
+    }
+
+    struct MockStatefulSession<'a> {
+        _permit: LmSessionPermit<'a>,
+        trace: Arc<std::sync::Mutex<Vec<(char, usize)>>>,
+        tag: char,
+    }
+
+    impl LmBackboneSession for MockStatefulSession<'_> {
+        fn max_seq(&self) -> usize {
+            16
+        }
+
+        fn step_base(
+            &mut self,
+            _x_in: &[f32],
+            pos: usize,
+            _cos_t: &[f32],
+            _sin_t: &[f32],
+            _perf_hint: PerfHint,
+            x_out: &mut [f32],
+            _cancel: &CancelToken,
+        ) -> Result<(), TtsError> {
+            self.trace.lock().unwrap().push((self.tag, pos));
+            x_out.fill(pos as f32);
+            Ok(())
+        }
+
+        fn step_res(
+            &mut self,
+            _x_in: &[f32],
+            pos: usize,
+            _perf_hint: PerfHint,
+            x_out: &mut [f32],
+            _cancel: &CancelToken,
+        ) -> Result<(), TtsError> {
+            x_out.fill(pos as f32);
+            Ok(())
+        }
+    }
+
+    let lm = Arc::new(MockStatefulLm {
+        gate: LmSessionGate::default(),
+        health: Arc::new(AccelBackendHealth::new()),
+        trace: Arc::new(std::sync::Mutex::new(Vec::new())),
+    });
+    let acquired = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+
+    // Stream A holds the stateful LM session while blocked in a slow downstream callback.
+    let lm_a = Arc::clone(&lm);
+    let acq_a = Arc::clone(&acquired);
+    let rel_a = Arc::clone(&release);
+    let tok_a = CancelToken::new();
+    let t_a = std::thread::spawn(move || -> Result<(), TtsError> {
+        let permit = lm_a.gate.try_acquire("mock-htp", &lm_a.health, &tok_a)?;
+        let mut sess = MockStatefulSession {
+            _permit: permit,
+            trace: Arc::clone(&lm_a.trace),
+            tag: 'A',
+        };
+        let mut out = [0.0f32; 4];
+        sess.step_base(&[0.0; 4], 0, &[0.0; 2], &[0.0; 2], PerfHint::Balanced, &mut out, &tok_a)?;
+        acq_a.wait();
+        // Simulate slow consumer backpressure; re-entrant attempt from same thread also fails fast.
+        assert!(matches!(
+            lm_a.gate.try_acquire("mock-htp", &lm_a.health, &tok_a),
+            Err(TtsError::Internal(ref m)) if m.contains("busy")
+        ));
+        rel_a.wait();
+        sess.step_base(&[0.0; 4], 1, &[0.0; 2], &[0.0; 2], PerfHint::Balanced, &mut out, &tok_a)?;
+        sess.step_res(&[0.0; 4], 1, PerfHint::Balanced, &mut out, &tok_a)?;
+        Ok(())
+    });
+
+    // Wait deterministically until Stream A owns the lease (zero timing assumptions).
+    acquired.wait();
+
+    // Stream B requests synthesis while A is stalled -> immediate bounded busy rejection.
+    let tok_b = CancelToken::new();
+    assert!(matches!(
+        lm.gate.try_acquire("mock-htp", &lm.health, &tok_b),
+        Err(TtsError::Internal(ref m)) if m.contains("busy")
+    ));
+
+    // Pre-cancelled caller reports Cancelled rather than busy.
+    let tok_c = CancelToken::new();
+    tok_c.cancel();
+    assert_eq!(
+        lm.gate.try_acquire("mock-htp", &lm.health, &tok_c).err(),
+        Some(TtsError::Cancelled)
+    );
+
+    // Release Stream A -> permit drops cleanly and subsequent Stream D acquires and runs.
+    release.wait();
+    t_a.join().unwrap().unwrap();
+
+    let tok_d = CancelToken::new();
+    {
+        let permit = lm.gate.try_acquire("mock-htp", &lm.health, &tok_d).unwrap();
+        let mut sess = MockStatefulSession {
+            _permit: permit,
+            trace: Arc::clone(&lm.trace),
+            tag: 'D',
+        };
+        let mut out = [0.0f32; 4];
+        sess.step_base(&[0.0; 4], 0, &[0.0; 2], &[0.0; 2], PerfHint::Balanced, &mut out, &tok_d)
+            .unwrap();
+    }
+
+    assert_eq!(
+        *lm.trace.lock().unwrap(),
+        vec![('A', 0), ('A', 1), ('D', 0)],
+        "stateful LM utterances must never interleave KV writes"
+    );
+
+    // Poisoned health must reject subsequent acquisition immediately.
+    lm.health.poison();
+    let tok_e = CancelToken::new();
+    assert!(matches!(
+        lm.gate.try_acquire("mock-htp", &lm.health, &tok_e),
+        Err(TtsError::Internal(ref m)) if m.contains("disabled after prior backend failure")
+    ));
+}
