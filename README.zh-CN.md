@@ -91,7 +91,11 @@ PYTHONPATH=tools/qtts-packer python3 -m qtts_packer.cli pack \
   --input /path/to/VoxCPM2 \
   --output target/models/voxcpm2.qtts
 
-# 3. 编译零权限 Bellbird-Detect.apk 或验收独立 ABI v3 NPU 插件
+# 3. 配置化一键打包 Full-NPU 精简 APK（可选 --bundle-prosody 内嵌导演模型；详见 docs/BUILD_APK.zh-CN.md）
+python3 scripts/build-apk.py --doctor
+python3 scripts/build-apk.py --profile voxcpm2-npu-v79 [--bundle-prosody]
+
+# 4. 编译零权限 Bellbird-Detect.apk 或验收独立 ABI v3 NPU 插件
 ./tools/detect-app/build.sh
 cargo run -p voice-cli -- verify-plugin target/plugins/host/libvoice_plugin_template.so --execute
 ```

@@ -91,7 +91,11 @@ PYTHONPATH=tools/qtts-packer python3 -m qtts_packer.cli pack \
   --input /path/to/VoxCPM2 \
   --output target/models/voxcpm2.qtts
 
-# 3. Build zero-permission Bellbird-Detect.apk or verify a standalone ABI v3 NPU plugin
+# 3. Config-driven Full-NPU Slim APK build (optional --bundle-prosody; see docs/BUILD_APK.md)
+python3 scripts/build-apk.py --doctor
+python3 scripts/build-apk.py --profile voxcpm2-npu-v79 [--bundle-prosody]
+
+# 4. Build zero-permission Bellbird-Detect.apk or verify a standalone ABI v3 NPU plugin
 ./tools/detect-app/build.sh
 cargo run -p voice-cli -- verify-plugin target/plugins/host/libvoice_plugin_template.so --execute
 ```

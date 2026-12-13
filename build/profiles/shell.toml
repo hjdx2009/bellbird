@@ -1,0 +1,34 @@
+# Bellbird APK Build Profile — Lightweight Dev Shell (no bundled model or NPU runtime)
+# Useful for fast UI/Kotlin iteration; loads .qtts from app external storage when testing.
+schema_version = 1
+
+[profile]
+id = "shell"
+name = "Bellbird Lightweight Shell (Dev / UI Iteration)"
+description = "Thin ~19 MB APK with no bundled .qtts weights or NPU graphs."
+version_suffix = "shell"
+artifact_stem = "shell"
+default_version = "v1.0.0-beta.7"
+default_build_number = 7
+
+[native]
+voice_backend = "kleidiai-backend"
+android_api = 31
+
+[model]
+qtts = ""
+asset_name = ""
+require_voice_cloning = false
+
+[accel]
+backend = "none"
+
+[signing]
+require_release_keystore = true
+
+[audit]
+require_16kb_align = true
+forbid_permissions = ["android.permission.INTERNET"]
+
+[companion]
+prosody_qtts = ""

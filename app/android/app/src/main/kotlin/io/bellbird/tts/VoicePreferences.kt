@@ -18,6 +18,7 @@ object VoicePreferences {
     private const val KEY_PROSODY_MODE = "prosody_mode"
     private const val KEY_PROSODY_INTENSITY = "prosody_intensity"
     private const val KEY_PROSODY_MODEL_PATH = "prosody_model_path"
+    private const val KEY_BUNDLED_PROSODY_SEEDED_STAMP = "bundled_prosody_seeded_stamp"
     private const val FALLBACK_VOICE_ID = "zh_story_warm"
 
     private const val BASE_VOX_VOICE = "voxcpm_default"
@@ -395,6 +396,21 @@ object VoicePreferences {
                 editor.putString(KEY_PROSODY_MODEL_PATH, path)
             }
             editor.apply()
+        }
+    }
+
+    fun hasExplicitProsodyConfig(context: Context): Boolean = synchronized(prosodyPrefsLock) {
+        val p = prefs(context)
+        p.contains(KEY_PROSODY_MODE) || p.contains(KEY_PROSODY_MODEL_PATH)
+    }
+
+    fun getBundledProsodySeededStamp(context: Context): String? = synchronized(prosodyPrefsLock) {
+        prefs(context).getString(KEY_BUNDLED_PROSODY_SEEDED_STAMP, null)
+    }
+
+    fun setBundledProsodySeededStamp(context: Context, stamp: String) {
+        synchronized(prosodyPrefsLock) {
+            prefs(context).edit().putString(KEY_BUNDLED_PROSODY_SEEDED_STAMP, stamp).apply()
         }
     }
 
