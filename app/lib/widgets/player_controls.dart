@@ -14,6 +14,7 @@ class PlayerControls extends StatelessWidget {
     required this.phase,
     required this.showWaitHint,
     required this.singleVoice,
+    required this.roleMode,
     required this.speed,
     required this.engineStatus,
     required this.prompt,
@@ -31,6 +32,7 @@ class PlayerControls extends StatelessWidget {
   final PreviewPhase phase;
   final bool showWaitHint;
   final bool singleVoice;
+  final bool roleMode;
   bool get _busy => phase == PreviewPhase.loading || phase.waiting;
   final String speed;
   final EngineStatus engineStatus;
@@ -194,7 +196,9 @@ class PlayerControls extends StatelessWidget {
       child: Row(
         children: [
           Expanded(
-            child: singleVoice ? const SizedBox.shrink() : _editButton(color),
+            child: singleVoice || roleMode
+                ? const SizedBox.shrink()
+                : _editButton(color),
           ),
           Expanded(
             flex: 3,
@@ -204,7 +208,7 @@ class PlayerControls extends StatelessWidget {
             ),
           ),
           Expanded(
-            child: singleVoice
+            child: singleVoice || roleMode
                 ? const SizedBox.shrink()
                 : IconButton(
                     key: const Key('system_settings_btn'),
@@ -241,32 +245,34 @@ class PlayerControls extends StatelessWidget {
         child: Row(
           children: [
             Expanded(
-              child: TextButton(
-                key: const Key('speed_cycle_btn'),
-                onPressed: onSpeed,
-                style: TextButton.styleFrom(
-                  padding: EdgeInsets.zero,
-                  foregroundColor: pal.inkSecondary,
-                ),
-                child: FittedBox(
-                  fit: BoxFit.scaleDown,
-                  child: Text(
-                    speed,
-                    semanticsLabel: '切换语速 $speed',
-                    maxLines: 1,
-                    style: const TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w500,
+              child: roleMode
+                  ? _editButton(pal.inkSecondary)
+                  : TextButton(
+                      key: const Key('speed_cycle_btn'),
+                      onPressed: onSpeed,
+                      style: TextButton.styleFrom(
+                        padding: EdgeInsets.zero,
+                        foregroundColor: pal.inkSecondary,
+                      ),
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          speed,
+                          semanticsLabel: '切换语速 $speed',
+                          maxLines: 1,
+                          style: const TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ),
                     ),
-                  ),
-                ),
-              ),
             ),
             if (!singleVoice)
               Expanded(
                 child: TransportKey(
                   key: const Key('prev_voice_btn'),
-                  label: '上一个音色',
+                  label: roleMode ? '上一个角色' : '上一个音色',
                   icon: Icons.skip_previous_rounded,
                   color: secondary,
                   onTap: () => onSkip(-1),
@@ -287,7 +293,7 @@ class PlayerControls extends StatelessWidget {
               Expanded(
                 child: TransportKey(
                   key: const Key('next_voice_btn'),
-                  label: '下一个音色',
+                  label: roleMode ? '下一个角色' : '下一个音色',
                   icon: Icons.skip_next_rounded,
                   color: secondary,
                   onTap: () => onSkip(1),
@@ -298,7 +304,7 @@ class PlayerControls extends StatelessWidget {
                   ? _editButton(pal.inkSecondary)
                   : IconButton(
                       key: const Key('voice_list_btn'),
-                      tooltip: '切换音色',
+                      tooltip: roleMode ? '切换角色' : '切换音色',
                       onPressed: onVoices,
                       icon: PlayerIcon(
                         PlayerSymbol.list,

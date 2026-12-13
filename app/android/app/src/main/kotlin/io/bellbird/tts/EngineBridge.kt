@@ -50,6 +50,7 @@ data class StylePresetEntry(
     val controlPrompt: String,
     val description: String = "",
     val isCustom: Boolean = false,
+    val sourceId: String = "",
 ) {
     fun toMap(): Map<String, Any> = mapOf(
         "id" to id,
@@ -57,6 +58,7 @@ data class StylePresetEntry(
         "controlPrompt" to controlPrompt,
         "description" to description,
         "isCustom" to isCustom,
+        "sourceId" to sourceId,
     )
 }
 
@@ -171,6 +173,9 @@ object EngineBridge {
         outStatus: IntArray,
     ): Long
 
+    const val INTENT_MANUAL_OVERRIDE = 0
+    const val INTENT_FOLLOW_SETTINGS = 1
+
     @JvmStatic
     external fun nativeSynthesizeStreamWithControl(
         text: String,
@@ -180,6 +185,38 @@ object EngineBridge {
         cancelTokenPtr: Long,
         outStatus: IntArray,
     ): Long
+
+    @JvmStatic
+    external fun nativeSynthesizeStreamWithIntent(
+        text: String,
+        voiceId: String,
+        speechRate: Float,
+        intentMode: Int,
+        controlPrompt: String?,
+        cancelTokenPtr: Long,
+        outStatus: IntArray,
+    ): Long
+
+    @JvmStatic
+    external fun nativeProsodySetConfig(mode: Int, intensity: Int): Int
+
+    @JvmStatic
+    external fun nativeProsodyLoadPath(modelPath: String): Int
+
+    @JvmStatic
+    external fun nativeProsodyLoadFd(fd: Int, offset: Long, len: Long, label: String?): Int
+
+    @JvmStatic
+    external fun nativeProsodyUnload(): Int
+
+    @JvmStatic
+    external fun nativeProsodyStatusJson(): String
+
+    @JvmStatic
+    external fun nativeProsodyInspectJson(modelPath: String): String
+
+    @JvmStatic
+    external fun nativeProsodyValidateFileJson(modelPath: String): String
 
     /** Opt in on a newly opened preview handle only, before the first pull. */
     @JvmStatic

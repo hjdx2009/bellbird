@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter/services.dart';
 
+import '../models/prosody_models.dart';
 import '../models/voice_models.dart';
 import '../models/reading_setup.dart';
 
@@ -21,6 +22,7 @@ abstract class VoicePlatformBridge {
   Future<bool> openHyperOsAutoStartSettings();
   Future<void> startPreview({
     required int requestId,
+    String? controlPrompt,
     required String voiceId,
     required String text,
     required double speechRate,
@@ -28,6 +30,14 @@ abstract class VoicePlatformBridge {
   });
   Future<void> stopPreview();
   Stream<PreviewPlaybackEvent> get playbackEvents;
+  Future<ProsodyStatus> getProsodyStatus();
+  Future<ProsodyStatus> setProsodyConfig({
+    required int mode,
+    required int intensity,
+    String? modelPath,
+  });
+  Future<ProsodyActionResult> importProsodyModel();
+  Future<ProsodyActionResult> deleteProsodyModel(String modelPath);
 }
 
 class AndroidVoicePlatformBridge implements VoicePlatformBridge {
@@ -180,6 +190,7 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
   @override
   Future<void> startPreview({
     required int requestId,
+    String? controlPrompt,
     required String voiceId,
     required String text,
     required double speechRate,
@@ -187,6 +198,7 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
   }) async {
     await _channel.invokeMethod<void>('startPreview', {
       'requestId': requestId,
+      'controlPrompt': ?controlPrompt,
       'voiceId': voiceId,
       'text': text,
       'speechRate': speechRate,
@@ -210,5 +222,75 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
         .where((event) => event is Map)
         .map((event) => PreviewPlaybackEvent.fromMap(event as Map));
     return _cachedStream!;
+  }
+
+  @override
+  Future<ProsodyStatus> getProsodyStatus() async {
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'getProsodyStatus',
+      );
+      if (raw == null) {
+        return const ProsodyStatus(state: 'error', lastError: '无法读取语气导演状态');
+      }
+      return ProsodyStatus.fromMap(raw);
+    } on Exception catch (e) {
+      return ProsodyStatus(state: 'error', lastError: '读取状态失败：$e');
+    }
+  }
+
+  @override
+  Future<ProsodyStatus> setProsodyConfig({
+    required int mode,
+    required int intensity,
+    String? modelPath,
+  }) async {
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'setProsodyConfig',
+        {
+          'mode': mode,
+          'intensity': intensity,
+          if (modelPath != null) 'modelPath': modelPath,
+        },
+      );
+      if (raw == null) {
+        return const ProsodyStatus(state: 'error', lastError: '更新语气导演配置未返回结果');
+      }
+      return ProsodyStatus.fromMap(raw);
+    } on Exception catch (e) {
+      return ProsodyStatus(state: 'error', lastError: '更新配置失败：$e');
+    }
+  }
+
+  @override
+  Future<ProsodyActionResult> importProsodyModel() async {
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'importProsodyModel',
+      );
+      if (raw == null) {
+        return const ProsodyActionResult(ok: false, error: '导入未返回结果');
+      }
+      return ProsodyActionResult.fromMap(raw);
+    } on Exception catch (e) {
+      return ProsodyActionResult(ok: false, error: '导入失败：$e');
+    }
+  }
+
+  @override
+  Future<ProsodyActionResult> deleteProsodyModel(String modelPath) async {
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'deleteProsodyModel',
+        {'modelPath': modelPath},
+      );
+      if (raw == null) {
+        return const ProsodyActionResult(ok: false, error: '删除未返回结果');
+      }
+      return ProsodyActionResult.fromMap(raw);
+    } on Exception catch (e) {
+      return ProsodyActionResult(ok: false, error: '删除失败：$e');
+    }
   }
 }

@@ -533,6 +533,23 @@ impl VoicePipeline for VoxCpm15Pipeline {
         cancel: CancelToken,
         thermal: ThermalLevel,
     ) -> Result<Box<dyn PcmStream>, TtsError> {
+        self.synthesize_stream_with_intent(
+            req,
+            ProsodyControlIntent::ManualOverride(control_prompt),
+            None,
+            cancel,
+            thermal,
+        )
+    }
+
+    fn synthesize_stream_with_intent(
+        &self,
+        req: SynthesisRequest,
+        intent: ProsodyControlIntent,
+        prosody: Option<Arc<dyn ProsodyResolver>>,
+        cancel: CancelToken,
+        thermal: ThermalLevel,
+    ) -> Result<Box<dyn PcmStream>, TtsError> {
         if cancel.is_cancelled() {
             return Err(TtsError::Cancelled);
         }
@@ -541,13 +558,32 @@ impl VoicePipeline for VoxCpm15Pipeline {
             return Err(TtsError::InvalidArgument("text must not be empty".into()));
         }
 
-        let style_control = if self.load_stats.dims.is_v2 {
-            control_prompt
-                .as_deref()
-                .and_then(crate::style::sanitize_control_prompt)
-        } else {
-            None
+        let (fallback_control, active_prosody) = match intent {
+            ProsodyControlIntent::ManualOverride(c) => (
+                if self.load_stats.dims.is_v2 {
+                    c.as_deref().and_then(crate::style::sanitize_control_prompt)
+                } else {
+                    None
+                },
+                None,
+            ),
+            ProsodyControlIntent::FollowSettings { fallback_control } => (
+                if self.load_stats.dims.is_v2 {
+                    fallback_control
+                        .as_deref()
+                        .and_then(crate::style::sanitize_control_prompt)
+                } else {
+                    None
+                },
+                if self.load_stats.dims.is_v2 {
+                    prosody
+                } else {
+                    None
+                },
+            ),
         };
+        static STREAM_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let stream_id = STREAM_SEQ.fetch_add(1, Ordering::Relaxed);
         let speech_rate = req.clamped_rate();
         let voice_id = req.voice_id;
         let voice_exists = self.voices.iter().any(|voice| voice.voice_id == voice_id)
@@ -686,7 +722,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
                 };
 
                 let sentences =
-                    StageTimer::new(Stage::Frontend, "cpu").measure(|| split_sentences(&text));
+                    StageTimer::new(Stage::Frontend, "cpu").measure(|| split_with_ranges(&text));
                 crate::diagnostics::log(|| {
                     format!(
                         "stage=vox sentences={} reused={reused} bind_us={bind_us}",
@@ -699,8 +735,9 @@ impl VoicePipeline for VoxCpm15Pipeline {
                 }
 
                 enum VocMsg {
+                    SentenceStart { gain_db: f32 },
                     Patch(Vec<f32>),
-                    SentenceBreak,
+                    SentenceBreak { pause_ms: u32 },
                 }
 
                 let (patch_tx, patch_rx) =
@@ -734,20 +771,18 @@ impl VoicePipeline for VoxCpm15Pipeline {
                             StreamingResampler::new(native_sr, AUDIO_SAMPLE_RATE);
                         let mut scaler = SonicStreamScaler::new(AUDIO_SAMPLE_RATE as usize);
                         let use_rate = (speech_rate - 1.0).abs() >= 1e-3;
-                        let pause_samples =
-                            (AUDIO_SAMPLE_RATE as usize * INTER_SENTENCE_PAUSE_MS) / 1000;
-                        let silence_bytes = vec![0u8; pause_samples * AUDIO_BYTES_PER_SAMPLE];
+                        let mut active_gain_db = 0.0f32;
                         let mut emitted_first = false;
 
                         let mut batch_buf: Vec<f32> = Vec::new();
 
-                        let mut emit_24k = |samples_24k: &[f32]| -> bool {
+                        let mut emit_24k = |samples_24k: &[f32], gain_db: f32| -> bool {
                             if samples_24k.is_empty() {
                                 return true;
                             }
                             let mut bytes =
                                 vec![0u8; samples_24k.len() * AUDIO_BYTES_PER_SAMPLE];
-                            let n = f32_to_pcm16_le(samples_24k, &mut bytes);
+                            let n = f32_to_pcm16_le_with_gain_limit(samples_24k, gain_db, &mut bytes);
                             bytes.truncate(n);
                             send.measure(|| {
                                 send_item_cancellable(
@@ -763,7 +798,8 @@ impl VoicePipeline for VoxCpm15Pipeline {
                              resample: &mut StageTimer,
                              scaler: &mut SonicStreamScaler,
                              sonic: &mut StageTimer,
-                             emit_24k: &mut dyn FnMut(&[f32]) -> bool|
+                             gain_db: f32,
+                             emit_24k: &mut dyn FnMut(&[f32], f32) -> bool|
                              -> bool {
                                 let tail_24k = resample.measure(|| resampler.push(&[], true));
                                 let out_tail = if use_rate {
@@ -773,71 +809,89 @@ impl VoicePipeline for VoxCpm15Pipeline {
                                 } else {
                                     tail_24k
                                 };
-                                emit_24k(&out_tail)
+                                emit_24k(&out_tail, gain_db)
                             };
 
                         while let Ok(msg) = patch_rx.recv() {
                             if cancel_voc.is_cancelled() || failed_voc.load(Ordering::Acquire) {
                                 return Err(TtsError::Cancelled);
                             }
-                            let mut hit_break = matches!(msg, VocMsg::SentenceBreak);
-                            if let VocMsg::Patch(patch) = msg {
-                                batch_buf.clear();
-                                batch_buf.extend_from_slice(&patch);
-                                let mut batched_patches = 1usize;
-                                if emitted_first {
-                                    while batched_patches < 4 {
-                                        match patch_rx.try_recv() {
-                                            Ok(VocMsg::Patch(next_p)) => {
-                                                batch_buf.extend_from_slice(&next_p);
-                                                batched_patches += 1;
+                            let mut break_pause_ms: Option<u32> = None;
+                            let mut next_gain_db: Option<f32> = None;
+                            match msg {
+                                VocMsg::SentenceStart { gain_db } => {
+                                    active_gain_db = gain_db;
+                                    continue;
+                                }
+                                VocMsg::SentenceBreak { pause_ms } => {
+                                    break_pause_ms = Some(pause_ms);
+                                }
+                                VocMsg::Patch(patch) => {
+                                    batch_buf.clear();
+                                    batch_buf.extend_from_slice(&patch);
+                                    let mut batched_patches = 1usize;
+                                    if emitted_first {
+                                        while batched_patches < 4 {
+                                            match patch_rx.try_recv() {
+                                                Ok(VocMsg::Patch(next_p)) => {
+                                                    batch_buf.extend_from_slice(&next_p);
+                                                    batched_patches += 1;
+                                                }
+                                                Ok(VocMsg::SentenceBreak { pause_ms }) => {
+                                                    break_pause_ms = Some(pause_ms);
+                                                    break;
+                                                }
+                                                Ok(VocMsg::SentenceStart { gain_db }) => {
+                                                    next_gain_db = Some(gain_db);
+                                                    break;
+                                                }
+                                                Err(_) => break,
                                             }
-                                            Ok(VocMsg::SentenceBreak) => {
-                                                hit_break = true;
-                                                break;
-                                            }
-                                            Err(_) => break,
                                         }
                                     }
+                                    if !htp_offloaded {
+                                        crate::runtime::thermal::refresh_vocoder_pool(
+                                            &mut voc_pool,
+                                            profile_ref,
+                                            level(),
+                                            ar_done_ref.load(Ordering::Acquire),
+                                            true,
+                                            None,
+                                        );
+                                    }
+                                    let pcm_44k = decoder.decode(
+                                        &batch_buf,
+                                        batched_patches * p_frames,
+                                        &voc_pool,
+                                        &cancel_voc,
+                                    )?;
+                                    let pcm_24k = resample.measure(|| resampler.push(&pcm_44k, false));
+                                    let out_24k = if use_rate {
+                                        sonic.measure(|| scaler.push(&pcm_24k, speech_rate))
+                                    } else {
+                                        pcm_24k
+                                    };
+                                    if !emit_24k(&out_24k, active_gain_db) {
+                                        return Err(TtsError::Cancelled);
+                                    }
+                                    emitted_first = true;
                                 }
-                                if !htp_offloaded {
-                                    crate::runtime::thermal::refresh_vocoder_pool(
-                                        &mut voc_pool,
-                                        profile_ref,
-                                        level(),
-                                        ar_done_ref.load(Ordering::Acquire),
-                                        true,
-                                        None,
-                                    );
-                                }
-                                let pcm_44k = decoder.decode(
-                                    &batch_buf,
-                                    batched_patches * p_frames,
-                                    &voc_pool,
-                                    &cancel_voc,
-                                )?;
-                                let pcm_24k = resample.measure(|| resampler.push(&pcm_44k, false));
-                                let out_24k = if use_rate {
-                                    sonic.measure(|| scaler.push(&pcm_24k, speech_rate))
-                                } else {
-                                    pcm_24k
-                                };
-                                if !emit_24k(&out_24k) {
-                                    return Err(TtsError::Cancelled);
-                                }
-                                emitted_first = true;
                             }
-                            if hit_break {
+                            if let Some(pause_ms) = break_pause_ms {
+                                let clamped_ms = (pause_ms as usize).min(1500);
+                                let pause_samples = (AUDIO_SAMPLE_RATE as usize * clamped_ms) / 1000;
+                                let silence = vec![0u8; pause_samples * AUDIO_BYTES_PER_SAMPLE];
                                 if !flush_tail(
                                     &mut resampler,
                                     &mut resample,
                                     &mut scaler,
                                     &mut sonic,
+                                    active_gain_db,
                                     &mut emit_24k,
-                                ) || (!silence_bytes.is_empty()
+                                ) || (!silence.is_empty()
                                     && !send_item_cancellable(
                                         &tx_voc,
-                                        StreamItem::PcmBytes(silence_bytes.clone()),
+                                        StreamItem::PcmBytes(silence),
                                         &cancel_voc,
                                     ))
                                 {
@@ -845,6 +899,10 @@ impl VoicePipeline for VoxCpm15Pipeline {
                                 }
                                 decoder.reset();
                                 resampler = StreamingResampler::new(native_sr, AUDIO_SAMPLE_RATE);
+                                active_gain_db = 0.0;
+                            }
+                            if let Some(g) = next_gain_db {
+                                active_gain_db = g;
                             }
                         }
 
@@ -853,6 +911,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
                             &mut resample,
                             &mut scaler,
                             &mut sonic,
+                            active_gain_db,
                             &mut emit_24k,
                         );
                         Ok(())
@@ -861,16 +920,25 @@ impl VoicePipeline for VoxCpm15Pipeline {
                     // Stream every sentence with persistent voice-locking prompt!
                     let mut ar_res: Result<(), TtsError> = Ok(());
                     let mut active_prompt = None;
+                    let mut prev_pause_ms = INTER_SENTENCE_PAUSE_MS as u32;
 
-                    for (s_idx, sentence) in sentences.iter().enumerate() {
+                    for (s_idx, sentence_obj) in sentences.iter().enumerate() {
                         if cancel_worker.is_cancelled() {
                             ar_res = Err(TtsError::Cancelled);
                             break;
                         }
-                        if s_idx > 0 && patch_tx.send(VocMsg::SentenceBreak).is_err() {
+                        if s_idx > 0
+                            && patch_tx
+                                .send(VocMsg::SentenceBreak {
+                                    pause_ms: prev_pause_ms,
+                                })
+                                .is_err()
+                        {
                             ar_res = Err(TtsError::Cancelled);
                             break;
                         }
+                        let sentence = &sentence_obj.spoken;
+                        let raw_slice = text.get(sentence_obj.source.clone()).unwrap_or(sentence);
                         let threads = select_ar(level());
                         if ar_pool.num_threads() != threads {
                             ar_pool = ClusterThreadPool::for_role(
@@ -914,20 +982,111 @@ impl VoicePipeline for VoxCpm15Pipeline {
                                 }
                             }
                         }
+
+                        // Resolve per-sentence prosody control when voice anchor is locked.
+                        // Never distorts cold-start anchor sentence; bounded 450ms wait budget.
+                        let (mut sent_control, sent_pause_ms, sent_gain_db, from_auto_prosody) =
+                            if active_prompt.is_some() {
+                                if let Some(resolver) = active_prosody.as_ref() {
+                                    let req = ProsodyRequest {
+                                        raw_text: raw_slice,
+                                        spoken_text: sentence,
+                                        stream_id,
+                                        sentence_index: s_idx,
+                                        thermal: level(),
+                                        cancel: &cancel_worker,
+                                        timeout_ms: 450,
+                                    };
+                                    if let Some(dec) = resolver.resolve(&req) {
+                                        (
+                                            dec.control_prompt
+                                                .as_deref()
+                                                .and_then(crate::style::sanitize_control_prompt),
+                                            dec.pause_after_ms,
+                                            dec.gain_db,
+                                            true,
+                                        )
+                                    } else {
+                                        (
+                                            fallback_control.clone(),
+                                            INTER_SENTENCE_PAUSE_MS as u32,
+                                            0.0,
+                                            false,
+                                        )
+                                    }
+                                } else {
+                                    (
+                                        fallback_control.clone(),
+                                        INTER_SENTENCE_PAUSE_MS as u32,
+                                        0.0,
+                                        false,
+                                    )
+                                }
+                            } else {
+                                (None, INTER_SENTENCE_PAUSE_MS as u32, 0.0, false)
+                            };
+
+                        // Drop optional auto-prosody control tag when adding it would leave fewer
+                        // than 64 HTP decode slots (never altering OFF or ManualOverride paths).
+                        if from_auto_prosody && lm_offloaded {
+                            const HTP_MAX_SEQ: usize = 256;
+                            const MIN_HTP_DECODE_HEADROOM: usize = 64;
+                            if let Some(ref ctrl) = sent_control {
+                                let ref_patches = active_prompt
+                                    .as_ref()
+                                    .map_or(0, |p| p.prompt_patches.len());
+                                let exact_prefill = eng.exact_controlled_prefill_len(
+                                    ref_patches,
+                                    sentence,
+                                    ctrl,
+                                );
+                                if exact_prefill + MIN_HTP_DECODE_HEADROOM > HTP_MAX_SEQ {
+                                    sent_control = None;
+                                }
+                            }
+                        }
+                        prev_pause_ms = sent_pause_ms;
+
+                        // Intra-paragraph 1-sentence async lookahead while Full-NPU HTP synthesizes
+                        // sentence `i`. Only prefetch when BOTH LocDiT and LM run on HTP so
+                        // hybrid/CPU-fallback devices never contend with System 1 CPU threads.
+                        if htp_offloaded && lm_offloaded {
+                            if let (Some(resolver), Some(next_sent)) =
+                                (active_prosody.as_ref(), sentences.get(s_idx + 1))
+                            {
+                                let next_raw = text
+                                    .get(next_sent.source.clone())
+                                    .unwrap_or(&next_sent.spoken);
+                                let next_req = ProsodyRequest {
+                                    raw_text: next_raw,
+                                    spoken_text: &next_sent.spoken,
+                                    stream_id,
+                                    sentence_index: s_idx + 1,
+                                    thermal: level(),
+                                    cancel: &cancel_worker,
+                                    timeout_ms: 450,
+                                };
+                                resolver.prefetch(&next_req);
+                            }
+                        }
+
+                        if sent_gain_db.abs() >= 1e-3
+                            && patch_tx
+                                .send(VocMsg::SentenceStart {
+                                    gain_db: sent_gain_db,
+                                })
+                                .is_err()
+                        {
+                            ar_res = Err(TtsError::Cancelled);
+                            break;
+                        }
                         let cfg = VoxCpmGenerateConfig {
                             text: sentence.clone(),
                             retry_badcase: false, // Streaming mode yields immediately
                             seed: 42u64.wrapping_add(s_idx as u64),
                             prompt: active_prompt.clone(),
                             perf_hint,
-                            // Apply style control only once the voice anchor is locked so switching
-                            // presets modulates pace/tone on the same speaker instead of drawing a
-                            // different random cold-start speaker.
-                            style_control: if active_prompt.is_some() {
-                                style_control.clone()
-                            } else {
-                                None
-                            },
+                            style_control: sent_control,
                             ..Default::default()
                         };
                         let mut captured_patches: Vec<Vec<f32>> = Vec::new();

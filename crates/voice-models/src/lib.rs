@@ -20,8 +20,12 @@ pub mod voice_store;
 pub mod voxcpm15;
 
 use std::path::Path;
+use std::sync::Arc;
 
-use voice_contract::{CancelToken, ChunkMeta, SynthesisRequest, ThermalLevel, TtsError, VoiceInfo};
+use voice_contract::{
+    CancelToken, ChunkMeta, ProsodyControlIntent, ProsodyResolver, SynthesisRequest, ThermalLevel,
+    TtsError, VoiceInfo,
+};
 
 /// Pull-mode PCM stream returned by any Voice pipeline.
 pub trait PcmStream: Send {
@@ -108,5 +112,23 @@ pub trait VoicePipeline: Send + Sync {
         thermal: ThermalLevel,
     ) -> Result<Box<dyn PcmStream>, TtsError> {
         self.synthesize_stream(req, cancel, thermal)
+    }
+
+    /// Open a synthesis stream with explicit manual-vs-auto [`ProsodyControlIntent`] and an
+    /// optional model-agnostic [`ProsodyResolver`]. Pipelines without dynamic per-sentence control
+    /// fall back cleanly to [`Self::synthesize_stream_with_control`].
+    fn synthesize_stream_with_intent(
+        &self,
+        req: SynthesisRequest,
+        intent: ProsodyControlIntent,
+        _prosody: Option<Arc<dyn ProsodyResolver>>,
+        cancel: CancelToken,
+        thermal: ThermalLevel,
+    ) -> Result<Box<dyn PcmStream>, TtsError> {
+        let fallback = match intent {
+            ProsodyControlIntent::ManualOverride(c) => c,
+            ProsodyControlIntent::FollowSettings { fallback_control } => fallback_control,
+        };
+        self.synthesize_stream_with_control(req, fallback, cancel, thermal)
     }
 }

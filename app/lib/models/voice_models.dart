@@ -1,5 +1,18 @@
 import '../theme/morandi_palettes.dart';
 
+/// A role id identifies a saved preset. A source id identifies the actual speaker.
+class VoiceStyle {
+  static const baseSpeaker = 'voxcpm_default';
+  const VoiceStyle({
+    required this.prompt,
+    required this.source,
+    required this.custom,
+  });
+  final String prompt;
+  final String source;
+  final bool custom;
+}
+
 /// Parsed built-in voice metadata sourced from Rust `voice_list_voices_json()`.
 class VoiceItem {
   const VoiceItem({
@@ -10,6 +23,7 @@ class VoiceItem {
     required this.languageTag,
     required this.previewText,
     required this.palette,
+    this.style,
   });
 
   final String voiceId;
@@ -19,6 +33,12 @@ class VoiceItem {
   final String languageTag;
   final String previewText;
   final MorandiPalette palette;
+  final VoiceStyle? style;
+  String get speakerId => style == null
+      ? voiceId
+      : style!.source.isEmpty
+      ? VoiceStyle.baseSpeaker
+      : style!.source;
 
   bool get isEnglish => languageTag.toLowerCase().startsWith('en');
 
@@ -49,59 +69,62 @@ class VoiceItem {
     if (fullWidthIdx > 0) {
       final endIdx = raw.lastIndexOf('）');
       final title = raw.substring(0, fullWidthIdx).trim();
-      final sub = (endIdx > fullWidthIdx
-              ? raw.substring(fullWidthIdx + 1, endIdx)
-              : raw.substring(fullWidthIdx + 1))
-          .replaceAll('/', '·')
-          .replaceAll(RegExp(r'\s*·\s*'), ' · ')
-          .trim();
+      final sub =
+          (endIdx > fullWidthIdx
+                  ? raw.substring(fullWidthIdx + 1, endIdx)
+                  : raw.substring(fullWidthIdx + 1))
+              .replaceAll('/', '·')
+              .replaceAll(RegExp(r'\s*·\s*'), ' · ')
+              .trim();
       return (title, sub);
     }
     final halfWidthIdx = raw.indexOf('(');
     if (halfWidthIdx > 0) {
       final endIdx = raw.lastIndexOf(')');
       final title = raw.substring(0, halfWidthIdx).trim();
-      final sub = (endIdx > halfWidthIdx
-              ? raw.substring(halfWidthIdx + 1, endIdx)
-              : raw.substring(halfWidthIdx + 1))
-          .replaceAll('/', '·')
-          .replaceAll(RegExp(r'\s*·\s*'), ' · ')
-          .trim();
+      final sub =
+          (endIdx > halfWidthIdx
+                  ? raw.substring(halfWidthIdx + 1, endIdx)
+                  : raw.substring(halfWidthIdx + 1))
+              .replaceAll('/', '·')
+              .replaceAll(RegExp(r'\s*·\s*'), ' · ')
+              .trim();
       return (title, sub);
     }
-    final fallbackSub =
-        lang.toLowerCase().startsWith('en') ? 'English · Literary' : '中文 · 精选';
+    final fallbackSub = lang.toLowerCase().startsWith('en')
+        ? 'English · Literary'
+        : '中文 · 精选';
     return (raw.trim(), fallbackSub);
   }
 
   /// Default Day-1 fallback list for Flutter widget tests / non-Android hosts.
   static List<VoiceItem> fallbackDefaults() => [
-        VoiceItem.fromJson(const {
-          'voice_id': 'zh_story_warm',
-          'display_name': '温润女播音（文学 / 都市）',
-          'language_tag': 'zh-CN',
-          'preview_text': '那年秋天的风总是来得很轻，像一封迟迟没有寄出的旧信。',
-        }),
-        VoiceItem.fromJson(const {
-          'voice_id': 'zh_narrator_calm',
-          'display_name': '沉稳男旁白（悬疑 / 历史）',
-          'language_tag': 'zh-CN',
-          'preview_text': '夜色如墨，风穿过青石长街，远处的灯笼在雨雾里轻轻摇晃。',
-        }),
-        VoiceItem.fromJson(const {
-          'voice_id': 'zh_youth_clear',
-          'display_name': '清朗青年音（玄幻 / 轻小说）',
-          'language_tag': 'zh-CN',
-          'preview_text': '少年抬起头望向云海深处，剑鸣声在山谷间久久回荡。',
-        }),
-        VoiceItem.fromJson(const {
-          'voice_id': 'en_narrator_studio',
-          'display_name': 'Studio English Narrator',
-          'language_tag': 'en-US',
-          'preview_text':
-              'Across the quiet harbor, the first morning light touched the sails.',
-        }),
-      ];
+    VoiceItem.fromJson(const {
+      'voice_id': 'zh_story_warm',
+      'display_name': '温润女播音（文学 / 都市）',
+      'language_tag': 'zh-CN',
+      'preview_text': '那年秋天的风总是来得很轻，像一封迟迟没有寄出的旧信。',
+    }),
+    VoiceItem.fromJson(const {
+      'voice_id': 'zh_narrator_calm',
+      'display_name': '沉稳男旁白（悬疑 / 历史）',
+      'language_tag': 'zh-CN',
+      'preview_text': '夜色如墨，风穿过青石长街，远处的灯笼在雨雾里轻轻摇晃。',
+    }),
+    VoiceItem.fromJson(const {
+      'voice_id': 'zh_youth_clear',
+      'display_name': '清朗青年音（玄幻 / 轻小说）',
+      'language_tag': 'zh-CN',
+      'preview_text': '少年抬起头望向云海深处，剑鸣声在山谷间久久回荡。',
+    }),
+    VoiceItem.fromJson(const {
+      'voice_id': 'en_narrator_studio',
+      'display_name': 'Studio English Narrator',
+      'language_tag': 'en-US',
+      'preview_text':
+          'Across the quiet harbor, the first morning light touched the sails.',
+    }),
+  ];
 }
 
 /// Curated literary sample passage (or user-authored custom audition text).
@@ -235,13 +258,22 @@ class SamplePassage {
 }
 
 enum PreviewPhase {
-  loading, ready, queued, generating, playing, failed;
+  loading,
+  ready,
+  queued,
+  generating,
+  playing,
+  failed;
 
   bool get waiting => this == queued || this == generating;
   bool get active => waiting || this == playing;
 }
 
-typedef VoicePlayback = ({VoiceItem voice, PreviewPhase phase, double amplitude});
+typedef VoicePlayback = ({
+  VoiceItem voice,
+  PreviewPhase phase,
+  double amplitude,
+});
 
 class PreviewPlaybackEvent {
   const PreviewPlaybackEvent({
@@ -279,11 +311,7 @@ class PreviewPlaybackEvent {
 }
 
 class EngineStatus {
-  const EngineStatus({
-    required this.ready,
-    this.modelName = '',
-    this.error,
-  });
+  const EngineStatus({required this.ready, this.modelName = '', this.error});
 
   final bool ready;
   final String modelName;
