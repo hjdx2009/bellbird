@@ -121,12 +121,32 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
     if (active) await widget.bridge.stopPreview();
   }
 
+  static const List<String> _designExamples = [
+    '年轻甜美少女，嗓音清脆软萌，轻快俏皮',
+    '沉稳中年男声，低沉磁性，语速舒缓',
+    '青年女声，清亮自然，语速偏快利落',
+  ];
+
+  static const List<String> _cloneStyleExamples = [
+    '语速很快，紧凑利落',
+    '语速偏快，语调轻快上扬',
+    '温柔舒缓，娓娓道来',
+  ];
+
   void _changed(String value) {
     unawaited(_stop());
     setState(() {
       _dirty = true;
       _error = null;
     });
+  }
+
+  void _applyExample(String sample) {
+    _prompt.value = TextEditingValue(
+      text: sample,
+      selection: TextSelection.collapsed(offset: sample.length),
+    );
+    _changed(sample);
   }
 
   String? get _validation {
@@ -390,6 +410,75 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
     if (clip != null) await widget.api.release(clip);
   }
 
+  Widget _promptGuide(MorandiPalette palette) {
+    final hasSource = _source.isNotEmpty;
+    final formula = hasSource
+        ? '已锁定原声线，只需写语速、情绪或腔调'
+        : '写法：性别年龄 · 音色质感 · 语气情绪 · 语速';
+    final examples = hasSource ? _cloneStyleExamples : _designExamples;
+    final boundary = hasSource
+        ? '无需重复写性别音色，避免与原声冲突；只控腔调，不改正文。'
+        : '只描述「怎么说」，不会改写正文或自动加口癖（如句尾加「喵」）。';
+    final subtle = palette.ink.withValues(alpha: .54);
+    final caption = palette.ink.withValues(alpha: .46);
+
+    return Padding(
+      key: const Key('role_prompt_guide'),
+      padding: const EdgeInsets.only(top: 10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            formula,
+            style: TextStyle(fontSize: 12.5, height: 1.5, color: subtle),
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final sample in examples)
+                Material(
+                  type: MaterialType.transparency,
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(14),
+                    onTap: _saving ? null : () => _applyExample(sample),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 11,
+                        vertical: 6,
+                      ),
+                      decoration: BoxDecoration(
+                        color: palette.ink.withValues(alpha: .07),
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(
+                          color: palette.ink.withValues(alpha: .14),
+                          width: .8,
+                        ),
+                      ),
+                      child: Text(
+                        sample,
+                        style: TextStyle(
+                          fontSize: 13,
+                          height: 1.35,
+                          color: palette.ink.withValues(alpha: .82),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            boundary,
+            style: TextStyle(fontSize: 12, height: 1.45, color: caption),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _attachment() {
     final color = widget.palette.accent;
     final clip = _region;
@@ -581,13 +670,15 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
                                     ),
                                     decoration: InputDecoration(
                                       hintText: _source.isEmpty
-                                          ? '描述你想要的声音…'
-                                          : '想让这个声音怎么说？（可选）',
+                                          ? '写音色、情绪和语速，如「甜美软萌少女，轻快俏皮」'
+                                          : '写语速或腔调，如「语速偏快，语调轻快上扬」（可选）',
                                       hintStyle: TextStyle(color: hint),
                                       border: InputBorder.none,
                                       contentPadding: EdgeInsets.zero,
                                     ),
                                   ),
+                                  if (_prompt.text.trim().isEmpty)
+                                    _promptGuide(palette),
                                   if (length >= 25)
                                     Align(
                                       alignment: Alignment.centerRight,

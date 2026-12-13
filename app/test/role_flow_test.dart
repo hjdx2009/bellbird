@@ -352,4 +352,65 @@ void main() {
     expect(find.text('这个名称已被使用'), findsOneWidget);
     expect(tester.widget<TextButton>(save).onPressed, isNull);
   });
+
+  testWidgets(
+    'Empty prompt shows Voice Design guide, chip fills and hides guide, and narrow layout has no overflow',
+    (tester) async {
+      final roles = FakeRoles();
+      await open(tester, roles, narrow: true);
+      await tap(tester, 'create_role');
+
+      // Blank-state Voice Design guide is visible with formula, examples, and boundary note.
+      expect(find.byKey(const Key('role_prompt_guide')), findsOneWidget);
+      expect(find.textContaining('性别年龄 · 音色质感'), findsOneWidget);
+      expect(find.textContaining('不会改写正文或自动加口癖'), findsOneWidget);
+
+      const chipText = '年轻甜美少女，嗓音清脆软萌，轻快俏皮';
+      final chip = find.text(chipText);
+      expect(chip, findsOneWidget);
+      await tester.ensureVisible(chip);
+      await tester.tap(chip);
+      await tester.pumpAndSettle();
+
+      // Tapping an example fills `role_prompt` and hides the blank-state guide.
+      final field = tester.widget<TextField>(
+        find.byKey(const Key('role_prompt')),
+      );
+      expect(field.controller?.text, chipText);
+      expect(find.byKey(const Key('role_prompt_guide')), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'Attaching a reference clip switches blank-state guide to cloned-voice style guidance',
+    (tester) async {
+      final roles = FakeRoles();
+      await open(tester, roles, narrow: true);
+      await tap(tester, 'create_role');
+      expect(find.textContaining('性别年龄 · 音色质感'), findsOneWidget);
+
+      await tap(tester, 'role_import');
+      await tap(tester, 'voice_consent');
+      await tap(tester, 'use_clip');
+
+      expect(find.byKey(const Key('role_prompt_guide')), findsOneWidget);
+      expect(find.textContaining('已锁定原声线'), findsOneWidget);
+      expect(find.textContaining('避免与原声冲突'), findsOneWidget);
+
+      const cloneChip = '语速很快，紧凑利落';
+      final chip = find.text(cloneChip);
+      expect(chip, findsOneWidget);
+      await tester.ensureVisible(chip);
+      await tester.tap(chip);
+      await tester.pumpAndSettle();
+
+      final field = tester.widget<TextField>(
+        find.byKey(const Key('role_prompt')),
+      );
+      expect(field.controller?.text, cloneChip);
+      expect(find.byKey(const Key('role_prompt_guide')), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
 }
