@@ -222,45 +222,91 @@ impl VoxCpm15Pipeline {
     }
 }
 
+fn has_ascii_word(lower: &str, word: &str) -> bool {
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|tok| tok == word)
+}
+
+fn has_ascii_phrase(lower: &str, w1: &str, w2: &str) -> bool {
+    let mut prev: Option<&str> = None;
+    for tok in lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|t| !t.is_empty())
+    {
+        if prev == Some(w1) && tok == w2 {
+            return true;
+        }
+        prev = Some(tok);
+    }
+    false
+}
+
 /// Compute the effective speed multiplier used to tighten inter-sentence pauses.
 ///
-/// - When `speech_rate > 1.01`, always honor `speech_rate`.
-/// - When VoxCPM2 runs natively at `1.0x` with a fast-pace semantic control prompt, gently
-///   tighten inter-sentence pauses (`1.30` for fast cues, `1.15` for brisk cues) so fast speech
-///   never hits sluggish 180–350 ms gaps.
+/// - Only infers pause tightening from `control_prompt` on VoxCPM2 when `speech_rate` is near
+///   native `1.0x` (`(speech_rate - 1.0).abs() < 0.05`) so explicit slow (`0.8x`) or fast
+///   (`1.5x`) rates are never overridden.
+/// - Skips inference when negation or slow cues (`不快`, `不要快`, `慢`, `舒缓`, `slow`, `not fast`)
+///   appear, checks mild/brisk cues (`slightly faster`, `语速偏快`, `轻快`, `brisk`) BEFORE strong
+///   fast cues (`语速很快`, `语速极快`, `紧凑`, `fast`), and matches ASCII words/phrases cleanly.
 pub(crate) fn effective_pause_scale_rate(
     speech_rate: f32,
     is_v2: bool,
     control_prompt: Option<&str>,
 ) -> f32 {
-    if speech_rate > 1.01 || !is_v2 {
+    if !speech_rate.is_finite() || !is_v2 || (speech_rate - 1.0).abs() >= 0.05 {
         return speech_rate;
     }
     let Some(ctrl) = control_prompt.map(str::trim).filter(|s| !s.is_empty()) else {
         return speech_rate;
     };
     let lower = ctrl.to_ascii_lowercase();
-    if ctrl.contains("语速很快")
-        || ctrl.contains("语速极快")
-        || ctrl.contains("紧凑")
-        || ctrl.contains("飞快")
-        || lower.contains("fast_crisp")
-        || lower.contains("very fast")
-        || lower.contains("fast")
+
+    // Reject negation or slow/gentle cues first so negated or slow prompts never tighten pauses.
+    if ctrl.contains("不快")
+        || ctrl.contains("不要快")
+        || ctrl.contains("别快")
+        || ctrl.contains("不要太快")
+        || ctrl.contains("慢")
+        || ctrl.contains("舒缓")
+        || ctrl.contains("柔和")
+        || has_ascii_word(&lower, "slow")
+        || has_ascii_word(&lower, "slower")
+        || has_ascii_word(&lower, "slowly")
+        || has_ascii_phrase(&lower, "not", "fast")
+        || has_ascii_phrase(&lower, "no", "rush")
     {
-        return 1.30;
+        return speech_rate;
     }
+
+    // Check mild/brisk cues BEFORE fast cues (so `"slightly faster"` -> 1.15, not 1.30).
     if ctrl.contains("语速偏快")
         || ctrl.contains("略快")
         || ctrl.contains("轻快")
         || ctrl.contains("稍快")
         || ctrl.contains("加快")
-        || lower.contains("brisk")
-        || lower.contains("faster")
-        || lower.contains("quick")
+        || has_ascii_phrase(&lower, "slightly", "faster")
+        || has_ascii_phrase(&lower, "slightly", "fast")
+        || has_ascii_word(&lower, "brisk")
+        || has_ascii_word(&lower, "faster")
+        || has_ascii_word(&lower, "quick")
     {
         return 1.15;
     }
+
+    // Strong fast-pace cues (~1.30x pause tightening).
+    if ctrl.contains("语速很快")
+        || ctrl.contains("语速极快")
+        || ctrl.contains("紧凑")
+        || ctrl.contains("飞快")
+        || has_ascii_word(&lower, "fast_crisp")
+        || has_ascii_phrase(&lower, "very", "fast")
+        || has_ascii_word(&lower, "fast")
+    {
+        return 1.30;
+    }
+
     speech_rate
 }
 
@@ -1359,16 +1405,24 @@ impl VoicePipeline for VoxCpm15Pipeline {
                 "speech_rate must be finite".into(),
             ));
         }
-        let Some(voice_info) = self.voices.iter().find(|voice| voice.voice_id == voice_id) else {
-            return Err(TtsError::UnknownVoice(voice_id));
-        };
-        let voice_preview_text = voice_info.preview_text.clone();
         let speech_rate = speech_rate.clamp(0.5, 2.5);
         let style_control = control_prompt
             .as_deref()
             .and_then(crate::style::sanitize_control_prompt);
         let is_custom_voice = is_valid_custom_voice_id(&voice_id);
-        let prompt_key = prompt_cache_key(&voice_id, is_custom_voice, style_control.as_deref());
+        let (prompt_key, initial_prompt) = snapshot_voice_prompt(
+            &self.voices,
+            &self.custom_voices,
+            &self.shared,
+            &voice_id,
+            style_control.as_deref(),
+        )?;
+        let voice_preview_text = self
+            .voices
+            .iter()
+            .find(|voice| voice.voice_id == voice_id)
+            .map(|voice| voice.preview_text.clone())
+            .unwrap_or_default();
         let prepared = Arc::clone(&self.prepared);
         let shared = Arc::clone(&self.shared);
         let profile = self.profile.clone();
@@ -1439,8 +1493,11 @@ impl VoicePipeline for VoxCpm15Pipeline {
                 };
                 let voc_pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, voc_cores);
 
-                let mut active_prompt = shared.get_prompt(&prompt_key);
-                if active_prompt.is_none() {
+                let mut active_prompt_snap = initial_prompt;
+                if active_prompt_snap.is_none() && !is_custom_voice {
+                    active_prompt_snap = shared.get_prompt_snapshot(&prompt_key);
+                }
+                if active_prompt_snap.is_none() && !is_custom_voice {
                     // Cold start: deterministically lock and publish a canonical voice prompt
                     // before multi-lane B=4 so all lanes share identical speaker timbre and
                     // honor `style_control` (including Voice Design cold start).
@@ -1489,8 +1546,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
                                         prompt_patches: captured_patches,
                                         cached_feat_embeds: Some(embeds),
                                     };
-                                    active_prompt =
-                                        shared.publish_prompt(&prompt_key, vp).map(|(_, p)| p);
+                                    active_prompt_snap = shared.publish_prompt(&prompt_key, vp);
                                 }
                                 Err(e) => {
                                     let _ = send_batch_cancellable(
@@ -1519,10 +1575,40 @@ impl VoicePipeline for VoxCpm15Pipeline {
                 } else {
                     PerfHint::from_thermal(level())
                 };
+                // Lazily pre-encode `LocEnc` embeddings once for disk-loaded `.bbvoice` custom
+                // voices (identical to streaming path) with version-checked cache writeback.
+                if let Some((prompt_version, ref mut pr)) = active_prompt_snap {
+                    if pr.cached_feat_embeds.is_none() && !pr.prompt_patches.is_empty() {
+                        match eng.preencode_prompt_patches(
+                            &ar_pool,
+                            &pr.prompt_patches,
+                            perf_hint,
+                            &cancel_worker,
+                        ) {
+                            Ok(embeds) => {
+                                let _ = shared.set_prompt_embeds_if_present(
+                                    &prompt_key,
+                                    prompt_version,
+                                    embeds.clone(),
+                                );
+                                pr.cached_feat_embeds = Some(embeds);
+                            }
+                            Err(e) => {
+                                let _ = send_batch_cancellable(
+                                    &tx,
+                                    BatchStreamItem::Error(e),
+                                    &cancel_worker,
+                                );
+                                return;
+                            }
+                        }
+                    }
+                }
+                let active_prompt = active_prompt_snap.map(|(_, p)| p);
                 let cfg = VoxCpmGenerateConfig {
                     retry_badcase: false,
                     seed: 42,
-                    prompt: active_prompt.clone(),
+                    prompt: active_prompt,
                     perf_hint,
                     style_control,
                     ..Default::default()
@@ -2503,7 +2589,9 @@ mod tests {
 
     #[test]
     fn effective_pause_scale_rate_detects_fast_and_brisk_controls_and_honors_speech_rate() {
-        // Explicit speech_rate > 1.01 always wins.
+        // Explicit speech_rate away from 1.0 (both slow 0.8x and fast 1.5x/2.0x) is NEVER overridden.
+        assert!((effective_pause_scale_rate(0.8, true, Some("语速很快，紧凑利落")) - 0.8).abs() < 1e-6);
+        assert!((effective_pause_scale_rate(0.8, true, Some("fast")) - 0.8).abs() < 1e-6);
         assert!((effective_pause_scale_rate(2.0, true, None) - 2.0).abs() < 1e-6);
         assert!((effective_pause_scale_rate(1.5, true, Some("温柔舒缓")) - 1.5).abs() < 1e-6);
         assert!((effective_pause_scale_rate(1.5, false, Some("语速很快")) - 1.5).abs() < 1e-6);
@@ -2514,25 +2602,120 @@ mod tests {
                 < 1e-6
         );
         assert!((effective_pause_scale_rate(1.0, true, Some("fast_crisp")) - 1.30).abs() < 1e-6);
+        assert!((effective_pause_scale_rate(1.0, true, Some("fast pace")) - 1.30).abs() < 1e-6);
+
+        // Mild/brisk cues take precedence over substring matches (e.g. `"slightly faster"` -> 1.15).
+        assert!(
+            (effective_pause_scale_rate(1.0, true, Some("slightly faster")) - 1.15).abs() < 1e-6
+        );
         assert!(
             (effective_pause_scale_rate(1.0, true, Some("语速偏快，自然流畅")) - 1.15).abs()
                 < 1e-6
         );
         assert!((effective_pause_scale_rate(1.0, true, Some("brisk pace")) - 1.15).abs() < 1e-6);
 
-        // Neutral / slow prompts and VoxCPM 1.5 keep 1.0x unscaled pauses.
+        // Negation, slow cues, and non-word substrings (`breakfast`/`steadfast`) keep 1.0x pauses.
+        for no_boost in [
+            "语速不快，自然清晰",
+            "不要快，慢慢讲",
+            "语速慢一些",
+            "温柔舒缓，娓娓道来",
+            "not fast, steady",
+            "slow and warm",
+            "breakfast narration",
+            "steadfast voice",
+        ] {
+            assert!(
+                (effective_pause_scale_rate(1.0, true, Some(no_boost)) - 1.0).abs() < 1e-6,
+                "prompt `{no_boost}` should NOT boost pause rate"
+            );
+        }
+
+        // Neutral prompts and VoxCPM 1.5 keep 1.0x unscaled pauses.
         assert!((effective_pause_scale_rate(1.0, true, None) - 1.0).abs() < 1e-6);
-        assert!(
-            (effective_pause_scale_rate(1.0, true, Some("温柔舒缓，娓娓道来")) - 1.0).abs() < 1e-6
-        );
         assert!(
             (effective_pause_scale_rate(1.0, false, Some("语速很快，紧凑利落")) - 1.0).abs()
                 < 1e-6
         );
 
-        // End-to-end pause scaling with fast-pace control tightens 180 ms below 150 ms.
+        // End-to-end pause scaling with fast-pace control tightens 180 ms below 140 ms.
         let fast_rate = effective_pause_scale_rate(1.0, true, Some("语速很快，紧凑利落"));
         let fast_pause = scale_pause_ms(180, fast_rate);
         assert!((100..140).contains(&fast_pause), "fast_pause={fast_pause}");
+    }
+
+    #[test]
+    fn batch4_voice_snapshot_supports_custom_voices_concurrent_delete_and_same_id_reload() {
+        let shared = tiny_shared_cache();
+        let builtin = vec![VoiceInfo {
+            voice_id: "voxcpm_default".into(),
+            display_name: "Default".into(),
+            language_tag: "zh-CN".into(),
+            preview_text: "hello".into(),
+        }];
+        let custom_id = "custom_fedcba9876543210";
+        let custom_voices = std::sync::RwLock::new(vec![StoredVoiceMeta {
+            voice_id: custom_id.into(),
+            display_name: "Batch Custom".into(),
+            language_tag: "zh-CN".into(),
+            preview_text: "hello".into(),
+            created_at_ms: 1,
+        }]);
+
+        // 1. Registered custom voice with enrolled prompt succeeds under B=4 snapshot helper
+        //    and ignores control prompt for its cache key (never uses style-scoped key).
+        let prompt_v1 = VoxCpmVoicePrompt {
+            prompt_text: String::new(),
+            prompt_patches: vec![vec![0.42f32; 8]],
+            cached_feat_embeds: None,
+        };
+        shared.set_prompt(custom_id, prompt_v1.clone());
+        let (key_b4, snap_b4) = snapshot_voice_prompt(
+            &builtin,
+            &custom_voices,
+            &shared,
+            custom_id,
+            Some("语速很快，紧凑利落"),
+        )
+        .expect("enrolled custom voice must resolve for batch4");
+        assert_eq!(key_b4, custom_id);
+        let (ver1, pr1) = snap_b4.expect("enrolled custom voice must have Some prompt");
+        assert_eq!(pr1.prompt_patches, prompt_v1.prompt_patches);
+
+        // 2. Same-ID reload bumps version so stale lazy LocEnc writeback from B=4 worker is rejected.
+        let prompt_v2 = VoxCpmVoicePrompt {
+            prompt_text: String::new(),
+            prompt_patches: vec![vec![0.84f32; 8]],
+            cached_feat_embeds: None,
+        };
+        shared.set_prompt(custom_id, prompt_v2.clone());
+        assert!(!shared.set_prompt_embeds_if_present(&key_b4, ver1, vec![1.0f32; 4]));
+        assert!(shared.get_prompt(custom_id).unwrap().cached_feat_embeds.is_none());
+
+        // 3. Concurrent delete removes custom voice -> subsequent B=4 snapshot returns UnknownVoice
+        //    and cold-start publish_prompt refuses resurrection.
+        custom_voices.write().unwrap().clear();
+        shared.remove_prompt(custom_id);
+        assert!(matches!(
+            snapshot_voice_prompt(&builtin, &custom_voices, &shared, custom_id, Some("语速很快")),
+            Err(TtsError::UnknownVoice(ref id)) if id == custom_id
+        ));
+        assert!(shared.publish_prompt(custom_id, prompt_v2).is_none());
+
+        // 4. Built-in voice with style control gets isolated key without polluting base voice.
+        let (style_key, style_snap) = snapshot_voice_prompt(
+            &builtin,
+            &custom_voices,
+            &shared,
+            "voxcpm_default",
+            Some("沉稳中年男声"),
+        )
+        .expect("styled built-in voice resolves");
+        assert_ne!(style_key, "voxcpm_default");
+        assert!(style_snap.is_none());
+        shared
+            .publish_prompt(&style_key, prompt_v1)
+            .expect("style key publish");
+        assert!(shared.get_prompt("voxcpm_default").is_none());
     }
 }

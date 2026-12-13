@@ -40,6 +40,7 @@ impl<E: FnMut(&[f32]) -> Result<(), TtsError>> EmitCtx<'_, E> {
         };
         self.silence_trimmer.reset();
         self.stream_scaler.reset();
+        self.has_active_sentence = false;
         if !tail.is_empty() {
             (self.on_pcm_chunk)(&tail)?;
             self.total_samples += tail.len() as u64;
@@ -50,6 +51,23 @@ impl<E: FnMut(&[f32]) -> Result<(), TtsError>> EmitCtx<'_, E> {
             }
         }
         Ok(())
+    }
+
+    /// Immediately flush the current sentence's trimmer + Sonic tail as soon as its final frames
+    /// have been decoded, so downstream playback never waits for the next sentence's prefill.
+    fn finish_sentence(&mut self) -> Result<(), TtsError> {
+        if !self.has_active_sentence {
+            return Ok(());
+        }
+        if self.cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        let t_emit = Instant::now();
+        self.pool.set_spin_iters(0);
+        let res = self.flush_sentence_tail();
+        self.pool.set_spin_iters(12_000);
+        self.emit_wait_ms += t_emit.elapsed().as_secs_f64() * 1000.0;
+        res
     }
 
     fn decode_and_emit(
@@ -363,6 +381,7 @@ where
         active_eco_mode,
         live_level(),
     )?;
+    ctx.finish_sentence()?;
     let s1_c2w_ms = ctx.code2wav_ms - c2w_before_s1;
     let s1_emit_ms = ctx.emit_wait_ms - emit_before_s1;
     let s1_ms = (t_s1.elapsed().as_secs_f64() * 1000.0 - s1_c2w_ms - s1_emit_ms).max(0.0);
@@ -480,6 +499,7 @@ where
                     let p = if !sent_pause { pause_samples } else { 0 };
                     ctx.decode_and_emit(&all_f, &mut emitted, p, active_eco_mode, live_level())?;
                 }
+                ctx.finish_sentence()?;
                 let b1_ar_ms = (t_b1.elapsed().as_secs_f64() * 1000.0
                     - (ctx.code2wav_ms - c2w_b1_start)
                     - (ctx.emit_wait_ms - emit_b1_start))
@@ -556,6 +576,7 @@ where
                                             live_level(),
                                         )?;
                                     }
+                                    ctx.finish_sentence()?;
                                     next_emit += 1;
                                 }
                                 if next_emit < blen {
@@ -608,10 +629,9 @@ where
             .max(0.0);
     }
 
-    // Flush final silence trimmer + Sonic WSOLA tail so zero final syllables are clipped
+    // Defensive final flush if any active sentence tail remains un-flushed.
     if !cancel.is_cancelled() && ctx.has_active_sentence {
-        unified_pool.set_spin_iters(0);
-        ctx.flush_sentence_tail()?;
+        ctx.finish_sentence()?;
     }
 
     let code2wav_ms = ctx.code2wav_ms;

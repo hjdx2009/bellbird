@@ -567,6 +567,7 @@ impl VoxCpmSharedCache {
         self.next_prompt_version.fetch_add(1, Ordering::Relaxed) + 1
     }
 
+    #[cfg(test)]
     pub(crate) fn get_prompt(&self, cache_key: &str) -> Option<VoxCpmVoicePrompt> {
         self.prompts
             .lock()

@@ -6,24 +6,57 @@ use std::f32::consts::PI;
 
 use voice_contract::AUDIO_SAMPLE_RATE;
 
-/// `-45 dBFS` linear RMS threshold (`10^(-45/20)`) for leading/trailing silence trimming.
-const TRIMMER_SILENCE_RMS_THRESH: f32 = 0.005_623_413;
+/// `-55 dBFS` linear RMS threshold (`~0.0018`) for leading/trailing silence trimming.
+/// Combined with [`TRIMMER_SILENCE_PEAK_THRESH`] so only high-confidence digital silence / noise
+/// floor is trimmed and quiet whispers or weak consonants are never discarded.
+const TRIMMER_SILENCE_RMS_THRESH: f32 = 0.0018;
+const TRIMMER_SILENCE_PEAK_THRESH: f32 = 0.0045;
 
-/// `-42 dBFS` linear RMS threshold (`10^(-42/20)`) for Smart Speed intra-sentence silence detection.
-const SMART_SPEED_SILENCE_RMS_THRESH: f32 = 0.007_943_282;
+/// `-52 dBFS` linear RMS threshold (`~0.0025`) + peak ceiling `0.006` for Smart Speed
+/// intra-sentence silence detection so quiet/whispered speech (RMS 0.006–0.007) is never capped.
+const SMART_SPEED_SILENCE_RMS_THRESH: f32 = 0.0025;
+const SMART_SPEED_SILENCE_PEAK_THRESH: f32 = 0.006;
+
+/// Sanitize a caller-provided playback speed multiplier into `[0.5, 2.5]`, falling back to `1.0`
+/// for non-finite values (`NaN`, `+Inf`, `-Inf`) so fractional step accumulators can never stall.
+#[inline]
+fn sanitize_speed(speed: f32) -> f32 {
+    if speed.is_finite() {
+        speed.clamp(0.5, 2.5)
+    } else {
+        1.0
+    }
+}
 
 #[inline]
-fn slice_rms(samples: &[f32]) -> f32 {
+fn slice_rms_and_peak(samples: &[f32]) -> (f32, f32) {
     if samples.is_empty() {
-        return 0.0;
+        return (0.0, 0.0);
     }
     let mut sum_sq = 0.0f32;
+    let mut peak = 0.0f32;
     for &x in samples {
         if x.is_finite() {
+            let ax = x.abs();
             sum_sq += x * x;
+            if ax > peak {
+                peak = ax;
+            }
         }
     }
-    (sum_sq / (samples.len() as f32)).sqrt()
+    ((sum_sq / (samples.len() as f32)).sqrt(), peak)
+}
+
+#[inline]
+fn is_trimmer_active(samples: &[f32]) -> bool {
+    let (rms, peak) = slice_rms_and_peak(samples);
+    rms >= TRIMMER_SILENCE_RMS_THRESH || peak >= TRIMMER_SILENCE_PEAK_THRESH
+}
+
+#[inline]
+fn is_smart_speed_silence(samples: &[f32]) -> bool {
+    let (rms, peak) = slice_rms_and_peak(samples);
+    rms < SMART_SPEED_SILENCE_RMS_THRESH && peak < SMART_SPEED_SILENCE_PEAK_THRESH
 }
 
 #[inline]
@@ -64,10 +97,10 @@ pub fn scale_pause_ms(base_pause_ms: usize, speech_rate: f32) -> usize {
     if base_pause_ms == 0 {
         return 0;
     }
-    if !speech_rate.is_finite() || speech_rate <= 1.0 {
+    let rate = sanitize_speed(speech_rate);
+    if rate <= 1.0 {
         return base_pause_ms;
     }
-    let rate = speech_rate.min(4.0);
     let scaled = ((base_pause_ms as f32) / rate.powf(1.35)).round() as usize;
     let max_cap = ((260.0 / rate.powf(1.25)).round().clamp(75.0, 260.0) as usize).min(base_pause_ms);
     let min_floor = 45usize.min(base_pause_ms);
@@ -76,16 +109,18 @@ pub fn scale_pause_ms(base_pause_ms: usize, speech_rate: f32) -> usize {
 
 /// Stateful per-sentence streaming leading & trailing air trimmer (`O(N)`, `< 0.2%` CPU).
 ///
-/// - **Leading trim**: analyzes 10 ms RMS frames (`-45 dBFS`) while maintaining a 20 ms pre-roll
-///   buffer so initial plosives/fricatives (`p/t/k/s/h`) are never swallowed. When leading silence
-///   is trimmed, applies a 6 ms cosine fade-in at the pre-roll edge for click-free entry.
-/// - **Trailing trim**: active speech streams out immediately with only 10 ms framing latency,
-///   while consecutive silent frames are held in a bounded trailing buffer (up to 600 ms). If
-///   speech resumes, the held intra-sentence pause is emitted intact; on `flush()` at sentence end,
-///   excess trailing dead air is cut down to a 25 ms natural release ending with a 10 ms cosine
-///   fade-out.
-/// - **All-silence safety**: if an entire sentence stays below threshold, `flush()` emits a bounded
-///   slice (up to 40 ms) so downstream players never receive an unexpected empty utterance.
+/// - **High-confidence silence only**: a 10 ms frame is considered silent ONLY when
+///   `rms < 0.0018` (~`-55 dBFS`) AND `peak < 0.0045`, preserving whispers and weak consonants.
+/// - **Leading trim (bounded `<= 240 ms`)**: buffers pre-trigger audio up to `240 ms`. When
+///   active speech triggers, retains a `20 ms` pre-roll (with a `6 ms` cosine fade-in if leading
+///   silence was trimmed) so plosives/fricatives are never swallowed. If the sentence ends or the
+///   `240 ms` window fills without triggering, conservatively bypasses and emits the buffered audio
+///   untouched so quiet utterances are never discarded and leading stall stays strictly bounded.
+/// - **Trailing trim (bounded `<= 180 ms` holdback)**: once active, speech streams out immediately
+///   while consecutive silent frames are held in a strictly bounded `180 ms` trailing buffer. On
+///   every `push()`, any excess beyond `180 ms` drains promptly so intra-sentence pauses never stall
+///   downstream playback; on `flush()` at sentence end, trailing silence inside the `<= 180 ms`
+///   holdback is trimmed to a `25 ms` natural release ending with a `10 ms` cosine fade-out.
 pub struct StreamingSilenceTrimmer {
     sample_rate: usize,
     frame_len: usize,
@@ -93,15 +128,12 @@ pub struct StreamingSilenceTrimmer {
     fade_in_len: usize,
     release_len: usize,
     fade_out_len: usize,
+    max_leading_buf_len: usize,
     max_holdback_len: usize,
-    fallback_max_len: usize,
-    rms_thresh: f32,
     in_buf: Vec<f32>,
-    pre_roll: Vec<f32>,
+    leading_buf: Vec<f32>,
     trailing_buf: Vec<f32>,
-    silent_fallback: Vec<f32>,
     triggered: bool,
-    trimmed_leading: bool,
 }
 
 impl StreamingSilenceTrimmer {
@@ -112,8 +144,8 @@ impl StreamingSilenceTrimmer {
         let fade_in_len = ((sr * 6) / 1000).max(1); // 6 ms
         let release_len = ((sr * 25) / 1000).max(1); // 25 ms
         let fade_out_len = ((sr * 10) / 1000).max(1); // 10 ms
-        let max_holdback_len = ((sr * 600) / 1000).max(release_len); // 600 ms bounded holdback
-        let fallback_max_len = ((sr * 40) / 1000).max(1); // 40 ms all-silence fallback
+        let max_leading_buf_len = ((sr * 240) / 1000).max(pre_roll_len); // 240 ms bounded leading window
+        let max_holdback_len = ((sr * 180) / 1000).max(release_len); // 180 ms bounded trailing holdback
         Self {
             sample_rate: sr,
             frame_len,
@@ -121,15 +153,12 @@ impl StreamingSilenceTrimmer {
             fade_in_len,
             release_len,
             fade_out_len,
+            max_leading_buf_len,
             max_holdback_len,
-            fallback_max_len,
-            rms_thresh: TRIMMER_SILENCE_RMS_THRESH,
             in_buf: Vec::new(),
-            pre_roll: Vec::new(),
+            leading_buf: Vec::new(),
             trailing_buf: Vec::new(),
-            silent_fallback: Vec::new(),
             triggered: false,
-            trimmed_leading: false,
         }
     }
 
@@ -139,11 +168,27 @@ impl StreamingSilenceTrimmer {
 
     pub fn reset(&mut self) {
         self.in_buf.clear();
-        self.pre_roll.clear();
+        self.leading_buf.clear();
         self.trailing_buf.clear();
-        self.silent_fallback.clear();
         self.triggered = false;
-        self.trimmed_leading = false;
+    }
+
+    fn drain_leading_with_preroll(
+        leading_buf: &mut Vec<f32>,
+        pre_roll_len: usize,
+        fade_in_len: usize,
+        out: &mut Vec<f32>,
+    ) {
+        if leading_buf.is_empty() {
+            return;
+        }
+        if leading_buf.len() > pre_roll_len {
+            let drop_n = leading_buf.len() - pre_roll_len;
+            leading_buf.drain(0..drop_n);
+            apply_cosine_fade_in(leading_buf, fade_in_len);
+        }
+        out.extend_from_slice(leading_buf);
+        leading_buf.clear();
     }
 
     /// Push streaming mono `f32` samples and receive trimmed samples.
@@ -158,30 +203,27 @@ impl StreamingSilenceTrimmer {
         while consumed + self.frame_len <= self.in_buf.len() {
             let frame = &self.in_buf[consumed..consumed + self.frame_len];
             consumed += self.frame_len;
-            let active = slice_rms(frame) >= self.rms_thresh;
+            let active = is_trimmer_active(frame);
 
             if !self.triggered {
-                if self.silent_fallback.len() < self.fallback_max_len {
-                    let take = (self.fallback_max_len - self.silent_fallback.len()).min(frame.len());
-                    self.silent_fallback.extend_from_slice(&frame[..take]);
-                }
                 if active {
                     self.triggered = true;
-                    self.silent_fallback.clear();
-                    if !self.pre_roll.is_empty() {
-                        if self.trimmed_leading {
-                            apply_cosine_fade_in(&mut self.pre_roll, self.fade_in_len);
-                        }
-                        out.extend_from_slice(&self.pre_roll);
-                        self.pre_roll.clear();
-                    }
+                    Self::drain_leading_with_preroll(
+                        &mut self.leading_buf,
+                        self.pre_roll_len,
+                        self.fade_in_len,
+                        &mut out,
+                    );
                     out.extend_from_slice(frame);
                 } else {
-                    self.pre_roll.extend_from_slice(frame);
-                    if self.pre_roll.len() > self.pre_roll_len {
-                        let excess = self.pre_roll.len() - self.pre_roll_len;
-                        self.pre_roll.drain(0..excess);
-                        self.trimmed_leading = true;
+                    self.leading_buf.extend_from_slice(frame);
+                    if self.leading_buf.len() >= self.max_leading_buf_len {
+                        // Bounded 240 ms leading window filled without crossing threshold:
+                        // conservatively bypass and emit untouched so quiet audio is never lost
+                        // and startup wait never stalls past 240 ms.
+                        self.triggered = true;
+                        out.extend_from_slice(&self.leading_buf);
+                        self.leading_buf.clear();
                     }
                 }
             } else if active {
@@ -206,42 +248,32 @@ impl StreamingSilenceTrimmer {
         out
     }
 
-    /// Flush remaining buffered audio at sentence end, trimming trailing dead air down to a
-    /// natural 25 ms release + 10 ms cosine fade-out, and reset cleanly for the next sentence.
+    /// Flush remaining buffered audio at sentence end, trimming trailing dead air inside the
+    /// bounded `<= 180 ms` holdback down to a natural `25 ms` release + `10 ms` cosine fade-out,
+    /// and reset cleanly for the next sentence.
     pub fn flush(&mut self) -> Vec<f32> {
         let mut out = Vec::new();
         if !self.triggered {
-            if !self.in_buf.is_empty() && slice_rms(&self.in_buf) >= self.rms_thresh {
-                if !self.pre_roll.is_empty() {
-                    if self.trimmed_leading {
-                        apply_cosine_fade_in(&mut self.pre_roll, self.fade_in_len);
-                    }
-                    out.extend_from_slice(&self.pre_roll);
-                }
+            if !self.in_buf.is_empty() && is_trimmer_active(&self.in_buf) {
+                Self::drain_leading_with_preroll(
+                    &mut self.leading_buf,
+                    self.pre_roll_len,
+                    self.fade_in_len,
+                    &mut out,
+                );
                 out.extend_from_slice(&self.in_buf);
             } else {
-                // Entire sentence stayed below threshold: emit a tiny bounded slice (<= 40 ms)
-                // so quiet/short utterances never vanish completely.
-                if self.silent_fallback.len() < self.fallback_max_len && !self.in_buf.is_empty() {
-                    let take = (self.fallback_max_len - self.silent_fallback.len())
-                        .min(self.in_buf.len());
-                    self.silent_fallback
-                        .extend_from_slice(&self.in_buf[..take]);
-                }
-                if !self.silent_fallback.is_empty() {
-                    if self.trimmed_leading {
-                        apply_cosine_fade_in(&mut self.silent_fallback, self.fade_in_len);
-                    }
-                    apply_cosine_fade_out(&mut self.silent_fallback, self.fade_out_len);
-                    out.extend_from_slice(&self.silent_fallback);
-                }
+                // Entire sentence stayed below threshold inside the bounded leading window:
+                // conservatively emit buffered audio untouched so quiet utterances are preserved.
+                out.extend_from_slice(&self.leading_buf);
+                out.extend_from_slice(&self.in_buf);
             }
             self.reset();
             return out;
         }
 
         if !self.in_buf.is_empty() {
-            if slice_rms(&self.in_buf) >= self.rms_thresh {
+            if is_trimmer_active(&self.in_buf) {
                 if !self.trailing_buf.is_empty() {
                     out.extend_from_slice(&self.trailing_buf);
                 }
@@ -351,25 +383,6 @@ impl SonicStreamScaler {
             .max(self.overlap_len as f32) as usize
     }
 
-    /// Choose an accelerated analysis hop inside sustained silence while scanning ahead in
-    /// `overlap_len` steps so we never leap past an upcoming speech onset.
-    fn safe_silence_hop(&self, nominal: usize, normal_hop: f64, target_hop: f64) -> f64 {
-        let mut hop = normal_hop;
-        let max_scan = (nominal + target_hop.round() as usize + self.window_len)
-            .min(self.pending_in.len());
-        let mut probe = nominal + normal_hop.round() as usize;
-        while probe + self.overlap_len <= max_scan {
-            if slice_rms(&self.pending_in[probe..probe + self.overlap_len])
-                >= SMART_SPEED_SILENCE_RMS_THRESH
-            {
-                break;
-            }
-            hop = (probe - nominal + self.overlap_len) as f64;
-            probe += self.overlap_len;
-        }
-        hop.clamp(normal_hop, target_hop)
-    }
-
     fn process_one_frame(&mut self, speed: f32, normal_hop: f64, out: &mut Vec<f32>) {
         let nominal = self.ana_pos.round() as usize;
         let search_start = nominal.saturating_sub(self.half_search);
@@ -378,9 +391,8 @@ impl SonicStreamScaler {
 
         let smart_speed = speed > 1.05;
         let is_silent = smart_speed
-            && slice_rms(&self.pending_in[best_off..best_off + self.window_len])
-                < SMART_SPEED_SILENCE_RMS_THRESH
-            && slice_rms(&self.tail_overlap) < SMART_SPEED_SILENCE_RMS_THRESH;
+            && is_smart_speed_silence(&self.pending_in[best_off..best_off + self.window_len])
+            && is_smart_speed_silence(&self.tail_overlap);
 
         if !is_silent {
             self.silent_input_samples = 0;
@@ -402,11 +414,9 @@ impl SonicStreamScaler {
         if self.silent_input_samples >= self.silence_grace_samples
             && self.silent_emitted_samples + self.overlap_len > max_silence
         {
-            // Consecutive silence cap reached: skip emitting redundant silence while advancing
-            // in fine 15 ms steps so speech resumption is caught immediately with zero clicks.
-            self.tail_overlap.copy_from_slice(
-                &self.pending_in[best_off + self.overlap_len..best_off + self.window_len],
-            );
+            // Consecutive silence cap reached: skip emitting redundant silence WITHOUT
+            // overwriting `self.tail_overlap` so the actual last emitted frame's tail blends
+            // glitch-free into resumed speech, while stepping deterministically by `overlap_len`.
             self.ana_pos += self.overlap_len as f64;
             self.silent_input_samples = self.silent_input_samples.saturating_add(self.overlap_len);
             return;
@@ -426,10 +436,10 @@ impl SonicStreamScaler {
             .silent_emitted_samples
             .saturating_add(self.overlap_len);
 
+        // Deterministic chunk-invariant silence hop (never inspects `pending_in.len()`).
         let chosen_hop = if self.silent_input_samples >= self.silence_grace_samples {
             let silence_speed = (speed * 2.2).clamp(2.5, 5.5) as f64;
-            let target_hop = (self.syn_hop as f64) * silence_speed;
-            self.safe_silence_hop(nominal, normal_hop, target_hop)
+            (self.syn_hop as f64) * silence_speed
         } else {
             normal_hop
         };
@@ -441,7 +451,7 @@ impl SonicStreamScaler {
 
     /// Push a streaming PCM chunk and return time-scaled samples without losing boundary audio.
     pub fn push(&mut self, input: &[f32], speed: f32) -> Vec<f32> {
-        let speed = speed.clamp(0.5, 2.5);
+        let speed = sanitize_speed(speed);
         if (speed - 1.0).abs() < 1e-3 && self.pending_in.is_empty() && self.tail_overlap.is_empty()
         {
             return input.to_vec();
@@ -489,7 +499,7 @@ impl SonicStreamScaler {
     /// Flush all remaining buffered tail audio at sentence end (zero swallowed final syllables!)
     /// and reset internal state cleanly for the next sentence.
     pub fn flush(&mut self, speed: f32) -> Vec<f32> {
-        let speed = speed.clamp(0.5, 2.5);
+        let speed = sanitize_speed(speed);
         let mut out = Vec::new();
 
         if !self.initialized {
@@ -512,34 +522,40 @@ impl SonicStreamScaler {
             && self.silent_input_samples >= self.silence_grace_samples
             && self.silent_emitted_samples + self.overlap_len
                 > self.max_emitted_silence_samples(speed)
-            && slice_rms(rem) < SMART_SPEED_SILENCE_RMS_THRESH
-            && slice_rms(&self.tail_overlap) < SMART_SPEED_SILENCE_RMS_THRESH;
+            && is_smart_speed_silence(rem)
+            && is_smart_speed_silence(&self.tail_overlap);
 
-        if !silence_capped {
-            if rem.len() > self.overlap_len {
-                // Crossfade `tail_overlap` into the start of `rem`, then emit the rest of `rem`
-                for i in 0..self.overlap_len {
-                    let w = self.hann_fade_in[i];
-                    out.push(self.tail_overlap[i] * (1.0 - w) + rem[i] * w);
+        if silence_capped {
+            // If the preserved last-emitted tail has a tiny residual DC/floor offset, fade it
+            // smoothly to zero so EOF never introduces a step click.
+            if slice_rms_and_peak(&self.tail_overlap).1 > 1e-5 {
+                let mut tail = self.tail_overlap.clone();
+                apply_cosine_fade_out(&mut tail, self.overlap_len);
+                out.extend_from_slice(&tail);
+            }
+        } else if rem.len() > self.overlap_len {
+            // Crossfade `tail_overlap` into the start of `rem`, then emit the rest of `rem`
+            for i in 0..self.overlap_len {
+                let w = self.hann_fade_in[i];
+                out.push(self.tail_overlap[i] * (1.0 - w) + rem[i] * w);
+            }
+            out.extend_from_slice(&rem[self.overlap_len..]);
+        } else if !self.tail_overlap.is_empty() {
+            // Preserve the unblended prefix of `tail_overlap` before smoothly blending the short final tail
+            // (eliminates the length discontinuity when `rem.len()` crosses 16 samples).
+            let blend_n = rem.len();
+            if blend_n >= 16 {
+                let prefix_len = self.overlap_len - blend_n;
+                if prefix_len > 0 {
+                    out.extend_from_slice(&self.tail_overlap[..prefix_len]);
                 }
-                out.extend_from_slice(&rem[self.overlap_len..]);
-            } else if !self.tail_overlap.is_empty() {
-                // Preserve the unblended prefix of `tail_overlap` before smoothly blending the short final tail
-                // (eliminates the length discontinuity when `rem.len()` crosses 16 samples).
-                let blend_n = rem.len();
-                if blend_n >= 16 {
-                    let prefix_len = self.overlap_len - blend_n;
-                    if prefix_len > 0 {
-                        out.extend_from_slice(&self.tail_overlap[..prefix_len]);
-                    }
-                    for i in 0..blend_n {
-                        let w = 0.5 * (1.0 - (PI * (i as f32) / (blend_n as f32)).cos());
-                        let base = self.tail_overlap[prefix_len + i];
-                        out.push(base * (1.0 - w) + rem[i] * w);
-                    }
-                } else {
-                    out.extend_from_slice(&self.tail_overlap);
+                for i in 0..blend_n {
+                    let w = 0.5 * (1.0 - (PI * (i as f32) / (blend_n as f32)).cos());
+                    let base = self.tail_overlap[prefix_len + i];
+                    out.push(base * (1.0 - w) + rem[i] * w);
                 }
+            } else {
+                out.extend_from_slice(&self.tail_overlap);
             }
         }
 
@@ -635,7 +651,7 @@ impl SonicTimeScaler {
     /// Time-scale mono `f32` audio by `speed` (`0.5..=2.5`, where `2.0` = 2× faster / half duration)
     /// while preserving vocal pitch and the full sentence tail.
     pub fn process(&self, input: &[f32], speed: f32) -> Vec<f32> {
-        let speed = speed.clamp(0.5, 2.5);
+        let speed = sanitize_speed(speed);
         if (speed - 1.0).abs() < 1e-3 {
             return input.to_vec();
         }
@@ -788,19 +804,19 @@ mod tests {
         let sr = 24_000usize;
         let ms = |n: usize| (sr * n) / 1000;
 
-        // Build: 300ms leading silence (with a soft plosive precursor 10ms before vowel)
+        // Build: 200ms leading silence (with a soft plosive precursor 10ms before vowel)
         //      + 500ms active speech
-        //      + 350ms trailing silence.
-        let mut input = vec![0.0f32; ms(300)];
-        let precursor_start = ms(290);
-        for (i, s) in input[precursor_start..ms(300)].iter_mut().enumerate() {
-            // Soft `-54 dBFS` plosive aspiration inside the 20 ms pre-roll window.
-            *s = 0.002 * (TAU * 1800.0 * i as f32 / sr as f32).sin();
+        //      + 180ms trailing silence (within bounded holdback).
+        let mut input = vec![0.0f32; ms(200)];
+        let precursor_start = ms(190);
+        for (i, s) in input[precursor_start..ms(200)].iter_mut().enumerate() {
+            // Soft `-58 dBFS` plosive aspiration inside the 20 ms pre-roll window (below trigger).
+            *s = 0.0012 * (TAU * 1800.0 * i as f32 / sr as f32).sin();
         }
         for i in 0..ms(500) {
             input.push(0.4 * (TAU * 220.0 * i as f32 / sr as f32).sin());
         }
-        input.extend(std::iter::repeat_n(0.0f32, ms(350)));
+        input.extend(std::iter::repeat_n(0.0f32, ms(180)));
 
         // Single-shot push + flush
         let mut oneshot_trimmer = StreamingSilenceTrimmer::new(sr);
@@ -828,7 +844,7 @@ mod tests {
             .iter()
             .fold(0.0f32, |acc, &x| acc.max(x.abs()));
         assert!(
-            peak_precursor > 0.0018,
+            peak_precursor > 0.0011,
             "leading plosive precursor was attenuated/swallowed: peak={peak_precursor}"
         );
 
@@ -841,18 +857,116 @@ mod tests {
         streamed.extend_from_slice(&streamed_trimmer.flush());
         assert_eq!(streamed, oneshot);
 
-        // All-silence input safely emits a small bounded slice (<= 40 ms), never hangs or empties.
-        let silent = vec![0.0f32; ms(500)];
-        let mut st = StreamingSilenceTrimmer::new(sr);
-        let mut out = st.push(&silent);
-        out.extend_from_slice(&st.flush());
-        assert!(!out.is_empty() && out.len() <= ms(40));
-        assert!(out.iter().all(|&x| x.is_finite()));
-
         // Empty input emits empty cleanly.
         let mut empty_st = StreamingSilenceTrimmer::new(sr);
         assert!(empty_st.push(&[]).is_empty());
         assert!(empty_st.flush().is_empty());
+    }
+
+    #[test]
+    fn quiet_speech_and_weak_consonants_are_preserved_by_trimmer_and_smart_speed() {
+        let sr = 24_000usize;
+        let ms = |n: usize| (sr * n) / 1000;
+
+        // 1. P1-1 exact repro: 60ms zero + 100ms 200Hz sine at peak 0.006 (RMS 0.004243).
+        let mut quiet_utterance = vec![0.0f32; ms(60)];
+        for i in 0..ms(100) {
+            quiet_utterance.push(0.006 * (TAU * 200.0 * i as f32 / sr as f32).sin());
+        }
+        let mut tr = StreamingSilenceTrimmer::new(sr);
+        let mut out = tr.push(&quiet_utterance);
+        out.extend_from_slice(&tr.flush());
+        let (rms, peak) = slice_rms_and_peak(&out);
+        assert!(
+            peak >= 0.0055 && rms >= 0.003,
+            "quiet speech was dropped/attenuated: len={} rms={rms} peak={peak}",
+            out.len()
+        );
+        // 20ms pre-roll + 100ms speech = 120ms preserved (NOT dropped to 40ms zeros!).
+        assert!(
+            out.len() >= ms(110),
+            "quiet speech truncated too short: {} samples",
+            out.len()
+        );
+
+        // 2. Ultra-quiet sub-threshold whisper (< 240ms) is conservatively bypassed untouched on flush.
+        let mut whisper = vec![0.0f32; ms(40)];
+        for i in 0..ms(120) {
+            whisper.push(0.001 * (TAU * 250.0 * i as f32 / sr as f32).sin());
+        }
+        let mut tr_w = StreamingSilenceTrimmer::new(sr);
+        let mut out_w = tr_w.push(&whisper);
+        out_w.extend_from_slice(&tr_w.flush());
+        assert_eq!(out_w, whisper);
+
+        // 3. Weak trailing consonant (peak 0.005) after speech + 120ms digital silence is preserved.
+        let mut weak_tail = Vec::new();
+        for i in 0..ms(200) {
+            weak_tail.push(0.35 * (TAU * 220.0 * i as f32 / sr as f32).sin());
+        }
+        for i in 0..ms(40) {
+            weak_tail.push(0.005 * (TAU * 2400.0 * i as f32 / sr as f32).sin());
+        }
+        weak_tail.extend(std::iter::repeat_n(0.0f32, ms(120)));
+        let mut tr_c = StreamingSilenceTrimmer::new(sr);
+        let mut out_c = tr_c.push(&weak_tail);
+        out_c.extend_from_slice(&tr_c.flush());
+        let tail_cons_region = &out_c[ms(200)..ms(240)];
+        assert!(
+            slice_rms_and_peak(tail_cons_region).1 >= 0.0045,
+            "weak trailing consonant was trimmed"
+        );
+        assert!(
+            out_c.len() <= ms(275),
+            "trailing silence after weak consonant was not trimmed: {} samples",
+            out_c.len()
+        );
+
+        // 4. Smart Speed at 2.0x MUST NOT cap sustained quiet speech (RMS ~0.0065, peak ~0.0092).
+        let quiet_long: Vec<f32> = (0..ms(1200))
+            .map(|i| 0.0092 * (TAU * 210.0 * i as f32 / sr as f32).sin())
+            .collect();
+        let mut sc = SonicStreamScaler::new(sr);
+        let mut out_q = sc.push(&quiet_long, 2.0);
+        out_q.extend_from_slice(&sc.flush(2.0));
+        let ratio = out_q.len() as f32 / quiet_long.len() as f32;
+        assert!(
+            (ratio - 0.50).abs() < 0.06,
+            "Smart Speed mistakenly capped quiet speech: ratio={ratio}"
+        );
+    }
+
+    #[test]
+    fn streaming_silence_trimmer_bounds_leading_wait_and_trailing_holdback() {
+        let sr = 24_000usize;
+        let ms = |n: usize| (sr * n) / 1000;
+
+        // 1. Leading wait is strictly bounded <= 240 ms: two 160 ms silent chunks (320 ms total)
+        //    must trigger conservative bypass and emit audio by chunk 2.
+        let mut tr_lead = StreamingSilenceTrimmer::new(sr);
+        let c1 = tr_lead.push(&vec![0.0f32; ms(160)]);
+        let c2 = tr_lead.push(&vec![0.0f32; ms(160)]);
+        assert!(c1.is_empty());
+        assert!(
+            !c2.is_empty(),
+            "leading window exceeded 240 ms without releasing buffered audio"
+        );
+        assert_eq!(c2.len(), ms(240));
+
+        // 2. After active speech, pushing consecutive 160 ms quiet chunks MUST emit audio promptly
+        //    once the bounded 180 ms holdback fills (never stalling 480–600 ms with 0 PCM).
+        let mut tr = StreamingSilenceTrimmer::new(sr);
+        let active: Vec<f32> = (0..ms(200))
+            .map(|i| 0.3 * (TAU * 220.0 * i as f32 / sr as f32).sin())
+            .collect();
+        assert_eq!(tr.push(&active).len(), ms(200));
+
+        let q1 = tr.push(&vec![0.0f32; ms(160)]); // 160 ms <= 180 ms holdback
+        let q2 = tr.push(&vec![0.0f32; ms(160)]); // 320 ms -> emits 140 ms immediately!
+        let q3 = tr.push(&vec![0.0f32; ms(160)]); // 340 ms -> emits 160 ms immediately!
+        assert!(q1.is_empty());
+        assert_eq!(q2.len(), ms(140), "chunk 2 should drain excess over 180ms holdback");
+        assert_eq!(q3.len(), ms(160), "chunk 3 should drain excess over 180ms holdback");
     }
 
     #[test]
@@ -889,7 +1003,7 @@ mod tests {
         let frame_len = ms(10);
         let active_flags: Vec<bool> = out2
             .chunks(frame_len)
-            .map(|c| slice_rms(c) >= SMART_SPEED_SILENCE_RMS_THRESH)
+            .map(|c| !is_smart_speed_silence(c))
             .collect();
         let first_active = active_flags.iter().position(|&a| a).expect("speech 1");
         let speech1_end = active_flags[first_active..]
@@ -923,6 +1037,116 @@ mod tests {
         assert!(
             (210..=290).contains(&speech2_ms),
             "speech2 duration distorted at 2.0x: {speech2_ms}ms"
+        );
+
+        // P2-1 multi-chunk invariance: 1 chunk vs 3060-sample chunks vs 480-sample chunks
+        // MUST produce bit-identical Smart Speed output!
+        let run_chunked = |chunk_size: usize| {
+            let mut st = SonicStreamScaler::new(sr);
+            let mut buf = Vec::new();
+            for ch in input.chunks(chunk_size) {
+                buf.extend_from_slice(&st.push(ch, 2.0));
+            }
+            buf.extend_from_slice(&st.flush(2.0));
+            buf
+        };
+        let one_shot = run_chunked(input.len());
+        let chunk_3060 = run_chunked(3060);
+        let chunk_480 = run_chunked(480);
+        assert_eq!(one_shot, chunk_3060, "Smart Speed drifted on 3060-sample chunks");
+        assert_eq!(one_shot, chunk_480, "Smart Speed drifted on 480-sample chunks");
+    }
+
+    #[test]
+    fn non_finite_speed_guards_prevent_infinite_loop_and_nan_output() {
+        let sr = 24_000usize;
+        let scaler = SonicTimeScaler::new(sr);
+        let tone_900: Vec<f32> = (0..900)
+            .map(|i| 0.3 * (TAU * 220.0 * i as f32 / sr as f32).sin())
+            .collect();
+
+        for bad_speed in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            // 720 samples and 900 samples one-shot
+            let out_720 = scaler.process(&tone_900[..720], bad_speed);
+            let out_900 = scaler.process(&tone_900, bad_speed);
+            assert_eq!(out_720, &tone_900[..720]);
+            assert_eq!(out_900, tone_900);
+
+            // Mid-stream switch from valid speed -> non-finite speed -> flush
+            let mut st = SonicStreamScaler::new(sr);
+            let mut streamed = st.push(&tone_900, 1.5);
+            streamed.extend_from_slice(&st.push(&tone_900, bad_speed));
+            streamed.extend_from_slice(&st.flush(bad_speed));
+            assert!(!streamed.is_empty());
+            assert!(streamed.iter().all(|x| x.is_finite()));
+
+            // scale_pause_ms with non-finite speeds returns base untouched.
+            assert_eq!(scale_pause_ms(180, bad_speed), 180);
+        }
+    }
+
+    #[test]
+    fn smart_speed_preserves_last_emitted_tail_overlap_across_silence_cap_skips() {
+        let sr = 24_000usize;
+        let ms = |n: usize| (sr * n) / 1000;
+
+        // Speech -> 500ms sub-threshold ramp with DC shift (+0.001 -> -0.002) -> sudden speech resumption.
+        // Preserving the last actually-emitted `tail_overlap` ensures zero step click at the
+        // skip seam when Hann crossfading into resumed speech.
+        let mut input = Vec::new();
+        for i in 0..ms(120) {
+            input.push(0.3 * (TAU * 220.0 * i as f32 / sr as f32).sin());
+        }
+        let silence_n = ms(500);
+        for i in 0..silence_n {
+            let t = i as f32 / silence_n as f32;
+            // Stays strictly below SMART_SPEED_SILENCE_RMS_THRESH (0.0025) and PEAK (0.006),
+            // shifting DC from +0.0018 down to -0.0020 across the skipped span.
+            input.push(0.0018 - 0.0038 * t);
+        }
+        // Resume with a smooth low-frequency onset starting from 0.0 so any discontinuous step
+        // from overwriting `tail_overlap` shows up immediately in adjacent sample delta.
+        for i in 0..ms(120) {
+            let env = (i as f32 / ms(15) as f32).min(1.0);
+            input.push(env * 0.25 * (TAU * 180.0 * i as f32 / sr as f32).sin());
+        }
+
+        let mut st = SonicStreamScaler::new(sr);
+        let mut out = st.push(&input, 2.0);
+        out.extend_from_slice(&st.flush(2.0));
+        assert!(out.iter().all(|x| x.is_finite()));
+
+        // Measure the exact silent-gap + resumption crossfade seam (skipping speech1 zero-crossings).
+        let frame_len = ms(10);
+        let active_flags: Vec<bool> = out
+            .chunks(frame_len)
+            .map(|c| !is_smart_speed_silence(c))
+            .collect();
+        let first_active = active_flags.iter().position(|&a| a).expect("speech 1");
+        let silence_start_frame = active_flags[first_active..]
+            .iter()
+            .position(|&a| !a)
+            .map(|p| first_active + p)
+            .expect("silence start");
+        let resume_frame = active_flags[silence_start_frame..]
+            .iter()
+            .position(|&a| a)
+            .map(|p| silence_start_frame + p)
+            .expect("speech resume");
+
+        // Inspect from `silence_start_frame` through the first 3 ms of the resumed frame.
+        // Without preserving `tail_overlap`, overwriting it across the 500ms DC shift (+0.0018 -> -0.0020)
+        // creates a ~0.003+ step click right at the resumption boundary; with preservation, adjacent
+        // sample delta across the entire silence-to-resume seam stays tiny (< 0.0006).
+        let seam_start = silence_start_frame * frame_len;
+        let seam_end = (resume_frame * frame_len + ms(3)).min(out.len());
+        let max_seam_delta = out[seam_start..seam_end]
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_seam_delta < 0.0006,
+            "detected step glitch across Smart Speed silence-cap seam: max_seam_delta={max_seam_delta}"
         );
     }
 }
