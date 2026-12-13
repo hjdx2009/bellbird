@@ -57,7 +57,20 @@ class ProbeWorkerService : Service() {
                 val watchdogMs = msg.data.getLong(KEY_WATCHDOG_MS, 3500L).coerceIn(500L, 6000L)
                 val replyTo = msg.replyTo ?: return
 
+                var stageResolved = false
                 val killer = Runnable {
+                    // Single terminal decision under lifecycleLock: if JNI already completed
+                    // normally, do NOT emit timeout or kill `:probe`.
+                    val wonTimeout = synchronized(lifecycleLock) {
+                        if (stageResolved) {
+                            false
+                        } else {
+                            stageResolved = true
+                            true
+                        }
+                    }
+                    if (!wonTimeout) return@Runnable
+
                     // Best-effort token-stamped timeout notice before terminating `:probe`,
                     // distinguishing watchdog self-kill from a driver SIGSEGV/SIGABRT crash.
                     val timeoutNotice = Message.obtain(null, MSG_STAGE_TIMEOUT, stageId, 0).apply {
@@ -73,8 +86,8 @@ class ProbeWorkerService : Service() {
                         // Caller unbound or already timed out.
                     }
                     try {
-                        // Brief grace window so the main process handles MSG_STAGE_TIMEOUT
-                        // before Binder death fires onServiceDisconnected("crashed").
+                        // Brief grace window so the main process receives MSG_STAGE_TIMEOUT
+                        // before Binder death fires onServiceDisconnected.
                         Thread.sleep(25L)
                     } catch (_: InterruptedException) {
                         // Proceed directly to termination.
@@ -110,6 +123,7 @@ class ProbeWorkerService : Service() {
                     return
                 }
 
+                var wonNormalCompletion = false
                 val payload = try {
                     when (stageId) {
                         NativeProbe.STAGE_BENCH -> NativeProbe.probeKleidiBench(benchMs)
@@ -123,12 +137,21 @@ class ProbeWorkerService : Service() {
                 } finally {
                     synchronized(lifecycleLock) {
                         inFlightJni = false
-                        watchdogHandler.removeCallbacks(killer)
-                        if (destroyed) {
-                            watchdogHandler.removeCallbacksAndMessages(null)
-                            watchdogThread.quitSafely()
+                        if (!stageResolved) {
+                            stageResolved = true
+                            wonNormalCompletion = true
+                            watchdogHandler.removeCallbacks(killer)
+                            if (destroyed) {
+                                watchdogHandler.removeCallbacksAndMessages(null)
+                                watchdogThread.quitSafely()
+                            }
                         }
                     }
+                }
+
+                if (!wonNormalCompletion) {
+                    // Timeout killer won the single-terminal race and is terminating `:probe`.
+                    return
                 }
 
                 val reply = Message.obtain(null, MSG_STAGE_RESULT, stageId, 0)

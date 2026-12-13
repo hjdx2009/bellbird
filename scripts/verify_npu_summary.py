@@ -26,8 +26,9 @@ _HTP_PROFILE_RE = re.compile(r"^(HybridHtpLocDiT|FullHtpVox2)\((v[0-9]+)\)$")
 _ACCEL_PROFILE_RE = re.compile(
     r"^(HybridAccel|FullAccel)\(([a-z0-9_]+):([a-z0-9_.-]+)\)$"
 )
-_PROFILE_FIND_RE = re.compile(r"\bexecution_profile=([A-Za-z0-9_():.-]+)")
-_LOCDIT_FIND_RE = re.compile(r"\bloc_dit_backend=([A-Za-z0-9_.:-]+)")
+_CPU_BACKEND_RE = re.compile(r"^cpu(?:[-_.][a-z0-9_.-]+)?$")
+_PROFILE_FIND_RE = re.compile(r"(?<!\S)execution_profile=(\S*)")
+_LOCDIT_FIND_RE = re.compile(r"(?<!\S)loc_dit_backend=(\S*)")
 
 
 def read_wav_checked(path: Path) -> Tuple[List[float], int]:
@@ -72,6 +73,9 @@ def parse_strict_log(log_text: str, label: str) -> Dict[str, str]:
             f"{label}: expected exactly 1 execution_profile entry in log, got {len(profiles)}: {profiles!r}"
         )
 
+    if not profiles[0]:
+        raise ValueError(f"{label}: empty execution_profile value in log")
+
     backends = _LOCDIT_FIND_RE.findall(log_text)
     if not backends:
         raise ValueError(f"{label}: missing required loc_dit_backend in log")
@@ -79,6 +83,8 @@ def parse_strict_log(log_text: str, label: str) -> Dict[str, str]:
         raise ValueError(
             f"{label}: expected exactly 1 loc_dit_backend entry in log, got {len(backends)}: {backends!r}"
         )
+    if not backends[0]:
+        raise ValueError(f"{label}: empty loc_dit_backend value in log")
 
     out: Dict[str, str] = {
         "execution_profile": profiles[0],
@@ -102,8 +108,8 @@ def verify_profile_and_backend(cpu_m: Dict[str, str], npu_m: Dict[str, str]) -> 
     cpu_dit = cpu_m["loc_dit_backend"].lower()
     if cpu_prof != "CpuOnly":
         raise ValueError(f"CPU baseline must run on CpuOnly (got {cpu_prof!r})")
-    if not cpu_dit.startswith("cpu"):
-        raise ValueError(f"CPU baseline must use a cpu* LocDiT backend (got {cpu_dit!r})")
+    if not _CPU_BACKEND_RE.fullmatch(cpu_dit):
+        raise ValueError(f"CPU baseline must use a valid cpu* LocDiT backend (got {cpu_dit!r})")
 
     npu_prof = npu_m["execution_profile"]
     npu_dit = npu_m["loc_dit_backend"]

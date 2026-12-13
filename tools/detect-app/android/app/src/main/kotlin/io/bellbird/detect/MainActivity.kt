@@ -47,9 +47,11 @@ class MainActivity : Activity() {
     private val stageResults = mutableMapOf<Int, StagePayload>()
     private var runId = 0
     private var stageToken = 0
+    private var connectionGen = 0
+    private var timedOutStageToken = -1
     private var currentStageIdx = -1
     private var running = false
-    private var bindRequested = false
+    private var activeServiceConn: ServiceConnection? = null
     private var serviceConnected = false
     private var serviceMessenger: Messenger? = null
     private var watchdogRunnable: Runnable? = null
@@ -77,6 +79,7 @@ class MainActivity : Activity() {
             }
             when (msg.what) {
                 ProbeWorkerService.MSG_STAGE_RESULT -> {
+                    if (timedOutStageToken == stageToken) return
                     cancelWatchdog()
                     val payloadStr = msg.data.getString(ProbeWorkerService.KEY_PAYLOAD)
                         ?: NativeProbe.fallbackStage(expected, "empty_reply")
@@ -84,48 +87,58 @@ class MainActivity : Activity() {
                     advanceStage()
                 }
                 ProbeWorkerService.MSG_STAGE_TIMEOUT -> {
-                    // `:probe` watchdog fired and is self-terminating; record as `"timeout"`
-                    // before `onServiceDisconnected` arrives.
-                    failCurrentStageAndAdvance("timeout")
+                    // `:probe` watchdog fired and is self-terminating: record that this stage
+                    // timed out, then wait for the dying Binder's `onServiceDisconnected` (or the
+                    // client watchdog backstop) before re-binding for the next stage so we never
+                    // rebind onto the dying `:probe` process.
+                    timedOutStageToken = stageToken
                 }
             }
         }
     })
 
-    private val serviceConn = object : ServiceConnection {
-        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
-            serviceConnected = true
-            serviceMessenger = Messenger(service)
-            if (running && currentStageIdx in stageOrder.indices) {
-                dispatchCurrentStage()
+    private fun createServiceConnection(expectedGen: Int): ServiceConnection =
+        object : ServiceConnection {
+            override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+                if (expectedGen != connectionGen) return
+                serviceConnected = true
+                serviceMessenger = Messenger(service)
+                if (running && currentStageIdx in stageOrder.indices) {
+                    dispatchCurrentStage()
+                }
             }
-        }
 
-        override fun onServiceDisconnected(name: ComponentName?) {
-            serviceConnected = false
-            serviceMessenger = null
-            if (running && currentStageIdx in stageOrder.indices) {
-                // `:probe` died (driver SIGSEGV/SIGABRT or in-process hang kill): record once, do not retry.
-                failCurrentStageAndAdvance("crashed")
+            override fun onServiceDisconnected(name: ComponentName?) {
+                if (expectedGen != connectionGen) return
+                serviceConnected = false
+                serviceMessenger = null
+                if (running && currentStageIdx in stageOrder.indices) {
+                    // Old `:probe` process is now dead: report `"timeout"` if its watchdog emitted
+                    // `MSG_STAGE_TIMEOUT`, otherwise `"crashed"` (SIGSEGV/SIGABRT).
+                    val status = if (timedOutStageToken == stageToken) "timeout" else "crashed"
+                    failCurrentStageAndAdvance(status)
+                }
             }
-        }
 
-        override fun onBindingDied(name: ComponentName?) {
-            serviceConnected = false
-            serviceMessenger = null
-            if (running && currentStageIdx in stageOrder.indices) {
-                failCurrentStageAndAdvance("binding_died")
+            override fun onBindingDied(name: ComponentName?) {
+                if (expectedGen != connectionGen) return
+                serviceConnected = false
+                serviceMessenger = null
+                if (running && currentStageIdx in stageOrder.indices) {
+                    val status = if (timedOutStageToken == stageToken) "timeout" else "binding_died"
+                    failCurrentStageAndAdvance(status)
+                }
             }
-        }
 
-        override fun onNullBinding(name: ComponentName?) {
-            serviceConnected = false
-            serviceMessenger = null
-            if (running && currentStageIdx in stageOrder.indices) {
-                failCurrentStageAndAdvance("null_binding")
+            override fun onNullBinding(name: ComponentName?) {
+                if (expectedGen != connectionGen) return
+                serviceConnected = false
+                serviceMessenger = null
+                if (running && currentStageIdx in stageOrder.indices) {
+                    failCurrentStageAndAdvance("null_binding")
+                }
             }
         }
-    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -280,14 +293,17 @@ class MainActivity : Activity() {
             dispatchCurrentStage()
             return
         }
-        if (bindRequested) {
+        if (activeServiceConn != null) {
             unbindWorker()
         }
         val intent = Intent(this, ProbeWorkerService::class.java)
-        bindRequested = true
-        val ok = bindService(intent, serviceConn, Context.BIND_AUTO_CREATE)
+        connectionGen += 1
+        val conn = createServiceConnection(connectionGen)
+        activeServiceConn = conn
+        val ok = bindService(intent, conn, Context.BIND_AUTO_CREATE)
         if (!ok) {
-            bindRequested = false
+            activeServiceConn = null
+            connectionGen += 1
             failCurrentStageAndAdvance("bind_failed")
         }
     }
@@ -396,13 +412,14 @@ class MainActivity : Activity() {
     }
 
     private fun unbindWorker() {
-        if (bindRequested) {
+        connectionGen += 1
+        activeServiceConn?.let { conn ->
             try {
-                unbindService(serviceConn)
+                unbindService(conn)
             } catch (_: IllegalArgumentException) {
                 // Already unbound.
             }
-            bindRequested = false
+            activeServiceConn = null
         }
         serviceConnected = false
         serviceMessenger = null

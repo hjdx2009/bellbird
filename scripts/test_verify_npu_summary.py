@@ -104,6 +104,45 @@ def test_valid_generalized_accel_profiles_pass(tmp_path: Path) -> None:
             "execution_profile=FullHtpVox2(unknown) loc_dit_backend=qnn-htp-v79 ttfa_ms=80 rtf=0.4 peak_rss_mb=700",
             0.5,
         ),
+        # Illegal trailing characters on NPU backend or profile (must not be truncated by regex)
+        (
+            GOOD_CPU,
+            "execution_profile=FullHtpVox2(v79) loc_dit_backend=qnn-htp-v79/cpu ttfa_ms=80 rtf=0.4 peak_rss_mb=700",
+            0.5,
+        ),
+        (
+            GOOD_CPU,
+            "execution_profile=FullHtpVox2(v79) loc_dit_backend=qnn-htp-v79+fallback ttfa_ms=80 rtf=0.4 peak_rss_mb=700",
+            0.5,
+        ),
+        (
+            GOOD_CPU,
+            "execution_profile=FullHtpVox2(v79)/CpuOnly loc_dit_backend=qnn-htp-v79 ttfa_ms=80 rtf=0.4 peak_rss_mb=700",
+            0.5,
+        ),
+        (
+            GOOD_CPU,
+            "execution_profile=FullAccel(vulkan:adreno) loc_dit_backend=vulkan-adreno/extra ttfa_ms=80 rtf=0.4 peak_rss_mb=700",
+            0.5,
+        ),
+        # Trailing empty loc_dit_backend= after valid entry
+        (
+            GOOD_CPU,
+            GOOD_NPU + " loc_dit_backend=",
+            0.5,
+        ),
+        # Duplicate loc_dit_backend= with single execution_profile=
+        (
+            GOOD_CPU,
+            GOOD_NPU + " loc_dit_backend=qnn-htp-v79",
+            0.5,
+        ),
+        # Illegal trailing characters on CPU backend
+        (
+            "execution_profile=CpuOnly loc_dit_backend=cpu/evil ttfa_ms=120.0 rtf=0.90 peak_rss_mb=800.0",
+            GOOD_NPU,
+            0.5,
+        ),
         # Silent NPU waveform (0 dB must NOT pass)
         (GOOD_CPU, GOOD_NPU, 0.0),
     ],
