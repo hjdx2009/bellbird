@@ -406,3 +406,91 @@ def test_build_accel_bundle_manifest_binds_external_weights_and_migrates_legacy(
     two_ep_path.write_bytes(_pb_int(1, 10) + _pb_bytes(7, _pb_bytes(1, ep1) + _pb_bytes(1, ep2)))
     with pytest.raises(ValueError, match="ep_sdk_version"):
         cho.inspect_onnx_ctx_file(two_ep_path)
+
+
+def test_main_normal_compile_forwards_expected_qnn_sdk_and_uses_real_ctx_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise main() -> execute_jobs() -> build_accel_bundle_manifest() with mocked ORT QNN EP."""
+    import types
+
+    in_dir = tmp_path / "in"
+    out_dir = tmp_path / "out"
+    in_dir.mkdir()
+    out_dir.mkdir()
+    (in_dir / "voxcpm2.locdit.b1.onnx").write_bytes(b"SRC_ONNX")
+    fp = "0123456789abcdef0123456789abcdef"
+
+    # Mock `onnxruntime` and `onnxruntime_qnn` so `execute_jobs` emits a real `.ctx.onnx` carrying v2.48.40.
+    class FakeSO:
+        def __init__(self) -> None:
+            self.cfg: dict[str, str] = {}
+            self.intra_op_num_threads = 1
+            self.inter_op_num_threads = 1
+
+        def add_session_config_entry(self, k: str, v: str) -> None:
+            self.cfg[k] = v
+
+        def add_provider_for_devices(self, devs: object, opts: object) -> None:
+            self.cfg["_opts"] = str(opts)
+
+    class FakeSession:
+        def __init__(self, inp: str, sess_options: FakeSO) -> None:
+            ctx_path = Path(sess_options.cfg["ep.context_file_path"])
+            ctx_path.write_bytes(
+                _make_epctx_onnx(1, "embedded", ir_version=10, ep_sdk_version="v2.48.40.260702151143")
+            )
+
+    fake_ort = types.SimpleNamespace(
+        __version__="1.32.0",
+        SessionOptions=FakeSO,
+        InferenceSession=FakeSession,
+        register_execution_provider_library=lambda *a, **kw: None,
+        get_ep_devices=lambda: [types.SimpleNamespace(ep_name="QNNExecutionProvider")],
+    )
+    fake_oq = types.SimpleNamespace(__file__=str(tmp_path / "fake_oq" / "__init__.py"))
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+    monkeypatch.setitem(sys.modules, "onnxruntime_qnn", fake_oq)
+    monkeypatch.setattr(cho, "_detect_qnn_versions", lambda: ("2.4.0", "2.48.0"))
+    monkeypatch.setattr(cho, "cap_ir_version", lambda p, cap: False)
+
+    # 1. Default normal CLI compile (no `--qnn-sdk-version`): succeeds on real `v2.48.40` even though
+    #    wheel 2.4.0 coarse family is `2.48.0`, and records exact `2.48.40` in BOTH manifests!
+    rc = cho.main(
+        [
+            "--arch",
+            "v79",
+            "--in-dir",
+            str(in_dir),
+            "--out-dir",
+            str(out_dir),
+            "--subgraphs",
+            "voxcpm2.locdit.b1",
+            "--model-fp",
+            fp,
+        ]
+    )
+    assert rc == 0
+    bundle = json.loads((out_dir / "accel_bundle_manifest.json").read_text(encoding="utf-8"))
+    legacy = json.loads((out_dir / "htp_manifest.json").read_text(encoding="utf-8"))
+    assert bundle["runtime_compat"]["qnn_sdk_version"] == "2.48.40"
+    assert legacy["qnn_sdk_version"] == "2.48.40"
+
+    # 2. Explicit `--qnn-sdk-version 2.48.0` on normal CLI compile MUST be forwarded & rejected!
+    with pytest.raises(ValueError, match="conflicts with explicit"):
+        cho.main(
+            [
+                "--arch",
+                "v79",
+                "--in-dir",
+                str(in_dir),
+                "--out-dir",
+                str(out_dir),
+                "--subgraphs",
+                "voxcpm2.locdit.b1",
+                "--model-fp",
+                fp,
+                "--qnn-sdk-version",
+                "2.48.0",
+            ]
+        )

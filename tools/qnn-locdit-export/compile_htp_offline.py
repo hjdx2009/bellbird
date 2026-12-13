@@ -825,15 +825,18 @@ def execute_jobs(
     ir_version: int,
     allow_untested_qnn: bool,
     model_fp: str = "",
+    expected_qnn_sdk_version: Optional[str] = None,
 ) -> Dict[str, Any]:
     validate_inputs_and_dirs(in_dir, out_dir, jobs)
 
     import onnxruntime as ort
     import onnxruntime_qnn as oq
 
-    ort_qnn_pkg_ver, qnn_sdk_ver = _detect_qnn_versions()
+    ort_qnn_pkg_ver, wheel_qnn_sdk_family = _detect_qnn_versions()
     has_lm_jobs = any(j.is_lm for j in jobs)
-    validate_qnn_sdk_version(qnn_sdk_ver, has_lm_jobs, allow_untested_qnn=allow_untested_qnn)
+    validate_qnn_sdk_version(
+        wheel_qnn_sdk_family, has_lm_jobs, allow_untested_qnn=allow_untested_qnn
+    )
 
     qnn_dir = Path(oq.__file__).resolve().parent
     ep_lib = qnn_dir / "libonnxruntime_providers_qnn.so"
@@ -904,33 +907,11 @@ def execute_jobs(
             flush=True,
         )
 
-    manifest = build_manifest(
-        out_dir=out_dir,
-        target=target,
-        jobs=jobs,
-        ort_version=ort.__version__,
-        ort_qnn_pkg_version=ort_qnn_pkg_ver,
-        qnn_sdk_version=qnn_sdk_ver or "unknown",
-        ir_version=ir_version,
-    )
-    manifest_path = out_dir / "htp_manifest.json"
-    fd, tmp_manifest = tempfile.mkstemp(
-        dir=str(out_dir), prefix=".htp_manifest.", suffix=".tmp"
-    )
-    os.close(fd)
-    try:
-        Path(tmp_manifest).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp_manifest, manifest_path)
-    except Exception:
-        if os.path.exists(tmp_manifest):
-            os.unlink(tmp_manifest)
-        raise
-    print(f"Wrote manifest: {manifest_path} ({len(manifest['artifacts'])} artifacts)", flush=True)
+    bundle: Optional[Dict[str, Any]] = None
     if model_fp:
-        # Note: `map_ort_qnn_to_sdk_version` is ONLY a coarse pre-compile wheel-family guard
-        # (e.g. onnxruntime-qnn 2.4.0 bundles QNN 2.48.40, not exact 2.48.0). Always let
-        # `build_accel_bundle_manifest` read the exact `EPContext.ep_sdk_version` emitted inside
-        # each compiled `.ctx.onnx` unless the caller explicitly passed `--qnn-sdk-version`.
+        # `wheel_qnn_sdk_family` is ONLY a coarse pre-compile guard (e.g. wheel 2.4.0 bundles
+        # QNN 2.48.40, not 2.48.0). Extract the exact `EPContext.ep_sdk_version` from each
+        # compiled `.ctx.onnx`, enforcing exact match only if user explicitly passed `--qnn-sdk-version`.
         bundle = build_accel_bundle_manifest(
             out_dir=out_dir,
             target=target,
@@ -938,7 +919,7 @@ def execute_jobs(
             model_fp=model_fp,
             opt_mode=opt_mode,
             max_ir_version=ir_version,
-            qnn_sdk_version=None,
+            qnn_sdk_version=expected_qnn_sdk_version,
             allow_untested_qnn=allow_untested_qnn,
         )
         bundle_path = out_dir / "accel_bundle_manifest.json"
@@ -954,6 +935,39 @@ def execute_jobs(
                 os.unlink(tmp_bundle)
             raise
         print(f"Wrote runtime bundle manifest: {bundle_path}", flush=True)
+
+    resolved_sdk_for_manifest = (
+        bundle["runtime_compat"]["qnn_sdk_version"]
+        if bundle is not None
+        else (f"{wheel_qnn_sdk_family} (wheel-family)" if wheel_qnn_sdk_family else "unknown")
+    )
+    resolved_ir_for_manifest = (
+        bundle["compile_options"]["onnx_ir_version"]
+        if bundle is not None
+        else ir_version
+    )
+    manifest = build_manifest(
+        out_dir=out_dir,
+        target=target,
+        jobs=jobs,
+        ort_version=ort.__version__,
+        ort_qnn_pkg_version=ort_qnn_pkg_ver,
+        qnn_sdk_version=resolved_sdk_for_manifest,
+        ir_version=resolved_ir_for_manifest,
+    )
+    manifest_path = out_dir / "htp_manifest.json"
+    fd, tmp_manifest = tempfile.mkstemp(
+        dir=str(out_dir), prefix=".htp_manifest.", suffix=".tmp"
+    )
+    os.close(fd)
+    try:
+        Path(tmp_manifest).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_manifest, manifest_path)
+    except Exception:
+        if os.path.exists(tmp_manifest):
+            os.unlink(tmp_manifest)
+        raise
+    print(f"Wrote manifest: {manifest_path} ({len(manifest['artifacts'])} artifacts)", flush=True)
     return manifest
 
 
@@ -1090,6 +1104,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ir_version=args.ir_version,
         allow_untested_qnn=args.allow_untested_qnn,
         model_fp=model_fp,
+        expected_qnn_sdk_version=args.qnn_sdk_version,
     )
     return 0
 

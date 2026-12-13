@@ -386,7 +386,8 @@ class AccelAssetStagingTest {
             assertEquals("USER_ROOT_DO_NOT_DELETE", userSameName.readText())
 
             // 5. Corrupted `.accel_owned_gens` mixing a valid-looking line with a bad line MUST NOT
-            //    delete ANY `gen_<16hex>` directory and MUST fail closed on staging!
+            //    delete ANY `gen_<16hex>` directory, MUST fail closed & quarantine metadata, AND
+            //    subsequent launch MUST recover cleanly instead of wedging permanently on CPU!
             File(qnnDir, ".accel_owned_gens").writeText("gen_deadbeef01234567\tbad_stamp\nCORRUPT\n")
             val corruptSync = syncAccelAssets(
                 cacheDir = cache,
@@ -396,6 +397,47 @@ class AccelAssetStagingTest {
                 copyAsset = { _, _, tmp -> tmp.writeText("{}") },
             )
             assertFalse("corrupted .accel_owned_gens must fail closed", corruptSync)
+            assertEquals("KEEP_ME", unownedNote.readText())
+            assertEquals("USER_ROOT_DO_NOT_DELETE", userSameName.readText())
+            // Next launch after quarantine recovers cleanly!
+            val recoveredSync = syncAccelAssets(
+                cacheDir = cache,
+                currentStamp = "56:1350",
+                backendAssets = mapOf("qnn" to listOf("accel_bundle_manifest.json")),
+                expectedLength = { _, _ -> 2L },
+                copyAsset = { _, _, tmp -> tmp.writeText("{}") },
+            )
+            assertTrue("launch after quarantining corrupt .accel_owned_gens must recover", recoveredSync)
+            assertEquals("KEEP_ME", unownedNote.readText())
+            assertEquals("USER_ROOT_DO_NOT_DELETE", userSameName.readText())
+
+            // 6. Real upgrade from db935c8 single-column `.accel_owned_gens` (`gen_<16hex>` only) +
+            //    intact `.accel_backend_manifest` MUST migrate atomically to stamp-bound v2 format,
+            //    succeed immediately AND on subsequent launch/upgrade, while preserving unowned dirs!
+            val gen56 = generationDirName("56:1350")
+            File(qnnDir, ".accel_owned_gens").writeText("$gen56\n")
+            val sameLaunchUpgrade = syncAccelAssets(
+                cacheDir = cache,
+                currentStamp = "56:1350",
+                backendAssets = mapOf("qnn" to listOf("accel_bundle_manifest.json")),
+                expectedLength = { _, _ -> 2L },
+                copyAsset = { _, _, tmp -> tmp.writeText("{}") },
+            )
+            assertTrue("upgrade from db935c8 single-column .accel_owned_gens must succeed", sameLaunchUpgrade)
+            assertTrue(
+                "migrated .accel_owned_gens must now record stamp-bound two-column entry",
+                File(qnnDir, ".accel_owned_gens").readText().contains("$gen56\t56:1350"),
+            )
+            val nextVersionUpgrade = syncAccelAssets(
+                cacheDir = cache,
+                currentStamp = "57:1400",
+                backendAssets = mapOf("qnn" to listOf("accel_bundle_manifest.json")),
+                expectedLength = { _, _ -> 2L },
+                copyAsset = { _, _, tmp -> tmp.writeText("{}") },
+            )
+            assertTrue("subsequent APK upgrade after migration must succeed", nextVersionUpgrade)
+            assertFalse("migrated old gen56 must be pruned after upgrade to 57:1400", File(qnnDir, gen56).exists())
+            assertTrue(File(qnnDir, "${generationDirName("57:1400")}/accel_bundle_manifest.json").exists())
             assertEquals("KEEP_ME", unownedNote.readText())
             assertEquals("USER_ROOT_DO_NOT_DELETE", userSameName.readText())
         } finally {

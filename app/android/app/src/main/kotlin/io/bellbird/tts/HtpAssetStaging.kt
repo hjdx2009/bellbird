@@ -11,6 +11,7 @@ private const val LEGACY_HTP_MANIFEST_NAME = ".htp_staged_manifest"
 private const val ACCEL_STAGED_MANIFEST_NAME = ".accel_staged_manifest"
 private const val ACCEL_BACKEND_MANIFEST_NAME = ".accel_backend_manifest"
 private const val ACCEL_OWNED_GENS_NAME = ".accel_owned_gens"
+private const val ACCEL_OWNED_GENS_QUARANTINE_NAME = ".accel_owned_gens.quarantined"
 private const val ACCEL_SUBDIR_NAME = "accel"
 private const val STAGE_TMP_SUFFIX = ".accel_stage.tmp"
 private const val INCOMPLETE_STAMP = "INCOMPLETE"
@@ -197,43 +198,118 @@ private fun readBackendManifest(manifestFile: File): BackendManifest {
 private data class OwnedGensRecord(
     val exists: Boolean,
     val gens: Map<String, String>, // genDirName -> stamp (verified genDirName == generationDirName(stamp))
+    val legacySingleColGens: Set<String>, // previous single-column `gen_<16hex>` records pending manifest verification
     val corrupted: Boolean,
 )
 
 private fun readOwnedGens(backendDir: File): OwnedGensRecord {
     val ownerFile = File(backendDir, ACCEL_OWNED_GENS_NAME)
     if (!ownerFile.exists()) {
-        return OwnedGensRecord(exists = false, gens = emptyMap(), corrupted = false)
+        return OwnedGensRecord(exists = false, gens = emptyMap(), legacySingleColGens = emptySet(), corrupted = false)
     }
     if (!ownerFile.isFile || isSymlink(ownerFile)) {
-        return OwnedGensRecord(exists = true, gens = emptyMap(), corrupted = true)
+        return OwnedGensRecord(exists = true, gens = emptyMap(), legacySingleColGens = emptySet(), corrupted = true)
     }
     val lines = try {
         ownerFile.readLines()
     } catch (_: IOException) {
-        return OwnedGensRecord(exists = true, gens = emptyMap(), corrupted = true)
+        return OwnedGensRecord(exists = true, gens = emptyMap(), legacySingleColGens = emptySet(), corrupted = true)
     }
     val out = linkedMapOf<String, String>()
+    val legacySingle = linkedSetOf<String>()
     for (raw in lines) {
         if (raw.isBlank()) continue
         val parts = raw.split('\t')
-        if (parts.size != 2) {
-            return OwnedGensRecord(exists = true, gens = emptyMap(), corrupted = true)
+        if (parts.size == 1) {
+            val gen = parts[0].trim()
+            if (!GEN_DIR_REGEX.matches(gen) || legacySingle.contains(gen) || out.isNotEmpty()) {
+                return OwnedGensRecord(exists = true, gens = emptyMap(), legacySingleColGens = emptySet(), corrupted = true)
+            }
+            legacySingle.add(gen)
+        } else if (parts.size == 2) {
+            if (legacySingle.isNotEmpty()) {
+                return OwnedGensRecord(exists = true, gens = emptyMap(), legacySingleColGens = emptySet(), corrupted = true)
+            }
+            val gen = parts[0].trim()
+            val stamp = parts[1].trim()
+            if (
+                !GEN_DIR_REGEX.matches(gen) ||
+                stamp.isEmpty() ||
+                stamp == INCOMPLETE_STAMP ||
+                gen != generationDirName(stamp) ||
+                out.containsKey(gen)
+            ) {
+                return OwnedGensRecord(exists = true, gens = emptyMap(), legacySingleColGens = emptySet(), corrupted = true)
+            }
+            out[gen] = stamp
+        } else {
+            return OwnedGensRecord(exists = true, gens = emptyMap(), legacySingleColGens = emptySet(), corrupted = true)
         }
-        val gen = parts[0].trim()
-        val stamp = parts[1].trim()
-        if (
-            !GEN_DIR_REGEX.matches(gen) ||
-            stamp.isEmpty() ||
-            stamp == INCOMPLETE_STAMP ||
-            gen != generationDirName(stamp) ||
-            out.containsKey(gen)
-        ) {
-            return OwnedGensRecord(exists = true, gens = emptyMap(), corrupted = true)
-        }
-        out[gen] = stamp
     }
-    return OwnedGensRecord(exists = true, gens = out, corrupted = false)
+    return OwnedGensRecord(
+        exists = true,
+        gens = out,
+        legacySingleColGens = legacySingle,
+        corrupted = false,
+    )
+}
+
+/**
+ * Quarantine a corrupted or unverifiable `.accel_owned_gens` metadata file without deleting ANY
+ * generation directory on disk, so subsequent launches can recover cleanly instead of getting
+ * permanently stuck on CPU fallback.
+ */
+private fun quarantineOwnedGensFile(backendDir: File) {
+    val ownerFile = File(backendDir, ACCEL_OWNED_GENS_NAME)
+    if (!ownerFile.exists()) return
+    if (isSymlink(ownerFile)) {
+        ownerFile.delete()
+        return
+    }
+    val quarantine = File(backendDir, ACCEL_OWNED_GENS_QUARANTINE_NAME)
+    if (quarantine.exists() && !isSymlink(quarantine)) {
+        quarantine.delete()
+    }
+    if (!atomicReplace(ownerFile, quarantine)) {
+        ownerFile.delete()
+    }
+}
+
+/**
+ * Safely migrate a previous-version single-column `.accel_owned_gens` (`gen_<16hex>`) ONLY if
+ * an intact `.accel_backend_manifest` proves ownership via stamp derivation + closed directory
+ * exact file-set + per-file length & SHA-256 verification.
+ *
+ * Returns migrated `Map<genDir, stamp>` on verified migration (leaving any other unverified
+ * directories untouched), or `null` if verification fails.
+ */
+private fun tryMigrateLegacySingleColOwnedGens(
+    backendDir: File,
+    prev: BackendManifest,
+    ownerRec: OwnedGensRecord,
+): Map<String, String>? {
+    if (ownerRec.corrupted || ownerRec.legacySingleColGens.isEmpty()) return null
+    if (
+        prev.corrupted ||
+        prev.legacyFlat ||
+        prev.stamp.isEmpty() ||
+        prev.stamp == INCOMPLETE_STAMP ||
+        prev.genDir != generationDirName(prev.stamp) ||
+        prev.genDir !in ownerRec.legacySingleColGens ||
+        prev.entries.isEmpty()
+    ) {
+        return null
+    }
+    val genDir = File(backendDir, prev.genDir)
+    if (!genDir.isDirectory || isSymlink(genDir)) return null
+    val actualNames = genDir.list()?.toSet() ?: return null
+    if (actualNames != prev.entries.keys) return null
+    val allIntact = prev.entries.all { (name, entry) ->
+        matchesVerifiedEntry(File(genDir, name), entry)
+    }
+    if (!allIntact) return null
+    val migrated = mapOf(prev.genDir to prev.stamp)
+    return if (writeOwnedGensAtomic(backendDir, migrated)) migrated else null
 }
 
 private fun writeOwnedGensAtomic(backendDir: File, gens: Map<String, String>): Boolean {
@@ -386,8 +462,16 @@ private fun deleteBackendTreeManaged(backendDir: File): Boolean {
     //    NEVER delete any directory from partial/corrupted lines!).
     // 2. Forbid `legacyFlat` downgrade whenever `.accel_owned_gens` exists; and even for genuine
     //    pre-generation `legacyFlat` cleanup, verify BOTH exact length AND SHA-256 before deleting!
+    val migratedLegacyOwned: Map<String, String>? =
+        if (!ownerRec.corrupted && ownerRec.legacySingleColGens.isNotEmpty()) {
+            tryMigrateLegacySingleColOwnedGens(backendDir, prev, ownerRec)
+        } else {
+            null
+        }
     val ownedGens: Set<String> = if (ownerRec.corrupted) {
         emptySet()
+    } else if (ownerRec.legacySingleColGens.isNotEmpty()) {
+        migratedLegacyOwned?.keys.orEmpty()
     } else {
         buildSet {
             addAll(ownerRec.gens.keys)
@@ -423,7 +507,11 @@ private fun deleteBackendTreeManaged(backendDir: File): Boolean {
     }
     if (ok) {
         if (!deleteIfExists(manifestFile)) ok = false
-        if (!ownerRec.corrupted && !deleteIfExists(ownerFile)) ok = false
+        if (ownerRec.corrupted || (ownerRec.legacySingleColGens.isNotEmpty() && migratedLegacyOwned == null)) {
+            quarantineOwnedGensFile(backendDir)
+        } else if (!deleteIfExists(ownerFile)) {
+            ok = false
+        }
         if (backendDir.list()?.isEmpty() == true) {
             backendDir.delete()
         }
@@ -628,22 +716,35 @@ internal fun syncAccelAssets(
         val manifestFile = File(backendDir, ACCEL_BACKEND_MANIFEST_NAME)
         val prev = readBackendManifest(manifestFile)
         val ownerRec = readOwnedGens(backendDir)
-        if (ownerRec.corrupted) {
+        val verifiedLegacySingleCol: Map<String, String>? =
+            if (!ownerRec.corrupted && ownerRec.legacySingleColGens.isNotEmpty()) {
+                tryMigrateLegacySingleColOwnedGens(backendDir, prev, ownerRec)
+            } else {
+                null
+            }
+        if (ownerRec.corrupted || (ownerRec.legacySingleColGens.isNotEmpty() && verifiedLegacySingleCol == null)) {
+            // Quarantine the corrupted/unverifiable ownership metadata file without deleting any
+            // user directories, then fail closed on THIS attempt so the next launch recovers cleanly!
+            quarantineOwnedGensFile(backendDir)
             return@synchronized failClosed(
-                "Corrupted .accel_owned_gens for '$backend'; preserving user files and failing closed to CPU",
+                "Corrupted or unverifiable .accel_owned_gens for '$backend'; quarantined metadata, preserving user files and failing closed to CPU",
                 normalized.keys,
             )
         }
         val priorOwnedGens = linkedMapOf<String, String>().apply {
-            putAll(ownerRec.gens)
-            if (
-                !prev.corrupted &&
-                !prev.legacyFlat &&
-                prev.stamp.isNotEmpty() &&
-                prev.stamp != INCOMPLETE_STAMP &&
-                prev.genDir == generationDirName(prev.stamp)
-            ) {
-                put(prev.genDir, prev.stamp)
+            if (verifiedLegacySingleCol != null) {
+                putAll(verifiedLegacySingleCol)
+            } else {
+                putAll(ownerRec.gens)
+                if (
+                    !prev.corrupted &&
+                    !prev.legacyFlat &&
+                    prev.stamp.isNotEmpty() &&
+                    prev.stamp != INCOMPLETE_STAMP &&
+                    prev.genDir == generationDirName(prev.stamp)
+                ) {
+                    put(prev.genDir, prev.stamp)
+                }
             }
         }
         val activeSet = sortedAssets.toSet()
