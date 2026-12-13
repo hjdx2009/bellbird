@@ -517,12 +517,32 @@ pub struct VoxCpmSharedCache {
 }
 
 impl VoxCpmSharedCache {
-    fn publish_prompt(&self, voice_id: &str, candidate: VoxCpmVoicePrompt) -> VoxCpmVoicePrompt {
+    pub(crate) fn get_prompt(&self, voice_id: &str) -> Option<VoxCpmVoicePrompt> {
+        self.prompts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(voice_id)
+            .cloned()
+    }
+
+    pub(crate) fn publish_prompt(
+        &self,
+        voice_id: &str,
+        candidate: VoxCpmVoicePrompt,
+    ) -> Option<VoxCpmVoicePrompt> {
+        // Custom voices MUST only get their enrolled prompt from `set_voices_dir` /
+        // `create_voice_from_pcm`, never from cold-start locking (otherwise a concurrent
+        // `delete_custom_voice` could be resurrected as an orphaned ghost prompt).
+        if crate::voice_store::is_valid_custom_voice_id(voice_id) {
+            return None;
+        }
         let mut prompts = self.prompts.lock().unwrap_or_else(|e| e.into_inner());
-        prompts
-            .entry(voice_id.to_owned())
-            .or_insert(candidate)
-            .clone()
+        Some(
+            prompts
+                .entry(voice_id.to_owned())
+                .or_insert(candidate)
+                .clone(),
+        )
     }
 
     pub(crate) fn set_prompt(&self, voice_id: &str, prompt: VoxCpmVoicePrompt) {
@@ -549,6 +569,14 @@ impl VoxCpmSharedCache {
             tokenizer: Arc::new(VoxCpmTokenizer::from_qtts(container)?),
             prompts: Mutex::new(HashMap::new()),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_tokenizer(tokenizer: VoxCpmTokenizer) -> Self {
+        Self {
+            tokenizer: Arc::new(tokenizer),
+            prompts: Mutex::new(HashMap::new()),
+        }
     }
 }
 

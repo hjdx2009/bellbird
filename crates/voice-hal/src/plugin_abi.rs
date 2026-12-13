@@ -541,6 +541,21 @@ impl Drop for AccelPluginLibrary {
     }
 }
 
+#[cfg(unix)]
+fn plugin_dlopen_flags() -> libc::c_int {
+    // Pin loaded accelerator plugin DSOs (and their transitive vendor/ORT runtimes) until
+    // process teardown (`RTLD_NODELETE`) so `dlclose` on fallback or poison recovery cannot
+    // unmap `.text` while `thread_local` destructors or vendor runtime threads still exist.
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    {
+        libc::RTLD_NOW | libc::RTLD_LOCAL | libc::RTLD_NODELETE
+    }
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+    {
+        libc::RTLD_NOW | libc::RTLD_LOCAL
+    }
+}
+
 impl AccelPluginLibrary {
     /// Load `libvoice_plugin_<backend_id>.so` inside `plugin_dir`, verifying ABI v3 symbols,
     /// same-DSO provenance (`dladdr`), `backend_id` identity, and optional HAL `requested_target_tag`.
@@ -604,7 +619,7 @@ impl AccelPluginLibrary {
             };
 
             // Safety: `c_so` is a NUL-terminated path to an existing shared object.
-            let raw_dl = unsafe { libc::dlopen(c_so.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+            let raw_dl = unsafe { libc::dlopen(c_so.as_ptr(), plugin_dlopen_flags()) };
             if raw_dl.is_null() {
                 return Err(format!(
                     "dlopen({}) failed: {}",

@@ -20,11 +20,15 @@ fn concurrent_prompt_publication_is_voice_local_and_first_writer_wins() {
     std::thread::scope(|scope| {
         let a = scope.spawn(|| cache.publish_prompt("voice1", candidate("a")));
         let b = scope.spawn(|| cache.publish_prompt("voice1", candidate("b")));
-        assert_eq!(a.join().unwrap().prompt_text, b.join().unwrap().prompt_text);
+        assert_eq!(
+            a.join().unwrap().unwrap().prompt_text,
+            b.join().unwrap().unwrap().prompt_text
+        );
     });
     assert_eq!(
         cache
             .publish_prompt("voice2", candidate("other"))
+            .unwrap()
             .prompt_text,
         "other"
     );

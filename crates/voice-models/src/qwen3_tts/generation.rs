@@ -17,6 +17,7 @@ struct EmitCtx<'a, E> {
     sonic: StageTimer,
     controller: WatermarkController,
     code2wav_ms: f64,
+    emit_wait_ms: f64,
     ttfa_ms: Option<f64>,
     first_pcm_ms_plus_one: u64,
     total_samples: u64,
@@ -79,6 +80,7 @@ impl<E: FnMut(&[f32]) -> Result<(), TtsError>> EmitCtx<'_, E> {
 
             // Enter 0-spin sleep mode during `on_pcm_chunk` so if M9 `PcmBudget` blocks on
             // backpressure, all pool workers park immediately at 0% CPU (Burst-and-Sleep)!
+            let t_emit = Instant::now();
             self.pool.set_spin_iters(0);
             let emit_res: Result<(), TtsError> = (|| {
                 let prep = if first_sub { prepend_silence } else { 0 };
@@ -119,6 +121,7 @@ impl<E: FnMut(&[f32]) -> Result<(), TtsError>> EmitCtx<'_, E> {
                 Ok(())
             })();
             self.pool.set_spin_iters(12_000);
+            self.emit_wait_ms += t_emit.elapsed().as_secs_f64() * 1000.0;
             emit_res?;
 
             *emitted = end;
@@ -286,6 +289,7 @@ where
         sonic: StageTimer::new(Stage::Sonic, "cpu"),
         controller: WatermarkController::default(),
         code2wav_ms: 0.0,
+        emit_wait_ms: 0.0,
         ttfa_ms: None,
         first_pcm_ms_plus_one: 0,
         total_samples: 0,
@@ -299,6 +303,7 @@ where
     // --- Phase 1: Stream S1 at B = 1 on unified pool for ultra-low TTFA ---
     let t_s1 = Instant::now();
     let c2w_before_s1 = ctx.code2wav_ms;
+    let emit_before_s1 = ctx.emit_wait_ms;
     let s1_cfg = make_ar_cfg(0, &sentences[0]);
     let mut s1_all_frames: Vec<[u16; NUM_CODEBOOKS]> = Vec::with_capacity(s1_cfg.max_frames);
     let mut s1_emitted = 0usize;
@@ -330,7 +335,8 @@ where
         live_level(),
     )?;
     let s1_c2w_ms = ctx.code2wav_ms - c2w_before_s1;
-    let s1_ms = (t_s1.elapsed().as_secs_f64() * 1000.0 - s1_c2w_ms).max(0.0);
+    let s1_emit_ms = ctx.emit_wait_ms - emit_before_s1;
+    let s1_ms = (t_s1.elapsed().as_secs_f64() * 1000.0 - s1_c2w_ms - s1_emit_ms).max(0.0);
     let s1_frames = s1_out.frames.len();
     ctx.controller.observe_b1(s1_frames, s1_ms);
     per_sentence_frames.push(s1_frames);
@@ -343,6 +349,7 @@ where
     if sentences.len() > 1 {
         let t_phase2 = Instant::now();
         let c2w_before_p2 = ctx.code2wav_ms;
+        let emit_before_p2 = ctx.emit_wait_ms;
         let mut sent_offset = 1usize;
 
         while sent_offset < sentences.len() {
@@ -403,6 +410,7 @@ where
             if batch_cfgs.len() == 1 {
                 let t_b1 = Instant::now();
                 let c2w_b1_start = ctx.code2wav_ms;
+                let emit_b1_start = ctx.emit_wait_ms;
                 let cfg = &batch_cfgs[0];
                 let mut all_f: Vec<[u16; NUM_CODEBOOKS]> = Vec::with_capacity(cfg.max_frames);
                 let mut emitted = 0usize;
@@ -444,7 +452,8 @@ where
                     ctx.decode_and_emit(&all_f, &mut emitted, p, active_eco_mode, live_level())?;
                 }
                 let b1_ar_ms = (t_b1.elapsed().as_secs_f64() * 1000.0
-                    - (ctx.code2wav_ms - c2w_b1_start))
+                    - (ctx.code2wav_ms - c2w_b1_start)
+                    - (ctx.emit_wait_ms - emit_b1_start))
                     .max(0.0);
                 let n = out.frames.len();
                 ctx.controller.observe_b1(n, b1_ar_ms);
@@ -454,6 +463,7 @@ where
             } else {
                 let t_b4 = Instant::now();
                 let c2w_b4_start = ctx.code2wav_ms;
+                let emit_b4_start = ctx.emit_wait_ms;
                 let blen = batch_cfgs.len();
                 let mut lane_bufs: Vec<Vec<[u16; NUM_CODEBOOKS]>> = (0..blen)
                     .map(|i| Vec::with_capacity(batch_cfgs[i].max_frames))
@@ -550,7 +560,8 @@ where
                     )?
                 };
                 let b4_ar_ms = (t_b4.elapsed().as_secs_f64() * 1000.0
-                    - (ctx.code2wav_ms - c2w_b4_start))
+                    - (ctx.code2wav_ms - c2w_b4_start)
+                    - (ctx.emit_wait_ms - emit_b4_start))
                     .max(0.0);
                 let max_lane_frames = outs.iter().map(|o| o.frames.len()).max().unwrap_or(0);
                 ctx.controller.observe_b4_lane(max_lane_frames, b4_ar_ms);
@@ -563,7 +574,8 @@ where
             }
         }
         batch_ar_ms = (t_phase2.elapsed().as_secs_f64() * 1000.0
-            - (ctx.code2wav_ms - c2w_before_p2))
+            - (ctx.code2wav_ms - c2w_before_p2)
+            - (ctx.emit_wait_ms - emit_before_p2))
             .max(0.0);
     }
 
