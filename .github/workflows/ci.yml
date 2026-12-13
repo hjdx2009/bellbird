@@ -31,6 +31,10 @@ jobs:
             exit 1
           fi
 
+      - name: Shell script syntax check
+        run: |
+          bash -n scripts/*.sh tools/detect-app/build.sh plugins/voice-plugin-template/build.sh
+
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
@@ -42,7 +46,8 @@ jobs:
       - name: Run Python unit tests
         run: |
           python3 -m pip install --upgrade pip
-          python3 -m pip install "numpy>=1.26" "pytest>=8.0"
+          python3 -m pip install --extra-index-url https://download.pytorch.org/whl/cpu \
+            "numpy>=1.26" "pytest>=8.0" torch
           PYTHONPATH=tools/qtts-packer pytest -q \
             tools/qtts-packer/tests \
             tools/qnn-locdit-export/test_compile_htp_offline.py \

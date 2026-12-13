@@ -1,0 +1,18 @@
+# Code Owners for Bellbird
+# Changes to frozen C-ABI contracts, ABI v3 headers, SoC registry, CI, and release scripts
+# require explicit maintainer review before merging into `main`.
+
+# Frozen 6-API / 11 voice_* C-ABI surface
+/crates/voice-contract/ @keanji-x
+
+# Cross-vendor NPU ABI v3 header, plugin loader & SoC single-source registry
+/crates/voice-hal/include/ @keanji-x
+/crates/voice-hal/soc_registry.toml @keanji-x
+/crates/voice-hal/build.rs @keanji-x
+/crates/voice-hal/src/plugin_abi.rs @keanji-x
+/crates/voice-hal/src/topology.rs @keanji-x
+
+# CI/CD, branch governance & release automation
+/.github/ @keanji-x
+/scripts/release.sh @keanji-x
+/tools/detect-app/build.sh @keanji-x
