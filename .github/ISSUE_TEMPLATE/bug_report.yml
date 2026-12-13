@@ -27,8 +27,9 @@ body:
       label: Bellbird APK Edition
       description: Which Bellbird release package are you using?
       options:
-        - qwen3-1.7b
-        - voxcpm15
+        - voxcpm2-htp (NPU)
+        - voxcpm2-cpu
+        - bellbird-detect
         - shell
     validations:
       required: true

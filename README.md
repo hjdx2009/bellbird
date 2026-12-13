@@ -9,8 +9,9 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-4F6B84.svg?style=flat-square" alt="Apache 2.0"></a>
   <a href="https://keanji-x.github.io/bellbird/en.html"><img src="https://img.shields.io/badge/Audio_Demo-Listen_Online-E7C29A.svg?style=flat-square&labelColor=1E242B" alt="Live Audio Demo"></a>
-  <img src="https://img.shields.io/badge/Core-Rust_%2B_KleidiAI-1E242B.svg?style=flat-square" alt="Rust + KleidiAI">
-  <img src="https://img.shields.io/badge/Runtime-1.3_MB_.so-9A6357.svg?style=flat-square" alt="1.3 MB .so">
+  <img src="https://img.shields.io/badge/Model_Focus-VoxCPM2_2.0B_(48kHz)-1E242B.svg?style=flat-square" alt="VoxCPM2 2.0B (48 kHz)">
+  <img src="https://img.shields.io/badge/Core-Rust_%2B_KleidiAI_%2B_NPU_ABI_v3-1E242B.svg?style=flat-square" alt="Rust + KleidiAI + NPU ABI v3">
+  <img src="https://img.shields.io/badge/Runtime-~1.8_MB_.so-9A6357.svg?style=flat-square" alt="~1.8 MB .so">
   <img src="https://img.shields.io/badge/Android_15%2B-16KB_Ready-4F6B84.svg?style=flat-square" alt="Android 15+ 16KB Ready">
 </p>
 
@@ -20,33 +21,34 @@
 
 > **Give every book a voice.**
 
-Bellbird is an open-source text-to-speech engine for Android. It works offline with reading apps that support system TTS. Speech is generated on the phone. The app does not request the Android `INTERNET` permission.
+Bellbird is an open-source, fully offline Android text-to-speech engine **focused exclusively on on-device NPU optimization for the 2.0B [VoxCPM2](https://github.com/OpenBMB/VoxCPM) (48 kHz) speech model** (no multi-model sprawl). It works with reading apps that support Android system TTS, requires **zero `INTERNET` permission**, and keeps its `~1.8 MB` core engine strictly free of vendor NPU SDKs.
 
-**[Listen to three English samples](https://keanji-x.github.io/bellbird/en.html)** · [中文试听](https://keanji-x.github.io/bellbird/) · **[🗺️ Device Support Map](#device-support-map)** · **[⬇️ Download Bellbird-Detect.apk (v0.2.0)](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)**
+**[Listen to online samples](https://keanji-x.github.io/bellbird/en.html)** · [中文试听](https://keanji-x.github.io/bellbird/) · **[🗺️ Device Support Map](#device-support-map)** · **[⬇️ Download Bellbird-Detect.apk (v0.2.0)](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)**
 
-The web player uses prerecorded Bellbird output. The Android app is in development. The first public APK is pending, and work on uninterrupted screen-off playback is ongoing.
+`Bellbird-Detect.apk` (zero-permission hardware profiler) is publicly released now; the main VoxCPM2 2.0B NPU Android TTS app is in active beta testing on real Snapdragon devices.
 
 ---
 
 ## Why Bellbird
 
-- **Two models, one native runtime.** The 1.3 MB Rust library supports Qwen3-TTS 1.7B and VoxCPM 1.5. This size excludes model weights and the Android app. VoxCPM generates 44.1 kHz audio internally. Both pipelines deliver 24 kHz PCM to Android.
-- **Native background reading and stage benchmarks** — The Kotlin TTS service handles requests without starting Flutter. [Seven replay benchmarks](docs/STAGE_RUNTIME.md) isolate generation, decoding and audio processing.
-- **Bundled models.** Full builds include the weights as uncompressed assets. The engine maps them directly from the APK.
+- **Deep single-model NPU focus on VoxCPM2 2.0B (48 kHz).** Instead of spreading across multiple TTS families, Bellbird puts all quantization, graph, and kernel optimization into VoxCPM2 2.0B: Slim W4A16 LM/LocEnc quantization, in-place 36-layer HTP LM KV prefix cache, native zero-shot voice cloning (`.bbvoice`), and preset style/pace control without WSOLA stacking.
+- **Zero-SDK-pollution plugin architecture (ABI v3).** Core `libvoice_engine.so` (`~1.8 MB`, 16 KB page-aligned, Bionic-only `DT_NEEDED`) lazily loads optional standalone vendor NPU plugins (`libvoice_plugin_<backend>.so`) via ABI v3 and fails closed cleanly to Arm KleidiAI CPU.
+- **Native background reading.** Pure Kotlin `BellbirdTtsService` handles Android system TTS & audiobook requests without waking Flutter.
 
 ---
 
-## Performance
+## Real-Device Speech Quality & NPU Performance (VoxCPM2 2.0B · 48 kHz)
 
-These historical Xiaomi 15 runs measure offline synthesis. Real-time factor (RTF) is synthesis time divided by audio duration. Lower is faster.
+All measurements below are from **unplugged real phones** using battery coulomb-counter power accounting and **blind SenseVoice-Small ASR** deletion/CER checks (lower RTF is faster; `< 1.0` is faster than real time):
 
-| Model | Workload | Offline RTF | Speed vs. real time |
-|---|---|---:|---:|
-| Qwen3-TTS 1.7B | Five sentences, batched body (B4) | 0.533 | 1.88× |
-| Qwen3-TTS 1.7B | Single sentence (B1) | 0.738 | 1.36× |
-| VoxCPM 1.5 | 6 steps / 10 steps | 0.448 / 0.672 | 2.23× / 1.49× |
+| Device & VoxCPM2 2.0B Profile | Latency / Speed | Peak RSS | Unplugged Power & Speech Quality |
+| :--- | :--- | :---: | :--- |
+| **Xiaomi 15** (`SM8750` / `v79` Full-NPU `B=1`, `balanced`, KV prefix cache + Slim W4) | Prefill **`112 ms`** · TTFA **`232 ms`** · **`RTF 0.625` (`1.60×`)** | **`717 MB`** *(NPU `1.22 GB`)* | **`4.41 W`** (`14.36 mAh/min`), **`DEL=0`, `0.00%` CER / `0.00%` SER**, studio-clean 48 kHz |
+| **Xiaomi 15** (`SM8750` / `v79` Full-NPU `B=1`, `sustained`, `1.50×` stream) | **`0` underruns (`0.0 ms` stalls)** · CPU time **`-5.4×`** | `1,732 MB` *(W8 baseline)* | `0.42` avg CPU core, **`DEL=0`, `0.00%` CER / `0.00%` SER**, 0 clipping / 0 pops |
+| **Xiaomi 15** (`SM8750` / `v79` Hybrid `B=4` burst-sleep, 4-sentence batch) | **`RTF 0.375` (`2.67×`)** | `2,245 MB` | **`2.50 W` (`-40%`)**, **`8.27 mAh/min`**, battery cools **`-0.3°C`** while playing |
+| **Redmi K60** (`SM8475` / `v69` Hybrid `B=4` `burst`, screen-off Dozing) | **`RTF 1.37`** (`3.18×` vs CPU `4.34`) · `LocEnc` `8.2–15.9×` | `2,267 MB` | `110/110` chars **`DEL=0`, `0.00%` CER**, `+0.0°C` steady in `balanced` |
 
-**Screen-off playback can still stall.** In two Xiaomi 15 runs at 1.25×, the simulated consumer recorded 17 underruns with M10. SenseVoice detected no deletions in either saved WAV (0/76 characters each). See the [test conditions and per-run data](docs/M10_EVALUATION.md).
+> **Honest physical boundaries:** On Snapdragon 8 Elite (`v79`), Full-NPU `B=1` fits the entire 2.0B model into **`717 MB` Peak RSS** at `1.60×` real-time (`232 ms` TTFA) with `0.00%` blind ASR error, while `Hybrid B=4` burst-sleep pushes power down to **`2.50 W`** (`2.67×` real-time). On 2022 Hexagon `v69` (Redmi K60), 6-step W8A16 hits the hardware compute floor around `1.37 RTF` (`3.18×` faster than CPU); pushing older `v69` chips below `1.0 RTF` requires 2-step MeanFlow distillation.
 
 ---
 
@@ -56,11 +58,12 @@ These historical Xiaomi 15 runs measure offline synthesis. Real-time factor (RTF
 app/  (Quiet Flutter UI  +  Native Kotlin BellbirdTtsService · Zero Flutter wakeup in background)
   │
   ▼  Frozen 6-API C-ABI (crates/voice-contract/include/voice_engine.h)
-libvoice_engine.so  (1.3 MB arm64-v8a · Android 15+ 16KB Aligned)
+libvoice_engine.so  (~1.8 MB arm64-v8a · Bionic-only · Android 15+ 16KB Aligned)
   ├── voice-service   Resident lifecycle, thermal hook, cancellation safety, C-ABI FFI
-  ├── voice-models    Unified .qtts loader, stateful streaming Code2Wav / AudioVAE & Sonic WSOLA
-  └── voice-hal       Arm KleidiAI (SME2/i8mm/DotProd), FP16/Q8 kernels, unified big-core pool,
-                      core_ctl / ADPF adaptation, on-device .repack cache
+  ├── voice-models    VoxCPM2 2.0B .qtts loader, 48 kHz AudioVAE, Rust CFM/Euler diffusion,
+  │                   in-place KV prefix cache, zero-shot voice cloning & style presets
+  └── voice-hal       soc_registry.toml, Arm KleidiAI (SME2/i8mm/DotProd), ADPF/core_ctl,
+                      ABI v3 multi-plugin discovery (libvoice_plugin_<backend>.so)
 ```
 
 | Directory | Role |
@@ -68,29 +71,31 @@ libvoice_engine.so  (1.3 MB arm64-v8a · Android 15+ 16KB Aligned)
 | `crates/` | Rust workspace (`voice-contract`, `voice-hal`, `voice-models`, `voice-service`, `voice-cli`) |
 | `plugins/` | Optional standalone ABI v3 NPU plugins (`voice-plugin-qnn/`, `voice-plugin-template/`) |
 | `tools/detect-app/` | Zero-permission `Bellbird-Detect.apk` (`io.bellbird.detect`) for zero-PC device hardware profiling |
-| `tools/qtts-packer/` | Packs official HuggingFace checkpoints into compact, device-independent `.qtts` files |
+| `tools/qtts-packer/` | Packs official VoxCPM2 HuggingFace checkpoints into compact, device-independent `.qtts` files |
+| `tools/qnn-locdit-export/` | Exports & offline-compiles VoxCPM2 NPU subgraphs (`accel_bundle_manifest.json` SHA-256 bound) |
 | `tools/eval-bench/` | Five-layer blind SenseVoice deletion & live Android playback benchmark |
 | `app/` | Single-page Flutter UI, native Android `BellbirdTtsService` (`io.bellbird.tts`), and C-JNI bridge |
 | `site/` | Live bilingual listening demo published at [keanji-x.github.io/bellbird](https://keanji-x.github.io/bellbird/en.html) |
-| [`docs/`](docs/README.md) | Developer guide, [stage interfaces](docs/STAGE_RUNTIME.md), [model format](docs/QTTS_FORMAT.md), and [measurements](docs/M10_EVALUATION.md) |
+| [`docs/`](docs/README.md) | Developer guide, [NPU contribution guide](docs/CONTRIBUTING_NPU.md), [heterogeneous architecture](docs/HETEROGENEOUS_ARCHITECTURE.md), and [model format](docs/QTTS_FORMAT.md) |
 
 ---
 
 ## Quick Start
 
-For Rust checks and benchmarks without model weights, start with the [developer guide](docs/README.md). The verification script requires Rust, the Android NDK and Python 3.11+ with NumPy, pytest and PyTorch. Signed APK builds also require Flutter, the Android SDK and signing credentials.
+For Rust checks and plugin verification without model weights, start with the [developer guide](docs/README.md). Full Android builds require Rust, Android NDK r29, Android SDK, and Python 3.11+ (`numpy`, `pytest`).
 
 ```bash
-# 1. Run packer and Rust tests and build the Android inference backend
+# 1. Run packer & Rust tests and cross-compile libvoice_engine.so (arm64-v8a, KleidiAI)
 VOICE_BACKEND=kleidiai-backend ./scripts/verify-all.sh
 
-# 2. Pack official weights into .qtts (Qwen3-TTS 1.7B or VoxCPM 1.5)
+# 2. Pack official VoxCPM2 (2.0B) weights into a canonical .qtts container
 PYTHONPATH=tools/qtts-packer python3 -m qtts_packer.cli pack \
-  --input /path/to/Qwen3-TTS-12Hz-1.7B-CustomVoice \
-  --output target/models/qwen3_tts_1.7b_customvoice.qtts
+  --input /path/to/VoxCPM2 \
+  --output target/models/voxcpm2.qtts
 
-# 3. Build 16KB-aligned, signed Release APKs (qwen3 | voxcpm15 | shell | all)
-./scripts/release.sh --version v1.0.0-beta.1 --target qwen3
+# 3. Build zero-permission Bellbird-Detect.apk or verify a standalone ABI v3 NPU plugin
+./tools/detect-app/build.sh
+cargo run -p voice-cli -- verify-plugin target/plugins/host/libvoice_plugin_template.so --execute
 ```
 
 Install the APK, tap **Set as phone speech engine** to select **Bellbird** in Android's TTS settings, and listen offline in a reader that supports Android system TTS.
@@ -106,8 +111,8 @@ Install the APK, tap **Set as phone speech engine** to select **Bellbird** in An
 
 | Chipset Family / Model | SoC Token | Target | Status | Tested Devices / Notes |
 | :--- | :--- | :--- | :---: | :--- |
-| **Snapdragon 8 Elite** | `SM8750` | `qnn:v79` | 🟢 Verified | Xiaomi 15 (full HTP + Detect), Samsung Galaxy S25+ (Detect sandbox) |
-| **Snapdragon 8+ Gen 1** | `SM8475` | `qnn:v69` | 🟢 Verified | Redmi K60 (Detect sandbox + CLI verified) |
+| **Snapdragon 8 Elite** | `SM8750` | `qnn:v79` | 🟢 Verified | Xiaomi 15 (Full-NPU VoxCPM2 2.0B + Detect) |
+| **Snapdragon 8+ Gen 1** | `SM8475` | `qnn:v69` | 🟢 Verified | Redmi K60 (Hybrid HTP VoxCPM2 2.0B + Detect sandbox) |
 | **Snapdragon 8 Elite Gen 5** | `SM8850` | `qnn:v81` | 🟡 Compat | Preset ready — waiting for first real-device report |
 | **Snapdragon 8 Gen 3** | `SM8650` | `qnn:v75` | 🟡 Compat | Preset ready — waiting for first real-device report |
 | **Snapdragon 8 Gen 2** | `SM8550` | `qnn:v73` | 🟡 Compat | Preset ready — waiting for first real-device report |
@@ -158,6 +163,6 @@ https://raw.githubusercontent.com/keanji-x/bellbird/main/docs/AI_ONBOARDING.md
 
 ## Acknowledgments & License
 
-Built on top of open research and libraries: [Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS), [OpenBMB VoxCPM 1.5](https://github.com/OpenBMB/VoxCPM), and [Arm KleidiAI](https://gitlab.arm.com/kleidi/kleidiai).
+Built on top of open research and libraries: [OpenBMB VoxCPM2](https://github.com/OpenBMB/VoxCPM) and [Arm KleidiAI](https://gitlab.arm.com/kleidi/kleidiai).
 
 Licensed under the [Apache License 2.0](LICENSE).

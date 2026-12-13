@@ -2,7 +2,7 @@
 
 **简体中文** · [English](CONTRIBUTING_NPU.md)
 
-Bellbird 核心引擎 `libvoice_engine.so`（`~1.7 MB`）严守**零厂商 NPU SDK 污染**原则，将多设备与跨厂商加速支持拆分为**三级渐进式贡献通道**——即使没有电脑或 ADB，只要有一台安卓手机就能参与贡献。
+Bellbird 当前聚焦于 **2.0B VoxCPM2（48 kHz）** 模型的端侧 NPU 深度优化，核心引擎 `libvoice_engine.so`（`~1.8 MB`）严守**零厂商 NPU SDK 污染**原则，将多设备与跨厂商加速支持拆分为**三级渐进式贡献通道**——即使没有电脑或 ADB，只要有一台安卓手机就能参与贡献。
 
 > **🤖 懒人模式（直接扔给 AI 帮你做）：** 不想自己翻教程、装 ADB 或研究配置？直接把 [`docs/AI_ONBOARDING.zh-CN.md`](AI_ONBOARDING.zh-CN.md)（raw 链接：`https://raw.githubusercontent.com/keanji-x/bellbird/main/docs/AI_ONBOARDING.zh-CN.md`）扔给任意 AI（豆包 / DeepSeek / ChatGPT / Claude / Cursor / Claude Code / Codex / Antigravity），AI 会全程带你一步步做完！如果 AI 打不开链接，点开手册复制全文发给它即可。
 
