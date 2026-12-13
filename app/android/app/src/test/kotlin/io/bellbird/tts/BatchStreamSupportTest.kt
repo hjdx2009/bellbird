@@ -201,6 +201,7 @@ class BatchStreamSupportTest {
 
     private fun baseRawRequest(
         items: List<RawBatchItem> = listOf(RawBatchItem(1, "t1", "你好世界。", "")),
+        voiceId: String = "voxcpm_default",
         speechRate: Double = 1.0,
         stylePresetId: String = "",
         controlPrompt: String = "",
@@ -209,7 +210,7 @@ class BatchStreamSupportTest {
         detectPauses: Boolean = false,
     ) = RawBatchRequest(
         sessionId = "s1",
-        voiceId = "voxcpm_default",
+        voiceId = voiceId,
         speechRate = speechRate,
         stylePresetId = stylePresetId,
         controlPrompt = controlPrompt,
@@ -385,5 +386,328 @@ class BatchStreamSupportTest {
             fullPauses,
             chunkedPauses,
         )
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Designed-voice baked prompt suppression & preset-only voiceId resolution
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun toBatchStylePresetMeta_exposesEmptyDeliveryControlForDesignedAndPreservesClonesAndBuiltins() {
+        val designedEntry = StylePresetEntry(
+            id = "role1",
+            displayName = "低沉旁白",
+            controlPrompt = " (沉稳低声) ",
+            description = "设计角色",
+            isCustom = true,
+            sourceId = "custom_0123456789abcdef",
+            sourceIsDesigned = true,
+        )
+        val cloneEntry = StylePresetEntry(
+            id = "clone1",
+            displayName = "克隆主播",
+            controlPrompt = "沉稳低声",
+            description = "克隆角色",
+            isCustom = true,
+            sourceId = "custom_fedcba9876543210",
+            sourceIsDesigned = false,
+        )
+        val builtinEntry = StylePresetEntry(
+            id = "fast_crisp",
+            displayName = "紧凑利落",
+            controlPrompt = "语速很快，紧凑利落",
+            description = "",
+            isCustom = false,
+        )
+
+        assertNull(VoicePreferences.effectiveDeliveryPrompt(designedEntry))
+        assertEquals("沉稳低声", VoicePreferences.effectiveDeliveryPrompt(cloneEntry))
+        assertEquals("语速很快，紧凑利落", VoicePreferences.effectiveDeliveryPrompt(builtinEntry))
+
+        val designedMeta = designedEntry.toBatchStylePresetMeta()
+        assertEquals("", designedMeta.deliveryPrompt)
+        assertEquals("custom_0123456789abcdef", designedMeta.sourceId)
+        assertTrue(designedMeta.sourceIsDesigned)
+        assertEquals("沉稳低声", designedMeta.bakedPrompt)
+
+        val cloneMeta = cloneEntry.toBatchStylePresetMeta()
+        assertEquals("沉稳低声", cloneMeta.deliveryPrompt)
+        assertEquals("custom_fedcba9876543210", cloneMeta.sourceId)
+        assertFalse(cloneMeta.sourceIsDesigned)
+        assertNull(cloneMeta.bakedPrompt)
+
+        val builtinMeta = builtinEntry.toBatchStylePresetMeta()
+        assertEquals("语速很快，紧凑利落", builtinMeta.deliveryPrompt)
+        assertNull(builtinMeta.sourceId)
+        assertFalse(builtinMeta.sourceIsDesigned)
+        assertNull(builtinMeta.bakedPrompt)
+    }
+
+    @Test
+    fun validator_designedRoleSuppressesBakedPromptRoundTripAndResolvesPresetVoiceId() {
+        val designedVoiceId = "custom_0123456789abcdef"
+        val cloneVoiceId = "custom_fedcba9876543210"
+        val designedMeta = BatchStylePresetMeta(
+            id = "role1",
+            deliveryPrompt = "",
+            sourceId = designedVoiceId,
+            sourceIsDesigned = true,
+            bakedPrompt = "沉稳低声",
+        )
+        val cloneMeta = BatchStylePresetMeta(
+            id = "clone1",
+            deliveryPrompt = "沉稳低声",
+            sourceId = cloneVoiceId,
+            sourceIsDesigned = false,
+            bakedPrompt = null,
+        )
+        val knownPresets = mapOf(
+            "natural" to BatchStylePresetMeta(id = "natural", deliveryPrompt = ""),
+            "role1" to designedMeta,
+            "clone1" to cloneMeta,
+        )
+
+        // 1. Preset-only with blank voiceId -> resolves voiceId to role1's sourceId and suppresses control.
+        val presetOnly = (BatchStreamValidator.validate(
+            raw = baseRawRequest(voiceId = "", stylePresetId = "role1"),
+            knownPresets = knownPresets,
+            extractSpokenText = ::simpleSpoken,
+        ) as BatchValidationResult.Valid).request
+        assertEquals(designedVoiceId, presetOnly.voiceId)
+        assertNull(presetOnly.items[0].effectiveControl)
+
+        // 2. Echoing baked prompt in session controlPrompt -> suppressed to null.
+        val echoedSession = (BatchStreamValidator.validate(
+            raw = baseRawRequest(voiceId = designedVoiceId, controlPrompt = " (沉稳低声) "),
+            knownPresets = knownPresets,
+            extractSpokenText = ::simpleSpoken,
+        ) as BatchValidationResult.Valid).request
+        assertNull(echoedSession.items[0].effectiveControl)
+
+        // 3. Echoing baked prompt in items[0].style -> suppressed to null, and B=4 wave groups with style="".
+        val echoedItem = (BatchStreamValidator.validate(
+            raw = baseRawRequest(
+                voiceId = designedVoiceId,
+                items = listOf(
+                    RawBatchItem(1, "a", "第一句", "沉稳低声"),
+                    RawBatchItem(2, "b", "第二句", ""),
+                ),
+            ),
+            knownPresets = knownPresets,
+            extractSpokenText = ::simpleSpoken,
+        ) as BatchValidationResult.Valid).request
+        assertNull(echoedItem.items[0].effectiveControl)
+        assertNull(echoedItem.items[1].effectiveControl)
+        assertEquals(0..1, BatchStreamValidator.planNextBatch4Wave(echoedItem.items, 0, 4))
+
+        // 4. Distinct delivery instruction on designed voice -> preserved in session and per-item style.
+        val distinctSession = (BatchStreamValidator.validate(
+            raw = baseRawRequest(voiceId = designedVoiceId, controlPrompt = "语速轻快"),
+            knownPresets = knownPresets,
+            extractSpokenText = ::simpleSpoken,
+        ) as BatchValidationResult.Valid).request
+        assertEquals("语速轻快", distinctSession.items[0].effectiveControl)
+
+        val distinctItem = (BatchStreamValidator.validate(
+            raw = baseRawRequest(
+                voiceId = designedVoiceId,
+                items = listOf(
+                    RawBatchItem(1, "a", "第一句", "语速轻快"),
+                    RawBatchItem(2, "b", "第二句", "沉稳低声"),
+                ),
+            ),
+            knownPresets = knownPresets,
+            extractSpokenText = ::simpleSpoken,
+        ) as BatchValidationResult.Valid).request
+        assertEquals("语速轻快", distinctItem.items[0].effectiveControl)
+        assertNull(distinctItem.items[1].effectiveControl)
+        assertEquals(0..0, BatchStreamValidator.planNextBatch4Wave(distinctItem.items, 0, 4))
+
+        // 5. Cloned role (sourceIsDesigned=false) preserves "沉稳低声" in preset, session, and item style.
+        val clonePresetOnly = (BatchStreamValidator.validate(
+            raw = baseRawRequest(voiceId = "", stylePresetId = "clone1"),
+            knownPresets = knownPresets,
+            extractSpokenText = ::simpleSpoken,
+        ) as BatchValidationResult.Valid).request
+        assertEquals(cloneVoiceId, clonePresetOnly.voiceId)
+        assertEquals("沉稳低声", clonePresetOnly.items[0].effectiveControl)
+
+        val cloneSession = (BatchStreamValidator.validate(
+            raw = baseRawRequest(voiceId = cloneVoiceId, controlPrompt = "沉稳低声"),
+            knownPresets = knownPresets,
+            extractSpokenText = ::simpleSpoken,
+        ) as BatchValidationResult.Valid).request
+        assertEquals("沉稳低声", cloneSession.items[0].effectiveControl)
+
+        val cloneItem = (BatchStreamValidator.validate(
+            raw = baseRawRequest(
+                voiceId = cloneVoiceId,
+                items = listOf(RawBatchItem(1, "a", "第一句", "沉稳低声")),
+            ),
+            knownPresets = knownPresets,
+            extractSpokenText = ::simpleSpoken,
+        ) as BatchValidationResult.Valid).request
+        assertEquals("沉稳低声", cloneItem.items[0].effectiveControl)
+
+        // 6. Post-resolveVoiceId suppression when raw.voiceId was blank and later resolved to a designed default voice.
+        val blankVoiceRaw = (BatchStreamValidator.validate(
+            raw = baseRawRequest(
+                voiceId = "",
+                items = listOf(
+                    RawBatchItem(1, "a", "第一句", "沉稳低声"),
+                    RawBatchItem(2, "b", "第二句", ""),
+                    RawBatchItem(3, "c", "第三句", "语速轻快"),
+                ),
+            ),
+            knownPresets = knownPresets,
+            extractSpokenText = ::simpleSpoken,
+        ) as BatchValidationResult.Valid).request
+        assertEquals("", blankVoiceRaw.voiceId)
+        assertEquals("沉稳低声", blankVoiceRaw.items[0].effectiveControl)
+
+        val afterResolve = BatchStreamValidator.suppressBakedDesignedPrompts(
+            items = blankVoiceRaw.items,
+            resolvedVoiceId = designedVoiceId,
+            knownPresets = knownPresets.values,
+        )
+        assertNull(afterResolve[0].effectiveControl)
+        assertNull(afterResolve[1].effectiveControl)
+        assertEquals("语速轻快", afterResolve[2].effectiveControl)
+        assertEquals(0..1, BatchStreamValidator.planNextBatch4Wave(afterResolve, 0, 4))
+
+        // Resolving to a non-designed voice keeps "沉稳低声" untouched.
+        val afterResolveClone = BatchStreamValidator.suppressBakedDesignedPrompts(
+            items = blankVoiceRaw.items,
+            resolvedVoiceId = cloneVoiceId,
+            knownPresets = knownPresets.values,
+        )
+        assertEquals("沉稳低声", afterResolveClone[0].effectiveControl)
+    }
+
+    @Test
+    fun resolvePreviewStartRequest_handlesPresetVoiceIdAndBakedPromptSuppression() {
+        val designedVoiceId = "custom_0123456789abcdef"
+        val cloneVoiceId = "custom_fedcba9876543210"
+        val allPresets = listOf(
+            StylePresetEntry(
+                id = "natural",
+                displayName = "标准自然",
+                controlPrompt = "",
+                isCustom = false,
+            ),
+            StylePresetEntry(
+                id = "role_designed",
+                displayName = "低沉旁白",
+                controlPrompt = "沉稳低声",
+                isCustom = true,
+                sourceId = designedVoiceId,
+                sourceIsDesigned = true,
+            ),
+            StylePresetEntry(
+                id = "role_clone",
+                displayName = "克隆主播",
+                controlPrompt = "沉稳低声",
+                isCustom = true,
+                sourceId = cloneVoiceId,
+                sourceIsDesigned = false,
+            ),
+        )
+
+        // 1. Preset-only with blank/null voiceId resolves to the non-active role's sourceId.
+        val designedPresetRes = resolvePreviewStartRequest(
+            requestedVoiceId = null,
+            defaultVoiceId = "voxcpm_default",
+            explicitPrompt = null,
+            stylePresetId = "role_designed",
+            voiceDesign = false,
+            allPresets = allPresets,
+        ) as PreviewStartResolution.Ready
+        assertEquals(designedVoiceId, designedPresetRes.voiceId)
+        assertEquals("", designedPresetRes.controlPromptOverride)
+        assertFalse(designedPresetRes.voiceDesign)
+
+        val clonePresetRes = resolvePreviewStartRequest(
+            requestedVoiceId = "   ",
+            defaultVoiceId = "voxcpm_default",
+            explicitPrompt = null,
+            stylePresetId = "role_clone",
+            voiceDesign = false,
+            allPresets = allPresets,
+        ) as PreviewStartResolution.Ready
+        assertEquals(cloneVoiceId, clonePresetRes.voiceId)
+        assertEquals("沉稳低声", clonePresetRes.controlPromptOverride)
+        assertFalse(clonePresetRes.voiceDesign)
+
+        // 2. Built-in preset with empty sourceId falls back to defaultVoiceId.
+        val builtinPresetRes = resolvePreviewStartRequest(
+            requestedVoiceId = null,
+            defaultVoiceId = "voxcpm_default",
+            explicitPrompt = null,
+            stylePresetId = "natural",
+            voiceDesign = false,
+            allPresets = allPresets,
+        ) as PreviewStartResolution.Ready
+        assertEquals("voxcpm_default", builtinPresetRes.voiceId)
+        assertEquals("", builtinPresetRes.controlPromptOverride)
+
+        // 3. Unknown preset returns UnknownPreset.
+        val unknownRes = resolvePreviewStartRequest(
+            requestedVoiceId = null,
+            defaultVoiceId = "voxcpm_default",
+            explicitPrompt = null,
+            stylePresetId = "missing_preset",
+            voiceDesign = false,
+            allPresets = allPresets,
+        )
+        assertEquals(PreviewStartResolution.UnknownPreset("missing_preset"), unknownRes)
+
+        // 4. Explicit prompt matching baked designed prompt with voiceDesign=false -> suppressed to "".
+        val echoedExplicit = resolvePreviewStartRequest(
+            requestedVoiceId = designedVoiceId,
+            defaultVoiceId = "voxcpm_default",
+            explicitPrompt = " (沉稳低声) ",
+            stylePresetId = null,
+            voiceDesign = false,
+            allPresets = allPresets,
+        ) as PreviewStartResolution.Ready
+        assertEquals(designedVoiceId, echoedExplicit.voiceId)
+        assertEquals("", echoedExplicit.controlPromptOverride)
+        assertFalse(echoedExplicit.voiceDesign)
+
+        // 5. Explicit distinct delivery prompt on designed voice -> preserved.
+        val distinctExplicit = resolvePreviewStartRequest(
+            requestedVoiceId = designedVoiceId,
+            defaultVoiceId = "voxcpm_default",
+            explicitPrompt = "语速轻快",
+            stylePresetId = null,
+            voiceDesign = false,
+            allPresets = allPresets,
+        ) as PreviewStartResolution.Ready
+        assertEquals("语速轻快", distinctExplicit.controlPromptOverride)
+        assertFalse(distinctExplicit.voiceDesign)
+
+        // 6. Explicit prompt with voiceDesign=true -> kept intact even if text matches a saved role.
+        val voiceDesignExplicit = resolvePreviewStartRequest(
+            requestedVoiceId = designedVoiceId,
+            defaultVoiceId = "voxcpm_default",
+            explicitPrompt = "沉稳低声",
+            stylePresetId = null,
+            voiceDesign = true,
+            allPresets = allPresets,
+        ) as PreviewStartResolution.Ready
+        assertEquals("沉稳低声", voiceDesignExplicit.controlPromptOverride)
+        assertTrue(voiceDesignExplicit.voiceDesign)
+
+        // 7. Explicit prompt on cloned role -> preserved.
+        val cloneExplicit = resolvePreviewStartRequest(
+            requestedVoiceId = cloneVoiceId,
+            defaultVoiceId = "voxcpm_default",
+            explicitPrompt = "沉稳低声",
+            stylePresetId = null,
+            voiceDesign = false,
+            allPresets = allPresets,
+        ) as PreviewStartResolution.Ready
+        assertEquals("沉稳低声", cloneExplicit.controlPromptOverride)
+        assertFalse(cloneExplicit.voiceDesign)
     }
 }

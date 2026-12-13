@@ -221,44 +221,43 @@ class MainActivity : FlutterActivity() {
                     "openHyperOsBatterySettings" -> result.success(openHyperOsBatterySettings())
                     "openHyperOsAutoStartSettings" -> result.success(launchFirstResolvable(autoStartIntents()))
                     "startPreview" -> {
-                        val voiceId = call.argument<String>("voiceId")
-                            ?: VoicePreferences.getDefaultVoiceId(applicationContext)
                         val text = call.argument<String>("text") ?: ""
                         val rate = call.argument<Double>("speechRate")?.toFloat() ?: 1.0f
                         val startProgress = call.argument<Double>("startProgress") ?: 0.0
                         val requestId = call.argument<Number>("requestId")?.toLong() ?: 0L
                         val explicitPrompt = call.argument<String>("controlPrompt")
-                        val presetId = call.argument<String>("stylePresetId")?.trim()
+                        val presetId = call.argument<String>("stylePresetId")
                         val voiceDesign = call.argument<Boolean>("voiceDesign") == true
-                        if (explicitPrompt != null || presetId.isNullOrEmpty()) {
-                            previewPlayer.start(
-                                voiceId = voiceId,
-                                text = text,
-                                speechRate = rate,
-                                startProgress = startProgress,
-                                requestId = requestId,
-                                controlPromptOverride = explicitPrompt,
+                        val allPresets = VoicePreferences.listAllStylePresets(
+                            applicationContext,
+                            EngineBridge.listBuiltinStylePresets(),
+                        )
+                        when (
+                            val resolved = resolvePreviewStartRequest(
+                                requestedVoiceId = call.argument<String>("voiceId"),
+                                defaultVoiceId = VoicePreferences.getDefaultVoiceId(applicationContext),
+                                explicitPrompt = explicitPrompt,
+                                stylePresetId = presetId,
                                 voiceDesign = voiceDesign,
+                                allPresets = allPresets,
                             )
-                            result.success(null)
-                        } else {
-                            val match = VoicePreferences.findStylePresetById(
-                                applicationContext,
-                                presetId,
-                                EngineBridge.listBuiltinStylePresets(),
-                            )
-                            if (match == null) {
-                                result.error("UNKNOWN_PRESET", "Unknown style preset: $presetId", null)
-                            } else {
+                        ) {
+                            is PreviewStartResolution.UnknownPreset -> {
+                                result.error(
+                                    "UNKNOWN_PRESET",
+                                    "Unknown style preset: ${resolved.presetId}",
+                                    null,
+                                )
+                            }
+                            is PreviewStartResolution.Ready -> {
                                 previewPlayer.start(
-                                    voiceId = voiceId,
+                                    voiceId = resolved.voiceId,
                                     text = text,
                                     speechRate = rate,
                                     startProgress = startProgress,
                                     requestId = requestId,
-                                    controlPromptOverride =
-                                        VoicePreferences.effectiveDeliveryPrompt(match) ?: "",
-                                    voiceDesign = false,
+                                    controlPromptOverride = resolved.controlPromptOverride,
+                                    voiceDesign = resolved.voiceDesign,
                                 )
                                 result.success(null)
                             }

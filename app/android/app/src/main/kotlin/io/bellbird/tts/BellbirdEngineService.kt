@@ -181,7 +181,7 @@ class BellbirdEngineService : Service() {
                     JSONObject()
                         .put("id", p.id)
                         .put("displayName", p.displayName)
-                        .put("controlPrompt", p.controlPrompt)
+                        .put("controlPrompt", VoicePreferences.effectiveDeliveryPrompt(p) ?: "")
                         .put("description", p.description)
                         .put("isCustom", p.isCustom)
                 )
@@ -274,13 +274,13 @@ class BellbirdEngineService : Service() {
                 return null
             }
 
-            val presetPrompts = listStylePresetsSafe().associate {
-                it.id to (VoicePreferences.effectiveDeliveryPrompt(it) ?: "")
+            val knownPresets = listStylePresetsSafe().associate {
+                it.id to it.toBatchStylePresetMeta()
             }
             val validated = when (
                 val res = BatchStreamValidator.validate(
                     raw = rawRequest,
-                    knownPresetPrompts = presetPrompts,
+                    knownPresets = knownPresets,
                     extractSpokenText = { text -> spokenText(text) },
                 )
             ) {
@@ -586,6 +586,11 @@ class BellbirdEngineService : Service() {
             if (isSessionStopped(session)) return
 
             val resolvedVoice = resolveVoiceId(request.voiceId)
+            val resolvedItems = BatchStreamValidator.suppressBakedDesignedPrompts(
+                items = request.items,
+                resolvedVoiceId = resolvedVoice,
+                knownPresets = listStylePresetsSafe().map { it.toBatchStylePresetMeta() },
+            )
             // Note: `request.warmupVoiceFirst` is preserved in the parsed AIDL v1 payload for
             // backward compatibility, but is a no-op here because the Rust engine deterministically
             // anchors & persists built-in voices before sentence #0 (and custom voices load from
@@ -608,11 +613,11 @@ class BellbirdEngineService : Service() {
 
             ParcelFileDescriptor.AutoCloseOutputStream(session.pipe).use { pipeOut ->
                 var itemIdx = 0
-                while (itemIdx < request.items.size) {
+                while (itemIdx < resolvedItems.size) {
                     if (isSessionStopped(session)) return
                     renewWakeLock(wakeLock)
 
-                    val currentItem = request.items[itemIdx]
+                    val currentItem = resolvedItems[itemIdx]
                     if (currentItem.spokenText.isEmpty()) {
                         val startSample = totalSamplesWritten
                         safeCallback {
@@ -641,7 +646,7 @@ class BellbirdEngineService : Service() {
                         BatchMode.AUTO -> session.runway.hasRunwayForBatch4()
                     }
                     val waveRange = if (allowBatch4Now) {
-                        BatchStreamValidator.planNextBatch4Wave(request.items, itemIdx, 4)
+                        BatchStreamValidator.planNextBatch4Wave(resolvedItems, itemIdx, 4)
                     } else {
                         IntRange.EMPTY
                     }
@@ -649,7 +654,7 @@ class BellbirdEngineService : Service() {
                     if (waveRange.count() >= 2) {
                         val waveStart = waveRange.first
                         val waveEndExclusive = waveRange.last + 1
-                        val waveItems = request.items.subList(waveStart, waveEndExclusive)
+                        val waveItems = resolvedItems.subList(waveStart, waveEndExclusive)
                         val waveTexts = Array(waveItems.size) { i -> waveItems[i].spokenText }
                         val waveControl = if (supportsStyle) waveItems[0].effectiveControl else null
                         val waveRate = resolveEffectiveSpeechRate(
@@ -713,7 +718,7 @@ class BellbirdEngineService : Service() {
                                     )
                                 }
                                 val globalIdx = waveStart + localIdx
-                                if (interItemSilence != null && globalIdx < request.items.lastIndex && samples > 0L) {
+                                if (interItemSilence != null && globalIdx < resolvedItems.lastIndex && samples > 0L) {
                                     try {
                                         pipeOut.write(interItemSilence)
                                         totalSamplesWritten += pauseSamples
@@ -916,7 +921,7 @@ class BellbirdEngineService : Service() {
                         )
                     }
 
-                    if (interItemSilence != null && itemIdx < request.items.lastIndex && uttSamples > 0L) {
+                    if (interItemSilence != null && itemIdx < resolvedItems.lastIndex && uttSamples > 0L) {
                         try {
                             pipeOut.write(interItemSilence)
                             totalSamplesWritten += pauseSamples

@@ -354,6 +354,124 @@ internal data class ValidatedBatchRequest(
     val items: List<ValidatedBatchItem>,
 )
 
+internal data class BatchStylePresetMeta(
+    val id: String,
+    val deliveryPrompt: String,
+    val sourceId: String? = null,
+    val sourceIsDesigned: Boolean = false,
+    val bakedPrompt: String? = null,
+)
+
+internal fun StylePresetEntry.toBatchStylePresetMeta(): BatchStylePresetMeta {
+    val cleanSource = sourceId.trim().takeIf { it.isNotEmpty() }
+    val isDesigned = sourceIsDesigned && cleanSource != null
+    return BatchStylePresetMeta(
+        id = id,
+        deliveryPrompt = VoicePreferences.effectiveDeliveryPrompt(this) ?: "",
+        sourceId = cleanSource,
+        sourceIsDesigned = isDesigned,
+        bakedPrompt = if (isDesigned) {
+            VoicePreferences.sanitizeControlPrompt(controlPrompt).takeIf { it.isNotEmpty() }
+        } else {
+            null
+        },
+    )
+}
+
+internal sealed class PreviewStartResolution {
+    data class Ready(
+        val voiceId: String,
+        val controlPromptOverride: String?,
+        val voiceDesign: Boolean,
+    ) : PreviewStartResolution()
+
+    data class UnknownPreset(val presetId: String) : PreviewStartResolution()
+}
+
+/**
+ * Pure voiceId + delivery-control resolution for `MainActivity.startPreview`:
+ * - Preset-only requests prefer `match.sourceId` when `requestedVoiceId` is null/blank so
+ *   non-active saved roles (cloned or designed) do not silently fall back to the global default.
+ * - Saved Voice-Designed roles (`sourceIsDesigned && sourceId.isNotEmpty()`) suppress re-applying
+ *   their baked design prompt when `voiceDesign == false` (both via preset lookup and when echoed
+ *   in `explicitPrompt`), while preserving distinct delivery instructions and `voiceDesign == true`.
+ */
+internal fun resolvePreviewStartRequest(
+    requestedVoiceId: String?,
+    defaultVoiceId: String,
+    explicitPrompt: String?,
+    stylePresetId: String?,
+    voiceDesign: Boolean,
+    allPresets: List<StylePresetEntry>,
+    sanitizeControl: (String?) -> String = { VoicePreferences.sanitizeControlPrompt(it) },
+): PreviewStartResolution {
+    val cleanRequestedVoice = requestedVoiceId?.trim().orEmpty()
+    val cleanPresetId = stylePresetId?.trim().orEmpty()
+    val matchedPreset = if (cleanPresetId.isNotEmpty()) {
+        allPresets.firstOrNull { it.id == cleanPresetId }
+    } else {
+        null
+    }
+
+    if (explicitPrompt == null && cleanPresetId.isNotEmpty()) {
+        if (matchedPreset == null) {
+            return PreviewStartResolution.UnknownPreset(cleanPresetId)
+        }
+        val resolvedVoiceId = cleanRequestedVoice.ifEmpty {
+            matchedPreset.sourceId.trim().ifEmpty { defaultVoiceId }
+        }
+        val delivery = VoicePreferences.effectiveDeliveryPrompt(matchedPreset).orEmpty()
+        val effectivePrompt = if (
+            delivery.isNotEmpty() &&
+            isBakedDesignedPromptForVoice(resolvedVoiceId, delivery, allPresets, sanitizeControl)
+        ) {
+            ""
+        } else {
+            delivery
+        }
+        return PreviewStartResolution.Ready(
+            voiceId = resolvedVoiceId,
+            controlPromptOverride = effectivePrompt,
+            voiceDesign = false,
+        )
+    }
+
+    val resolvedVoiceId = cleanRequestedVoice.ifEmpty {
+        matchedPreset?.sourceId?.trim()?.takeIf { it.isNotEmpty() } ?: defaultVoiceId
+    }
+    val resolvedPrompt = if (
+        explicitPrompt != null &&
+        !voiceDesign &&
+        isBakedDesignedPromptForVoice(resolvedVoiceId, explicitPrompt, allPresets, sanitizeControl)
+    ) {
+        ""
+    } else {
+        explicitPrompt
+    }
+    return PreviewStartResolution.Ready(
+        voiceId = resolvedVoiceId,
+        controlPromptOverride = resolvedPrompt,
+        voiceDesign = voiceDesign,
+    )
+}
+
+private fun isBakedDesignedPromptForVoice(
+    resolvedVoiceId: String,
+    prompt: String,
+    allPresets: List<StylePresetEntry>,
+    sanitizeControl: (String?) -> String,
+): Boolean {
+    val cleanVoice = resolvedVoiceId.trim()
+    if (cleanVoice.isEmpty()) return false
+    val cleanPrompt = sanitizeControl(prompt)
+    if (cleanPrompt.isEmpty()) return false
+    return allPresets.any { entry ->
+        entry.sourceIsDesigned &&
+            entry.sourceId.trim() == cleanVoice &&
+            sanitizeControl(entry.controlPrompt) == cleanPrompt
+    }
+}
+
 internal sealed class BatchValidationResult {
     data class Valid(val request: ValidatedBatchRequest) : BatchValidationResult()
     data class Invalid(val errorCode: Int, val message: String) : BatchValidationResult()
@@ -363,6 +481,21 @@ internal object BatchStreamValidator {
     fun validate(
         raw: RawBatchRequest,
         knownPresetPrompts: Map<String, String>,
+        sanitizeControl: (String?) -> String = { VoicePreferences.sanitizeControlPrompt(it) },
+        extractSpokenText: (String) -> String,
+    ): BatchValidationResult = validate(
+        raw = raw,
+        knownPresets = knownPresetPrompts.mapValues { (id, prompt) ->
+            BatchStylePresetMeta(id = id, deliveryPrompt = prompt)
+        },
+        sanitizeControl = sanitizeControl,
+        extractSpokenText = extractSpokenText,
+    )
+
+    @JvmName("validateWithPresetMeta")
+    fun validate(
+        raw: RawBatchRequest,
+        knownPresets: Map<String, BatchStylePresetMeta>,
         sanitizeControl: (String?) -> String = { VoicePreferences.sanitizeControlPrompt(it) },
         extractSpokenText: (String) -> String,
     ): BatchValidationResult {
@@ -403,14 +536,22 @@ internal object BatchStreamValidator {
         val sessionControl: String? = if (explicitControl.isNotEmpty()) {
             sanitizeControl(explicitControl).ifEmpty { null }
         } else if (presetId.isNotEmpty()) {
-            val presetPrompt = knownPresetPrompts[presetId]
+            val presetMeta = knownPresets[presetId]
                 ?: return BatchValidationResult.Invalid(
                     BatchStreamLimits.ERR_INVALID_REQUEST,
                     "Unknown stylePresetId: $presetId",
                 )
-            sanitizeControl(presetPrompt).ifEmpty { null }
+            sanitizeControl(presetMeta.deliveryPrompt).ifEmpty { null }
         } else {
             null
+        }
+
+        val effectiveVoiceId = raw.voiceId.trim().ifEmpty {
+            if (presetId.isNotEmpty()) {
+                knownPresets[presetId]?.sourceId?.trim().orEmpty()
+            } else {
+                ""
+            }
         }
 
         var totalChars = 0
@@ -433,8 +574,9 @@ internal object BatchStreamValidator {
 
             val itemStyle = item.style.trim()
             val effectiveControl: String? = if (itemStyle.isNotEmpty()) {
-                if (knownPresetPrompts.containsKey(itemStyle)) {
-                    sanitizeControl(knownPresetPrompts[itemStyle]).ifEmpty { null }
+                val itemPreset = knownPresets[itemStyle]
+                if (itemPreset != null) {
+                    sanitizeControl(itemPreset.deliveryPrompt).ifEmpty { null }
                 } else {
                     sanitizeControl(itemStyle).ifEmpty { null }
                 }
@@ -453,18 +595,62 @@ internal object BatchStreamValidator {
             )
         }
 
+        val finalItems = if (effectiveVoiceId.isNotBlank()) {
+            suppressBakedDesignedPrompts(
+                items = validatedItems,
+                resolvedVoiceId = effectiveVoiceId,
+                knownPresets = knownPresets.values,
+                sanitizeControl = sanitizeControl,
+            )
+        } else {
+            validatedItems
+        }
+
         return BatchValidationResult.Valid(
             ValidatedBatchRequest(
                 sessionId = raw.sessionId,
-                voiceId = raw.voiceId,
+                voiceId = effectiveVoiceId,
                 speechRate = clampedRate,
                 interItemPauseMs = raw.interItemPauseMs.coerceIn(0, BatchStreamLimits.MAX_INTER_ITEM_PAUSE_MS),
                 detectPauses = raw.detectPauses,
                 batchMode = batchMode,
                 warmupVoiceFirst = raw.warmupVoiceFirst,
-                items = validatedItems,
+                items = finalItems,
             )
         )
+    }
+
+    /**
+     * Suppresses [ValidatedBatchItem.effectiveControl] to `null` ONLY when it matches a baked
+     * Voice-Design description already embedded in [resolvedVoiceId]'s acoustic anchor
+     * (`sourceIsDesigned == true && sourceId == resolvedVoiceId`). Distinct delivery instructions
+     * on that designed voice and all prompts on cloned voices (`sourceIsDesigned == false`) are
+     * preserved untouched.
+     */
+    fun suppressBakedDesignedPrompts(
+        items: List<ValidatedBatchItem>,
+        resolvedVoiceId: String,
+        knownPresets: Collection<BatchStylePresetMeta>,
+        sanitizeControl: (String?) -> String = { VoicePreferences.sanitizeControlPrompt(it) },
+    ): List<ValidatedBatchItem> {
+        val cleanVoiceId = resolvedVoiceId.trim()
+        if (cleanVoiceId.isEmpty() || items.isEmpty()) return items
+        val bakedPrompts = knownPresets.mapNotNullTo(HashSet()) { meta ->
+            if (meta.sourceIsDesigned && meta.sourceId?.trim() == cleanVoiceId) {
+                sanitizeControl(meta.bakedPrompt).takeIf { it.isNotEmpty() }
+            } else {
+                null
+            }
+        }
+        if (bakedPrompts.isEmpty()) return items
+        return items.map { item ->
+            val control = item.effectiveControl
+            if (control != null && sanitizeControl(control) in bakedPrompts) {
+                item.copy(effectiveControl = null)
+            } else {
+                item
+            }
+        }
     }
 
     /**
