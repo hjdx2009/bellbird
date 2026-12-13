@@ -317,7 +317,15 @@ def export_locenc_qdq_onnx(
         nonlocal idx
         idx += 1
         w_np = enc_ref.w[w_key].numpy()
-        use_w4 = (weight_bits == 4) and (w_np.size >= 262_144)
+        # Mixed-precision safety guard under W4: keep attention output (`o_proj`),
+        # FFN down-projection (`down_proj`), and LM bridge (`enc_to_lm_proj`) in INT8
+        # to preserve autoregressive conditioning fidelity and voice-cloning timbre.
+        is_sensitive_w8 = (
+            "o_proj" in w_key
+            or "down_proj" in w_key
+            or "enc_to_lm_proj" in w_key
+        )
+        use_w4 = (weight_bits == 4) and (not is_sensitive_w8) and (w_np.size >= 262_144)
         wdq = f"{tag}_wdq_{idx}"
         if use_w4:
             # Per-channel symmetric INT4 (axis=1) avoids ORT QNN EP 1.29 block_size=32 miscompilation on v79.

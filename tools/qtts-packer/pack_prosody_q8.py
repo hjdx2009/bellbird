@@ -20,8 +20,6 @@ import time
 from pathlib import Path
 
 import numpy as np
-from safetensors import safe_open
-from tokenizers import Tokenizer
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
@@ -32,7 +30,7 @@ from qtts_packer.format import (
     write_qtts_container,
 )
 from qtts_packer.quant import quantize_q8_0_g32
-from qtts_packer.vocab_prune import PrunedVocab
+from qtts_packer.vocab_prune import PrunedVocab, _GPT2_UNICODE_TO_BYTE, _token_priority
 
 DEFAULT_SYSTEM_PROMPT = """你是中文有声书情感分类器。只输出一个两字情绪词：平静、温柔、紧张、愤怒、悲伤、开心。
 规则：
@@ -126,17 +124,159 @@ DEFAULT_RULES = {
 }
 
 
+def _parse_merge_pair(entry) -> tuple[str, str]:
+    if isinstance(entry, str):
+        a, b = entry.split(" ", 1)
+        return a, b
+    return str(entry[0]), str(entry[1])
+
+
+def prune_prosody_bpe_vocab(
+    tok_json_bytes: bytes,
+    orig_vocab_size: int,
+    target_vocab_size: int,
+    required_orig_ids: set[int],
+) -> tuple[PrunedVocab, dict[int, int]]:
+    """Prune a GPT-2 byte-level BPE tokenizer.json with exact BPE merge-ancestor closure.
+
+    Guarantees:
+    - All 256 GPT-2 byte-level base tokens are retained (0 OOV, lossless UTF-8 fallback).
+    - All `required_orig_ids` (added/special tokens, chat template tokens, label tokens) are retained.
+    - Every retained BPE token includes its full merge-tree ancestors so multi-byte CJK/English
+      words still merge identically instead of splitting into raw bytes.
+    - Retained `merges` preserve exact original relative rank order and satisfy `a, b, a+b in vocab`.
+    - `pruned_to_orig_ids` is strictly increasing for canonical `prosody_lm` Section 2 validation.
+    """
+    if target_vocab_size <= 0 or target_vocab_size >= orig_vocab_size:
+        raise ValueError(
+            f"target_vocab_size must be in 1..{orig_vocab_size - 1}, got {target_vocab_size}"
+        )
+
+    tok_data = json.loads(tok_json_bytes.decode("utf-8"))
+    model = tok_data["model"]
+    orig_vocab: dict[str, int] = {str(k): int(v) for k, v in model["vocab"].items()}
+    orig_merges = list(model.get("merges", []))
+
+    id_to_vocab_tok: dict[int, str] = {vid: tok for tok, vid in orig_vocab.items()}
+    special_ids: set[int] = set(required_orig_ids)
+    added_tokens = list(tok_data.get("added_tokens", []))
+    for item in added_tokens:
+        special_ids.add(int(item["id"]))
+
+    # Always pin all 256 GPT-2 byte-level base characters.
+    for ch in _GPT2_UNICODE_TO_BYTE:
+        if ch in orig_vocab:
+            special_ids.add(orig_vocab[ch])
+
+    # Build first-merge parent map for exact BPE reachability closure.
+    parent_of: dict[str, tuple[str, str]] = {}
+    for m in orig_merges:
+        a, b = _parse_merge_pair(m)
+        merged = a + b
+        if merged not in parent_of:
+            parent_of[merged] = (a, b)
+
+    def closure_ids(tok: str) -> list[int]:
+        out: list[int] = []
+        stack = [tok]
+        seen: set[str] = set()
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            vid = orig_vocab.get(cur)
+            if vid is not None:
+                out.append(vid)
+            pair = parent_of.get(cur)
+            if pair is not None:
+                stack.append(pair[0])
+                stack.append(pair[1])
+        return out
+
+    kept_ids_set: set[int] = set()
+    for rid in sorted(special_ids):
+        if rid < 0 or rid >= orig_vocab_size:
+            raise ValueError(f"Required token id {rid} out of range 0..{orig_vocab_size}")
+        kept_ids_set.add(rid)
+        tok = id_to_vocab_tok.get(rid)
+        if tok is not None:
+            kept_ids_set.update(closure_ids(tok))
+
+    if len(kept_ids_set) > target_vocab_size:
+        raise ValueError(
+            f"Mandatory pinned tokens + closure ({len(kept_ids_set)}) exceed target_vocab_size ({target_vocab_size})"
+        )
+
+    candidates = [vid for vid in orig_vocab.values() if vid not in kept_ids_set and vid < orig_vocab_size]
+    candidates.sort(key=lambda vid: _token_priority(id_to_vocab_tok[vid], vid, special_ids))
+
+    for vid in candidates:
+        if len(kept_ids_set) >= target_vocab_size:
+            break
+        if vid in kept_ids_set:
+            continue
+        need = [x for x in closure_ids(id_to_vocab_tok[vid]) if x not in kept_ids_set]
+        if len(kept_ids_set) + len(need) <= target_vocab_size:
+            kept_ids_set.update(need)
+
+    selected = sorted(kept_ids_set)
+    orig_to_pruned = {orig_id: new_id for new_id, orig_id in enumerate(selected)}
+
+    pruned_vocab = {
+        tok: orig_to_pruned[vid]
+        for tok, vid in orig_vocab.items()
+        if vid in orig_to_pruned
+    }
+    pruned_merges = []
+    for m in orig_merges:
+        a, b = _parse_merge_pair(m)
+        if a in pruned_vocab and b in pruned_vocab and (a + b) in pruned_vocab:
+            pruned_merges.append(m)
+
+    pruned_added = []
+    for item in added_tokens:
+        oid = int(item["id"])
+        if oid in orig_to_pruned:
+            copied = dict(item)
+            copied["id"] = orig_to_pruned[oid]
+            pruned_added.append(copied)
+
+    tok_data["added_tokens"] = pruned_added
+    tok_data["model"]["vocab"] = pruned_vocab
+    tok_data["model"]["merges"] = pruned_merges
+    pruned_tok_bytes = json.dumps(tok_data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+    return (
+        PrunedVocab(
+            orig_vocab_size=orig_vocab_size,
+            pruned_to_orig_ids=np.array(selected, dtype="<u4"),
+            pruned_tokenizer_json=pruned_tok_bytes,
+        ),
+        orig_to_pruned,
+    )
+
+
 def to_f32(t) -> np.ndarray:
     return t.float().numpy()
 
 
 def main() -> None:
+    from safetensors import safe_open
+    from tokenizers import Tokenizer
+
     ap = argparse.ArgumentParser(description="Pack Qwen3 System 1 prosody director into Q8_0_G32 .qtts")
     ap.add_argument("--model-dir", type=Path, required=True, help="HF Qwen3 model directory")
     ap.add_argument("--out", type=Path, required=True, help="Output .qtts path")
     ap.add_argument("--model-id", default="qwen3_0.6b_prosody_q8_v1")
     ap.add_argument("--display-name", default="Qwen3-0.6B 语气导演 (Q8)")
     ap.add_argument("--max-seq", type=int, default=512)
+    ap.add_argument(
+        "--prune-vocab",
+        type=int,
+        default=0,
+        help="Optional target vocab size (e.g. 45000) with exact BPE closure; 0 keeps full unpruned vocab.",
+    )
     args = ap.parse_args()
 
     t0 = time.monotonic()
@@ -144,21 +284,56 @@ def main() -> None:
     tok_json_bytes = (args.model_dir / "tokenizer.json").read_bytes()
     hf_tok = Tokenizer.from_file(str(args.model_dir / "tokenizer.json"))
 
-    vocab_size = int(cfg["vocab_size"])
-    prefix_ids = list(hf_tok.encode(f"<|im_start|>system\n{DEFAULT_SYSTEM_PROMPT}<|im_end|>\n", add_special_tokens=True).ids)
-    user_prefix_ids = list(hf_tok.encode("<|im_start|>user\n", add_special_tokens=True).ids)
-    user_suffix_ids = list(
+    orig_vocab_size = int(cfg["vocab_size"])
+    orig_prefix_ids = list(
+        hf_tok.encode(f"<|im_start|>system\n{DEFAULT_SYSTEM_PROMPT}<|im_end|>\n", add_special_tokens=True).ids
+    )
+    orig_user_prefix_ids = list(hf_tok.encode("<|im_start|>user\n", add_special_tokens=True).ids)
+    orig_user_suffix_ids = list(
         hf_tok.encode("<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", add_special_tokens=True).ids
     )
 
-    labels_meta = []
-    label_orig_ids = []
+    label_orig_ids: list[int] = []
     for item in DEFAULT_LABELS:
         enc = hf_tok.encode(item["word"], add_special_tokens=False).ids
         if len(enc) != 1:
             raise ValueError(f"Label word '{item['word']}' must be a single token, got {enc}")
-        tid = int(enc[0])
-        label_orig_ids.append(tid)
+        label_orig_ids.append(int(enc[0]))
+
+    if args.prune_vocab and args.prune_vocab < orig_vocab_size:
+        required_ids = set(orig_prefix_ids) | set(orig_user_prefix_ids) | set(orig_user_suffix_ids) | set(label_orig_ids)
+        vocab_section, orig_to_pruned = prune_prosody_bpe_vocab(
+            tok_json_bytes,
+            orig_vocab_size=orig_vocab_size,
+            target_vocab_size=args.prune_vocab,
+            required_orig_ids=required_ids,
+        )
+        vocab_size = int(vocab_section.pruned_to_orig_ids.shape[0])
+        prefix_ids = [orig_to_pruned[i] for i in orig_prefix_ids]
+        user_prefix_ids = [orig_to_pruned[i] for i in orig_user_prefix_ids]
+        user_suffix_ids = [orig_to_pruned[i] for i in orig_user_suffix_ids]
+        label_stored_ids = [orig_to_pruned[i] for i in label_orig_ids]
+        keep_orig_indices = vocab_section.pruned_to_orig_ids.astype(np.int64)
+        print(
+            f"[vocab-prune] {orig_vocab_size} -> {vocab_size} tokens "
+            f"(tokenizer JSON {len(tok_json_bytes)/1048576:.2f} -> {len(vocab_section.pruned_tokenizer_json)/1048576:.2f} MiB)",
+            flush=True,
+        )
+    else:
+        vocab_size = orig_vocab_size
+        prefix_ids = orig_prefix_ids
+        user_prefix_ids = orig_user_prefix_ids
+        user_suffix_ids = orig_user_suffix_ids
+        label_stored_ids = label_orig_ids
+        keep_orig_indices = None
+        vocab_section = PrunedVocab(
+            orig_vocab_size=orig_vocab_size,
+            pruned_to_orig_ids=np.arange(orig_vocab_size, dtype="<u4"),
+            pruned_tokenizer_json=tok_json_bytes,
+        )
+
+    labels_meta = []
+    for item, tid in zip(DEFAULT_LABELS, label_stored_ids):
         labels_meta.append(
             {
                 "id": item["id"],
@@ -199,10 +374,12 @@ def main() -> None:
                 continue
             w = to_f32(f.get_tensor(name))
             if name == "model.embed_tokens.weight":
-                if w.shape[0] != vocab_size:
+                if w.shape[0] != orig_vocab_size:
                     raise ValueError(
-                        f"embed_tokens rows {w.shape[0]} != config vocab_size {vocab_size}"
+                        f"embed_tokens rows {w.shape[0]} != config vocab_size {orig_vocab_size}"
                     )
+                if keep_orig_indices is not None:
+                    w = np.ascontiguousarray(w[keep_orig_indices], dtype=np.float32)
                 payload = quantize_q8_0_g32(w, group_size=32)
                 tensors.append(
                     TensorBlob(
@@ -265,13 +442,6 @@ def main() -> None:
         "rules": DEFAULT_RULES,
     }
 
-    # Embed full unpruned tokenizer.json in Section 2 with identity remap (0 OOV!)
-    identity_vocab = PrunedVocab(
-        orig_vocab_size=vocab_size,
-        pruned_to_orig_ids=np.arange(vocab_size, dtype="<u4"),
-        pruned_tokenizer_json=tok_json_bytes,
-    )
-
     model_config = dict(cfg)
     model_config["prosody_lm"] = prosody_profile
     metadata = {
@@ -291,7 +461,7 @@ def main() -> None:
         output_path=args.out,
         metadata=metadata,
         tensors=tensors,
-        vocab=identity_vocab,
+        vocab=vocab_section,
         prefix_kvs=[],
         flags=0,
     )

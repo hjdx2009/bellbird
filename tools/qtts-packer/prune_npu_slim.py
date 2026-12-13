@@ -31,6 +31,8 @@ from typing import Any
 QTTS_MAGIC = b"QTTS0001"
 QTTS_VERSION = 1
 QTTS_HEADER_LEN = 128
+DTYPE_F16 = 1
+DTYPE_Q8_0G32 = 3
 
 FULL_NPU_PRUNE_PREFIXES: tuple[str, ...] = (
     "base_lm.layers.",
@@ -54,11 +56,34 @@ def is_pruned_tensor(name: str, prefixes: tuple[str, ...] = FULL_NPU_PRUNE_PREFI
     return any(name.startswith(p) for p in prefixes)
 
 
+def _quantize_f16_embed_to_q8_g32(raw_f16: bytes, rows: int, dim: int, group_size: int = 32) -> bytes:
+    """Convert an F16 [rows, dim] embedding tensor into canonical Q8_0_G32 bytes."""
+    import numpy as np
+
+    w_f32 = np.frombuffer(raw_f16, dtype="<f2").reshape(rows, dim).astype(np.float32)
+    blocks = w_f32.reshape(rows, dim // group_size, group_size)
+    amax = np.max(np.abs(blocks), axis=-1)
+    scales_f32 = amax / np.float32(127.0)
+    # IEEE round-to-nearest-even F32 -> BF16 uint16 (matches qtts_packer.quant.f32_to_bf16_u16)
+    bits = np.ascontiguousarray(scales_f32, dtype=np.float32).view(np.uint32)
+    lsb = (bits >> np.uint32(16)) & np.uint32(1)
+    scales_bf16 = ((bits + np.uint32(0x7FFF) + lsb) >> np.uint32(16)).astype(np.uint16)
+    scales_eff = (scales_bf16.astype(np.uint32) << np.uint32(16)).view(np.float32)[..., None]
+
+    inv_scales = np.where(scales_eff != 0.0, 1.0 / scales_eff, 0.0).astype(np.float32)
+    q_i8 = np.clip(np.rint(blocks * inv_scales), -127, 127).astype(np.int8).reshape(rows, dim)
+
+    scales_bytes = scales_bf16.astype("<u2").tobytes()
+    pad_len = align_up(len(scales_bytes), 64) - len(scales_bytes)
+    return scales_bytes + (b"\x00" * pad_len) + q_i8.tobytes()
+
+
 def prune_qtts_for_full_npu(
     src_path: Path,
     dst_path: Path,
     *,
     prefixes: tuple[str, ...] = FULL_NPU_PRUNE_PREFIXES,
+    quantize_embed_q8: bool = False,
     chunk_bytes: int = 1024 * 1024,
 ) -> dict[str, Any]:
     """Stream-prune a VoxCPM2 `.qtts` container into a Full-NPU-only slim `.qtts`."""
@@ -124,9 +149,11 @@ def prune_qtts_for_full_npu(
         fin.seek(index_off)
         ibytes = fin.read(index_len)
         pos = 0
-        kept_tensors: list[tuple[str, bytes, tuple[int, ...], int, int]] = []
+        # Each entry: (name, name_bytes, head8, src_off_or_None, d_len, override_bytes_or_None)
+        kept_tensors: list[tuple[str, bytes, tuple[int, ...], int | None, int, bytes | None]] = []
         pruned_count = 0
         pruned_bytes = 0
+        embed_quantized = False
         for _ in range(tensor_count):
             nlen = struct.unpack_from("<I", ibytes, pos)[0]
             pos += 4
@@ -139,8 +166,23 @@ def prune_qtts_for_full_npu(
             if is_pruned_tensor(name, prefixes):
                 pruned_count += 1
                 pruned_bytes += d_len
+            elif (
+                quantize_embed_q8
+                and name == "base_lm.embed_tokens.weight"
+                and fields[1] == DTYPE_F16
+                and fields[3] == 2
+                and fields[5] > 0
+                and (fields[5] % 32) == 0
+            ):
+                rows, dim = int(fields[4]), int(fields[5])
+                fin.seek(d_off)
+                raw_f16 = fin.read(d_len)
+                q8_bytes = _quantize_f16_embed_to_q8_g32(raw_f16, rows, dim, group_size=32)
+                new_head8 = (fields[0], DTYPE_Q8_0G32, 32, fields[3], fields[4], fields[5], fields[6], fields[7])
+                kept_tensors.append((name, name_bytes, new_head8, None, len(q8_bytes), q8_bytes))
+                embed_quantized = True
             else:
-                kept_tensors.append((name, name_bytes, fields[:8], d_off, d_len))
+                kept_tensors.append((name, name_bytes, fields[:8], d_off, d_len, None))
 
         kept_names = {t[0] for t in kept_tensors}
         for req in REQUIRED_KEPT_TENSORS:
@@ -174,14 +216,15 @@ def prune_qtts_for_full_npu(
 
         # Build new prefix_kv index and payload copy plan
         prefix_index_parts: list[bytes] = []
-        copy_plan: list[tuple[int, int, int]] = []  # (src_off, dst_off, length)
+        # (src_off_or_None, dst_off, length, override_bytes_or_None)
+        copy_plan: list[tuple[int | None, int, int, bytes | None]] = []
         if prefix_entries:
             prefix_index_parts.append(struct.pack("<II", len(prefix_entries), 0))
             for vid_bytes, head6, src_k_off, k_len, src_v_off, v_len in prefix_entries:
                 dst_k_off = align_up(cursor, 64)
-                copy_plan.append((src_k_off, dst_k_off, k_len))
+                copy_plan.append((src_k_off, dst_k_off, k_len, None))
                 dst_v_off = align_up(dst_k_off + k_len, 64)
-                copy_plan.append((src_v_off, dst_v_off, v_len))
+                copy_plan.append((src_v_off, dst_v_off, v_len, None))
                 cursor = align_up(dst_v_off + v_len, 64)
                 prefix_index_parts.append(
                     struct.pack("<I", len(vid_bytes))
@@ -200,9 +243,9 @@ def prune_qtts_for_full_npu(
 
         # Build new tensor index and append payload copy plan
         tensor_index_parts: list[bytes] = []
-        for _name, name_bytes, head8, src_off, d_len in kept_tensors:
+        for _name, name_bytes, head8, src_off, d_len, override_bytes in kept_tensors:
             dst_off = align_up(cursor, 64)
-            copy_plan.append((src_off, dst_off, d_len))
+            copy_plan.append((src_off, dst_off, d_len, override_bytes))
             cursor = align_up(dst_off + d_len, 64)
             tensor_index_parts.append(
                 struct.pack("<I", len(name_bytes))
@@ -249,19 +292,24 @@ def prune_qtts_for_full_npu(
                 write_at(new_index_off, new_tensor_index_bytes)
                 fp_hash.update(new_tensor_index_bytes)
 
-                for src_off, dst_off, length in copy_plan:
+                for src_off, dst_off, length, override_bytes in copy_plan:
                     cur = fout.tell()
                     if dst_off > cur:
                         fout.write(b"\x00" * (dst_off - cur))
-                    fin.seek(src_off)
-                    rem = length
-                    while rem > 0:
-                        buf = fin.read(min(rem, chunk_bytes))
-                        if not buf:
-                            raise IOError(f"Unexpected EOF reading {src_path} at offset {src_off}")
-                        fout.write(buf)
-                        fp_hash.update(buf)
-                        rem -= len(buf)
+                    if override_bytes is not None:
+                        fout.write(override_bytes)
+                        fp_hash.update(override_bytes)
+                    else:
+                        assert src_off is not None
+                        fin.seek(src_off)
+                        rem = length
+                        while rem > 0:
+                            buf = fin.read(min(rem, chunk_bytes))
+                            if not buf:
+                                raise IOError(f"Unexpected EOF reading {src_path} at offset {src_off}")
+                            fout.write(buf)
+                            fp_hash.update(buf)
+                            rem -= len(buf)
 
                 fingerprint = fp_hash.digest()[:16]
                 hdr_prefix = struct.pack(
@@ -302,6 +350,7 @@ def prune_qtts_for_full_npu(
         "kept_tensors": len(kept_tensors),
         "pruned_tensors": pruned_count,
         "pruned_payload_bytes": pruned_bytes,
+        "embed_quantized_q8": embed_quantized,
         "fingerprint": fingerprint.hex(),
     }
 
@@ -312,10 +361,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--input", "-i", type=Path, required=True, help="Source VoxCPM2 .qtts")
     ap.add_argument("--output", "-o", type=Path, required=True, help="Output slim NPU-only .qtts")
+    ap.add_argument(
+        "--quantize-embed-q8",
+        action="store_true",
+        help="Quantize F16 base_lm.embed_tokens.weight to canonical Q8_0_G32 (~135 MiB smaller).",
+    )
     ap.add_argument("--json", action="store_true", help="Print summary as JSON")
     args = ap.parse_args(argv)
 
-    summary = prune_qtts_for_full_npu(args.input, args.output)
+    summary = prune_qtts_for_full_npu(
+        args.input, args.output, quantize_embed_q8=args.quantize_embed_q8
+    )
     if args.json:
         print(json.dumps(summary, indent=2))
     else:

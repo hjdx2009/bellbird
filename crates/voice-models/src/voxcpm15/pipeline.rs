@@ -7,6 +7,7 @@ use super::*;
 use crate::ref_audio::preprocess_reference_pcm16;
 use crate::runtime::subgraph::{
     parse_android_staged_manifest, resolve_voxcpm_accel_bundle, AccelBackendHealth,
+    HtpOffloadConfig,
 };
 use crate::voice_store::{
     decode_bbvoice, default_preview_text_for_lang, delete_bbvoice, generate_custom_voice_id,
@@ -23,11 +24,15 @@ pub struct VoxCpmLoadStats {
     pub dims: VoxCpm15Dims,
 }
 
-// Keep validated views tied to the lifetime of both mappings. Only the model
-// structure lives here. Decoder state, scratch, cancellation and PCM are per job.
+/// Maximum bounded Full-NPU session re-initializations for `npu_only` slim bundles
+/// (which strip CPU fallback weights and therefore cannot degrade to `CpuOnly`).
+const MAX_NPU_ONLY_REINITS: usize = 2;
+
+// Keep validated views tied to the lifetime of both mappings plus the resident's
+// matched accelerator health latch (atomically swapped together on recovery).
 self_cell::self_cell! {
     struct PreparedVox {
-        owner: (Arc<QttsContainer>, Arc<RepackCache>),
+        owner: (Arc<QttsContainer>, Arc<RepackCache>, Arc<AccelBackendHealth>),
         #[covariant]
         dependent: VoxCpm15Engine,
     }
@@ -45,7 +50,11 @@ const _: fn() = || {
 pub struct VoxCpm15Pipeline {
     decoder_factory: Option<DecoderFactory<[f32]>>,
     prepared: Arc<std::sync::RwLock<Arc<PreparedVox>>>,
-    htp_health: Arc<AccelBackendHealth>,
+    npu_only: bool,
+    cache_dir: PathBuf,
+    htp_cfg: HtpOffloadConfig,
+    staged_backends: Option<Vec<(String, PathBuf)>>,
+    npu_reinit_attempts: Arc<std::sync::atomic::AtomicUsize>,
     htp_perf_hint: PerfHint,
     vocoder_precision: VocoderPrecision,
     thermal_status: Option<Arc<AtomicU8>>,
@@ -168,20 +177,29 @@ impl VoxCpm15Pipeline {
         } else {
             VoxCpmHtpBundle::cpu_only()
         };
+        let npu_only = container
+            .metadata
+            .model_config
+            .get("npu_only")
+            .and_then(|v| v.as_bool())
+            == Some(true);
         let htp_health = Arc::clone(&htp_bundle.health);
         let has_audio_encoder =
             dims_preview.is_v2 && AudioVaeEncoder::has_encoder_weights(&container);
         let mut voices = container.voices();
-        let prepared = PreparedVox::try_new((container, repack), |(model, cache)| {
-            VoxCpm15Engine::load_with_bundle_and_precision(
-                model,
-                cache,
-                profile.isa_tier,
-                &shared,
-                &htp_bundle,
-                vocoder_precision,
-            )
-        })?;
+        let prepared = PreparedVox::try_new(
+            (container, repack, htp_health),
+            |(model, cache, _)| {
+                VoxCpm15Engine::load_with_bundle_and_precision(
+                    model,
+                    cache,
+                    profile.isa_tier,
+                    &shared,
+                    &htp_bundle,
+                    vocoder_precision,
+                )
+            },
+        )?;
         let dims = prepared.borrow_dependent().dims.clone();
         if voices.is_empty() {
             let display_name = if dims.is_v2 {
@@ -206,7 +224,11 @@ impl VoxCpm15Pipeline {
         Ok(Self {
             decoder_factory: None,
             prepared: Arc::new(std::sync::RwLock::new(Arc::new(prepared))),
-            htp_health,
+            npu_only,
+            cache_dir: cache_dir.to_path_buf(),
+            htp_cfg,
+            staged_backends,
+            npu_reinit_attempts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             htp_perf_hint,
             vocoder_precision,
             thermal_status: None,
@@ -663,10 +685,10 @@ impl VoicePipeline for VoxCpm15Pipeline {
     }
 
     fn is_htp_active(&self) -> bool {
-        if self.htp_health.is_poisoned() {
+        let guard = self.prepared.read().unwrap_or_else(|e| e.into_inner());
+        if guard.borrow_owner().2.is_poisoned() {
             return false;
         }
-        let guard = self.prepared.read().unwrap_or_else(|e| e.into_inner());
         guard
             .borrow_dependent()
             .execution_profile()
@@ -674,10 +696,13 @@ impl VoicePipeline for VoxCpm15Pipeline {
     }
 
     fn supports_batch4(&self) -> bool {
-        if !self.load_stats.dims.is_v2 || self.htp_health.is_poisoned() {
+        if !self.load_stats.dims.is_v2 {
             return false;
         }
         let guard = self.prepared.read().unwrap_or_else(|e| e.into_inner());
+        if guard.borrow_owner().2.is_poisoned() {
+            return false;
+        }
         let eng = guard.borrow_dependent();
         eng.has_loc_dit_b4() && !eng.execution_profile().offloads_lm()
     }
@@ -761,7 +786,11 @@ impl VoicePipeline for VoxCpm15Pipeline {
         )?;
         let decoder_factory = self.decoder_factory.clone();
         let prepared = Arc::clone(&self.prepared);
-        let htp_health = Arc::clone(&self.htp_health);
+        let npu_only = self.npu_only;
+        let cache_dir = self.cache_dir.clone();
+        let htp_cfg = self.htp_cfg.clone();
+        let staged_backends = self.staged_backends.clone();
+        let npu_reinit_attempts = Arc::clone(&self.npu_reinit_attempts);
         let htp_perf_hint = self.htp_perf_hint;
         let vocoder_precision = self.vocoder_precision;
         let shared = Arc::clone(&self.shared);
@@ -775,18 +804,16 @@ impl VoicePipeline for VoxCpm15Pipeline {
         // Full-NPU LM handles own a single stateful KV cache; enforce exclusive admission
         // synchronously before spawning workers so contending streams fail fast instead of
         // blocking behind a slow consumer.
-        let max_concurrent = if self
-            .prepared
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .borrow_dependent()
-            .execution_profile()
-            .offloads_lm()
-            && !self.htp_health.is_poisoned()
-        {
-            1
-        } else {
-            2
+        let max_concurrent = {
+            let guard = self.prepared.read().unwrap_or_else(|e| e.into_inner());
+            let (_, _, health) = guard.borrow_owner();
+            if guard.borrow_dependent().execution_profile().offloads_lm()
+                && (!health.is_poisoned() || npu_only)
+            {
+                1
+            } else {
+                2
+            }
         };
         let permit = WorkerPermit::acquire_with_cap(&status, max_concurrent)?;
         let (tx, rx) = mpsc::sync_channel::<StreamItem>(STREAM_CHANNEL_CAPACITY);
@@ -801,25 +828,73 @@ impl VoicePipeline for VoxCpm15Pipeline {
                     return;
                 }
                 let bind_start = Instant::now();
-                let (resident, reused) = match crate::runtime::subgraph::recover_resident_if_poisoned(
+                let (resident, reused) = match crate::runtime::subgraph::recover_resident_if_needed(
                     &prepared,
-                    &htp_health,
-                    |cur| cur.borrow_dependent().execution_profile().offloads_loc_dit(),
                     |cur| {
-                        let (container, repack) = cur.borrow_owner();
-                        PreparedVox::try_new(
-                            (Arc::clone(container), Arc::clone(repack)),
-                            |(model, cache)| {
-                                VoxCpm15Engine::load_with_bundle_and_precision(
-                                    model,
-                                    cache,
-                                    profile.isa_tier,
-                                    &shared,
-                                    &VoxCpmHtpBundle::cpu_only(),
-                                    vocoder_precision,
+                        let (_, _, health) = cur.borrow_owner();
+                        health.is_poisoned()
+                            && (npu_only
+                                || cur.borrow_dependent().execution_profile().offloads_loc_dit())
+                    },
+                    |cur| {
+                        let (container, repack, _) = cur.borrow_owner();
+                        if npu_only {
+                            let attempt = npu_reinit_attempts.fetch_add(1, Ordering::AcqRel);
+                            if attempt >= MAX_NPU_ONLY_REINITS {
+                                return Err(TtsError::InvalidModel(format!(
+                                    "NPU-only slim VoxCPM2 exceeded bounded NPU recovery attempts ({MAX_NPU_ONLY_REINITS})"
+                                )));
+                            }
+                            crate::diagnostics::log(|| {
+                                format!(
+                                    "[voice-hetero] NPU-only slim bundle poisoned; attempting bounded Full-NPU re-init ({}/{MAX_NPU_ONLY_REINITS})",
+                                    attempt + 1
                                 )
-                            },
-                        )
+                            });
+                            let fresh_bundle = resolve_voxcpm_accel_bundle(
+                                &profile,
+                                &cache_dir,
+                                container.model_fingerprint,
+                                true,
+                                cur.borrow_dependent().dims.dit_mean_mode,
+                                &htp_cfg,
+                                staged_backends.as_deref(),
+                            );
+                            let fresh_health = Arc::clone(&fresh_bundle.health);
+                            PreparedVox::try_new(
+                                (Arc::clone(container), Arc::clone(repack), fresh_health),
+                                |(model, cache, _)| {
+                                    VoxCpm15Engine::load_with_bundle_and_precision(
+                                        model,
+                                        cache,
+                                        profile.isa_tier,
+                                        &shared,
+                                        &fresh_bundle,
+                                        vocoder_precision,
+                                    )
+                                },
+                            )
+                        } else {
+                            crate::diagnostics::log(|| {
+                                "[voice-hetero] accelerator backend poisoned on prior request; recovering resident engine onto CpuOnly"
+                                    .into()
+                            });
+                            let cpu_bundle = VoxCpmHtpBundle::cpu_only();
+                            let cpu_health = Arc::clone(&cpu_bundle.health);
+                            PreparedVox::try_new(
+                                (Arc::clone(container), Arc::clone(repack), cpu_health),
+                                |(model, cache, _)| {
+                                    VoxCpm15Engine::load_with_bundle_and_precision(
+                                        model,
+                                        cache,
+                                        profile.isa_tier,
+                                        &shared,
+                                        &cpu_bundle,
+                                        vocoder_precision,
+                                    )
+                                },
+                            )
+                        }
                     },
                 ) {
                     Ok(pair) => pair,
