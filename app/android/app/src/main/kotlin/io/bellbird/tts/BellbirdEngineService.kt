@@ -64,6 +64,21 @@ class BellbirdEngineService : Service() {
         private const val TEARDOWN_TIMEOUT_MS = 5_000L
         private const val WORKER_PERMIT_RETRY_COUNT = 3
         private const val WORKER_PERMIT_RETRY_DELAY_MS = 100L
+        /**
+         * Golden clarity ceiling for closed-eye audiobook listening on native style-control models
+         * (VoxCPM2), matching `BellbirdTtsService` and `PreviewPlayer`.
+         */
+        private const val MAX_STYLE_CONTROL_SPEECH_RATE = 1.5f
+
+        private fun resolveEffectiveRate(requestedRate: Float, supportsStyleControl: Boolean): Float {
+            val finiteRate = if (requestedRate.isFinite()) requestedRate else 1.0f
+            return if (supportsStyleControl) {
+                val clamped = finiteRate.coerceIn(0.5f, MAX_STYLE_CONTROL_SPEECH_RATE)
+                if (kotlin.math.abs(clamped - 1.0f) < 0.03f) 1.0f else clamped
+            } else {
+                finiteRate
+            }
+        }
     }
 
     private val warmedVoices: MutableSet<String> = ConcurrentHashMap.newKeySet()
@@ -651,7 +666,7 @@ class BellbirdEngineService : Service() {
                         val waveItems = request.items.subList(waveStart, waveEndExclusive)
                         val waveTexts = Array(waveItems.size) { i -> waveItems[i].spokenText }
                         val waveControl = if (supportsStyle) waveItems[0].effectiveControl else null
-                        val waveRate = if (waveControl != null) 1.0f else request.speechRate
+                        val waveRate = resolveEffectiveRate(request.speechRate, supportsStyle)
 
                         Log.i(
                             TAG,
@@ -810,7 +825,7 @@ class BellbirdEngineService : Service() {
 
                     // Low-latency B=1 single-item path (initial runway builder, low_latency mode, or style boundary).
                     val itemControl = if (supportsStyle) currentItem.effectiveControl else null
-                    val itemRate = if (itemControl != null) 1.0f else request.speechRate
+                    val itemRate = resolveEffectiveRate(request.speechRate, supportsStyle)
                     val uttStartSample = totalSamplesWritten
                     safeCallback {
                         callback.onUtteranceStarted(

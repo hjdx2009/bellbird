@@ -22,6 +22,17 @@ class PreviewPlayer(
 ) {
     companion object {
         private const val TAG = "PreviewPlayer"
+        private const val MAX_STYLE_CONTROL_SPEECH_RATE = 1.5f
+
+        private fun resolveEffectiveRate(requestedRate: Float, supportsStyleControl: Boolean): Float {
+            val finiteRate = if (requestedRate.isFinite()) requestedRate else 1.0f
+            return if (supportsStyleControl) {
+                val clamped = finiteRate.coerceIn(0.5f, MAX_STYLE_CONTROL_SPEECH_RATE)
+                if (kotlin.math.abs(clamped - 1.0f) < 0.03f) 1.0f else clamped
+            } else {
+                finiteRate.coerceIn(0.5f, 2.5f)
+            }
+        }
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -64,10 +75,11 @@ class PreviewPlayer(
         }
 
         // Estimate full duration matching Bellbird speech cadence (~180ms/char / effectiveRate).
-        // When native style control is active, playback always runs at 1.0f without WSOLA scaling.
+        // Native style-control models (VoxCPM2) allow explicit rates up to 1.5x via 3-zone
+        // adaptive TSM and snap near-1.0x requests to 1.0f zero-DSP passthrough.
         val nonWsFull = cleanText.count { !it.isWhitespace() }.coerceAtLeast(1)
-        val rate = speechRate.coerceIn(0.5f, 2.5f)
-        val initialRate = if (EngineBridge.isStyleControlActiveIfInitialized()) 1.0f else rate
+        val rate = if (speechRate.isFinite()) speechRate.coerceIn(0.5f, 2.5f) else 1.0f
+        val initialRate = resolveEffectiveRate(rate, EngineBridge.isStyleControlActiveIfInitialized())
         var estimatedTotalMs = ((nonWsFull * 180.0 / initialRate).toLong()).coerceIn(1_500L, 120_000L)
         var baseElapsedMs = (estimatedTotalMs * clampedStart).toLong()
 
@@ -113,7 +125,7 @@ class PreviewPlayer(
 
             try {
                 val supportsStyleControl = EngineBridge.supportsStyleControl(context)
-                val effectiveRate = if (supportsStyleControl) 1.0f else rate
+                val effectiveRate = resolveEffectiveRate(rate, supportsStyleControl)
                 estimatedTotalMs = ((nonWsFull * 180.0 / effectiveRate).toLong()).coerceIn(1_500L, 120_000L)
                 baseElapsedMs = (estimatedTotalMs * clampedStart).toLong()
                 streamHandle = if (supportsStyleControl) {
@@ -132,11 +144,10 @@ class PreviewPlayer(
                     } else {
                         EngineBridge.INTENT_FOLLOW_SETTINGS
                     }
-                    // No WSOLA stacking when native style control is active.
                     EngineBridge.nativeSynthesizeStreamWithIntent(
                         sliceText,
                         voiceId,
-                        1.0f,
+                        effectiveRate,
                         intentMode,
                         effectivePrompt,
                         cancelToken,
