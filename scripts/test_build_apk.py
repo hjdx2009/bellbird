@@ -689,3 +689,181 @@ forbid_permissions = ["android.permission.INTERNET"]
                 forbid_permissions=MOD.DEFAULT_FORBID_PERMISSIONS,
                 require_zero_permissions=False,
             )
+
+
+def test_exclusive_nofollow_jni_staging_and_basename_validation(tmp_path: Path):
+    # 1. Path traversal / non-.so basenames rejected
+    for bad in ("../evil.so", "sub/libfoo.so", "sub\\libfoo.so", "libfoo.txt", "..", "", "lib\x00.so"):
+        with pytest.raises(ValueError):
+            MOD.validate_so_basename(bad)
+
+    # Profile with traversal in required_runtime_libs rejected in resolve_plan
+    bad_prof = tmp_path / "bad_libs.toml"
+    bad_prof.write_text(
+        """
+schema_version = 1
+[profile]
+id = "bad-libs"
+[accel]
+backend = "qnn"
+required_runtime_libs = ["../escape.so"]
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Invalid shared library name"):
+        MOD.resolve_plan(MOD.parse_args(["--config", str(bad_prof), "--no-local-config"]))
+
+    # Setup source libs and target jniLibs dir
+    src_plugin_dir = tmp_path / "plugin_out"
+    src_plugin_dir.mkdir()
+    plugin_so = src_plugin_dir / "libvoice_plugin_qnn.so"
+    plugin_so.write_bytes(b"NEW_PLUGIN_SO")
+
+    rt_dir = tmp_path / "rt_libs"
+    rt_dir.mkdir()
+    (rt_dir / "libQnnHtp.so").write_bytes(b"NEW_QNN_HTP")
+    (rt_dir / "libonnxruntime.so").write_bytes(b"NEW_ORT")
+
+    # 2. Pre-existing regular file at JNI dest -> aborts without overwriting or deleting it, and rolls back earlier staged file!
+    jni_dir = tmp_path / "app" / "jniLibs" / "arm64-v8a"
+    jni_dir.mkdir(parents=True)
+    preexisting_engine = jni_dir / "libvoice_engine.so"
+    preexisting_engine.write_bytes(b"KEEP_ENGINE")
+    preexisting_ort = jni_dir / "libonnxruntime.so"
+    preexisting_ort.write_bytes(b"PREEXISTING_USER_ORT")
+
+    with pytest.raises(FileExistsError):
+        MOD.stage_jni_libraries(
+            jnilibs_dir=jni_dir,
+            plugin_so=plugin_so,
+            runtime_libs_dir=rt_dir,
+            required_runtime_libs=["libQnnHtp.so", "libonnxruntime.so"],
+            stop_at=tmp_path,
+        )
+    assert preexisting_ort.read_bytes() == b"PREEXISTING_USER_ORT", "pre-existing file must not be overwritten or deleted"
+    assert preexisting_engine.read_bytes() == b"KEEP_ENGINE"
+    assert not (jni_dir / "libvoice_plugin_qnn.so").exists(), "partial staged plugin must be rolled back"
+    assert not (jni_dir / "libQnnHtp.so").exists(), "partial staged runtime lib must be rolled back"
+
+    # 3. Pre-existing symlink at JNI dest -> aborts without following or deleting symlink or victim!
+    preexisting_ort.unlink()
+    victim = tmp_path / "victim_outside.so"
+    victim.write_bytes(b"VICTIM_UNTOUCHED")
+    sym_dest = jni_dir / "libonnxruntime.so"
+    sym_dest.symlink_to(victim)
+
+    with pytest.raises(FileExistsError):
+        MOD.stage_jni_libraries(
+            jnilibs_dir=jni_dir,
+            plugin_so=plugin_so,
+            runtime_libs_dir=rt_dir,
+            required_runtime_libs=["libQnnHtp.so", "libonnxruntime.so"],
+            stop_at=tmp_path,
+        )
+    assert sym_dest.is_symlink(), "pre-existing symlink must not be deleted"
+    assert victim.read_bytes() == b"VICTIM_UNTOUCHED", "symlink target must not be overwritten"
+    assert not (jni_dir / "libvoice_plugin_qnn.so").exists()
+
+    # 4. Clean staging returns ONLY newly created files; simulated early-failure cleanup preserves pre-existing files
+    sym_dest.unlink()
+    owned = MOD.stage_jni_libraries(
+        jnilibs_dir=jni_dir,
+        plugin_so=plugin_so,
+        runtime_libs_dir=rt_dir,
+        required_runtime_libs=["libQnnHtp.so", "libonnxruntime.so"],
+        stop_at=tmp_path,
+    )
+    assert {p.name for p in owned} == {"libvoice_plugin_qnn.so", "libQnnHtp.so", "libonnxruntime.so"}
+    # Simulate finally: cleanup after an early Flutter failure
+    for p in owned:
+        p.unlink(missing_ok=True)
+    assert preexisting_engine.read_bytes() == b"KEEP_ENGINE", "pre-existing engine .so must survive cleanup"
+    assert not (jni_dir / "libvoice_plugin_qnn.so").exists()
+
+    # 5. Symlink jniLibs ancestor directory rejected
+    real_dir = tmp_path / "real_jni"
+    real_dir.mkdir()
+    sym_jni_root = tmp_path / "sym_jni"
+    sym_jni_root.symlink_to(real_dir)
+    with pytest.raises(ValueError, match="symlink"):
+        MOD.stage_jni_libraries(
+            jnilibs_dir=sym_jni_root / "arm64-v8a",
+            plugin_so=plugin_so,
+            runtime_libs_dir=rt_dir,
+            required_runtime_libs=["libQnnHtp.so"],
+            stop_at=tmp_path,
+        )
+
+
+def test_lexical_symlink_rejection_in_resolve_plan_and_graph_discovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    # Create a real profile, real graph dir, and a RELATIVE symlink pointing to that real graph dir.
+    real_graphs = tmp_path / "real_graphs"
+    real_graphs.mkdir()
+    (real_graphs / "voxcpm2.locdit.b1.ctx.onnx").write_bytes(b"CTX")
+    rel_sym_graphs = tmp_path / "rel_sym_graphs"
+    rel_sym_graphs.symlink_to(real_graphs)
+
+    real_qtts = tmp_path / "real_model.qtts"
+    _make_fake_qtts(real_qtts, "ab" * 16)
+    rel_sym_qtts = tmp_path / "rel_sym_model.qtts"
+    rel_sym_qtts.symlink_to(real_qtts)
+
+    prof_toml = tmp_path / "p_sym.toml"
+    prof_toml.write_text(
+        """
+schema_version = 1
+[profile]
+id = "sym-test"
+[model]
+qtts = "real_model.qtts"
+[accel]
+backend = "qnn"
+subgraphs = ["voxcpm2.locdit.b1"]
+required_runtime_libs = ["libQnnHtp.so"]
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(MOD, "REPO_ROOT", tmp_path)
+
+    # 1. Relative symlink graph directory passed through REAL resolve_plan MUST be rejected BEFORE .resolve()!
+    with pytest.raises(ValueError, match="symlink"):
+        MOD.resolve_plan(
+            MOD.parse_args(
+                ["--config", str(prof_toml), "--no-local-config", "--graph-dir", "rel_sym_graphs"]
+            )
+        )
+
+    # 2. Relative symlink .qtts passed through REAL resolve_plan MUST be rejected!
+    with pytest.raises(ValueError, match="symlink"):
+        MOD.resolve_plan(
+            MOD.parse_args(
+                ["--config", str(prof_toml), "--no-local-config", "--model", "rel_sym_model.qtts"]
+            )
+        )
+
+    # 3. Direct inspect_qtts_header rejects symlink .qtts
+    with pytest.raises(ValueError, match="symlink"):
+        MOD.inspect_qtts_header(rel_sym_qtts)
+
+    # 4. find_subgraph_artifacts rejects symlink graph dir AND symlink graph file inside a regular dir
+    with pytest.raises(ValueError, match="symlink"):
+        MOD.find_subgraph_artifacts([rel_sym_graphs], ["voxcpm2.locdit.b1"])
+
+    mixed_graphs = tmp_path / "mixed_graphs"
+    mixed_graphs.mkdir()
+    (mixed_graphs / "voxcpm2.locdit.b1.ctx.onnx").symlink_to(real_graphs / "voxcpm2.locdit.b1.ctx.onnx")
+    with pytest.raises(ValueError, match="symlink"):
+        MOD.find_subgraph_artifacts([mixed_graphs], ["voxcpm2.locdit.b1"])
+
+    # 5. Legitimate relative regular paths still resolve cleanly without dereferencing symlinks
+    ok_plan = MOD.resolve_plan(
+        MOD.parse_args(
+            ["--config", str(prof_toml), "--no-local-config", "--graph-dir", "real_graphs"]
+        )
+    )
+    assert ok_plan.graph_dirs == [real_graphs]
+    assert ok_plan.model_qtts == real_qtts
+

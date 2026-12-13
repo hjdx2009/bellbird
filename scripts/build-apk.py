@@ -52,6 +52,8 @@ MODEL_PACK_PACKAGE_PREFIX = "io.bellbird.pack."
 MODEL_PACK_ACTION = "io.bellbird.tts.action.MODEL_PACK"
 MODEL_PACK_MAX_PACKAGE_LEN = 128
 BACKEND_ID_REGEX = re.compile(r"^[a-z0-9_]{1,23}$")
+SAFE_BASENAME_REGEX = re.compile(r"^[A-Za-z0-9._-]+$")
+SO_BASENAME_REGEX = re.compile(r"^[A-Za-z0-9._-]+\.so$")
 DEFAULT_FORBID_PERMISSIONS = (
     "android.permission.INTERNET",
     "android.permission.QUERY_ALL_PACKAGES",
@@ -156,13 +158,59 @@ class ResolvedPlan:
     keep_gradle_apk: bool
 
 
-def _resolve_path(raw: Optional[str], base: Path = REPO_ROOT) -> Optional[Path]:
+def _resolve_path(raw: Optional[str], base: Optional[Path] = None) -> Optional[Path]:
     if not raw or not str(raw).strip():
         return None
+    effective_base = REPO_ROOT if base is None else base
     p = Path(os.path.expanduser(str(raw).strip()))
     if not p.is_absolute():
-        p = (base / p).resolve()
+        p = (effective_base / p).resolve()
     return p
+
+
+def _resolve_lexical_path(raw: Optional[str], base: Optional[Path] = None) -> Optional[Path]:
+    """Join relative paths against `base` lexically WITHOUT `.resolve()` so symlinks remain visible to `lstat`."""
+    if not raw or not str(raw).strip():
+        return None
+    effective_base = REPO_ROOT if base is None else base
+    p = Path(os.path.expanduser(str(raw).strip()))
+    if not p.is_absolute():
+        return Path(os.path.normpath(str(effective_base / p)))
+    return Path(os.path.normpath(str(p)))
+
+
+def _assert_no_symlink_in_path(
+    path: Optional[Path],
+    *,
+    stop_at: Optional[Path] = None,
+    label: str = "path",
+) -> None:
+    """Reject a symlink at `path` itself and (when `stop_at` is an ancestor) any symlink component below `stop_at`."""
+    if path is None:
+        return
+    if stop_at is not None:
+        stop_norm = Path(os.path.normpath(str(stop_at)))
+        path_norm = Path(os.path.normpath(str(path)))
+        try:
+            rel = path_norm.relative_to(stop_norm)
+        except ValueError:
+            rel = None
+        if rel is not None:
+            cur = stop_norm
+            for part in rel.parts:
+                cur = cur / part
+                try:
+                    st = os.lstat(cur)
+                except FileNotFoundError:
+                    break
+                if stat.S_ISLNK(st.st_mode):
+                    raise ValueError(f"Refusing symlink {label} component: {cur}")
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"Refusing symlink {label}: {path}")
 
 
 def _load_toml(path: Path) -> Dict[str, Any]:
@@ -196,7 +244,8 @@ def list_profiles(profiles_dir: Path = PROFILES_DIR) -> List[Dict[str, Any]]:
 
 def inspect_qtts_header(path: Path) -> QttsInfo:
     """Zero-copy header + JSON metadata reader for QTTS0001 files (stdlib only)."""
-    st = path.stat()
+    _assert_direct_regular_file(path)
+    st = os.lstat(path)
     if st.st_size < 128:
         raise ValueError(f"QTTS file too small ({st.st_size} bytes): {path}")
     with path.open("rb") as f:
@@ -224,6 +273,29 @@ def inspect_qtts_header(path: Path) -> QttsInfo:
         model_arch=model_arch,
         model_id=model_id,
     )
+
+
+def validate_safe_basename(name: str, *, label: str = "filename") -> str:
+    """Reject path separators, `..`, NUL, control characters, and unsafe filenames."""
+    if (
+        not name
+        or name in (".", "..")
+        or ".." in name
+        or "/" in name
+        or "\\" in name
+        or "\x00" in name
+        or not SAFE_BASENAME_REGEX.fullmatch(name)
+    ):
+        raise ValueError(f"Invalid {label}: {name!r}")
+    return name
+
+
+def validate_so_basename(name: str) -> str:
+    """Validate a shared library basename (`*.so`, zero path separators or traversal)."""
+    validate_safe_basename(name, label="shared library name")
+    if not SO_BASENAME_REGEX.fullmatch(name):
+        raise ValueError(f"Shared library name must end with '.so': {name!r}")
+    return name
 
 
 def validate_accel_backend_id(backend: str) -> str:
@@ -468,17 +540,21 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
             model_raw = local_paths["qtts"]
         else:
             model_raw = model.get("qtts", "")
-    model_qtts = _resolve_path(model_raw)
+    model_qtts = _resolve_lexical_path(model_raw)
+    _assert_no_symlink_in_path(model_qtts, stop_at=REPO_ROOT, label="model_qtts")
     model_asset_name = str(model.get("asset_name", "")).strip()
     if model_qtts and not model_asset_name:
         model_asset_name = model_qtts.name
+    if model_asset_name:
+        validate_safe_basename(model_asset_name, label="model asset name")
     voices_raw = (
         getattr(args, "voices_dir", None)
         or local_by_prof.get("voices_dir")
         or local_paths.get("voices_dir")
         or model.get("voices_dir", "")
     )
-    voices_dir = _resolve_path(voices_raw)
+    voices_dir = _resolve_lexical_path(voices_raw)
+    _assert_no_symlink_in_path(voices_dir, stop_at=REPO_ROOT, label="voices_dir")
     slim_npu = (
         bool(args.slim_npu)
         if args.slim_npu is not None
@@ -499,21 +575,30 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
         raw_graph_dirs = list(local_by_prof["graph_dirs"])
     else:
         raw_graph_dirs = list(accel.get("graph_dirs", []))
-    graph_dirs = [p for p in (_resolve_path(d) for d in raw_graph_dirs) if p is not None]
+    graph_dirs = [p for p in (_resolve_lexical_path(d) for d in raw_graph_dirs) if p is not None]
+    for gd in graph_dirs:
+        _assert_no_symlink_in_path(gd, stop_at=REPO_ROOT, label="graph_dir")
+
+    subgraphs = [validate_safe_basename(str(sg), label="subgraph id") for sg in accel.get("subgraphs", [])]
+    required_runtime_libs = [
+        validate_so_basename(str(lib)) for lib in accel.get("required_runtime_libs", [])
+    ]
 
     runtime_libs_raw = (
         args.runtime_libs_dir
         or local_by_prof.get("runtime_libs_dir")
         or accel.get("runtime_libs_dir")
     )
-    runtime_libs_dir = _resolve_path(runtime_libs_raw) if accel_backend != "none" else None
+    runtime_libs_dir = _resolve_lexical_path(runtime_libs_raw) if accel_backend != "none" else None
+    _assert_no_symlink_in_path(runtime_libs_dir, stop_at=REPO_ROOT, label="runtime_libs_dir")
 
     prebuilt_plugin_raw = (
         args.plugin_so
         or local_by_prof.get("plugin_so")
         or accel.get("plugin_so")
     )
-    prebuilt_plugin_so = _resolve_path(prebuilt_plugin_raw)
+    prebuilt_plugin_so = _resolve_lexical_path(prebuilt_plugin_raw)
+    _assert_no_symlink_in_path(prebuilt_plugin_so, stop_at=REPO_ROOT, label="plugin_so")
 
     # Prosody companion path
     prosody_raw = (
@@ -522,7 +607,8 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
         or local_paths.get("prosody_qtts")
         or companion.get("prosody_qtts", "")
     )
-    prosody_qtts = _resolve_path(prosody_raw)
+    prosody_qtts = _resolve_lexical_path(prosody_raw)
+    _assert_no_symlink_in_path(prosody_qtts, stop_at=REPO_ROOT, label="prosody_qtts")
 
     # Toolchains: CLI/env > local.toml > sensible defaults
     sdk_raw = (
@@ -595,9 +681,9 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
         target_tag=str(accel.get("target_tag", "")),
         hexagon_arch=str(accel.get("hexagon_arch", "")),
         graph_dirs=graph_dirs,
-        subgraphs=list(accel.get("subgraphs", [])),
+        subgraphs=subgraphs,
         runtime_libs_dir=runtime_libs_dir,
-        required_runtime_libs=list(accel.get("required_runtime_libs", [])),
+        required_runtime_libs=required_runtime_libs,
         plugin_mode=str(accel.get("plugin_mode", "auto")),
         prebuilt_plugin_so=prebuilt_plugin_so,
         ort_aar_version=str(accel.get("ort_aar_version", "1.29.0")),
@@ -631,25 +717,69 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
 def find_subgraph_artifacts(
     graph_dirs: Sequence[Path], subgraphs: Sequence[str]
 ) -> Tuple[Dict[str, List[Path]], List[str]]:
-    """Locate `.ctx.onnx`, optional `.pf16.ctx.onnx`, and `.ctx_*.bin` for every subgraph."""
+    """Locate `.ctx.onnx`, optional `.pf16.ctx.onnx`, and `.ctx_*.bin` for every subgraph.
+
+    Enforces no-follow symlink checks on every graph directory and matched artifact entry, plus
+    strict safe basename validation before inspection or staging.
+    """
+    valid_dirs: List[Path] = []
+    for d in graph_dirs:
+        try:
+            st = os.lstat(d)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"Refusing symlink graph directory: {d}")
+        if not stat.S_ISDIR(st.st_mode):
+            continue
+        valid_dirs.append(d)
+
     found: Dict[str, List[Path]] = {}
     missing: List[str] = []
     for sg in subgraphs:
+        validate_safe_basename(sg, label="subgraph id")
         matched_dir: Optional[Path] = None
-        for d in graph_dirs:
-            if (d / f"{sg}.ctx.onnx").is_file():
+        for d in valid_dirs:
+            ctx_path = d / f"{sg}.ctx.onnx"
+            try:
+                st = os.lstat(ctx_path)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                raise ValueError(f"Refusing symlink graph artifact: {ctx_path}")
+            if stat.S_ISREG(st.st_mode):
                 matched_dir = d
                 break
         if matched_dir is None:
             missing.append(sg)
             continue
-        files: List[Path] = [matched_dir / f"{sg}.ctx.onnx"]
+
+        ctx_file = matched_dir / f"{sg}.ctx.onnx"
+        validate_safe_basename(ctx_file.name, label="graph artifact")
+        _assert_direct_regular_file(ctx_file)
+        files: List[Path] = [ctx_file]
+
         pf16 = matched_dir / f"{sg}.pf16.ctx.onnx"
-        if pf16.is_file():
-            files.append(pf16)
+        try:
+            pf16_st = os.lstat(pf16)
+        except FileNotFoundError:
+            pf16_st = None
+        if pf16_st is not None:
+            if stat.S_ISLNK(pf16_st.st_mode):
+                raise ValueError(f"Refusing symlink graph artifact: {pf16}")
+            if stat.S_ISREG(pf16_st.st_mode):
+                validate_safe_basename(pf16.name, label="graph artifact")
+                files.append(pf16)
+
         bin_prefix = f"{sg}.ctx_"
         for cand in sorted(matched_dir.iterdir()):
-            if cand.is_file() and cand.name.startswith(bin_prefix) and cand.name.endswith(".bin"):
+            if not (cand.name.startswith(bin_prefix) and cand.name.endswith(".bin")):
+                continue
+            st = os.lstat(cand)
+            if stat.S_ISLNK(st.st_mode):
+                raise ValueError(f"Refusing symlink graph weight blob: {cand}")
+            if stat.S_ISREG(st.st_mode):
+                validate_safe_basename(cand.name, label="graph weight blob")
                 files.append(cand)
         found[sg] = files
     return found, missing
@@ -1232,6 +1362,27 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _copy_file_exclusive_nofollow(src: Path, dst: Path) -> None:
+    """Copy a direct regular file `src` to `dst` using `O_CREAT | O_EXCL | O_NOFOLLOW`.
+
+    Guarantees that any pre-existing regular file or symlink (including a broken symlink) at `dst`
+    causes an immediate `FileExistsError` without modifying, following, or deleting the target.
+    """
+    _assert_direct_regular_file(src)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(dst), flags, 0o644)
+    try:
+        with os.fdopen(fd, "wb") as out_f:
+            fd = -1
+            with src.open("rb") as in_f:
+                shutil.copyfileobj(in_f, out_f, 1024 * 1024)
+    except Exception:
+        if fd >= 0:
+            os.close(fd)
+        dst.unlink(missing_ok=True)
+        raise
+
+
 def _link_or_copy(src: Path, dst: Path) -> None:
     _assert_direct_regular_file(src)
     if dst.exists() or dst.is_symlink():
@@ -1239,7 +1390,58 @@ def _link_or_copy(src: Path, dst: Path) -> None:
     try:
         os.link(src, dst)
     except OSError:
-        shutil.copy2(src, dst)
+        _copy_file_exclusive_nofollow(src, dst)
+
+
+def stage_jni_libraries(
+    jnilibs_dir: Path,
+    plugin_so: Path,
+    runtime_libs_dir: Path,
+    required_runtime_libs: Sequence[str],
+    *,
+    stop_at: Optional[Path] = None,
+) -> List[Path]:
+    """Exclusively stage accelerator plugin and runtime `.so` files into `jnilibs_dir`.
+
+    Validates all basenames, rejects symlinks on source/destination paths and ancestor dirs, uses
+    atomic `O_CREAT | O_EXCL | O_NOFOLLOW`, and rolls back ONLY files exclusively created by this
+    call if any later file fails (never modifying or deleting pre-existing files or symlinks).
+    """
+    _assert_no_symlink_in_path(jnilibs_dir, stop_at=stop_at, label="jniLibs directory")
+    validate_so_basename(plugin_so.name)
+    _assert_direct_regular_file(plugin_so)
+    _assert_non_symlink_dir(runtime_libs_dir)
+
+    validated_libs: List[Tuple[str, Path]] = []
+    seen_names: set[str] = {plugin_so.name}
+    for lib_name in required_runtime_libs:
+        validate_so_basename(lib_name)
+        if lib_name in seen_names:
+            raise ValueError(f"Duplicate JNI library basename: {lib_name!r}")
+        seen_names.add(lib_name)
+        src_lib = runtime_libs_dir / lib_name
+        _assert_direct_regular_file(src_lib)
+        validated_libs.append((lib_name, src_lib))
+
+    jnilibs_dir.mkdir(parents=True, exist_ok=True)
+    _assert_non_symlink_dir(jnilibs_dir)
+
+    owned_created: List[Path] = []
+    try:
+        dst_plugin = jnilibs_dir / plugin_so.name
+        _copy_file_exclusive_nofollow(plugin_so, dst_plugin)
+        owned_created.append(dst_plugin)
+
+        for lib_name, src_lib in validated_libs:
+            dst_lib = jnilibs_dir / lib_name
+            _copy_file_exclusive_nofollow(src_lib, dst_lib)
+            owned_created.append(dst_lib)
+    except Exception:
+        for created in reversed(owned_created):
+            created.unlink(missing_ok=True)
+        raise
+
+    return owned_created
 
 
 def audit_core_apk_zip(
@@ -1707,6 +1909,7 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
         elif plan.slim_npu and plan.model_qtts is not None:
             if plan.accel_backend == "none":
                 raise ValueError("slim_npu=true requires a Full-NPU accel backend")
+            _assert_direct_regular_file(plan.model_qtts)
             packer_dir = str(REPO_ROOT / "tools" / "qtts-packer")
             if packer_dir not in sys.path:
                 sys.path.insert(0, packer_dir)
@@ -1751,7 +1954,7 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
                                 raise ValueError(
                                     f"{src.name} has ir_version={meta.ir_version} > {plan.max_ir_version}; pass --auto-cap-ir"
                                 )
-                            shutil.copy2(src, dst)
+                            _copy_file_exclusive_nofollow(src, dst)
                             need_cap.append(dst)
                             continue
                     _link_or_copy(src, dst)
@@ -1828,6 +2031,8 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
         else:
             # Step 4: Atomically stage assets + jniLibs into app/
             print("==> [4/6] Staging APK assets and native accelerator libraries...", flush=True)
+            _assert_no_symlink_in_path(assets_dir, stop_at=REPO_ROOT, label="assets directory")
+            _assert_no_symlink_in_path(jnilibs_dir, stop_at=REPO_ROOT, label="jniLibs directory")
             assets_dir.mkdir(parents=True, exist_ok=True)
             jnilibs_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1877,17 +2082,15 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
                     for item in _iter_direct_regular_files(bundle_stage_dir):
                         _link_or_copy(item, accel_dst / item.name)
 
-                _assert_direct_regular_file(plugin_so)
-                dst_plugin = jnilibs_dir / plugin_so.name
-                shutil.copy2(plugin_so, dst_plugin)
-                staged_files.append(dst_plugin)
-                _assert_non_symlink_dir(plan.runtime_libs_dir)
-                for lib_name in plan.required_runtime_libs:
-                    src_lib = plan.runtime_libs_dir / lib_name
-                    _assert_direct_regular_file(src_lib)
-                    dst_lib = jnilibs_dir / lib_name
-                    shutil.copy2(src_lib, dst_lib)
-                    staged_files.append(dst_lib)
+                staged_files.extend(
+                    stage_jni_libraries(
+                        jnilibs_dir=jnilibs_dir,
+                        plugin_so=plugin_so,
+                        runtime_libs_dir=plan.runtime_libs_dir,
+                        required_runtime_libs=plan.required_runtime_libs,
+                        stop_at=REPO_ROOT,
+                    )
+                )
 
             # Step 5: Flutter Release APK build
             assert plan.flutter_cmd is not None
