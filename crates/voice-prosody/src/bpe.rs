@@ -32,11 +32,87 @@ struct HfBpeModel {
     merges: HashMap<(String, String), usize>,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum MergeEntry {
-    Str(String),
-    Pair(String, String),
+/// Zero-buffering bounded string wrapper (rejects oversized tokens inside Visitor before retention).
+struct BoundedTokenStr(String);
+
+impl<'de> Deserialize<'de> for BoundedTokenStr {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct StrVisitor;
+        impl<'de> Visitor<'de> for StrVisitor {
+            type Value = BoundedTokenStr;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a bounded UTF-8 token string")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                if v.len() > MAX_BPE_TOKEN_BYTES {
+                    return Err(E::custom("BPE token exceeds 256 byte limit"));
+                }
+                Ok(BoundedTokenStr(v.to_owned()))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                if v.len() > MAX_BPE_TOKEN_BYTES {
+                    return Err(E::custom("BPE token exceeds 256 byte limit"));
+                }
+                Ok(BoundedTokenStr(v))
+            }
+        }
+        deserializer.deserialize_str(StrVisitor)
+    }
+}
+
+/// Zero-buffering custom Visitor for a single BPE merge entry (avoids `#[serde(untagged)]`
+/// `Content` buffering completely: rejects wrong types, nested arrays, 3+ items, missing space,
+/// or oversized strings immediately during streaming JSON parsing).
+struct BoundedMergePair(String, String);
+
+impl<'de> Deserialize<'de> for BoundedMergePair {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MergePairVisitor;
+        impl<'de> Visitor<'de> for MergePairVisitor {
+            type Value = BoundedMergePair;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a space-delimited BPE merge string or 2-element string array")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                if v.len() > MAX_BPE_TOKEN_BYTES * 2 + 1 {
+                    return Err(E::custom("BPE merge string exceeds max length"));
+                }
+                let Some((a, b)) = v.split_once(' ') else {
+                    return Err(E::custom("BPE merge string missing space separator"));
+                };
+                if a.is_empty()
+                    || b.is_empty()
+                    || a.len() > MAX_BPE_TOKEN_BYTES
+                    || b.len() > MAX_BPE_TOKEN_BYTES
+                {
+                    return Err(E::custom("BPE merge token empty or exceeds 256 byte limit"));
+                }
+                Ok(BoundedMergePair(a.to_owned(), b.to_owned()))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let first = seq
+                    .next_element::<BoundedTokenStr>()?
+                    .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+                let second = seq
+                    .next_element::<BoundedTokenStr>()?
+                    .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+                if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                    return Err(de::Error::invalid_length(3, &self));
+                }
+                if first.0.is_empty() || second.0.is_empty() {
+                    return Err(de::Error::custom("BPE merge pair contains empty token"));
+                }
+                Ok(BoundedMergePair(first.0, second.0))
+            }
+        }
+        deserializer.deserialize_any(MergePairVisitor)
+    }
 }
 
 fn deserialize_bounded_vocab<'de, D>(deserializer: D) -> Result<HashMap<String, u32>, D::Error>
@@ -55,14 +131,11 @@ where
             let cap = map.size_hint().unwrap_or(0).min(MAX_BPE_VOCAB_ENTRIES);
             let mut out = HashMap::with_capacity(cap);
             let mut total_str_bytes = 0usize;
-            while let Some((k, v)) = map.next_entry::<String, u32>()? {
+            while let Some((BoundedTokenStr(k), v)) = map.next_entry::<BoundedTokenStr, u32>()? {
                 if out.len() >= MAX_BPE_VOCAB_ENTRIES {
                     return Err(de::Error::custom(format!(
                         "BPE vocab exceeds max entries ({MAX_BPE_VOCAB_ENTRIES})"
                     )));
-                }
-                if k.len() > MAX_BPE_TOKEN_BYTES {
-                    return Err(de::Error::custom("BPE vocab token exceeds 256 byte limit"));
                 }
                 total_str_bytes = total_str_bytes.saturating_add(k.len());
                 if total_str_bytes > MAX_BPE_CUMULATIVE_STR_BYTES {
@@ -97,30 +170,19 @@ where
             let mut out = HashMap::with_capacity(cap);
             let mut rank = 0usize;
             let mut total_str_bytes = 0usize;
-            while let Some(entry) = seq.next_element::<MergeEntry>()? {
+            while let Some(BoundedMergePair(a, b)) = seq.next_element::<BoundedMergePair>()? {
                 if rank >= MAX_BPE_MERGES {
                     return Err(de::Error::custom(format!(
                         "BPE merges exceed max entries ({MAX_BPE_MERGES})"
                     )));
                 }
-                let pair = match entry {
-                    MergeEntry::Str(s) => s
-                        .split_once(' ')
-                        .map(|(a, b)| (a.to_owned(), b.to_owned())),
-                    MergeEntry::Pair(a, b) => Some((a, b)),
-                };
-                if let Some((a, b)) = pair {
-                    if a.len() > MAX_BPE_TOKEN_BYTES || b.len() > MAX_BPE_TOKEN_BYTES {
-                        return Err(de::Error::custom("BPE merge token exceeds 256 byte limit"));
-                    }
-                    total_str_bytes = total_str_bytes.saturating_add(a.len() + b.len());
-                    if total_str_bytes > MAX_BPE_CUMULATIVE_STR_BYTES {
-                        return Err(de::Error::custom(
-                            "BPE merges cumulative string bytes exceed budget",
-                        ));
-                    }
-                    out.entry((a, b)).or_insert(rank);
+                total_str_bytes = total_str_bytes.saturating_add(a.len() + b.len());
+                if total_str_bytes > MAX_BPE_CUMULATIVE_STR_BYTES {
+                    return Err(de::Error::custom(
+                        "BPE merges cumulative string bytes exceed budget",
+                    ));
                 }
+                out.entry((a, b)).or_insert(rank);
                 rank += 1;
             }
             Ok(out)

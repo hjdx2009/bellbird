@@ -1026,10 +1026,8 @@ impl VoicePipeline for VoxCpm15Pipeline {
                                 (None, INTER_SENTENCE_PAUSE_MS as u32, 0.0, false)
                             };
 
-                        // Protect HTP 256-slot static KV budget on unusually long sentences ONLY
-                        // for auto-generated prosody controls (never altering OFF or ManualOverride).
-                        // Uses the exact `encode_control_tag` + `encode_tts_prompt_after_control`
-                        // token count and leaves >= 64 decode slots (~10.2s) of headroom.
+                        // Drop optional auto-prosody control tag when adding it would leave fewer
+                        // than 64 HTP decode slots (never altering OFF or ManualOverride paths).
                         if from_auto_prosody && lm_offloaded {
                             const HTP_MAX_SEQ: usize = 256;
                             const MIN_HTP_DECODE_HEADROOM: usize = 64;

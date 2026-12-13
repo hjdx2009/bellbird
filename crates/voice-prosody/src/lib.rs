@@ -451,7 +451,25 @@ mod tests {
     }
 
     #[test]
-    fn bpe_deserializer_rejects_oversized_tokens_and_duplicate_ids() {
+    fn bpe_deserializer_rejects_oversized_tokens_malformed_merges_and_duplicate_ids() {
+        // Build a minimal valid 256-byte GPT-2 base vocab so failure reasons are exact.
+        let mut base_entries = Vec::with_capacity(260);
+        let mut is_direct = [false; 256];
+        for b in b'!'..=b'~' { is_direct[b as usize] = true; }
+        for b in 0xA1u8..=0xACu8 { is_direct[b as usize] = true; }
+        for b in 0xAEu8..=0xFFu8 { is_direct[b as usize] = true; }
+        let mut extra = 0u32;
+        for b in 0..256usize {
+            let ch = if is_direct[b] {
+                char::from_u32(b as u32).unwrap()
+            } else {
+                let c = char::from_u32(256 + extra).unwrap();
+                extra += 1;
+                c
+            };
+            base_entries.push((ch.to_string(), b as u32));
+        }
+
         // 1. Token exceeding 256 bytes rejected during deserialization
         let huge_tok = "a".repeat(300);
         let bad_json = format!(
@@ -462,5 +480,33 @@ mod tests {
         // 2. Oversized tokenizer JSON (>20 MiB) rejected before parsing
         let over_cap = vec![b' '; crate::bpe::MAX_TOKENIZER_JSON_BYTES + 1];
         assert!(ByteLevelBpeTokenizer::from_tokenizer_json_bytes(&over_cap).is_err());
+
+        // 3. Duplicate token ID on an otherwise valid 256-base vocab rejected by validate_vocab_bounds
+        let mut dup_map = serde_json::Map::new();
+        for (k, v) in &base_entries {
+            dup_map.insert(k.clone(), serde_json::json!(v));
+        }
+        dup_map.insert("dup_tok".into(), serde_json::json!(42u32));
+        let dup_json = serde_json::json!({ "model": { "vocab": dup_map, "merges": [] } }).to_string();
+        let dup_tok = ByteLevelBpeTokenizer::from_tokenizer_json_bytes(dup_json.as_bytes()).unwrap();
+        let dup_err = dup_tok.validate_vocab_bounds(512).unwrap_err().to_string();
+        assert!(dup_err.contains("duplicate token id"), "unexpected err: {dup_err}");
+
+        // 4. Malformed merges (nested array, 3-element array, missing space) rejected eagerly
+        let mut ok_map = serde_json::Map::new();
+        for (k, v) in &base_entries {
+            ok_map.insert(k.clone(), serde_json::json!(v));
+        }
+        for bad_merge in [
+            serde_json::json!([["a", "b"], "c"]),
+            serde_json::json!(["a", "b", "c"]),
+            serde_json::json!("no_space_separator"),
+        ] {
+            let j = serde_json::json!({ "model": { "vocab": ok_map, "merges": [bad_merge] } }).to_string();
+            assert!(
+                ByteLevelBpeTokenizer::from_tokenizer_json_bytes(j.as_bytes()).is_err(),
+                "expected malformed merge rejection"
+            );
+        }
     }
 }

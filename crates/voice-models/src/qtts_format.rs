@@ -731,9 +731,9 @@ impl QttsContainer {
                 };
             }
             let sec_end = off.checked_add(len).ok_or_else(size_error)?;
-            if off < end || sec_end > file_size || len > max_len {
+            if off < end || off % 64 != 0 || sec_end > file_size || len > max_len {
                 return Err(TtsError::InvalidModel(format!(
-                    "invalid or oversized {label} section (len={len}, max={max_len})"
+                    "invalid, unaligned, or oversized {label} section (off={off}, len={len}, max={max_len})"
                 )));
             }
             end = sec_end;
