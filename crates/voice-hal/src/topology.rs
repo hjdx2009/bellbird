@@ -169,15 +169,71 @@ pub struct HexagonCapabilities {
     pub preferred_weight_bits: u8,
 }
 
-/// Read-only NPU capability discovered on startup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Read-only NPU capability and explicit runtime authorization policy discovered on startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NpuCapability {
     pub vendor: NpuVendor,
-    /// True when `/dev/adsprpc-smd` and `/vendor/lib64/libcdsprpc.so` are both accessible.
+    /// True when `/dev/adsprpc-smd` (or `/dev/fastrpc-cdsp*`) and `/vendor/lib64/libcdsprpc.so`
+    /// are both accessible.
     pub fast_rpc_accessible: bool,
+    /// Explicit three-state authorization derived from `soc_registry.toml`
+    /// (`Denied` | `Authoritative` | `AllowSelfProbe`).
+    pub auth_policy: crate::soc_registry::AccelAuthPolicy,
+}
+
+impl Default for NpuCapability {
+    fn default() -> Self {
+        Self {
+            vendor: NpuVendor::None,
+            fast_rpc_accessible: false,
+            auth_policy: crate::soc_registry::AccelAuthPolicy::Denied {
+                reason: "unclassified_soc",
+            },
+        }
+    }
 }
 
 impl NpuCapability {
+    /// Construct a simulated authorized Qualcomm Hexagon capability (tests/benchmarks).
+    pub fn qualcomm(arch: u16, fast_rpc_accessible: bool) -> Self {
+        let spec = crate::soc_registry::find_hexagon_arch(arch);
+        let auth_policy = match spec {
+            Some(s) => crate::soc_registry::AccelAuthPolicy::Authoritative {
+                soc_id: "simulated_qcom",
+                backend_id: "qnn",
+                target_tag: s.target_tag,
+                hexagon_arch: s.arch,
+                native_w4a16: s.native_w4a16,
+            },
+            None => crate::soc_registry::AccelAuthPolicy::Denied {
+                reason: "unknown_hexagon_arch",
+            },
+        };
+        Self {
+            vendor: NpuVendor::QualcommHexagon { arch },
+            fast_rpc_accessible,
+            auth_policy,
+        }
+    }
+
+    /// Construct a simulated non-Qualcomm capability allowing non-QNN self-probe.
+    pub const fn allow_self_probe(vendor: &'static str) -> Self {
+        Self {
+            vendor: NpuVendor::None,
+            fast_rpc_accessible: false,
+            auth_policy: crate::soc_registry::AccelAuthPolicy::AllowSelfProbe { vendor },
+        }
+    }
+
+    /// Construct an explicitly denied capability (fail-closed to CPU).
+    pub const fn denied(reason: &'static str) -> Self {
+        Self {
+            vendor: NpuVendor::None,
+            fast_rpc_accessible: false,
+            auth_policy: crate::soc_registry::AccelAuthPolicy::Denied { reason },
+        }
+    }
+
     /// Return declarative HTP capabilities for the detected Hexagon generation from `soc_registry.toml`.
     pub fn hexagon_capabilities(&self) -> Option<HexagonCapabilities> {
         let arch = self.qualcomm_arch()?;
@@ -188,7 +244,7 @@ impl NpuCapability {
             preferred_weight_bits: spec.preferred_weight_bits,
         })
     }
-    /// Read-only probe for local NPU hardware and FastRPC accessibility.
+    /// Read-only probe for local NPU hardware, FastRPC accessibility, and HAL authorization policy.
     /// Never loads vendor SDKs, never opens device nodes with ioctls, and never panics.
     pub fn probe() -> Self {
         let fast_rpc_node = is_path_readable("/dev/adsprpc-smd")
@@ -196,14 +252,21 @@ impl NpuCapability {
             || is_path_readable("/dev/fastrpc-cdsp-secure");
         let fast_rpc_accessible =
             fast_rpc_node && is_path_readable("/vendor/lib64/libcdsprpc.so");
-        let arch = probe_qualcomm_hexagon_arch();
-        let vendor = match arch {
-            Some(a) => NpuVendor::QualcommHexagon { arch: a },
-            None => NpuVendor::None,
+        let owned = OwnedSocSignals::probe();
+        let resolution = crate::soc_registry::resolve_soc_identity(&owned.as_borrowed());
+        let auth_policy = crate::soc_registry::authorize_accel(&resolution);
+        let vendor = match auth_policy {
+            crate::soc_registry::AccelAuthPolicy::Authoritative {
+                backend_id: "qnn",
+                hexagon_arch,
+                ..
+            } if hexagon_arch > 0 => NpuVendor::QualcommHexagon { arch: hexagon_arch },
+            _ => NpuVendor::None,
         };
         Self {
             vendor,
             fast_rpc_accessible,
+            auth_policy,
         }
     }
 
@@ -989,11 +1052,6 @@ impl OwnedSocSignals {
     }
 }
 
-fn probe_qualcomm_hexagon_arch() -> Option<u16> {
-    let owned = OwnedSocSignals::probe();
-    NpuCapability::resolve_qualcomm_arch_with_signals(&owned.as_borrowed())
-}
-
 /// Per-core raw sysfs discovery signals (retained for diagnostic reporting).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoreRawSignals {
@@ -1293,23 +1351,17 @@ mod tests {
         let none = NpuCapability::default();
         assert_eq!(none.hexagon_capabilities(), None);
 
-        let v69 = NpuCapability {
-            vendor: NpuVendor::QualcommHexagon { arch: 69 },
-            fast_rpc_accessible: true,
-        }
-        .hexagon_capabilities()
-        .unwrap();
+        let v69 = NpuCapability::qualcomm(69, true)
+            .hexagon_capabilities()
+            .unwrap();
         assert_eq!(v69.arch, 69);
         assert!(!v69.native_w4a16);
         assert_eq!(v69.preferred_weight_bits, 8);
 
         for arch in [73u16, 75, 79, 81] {
-            let cap = NpuCapability {
-                vendor: NpuVendor::QualcommHexagon { arch },
-                fast_rpc_accessible: true,
-            }
-            .hexagon_capabilities()
-            .unwrap();
+            let cap = NpuCapability::qualcomm(arch, true)
+                .hexagon_capabilities()
+                .unwrap();
             assert!(cap.native_w4a16);
             assert_eq!(cap.preferred_weight_bits, 4);
         }

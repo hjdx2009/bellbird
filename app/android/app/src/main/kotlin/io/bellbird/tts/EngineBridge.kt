@@ -132,46 +132,85 @@ object EngineBridge {
     }
 
     /**
-     * Synchronize optional bundled HTP `.onnx` graphs under `assets/htp/` into `cacheDir`,
+     * Synchronize optional bundled accelerator assets under `assets/accel/<backend>/` (with 100%
+     * backward compatibility for legacy `assets/htp/` mapped to `qnn`) into `cacheDir/accel/<backend>/`,
      * bound to the current APK `(longVersionCode, lastUpdateTime)` stamp.
      *
      * Returns the effective cache directory to pass to native init (`cacheDir` on success, or an
-     * isolated empty `cpu_fallback` directory on failure so stale graphs can never be discovered).
+     * isolated empty `cpu_fallback` directory with no `.accel_staged_manifest` on failure so
+     * native init executes zero `dlopen`/`probe`).
      */
-    private fun configureOptionalHtpPlugin(appCtx: Context): File {
+    private fun configureOptionalAccelPlugins(appCtx: Context): File {
         val nativeDir = appCtx.applicationInfo.nativeLibraryDir
-        val hasPlugin = nativeDir != null && File(nativeDir, "libvoice_plugin_qnn.so").isFile
-
-        val htpAssets: List<String>? = if (hasPlugin) {
-            try {
-                appCtx.assets.list("htp")
-                    ?.filter {
-                        it.endsWith(".onnx", ignoreCase = true) ||
-                            it.endsWith(".bin", ignoreCase = true)
+        val bundledBackends: List<String> = if (nativeDir != null) {
+            File(nativeDir)
+                .listFiles()
+                ?.mapNotNull { file ->
+                    if (!file.isFile) return@mapNotNull null
+                    val name = file.name
+                    if (!name.startsWith("libvoice_plugin_") || !name.endsWith(".so")) {
+                        return@mapNotNull null
                     }
-                    ?.sorted()
-                    .orEmpty()
-            } catch (e: IOException) {
-                Log.w(TAG, "Failed to list assets/htp: ${e.message}")
-                null
-            }
+                    val backendId = name.removePrefix("libvoice_plugin_").removeSuffix(".so")
+                    if (isValidBackendId(backendId)) backendId else null
+                }
+                ?.distinct()
+                ?.sorted()
+                .orEmpty()
         } else {
             emptyList()
         }
 
-        val ok = syncHtpAssets(
+        val assetPrefixByBackend = mutableMapOf<String, String>()
+        val backendAssets: Map<String, List<String>>? = if (bundledBackends.isEmpty()) {
+            emptyMap()
+        } else {
+            try {
+                val map = linkedMapOf<String, List<String>>()
+                for (backend in bundledBackends) {
+                    val accelPrefix = "accel/$backend"
+                    val accelList = appCtx.assets.list(accelPrefix)
+                        ?.filter(::isSafeManagedAssetName)
+                        ?.sorted()
+                        .orEmpty()
+                    if (accelList.isNotEmpty()) {
+                        assetPrefixByBackend[backend] = accelPrefix
+                        map[backend] = accelList
+                    } else if (backend == "qnn") {
+                        // 100% backward compatibility with legacy `assets/htp/` layout.
+                        val legacyList = appCtx.assets.list("htp")
+                            ?.filter(::isSafeManagedAssetName)
+                            ?.sorted()
+                            .orEmpty()
+                        if (legacyList.isNotEmpty()) {
+                            assetPrefixByBackend[backend] = "htp"
+                            map[backend] = legacyList
+                        }
+                    }
+                }
+                map
+            } catch (e: IOException) {
+                Log.w(TAG, "Failed to enumerate bundled accelerator assets: ${e.message}")
+                null
+            }
+        }
+
+        val ok = syncAccelAssets(
             cacheDir = appCtx.cacheDir,
             currentStamp = appInstallStamp(appCtx),
-            htpAssets = htpAssets,
-            expectedLength = { name ->
+            backendAssets = backendAssets,
+            expectedLength = { backend, name ->
+                val prefix = assetPrefixByBackend[backend] ?: return@syncAccelAssets -1L
                 try {
-                    appCtx.assets.openFd("htp/$name").use { it.length }
+                    appCtx.assets.openFd("$prefix/$name").use { it.length }
                 } catch (_: IOException) {
                     -1L
                 }
             },
-            copyAsset = { name, tmp ->
-                appCtx.assets.open("htp/$name").use { input ->
+            copyAsset = { backend, name, tmp ->
+                val prefix = assetPrefixByBackend[backend]
+                    ?: throw IOException("missing asset prefix for backend $backend")
+                appCtx.assets.open("$prefix/$name").use { input ->
                     tmp.outputStream().use { output -> input.copyTo(output, 1024 * 1024) }
                 }
             },
@@ -186,7 +225,7 @@ object EngineBridge {
         synchronized(initLock) {
             if (initialized) return true
             val appCtx = context.applicationContext
-            val cacheDir = configureOptionalHtpPlugin(appCtx).absolutePath
+            val cacheDir = configureOptionalAccelPlugins(appCtx).absolutePath
             var firstFailure: String? = null
 
             // (a) Prefer zero-copy APK uncompressed assets/*.qtts via AssetFileDescriptor mmap.

@@ -36,16 +36,20 @@ android {
     }
 
     androidResources {
-        // Store built-in .qtts weights & optional HTP .onnx/.bin graphs uncompressed for fast zero-copy/staging access.
+        // Store built-in .qtts weights & optional accelerator graphs uncompressed for fast zero-copy/staging access.
         noCompress += listOf("qtts", "onnx", "bin")
     }
 
-    val hasQnnPlugin = file("src/main/jniLibs/arm64-v8a/libvoice_plugin_qnn.so").exists()
+    val hasAccelPlugin = file("src/main/jniLibs/arm64-v8a")
+        .listFiles()
+        ?.any { it.isFile && it.name.startsWith("libvoice_plugin_") && it.name.endsWith(".so") }
+        ?: false
     packaging {
         jniLibs {
-            // Standard builds stay uncompressed & 16KB page-aligned in APK; optional QNN HTP plugin
-            // builds extract .so to nativeLibraryDir so Hexagon CDSP FastRPC can read Skel/Stub on disk.
-            useLegacyPackaging = hasQnnPlugin
+            // Pure CPU builds stay uncompressed & 16KB page-aligned in APK; any variant bundling
+            // one or more `libvoice_plugin_<backend>.so` extracts `.so` to nativeLibraryDir so
+            // `dladdr` sibling discovery and vendor runtimes (e.g. FastRPC Skel/Stub) work on disk.
+            useLegacyPackaging = hasAccelPlugin
         }
     }
 
@@ -82,6 +86,10 @@ kotlin {
     compilerOptions {
         jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17
     }
+}
+
+dependencies {
+    testImplementation("junit:junit:4.13.2")
 }
 
 flutter {

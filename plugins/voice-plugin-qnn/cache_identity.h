@@ -12,10 +12,12 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -254,6 +256,309 @@ inline std::string build_qnn_cache_filename(
                   hex_fingerprint16(model_fp).c_str(), subgraph_id.c_str(),
                   static_cast<unsigned>(hexagon_arch), graph_id16.c_str());
     return std::string(fname);
+}
+
+inline bool is_safe_manifest_filename(const std::string& name) {
+    if (name.empty() || name.size() > 160 || name[0] == '.') return false;
+    if (name.find('/') != std::string::npos || name.find('\\') != std::string::npos) return false;
+    if (name.find("..") != std::string::npos) return false;
+    for (unsigned char c : name) {
+        if (c < 0x20 || c >= 0x7f) return false;
+    }
+    return true;
+}
+
+inline bool is_lower_hex_of_len(const std::string& s, size_t n) {
+    if (s.size() != n) return false;
+    for (char c : s) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
+inline std::string sha256_file_hex(const std::string& path) {
+    Sha256 h;
+    if (!h.update_file(path)) return std::string();
+    return h.final_hex(64);
+}
+
+// Minimal strict JSON DOM + parser for `accel_bundle_manifest.json` (zero external deps).
+struct MiniJson {
+    enum class Kind { Null, Bool, Int, String, Object, Array };
+    Kind kind = Kind::Null;
+    bool bool_val = false;
+    int64_t int_val = 0;
+    std::string str_val;
+    std::map<std::string, MiniJson> obj_val;
+    std::vector<MiniJson> arr_val;
+
+    const MiniJson* get(const std::string& k) const {
+        if (kind != Kind::Object) return nullptr;
+        auto it = obj_val.find(k);
+        return (it == obj_val.end()) ? nullptr : &it->second;
+    }
+};
+
+class MiniJsonParser {
+public:
+    explicit MiniJsonParser(const std::string& src) : s_(src) {}
+
+    bool parse(MiniJson* out) {
+        skip_ws();
+        if (!parse_value(out, 0)) return false;
+        skip_ws();
+        return pos_ == s_.size();
+    }
+
+private:
+    const std::string& s_;
+    size_t pos_ = 0;
+
+    void skip_ws() {
+        while (pos_ < s_.size() && std::isspace(static_cast<unsigned char>(s_[pos_]))) ++pos_;
+    }
+
+    bool parse_value(MiniJson* out, int depth) {
+        if (depth > 16 || pos_ >= s_.size()) return false;
+        const char c = s_[pos_];
+        if (c == '{') return parse_object(out, depth + 1);
+        if (c == '[') return parse_array(out, depth + 1);
+        if (c == '"') {
+            out->kind = MiniJson::Kind::String;
+            return parse_string(&out->str_val);
+        }
+        if (c == 't' && s_.compare(pos_, 4, "true") == 0) {
+            pos_ += 4;
+            out->kind = MiniJson::Kind::Bool;
+            out->bool_val = true;
+            return true;
+        }
+        if (c == 'f' && s_.compare(pos_, 5, "false") == 0) {
+            pos_ += 5;
+            out->kind = MiniJson::Kind::Bool;
+            out->bool_val = false;
+            return true;
+        }
+        if (c == 'n' && s_.compare(pos_, 4, "null") == 0) {
+            pos_ += 4;
+            out->kind = MiniJson::Kind::Null;
+            return true;
+        }
+        if (c == '-' || (c >= '0' && c <= '9')) {
+            return parse_int(out);
+        }
+        return false;
+    }
+
+    bool parse_string(std::string* out) {
+        if (pos_ >= s_.size() || s_[pos_] != '"') return false;
+        ++pos_;
+        out->clear();
+        while (pos_ < s_.size()) {
+            const char c = s_[pos_++];
+            if (c == '"') return true;
+            if (static_cast<unsigned char>(c) < 0x20) return false;
+            if (c == '\\') {
+                if (pos_ >= s_.size()) return false;
+                const char esc = s_[pos_++];
+                switch (esc) {
+                    case '"': out->push_back('"'); break;
+                    case '\\': out->push_back('\\'); break;
+                    case '/': out->push_back('/'); break;
+                    case 'b': out->push_back('\b'); break;
+                    case 'f': out->push_back('\f'); break;
+                    case 'n': out->push_back('\n'); break;
+                    case 'r': out->push_back('\r'); break;
+                    case 't': out->push_back('\t'); break;
+                    default: return false;
+                }
+            } else {
+                out->push_back(c);
+            }
+        }
+        return false;
+    }
+
+    bool parse_int(MiniJson* out) {
+        const size_t start = pos_;
+        if (s_[pos_] == '-') ++pos_;
+        if (pos_ >= s_.size() || !std::isdigit(static_cast<unsigned char>(s_[pos_]))) return false;
+        while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) ++pos_;
+        if (pos_ < s_.size() && (s_[pos_] == '.' || s_[pos_] == 'e' || s_[pos_] == 'E')) {
+            return false;
+        }
+        try {
+            out->int_val = std::stoll(s_.substr(start, pos_ - start));
+            out->kind = MiniJson::Kind::Int;
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    bool parse_object(MiniJson* out, int depth) {
+        ++pos_;  // '{'
+        out->kind = MiniJson::Kind::Object;
+        out->obj_val.clear();
+        skip_ws();
+        if (pos_ < s_.size() && s_[pos_] == '}') {
+            ++pos_;
+            return true;
+        }
+        while (pos_ < s_.size()) {
+            skip_ws();
+            std::string key;
+            if (!parse_string(&key)) return false;
+            skip_ws();
+            if (pos_ >= s_.size() || s_[pos_] != ':') return false;
+            ++pos_;
+            skip_ws();
+            MiniJson val;
+            if (!parse_value(&val, depth)) return false;
+            if (out->obj_val.find(key) != out->obj_val.end()) return false;  // reject duplicate keys
+            out->obj_val.emplace(std::move(key), std::move(val));
+            skip_ws();
+            if (pos_ >= s_.size()) return false;
+            if (s_[pos_] == '}') {
+                ++pos_;
+                return true;
+            }
+            if (s_[pos_] != ',') return false;
+            ++pos_;
+        }
+        return false;
+    }
+
+    bool parse_array(MiniJson* out, int depth) {
+        ++pos_;  // '['
+        out->kind = MiniJson::Kind::Array;
+        out->arr_val.clear();
+        skip_ws();
+        if (pos_ < s_.size() && s_[pos_] == ']') {
+            ++pos_;
+            return true;
+        }
+        while (pos_ < s_.size()) {
+            skip_ws();
+            MiniJson val;
+            if (!parse_value(&val, depth)) return false;
+            out->arr_val.push_back(std::move(val));
+            skip_ws();
+            if (pos_ >= s_.size()) return false;
+            if (s_[pos_] == ']') {
+                ++pos_;
+                return true;
+            }
+            if (s_[pos_] != ',') return false;
+            ++pos_;
+        }
+        return false;
+    }
+};
+
+// Verify `accel_bundle_manifest.json` in `bundle_dir` before opening any precompiled `.ctx.onnx`.
+// Enforces model_fp, backend_id, target_tag, subgraph_id, and full SHA-256 of every listed file
+// (including primary `.ctx.onnx`, optional `.pf16.ctx.onnx`, and `.bin` sidecars).
+inline bool verify_precompiled_bundle_manifest(
+    const std::string& bundle_dir,
+    const uint8_t      model_fp[16],
+    const std::string& expected_backend_id,
+    const std::string& expected_target_tag,
+    const std::string& subgraph_id,
+    const std::string& primary_ctx_filename,
+    const std::string& optional_pf16_filename,
+    std::string*       err_out
+) {
+    const std::string manifest_path = join_path_simple(bundle_dir, "accel_bundle_manifest.json");
+    if (!file_readable_regular(manifest_path)) {
+        if (err_out) *err_out = "missing precompiled graph identity manifest: " + manifest_path;
+        return false;
+    }
+    struct stat st {};
+    if (::stat(manifest_path.c_str(), &st) != 0 || st.st_size <= 0 || st.st_size > 1024 * 1024) {
+        if (err_out) *err_out = "invalid manifest size: " + manifest_path;
+        return false;
+    }
+    std::ifstream f(manifest_path, std::ios::binary);
+    if (!f) {
+        if (err_out) *err_out = "failed to open manifest: " + manifest_path;
+        return false;
+    }
+    std::string raw(static_cast<size_t>(st.st_size), '\0');
+    f.read(&raw[0], st.st_size);
+    if (!f || f.gcount() != st.st_size) {
+        if (err_out) *err_out = "failed to read manifest: " + manifest_path;
+        return false;
+    }
+
+    MiniJson root;
+    MiniJsonParser parser(raw);
+    if (!parser.parse(&root) || root.kind != MiniJson::Kind::Object) {
+        if (err_out) *err_out = "malformed JSON in accel_bundle_manifest.json";
+        return false;
+    }
+
+    const MiniJson* sv = root.get("schema_version");
+    const MiniJson* bid = root.get("backend_id");
+    const MiniJson* ttag = root.get("target_tag");
+    const MiniJson* mfp = root.get("model_fp");
+    const MiniJson* sgs = root.get("subgraphs");
+    if (!sv || sv->kind != MiniJson::Kind::Int || sv->int_val != 1) {
+        if (err_out) *err_out = "accel_bundle_manifest.json: unsupported schema_version";
+        return false;
+    }
+    if (!bid || bid->kind != MiniJson::Kind::String || bid->str_val != expected_backend_id) {
+        if (err_out) *err_out = "accel_bundle_manifest.json: backend_id mismatch";
+        return false;
+    }
+    if (!ttag || ttag->kind != MiniJson::Kind::String || ttag->str_val != expected_target_tag) {
+        if (err_out) *err_out = "accel_bundle_manifest.json: target_tag mismatch";
+        return false;
+    }
+    const std::string expected_fp = hex_fingerprint16(model_fp);
+    if (!mfp || mfp->kind != MiniJson::Kind::String || mfp->str_val != expected_fp) {
+        if (err_out) *err_out = "accel_bundle_manifest.json: model_fp mismatch (refusing cross-model precompiled graph)";
+        return false;
+    }
+    if (!sgs || sgs->kind != MiniJson::Kind::Object) {
+        if (err_out) *err_out = "accel_bundle_manifest.json: missing subgraphs object";
+        return false;
+    }
+    const MiniJson* sg_entry = sgs->get(subgraph_id);
+    if (!sg_entry || sg_entry->kind != MiniJson::Kind::Object) {
+        if (err_out) *err_out = "accel_bundle_manifest.json: subgraph '" + subgraph_id + "' not registered";
+        return false;
+    }
+    const MiniJson* files = sg_entry->get("files");
+    if (!files || files->kind != MiniJson::Kind::Object || files->obj_val.empty()) {
+        if (err_out) *err_out = "accel_bundle_manifest.json: missing files map for '" + subgraph_id + "'";
+        return false;
+    }
+    if (files->get(primary_ctx_filename) == nullptr) {
+        if (err_out) *err_out = "accel_bundle_manifest.json: primary context '" + primary_ctx_filename + "' not listed";
+        return false;
+    }
+    if (!optional_pf16_filename.empty() && files->get(optional_pf16_filename) == nullptr) {
+        if (err_out) *err_out = "accel_bundle_manifest.json: sibling pf16 context '" + optional_pf16_filename + "' not listed";
+        return false;
+    }
+
+    for (const auto& kv : files->obj_val) {
+        const std::string& fname = kv.first;
+        const MiniJson& digest = kv.second;
+        if (!is_safe_manifest_filename(fname) ||
+            digest.kind != MiniJson::Kind::String ||
+            !is_lower_hex_of_len(digest.str_val, 64)) {
+            if (err_out) *err_out = "accel_bundle_manifest.json: invalid file/sha256 entry for '" + fname + "'";
+            return false;
+        }
+        const std::string actual = sha256_file_hex(join_path_simple(bundle_dir, fname));
+        if (actual.empty() || actual != digest.str_val) {
+            if (err_out) *err_out = "accel_bundle_manifest.json: SHA-256 mismatch for '" + fname + "'";
+            return false;
+        }
+    }
+    return true;
 }
 
 }  // namespace voice_qnn

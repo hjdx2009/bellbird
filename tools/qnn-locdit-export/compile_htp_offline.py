@@ -260,6 +260,28 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def build_accel_bundle_manifest(
+    out_dir: Path,
+    target: HexagonTarget,
+    jobs: Sequence[CompileJob],
+    model_fp: str,
+) -> Dict[str, Any]:
+    """Build runtime-verified `accel_bundle_manifest.json` binding model_fp + target_tag + SHA-256."""
+    subgraphs: Dict[str, Any] = {}
+    for job in jobs:
+        files: Dict[str, str] = {}
+        for p in _job_artifact_paths(out_dir, job):
+            files[p.name] = sha256_file(p)
+        subgraphs[job.subgraph] = {"files": files}
+    return {
+        "schema_version": 1,
+        "backend_id": "qnn",
+        "target_tag": f"qnn:{target.name}",
+        "model_fp": model_fp,
+        "subgraphs": subgraphs,
+    }
+
+
 def build_manifest(
     out_dir: Path,
     target: HexagonTarget,
@@ -353,6 +375,7 @@ def execute_jobs(
     intra_threads: int,
     ir_version: int,
     allow_untested_qnn: bool,
+    model_fp: str = "",
 ) -> Dict[str, Any]:
     validate_inputs_and_dirs(in_dir, out_dir, jobs)
 
@@ -454,6 +477,26 @@ def execute_jobs(
             os.unlink(tmp_manifest)
         raise
     print(f"Wrote manifest: {manifest_path} ({len(manifest['artifacts'])} artifacts)", flush=True)
+    if model_fp:
+        bundle = build_accel_bundle_manifest(
+            out_dir=out_dir,
+            target=target,
+            jobs=jobs,
+            model_fp=model_fp,
+        )
+        bundle_path = out_dir / "accel_bundle_manifest.json"
+        bfd, tmp_bundle = tempfile.mkstemp(
+            dir=str(out_dir), prefix=".accel_bundle_manifest.", suffix=".tmp"
+        )
+        os.close(bfd)
+        try:
+            Path(tmp_bundle).write_text(json.dumps(bundle, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp_bundle, bundle_path)
+        except Exception:
+            if os.path.exists(tmp_bundle):
+                os.unlink(tmp_bundle)
+            raise
+        print(f"Wrote runtime bundle manifest: {bundle_path}", flush=True)
     return manifest
 
 
@@ -499,6 +542,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Override the guard blocking known-broken QNN SDK versions (e.g. 2.53.x).",
     )
     p.add_argument(
+        "--model-fp",
+        default="",
+        help="Optional 32-hex model fingerprint to emit runtime-verified accel_bundle_manifest.json.",
+    )
+    p.add_argument(
         "--dry-run",
         action="store_true",
         help="Print the resolved compilation plan without importing onnxruntime_qnn.",
@@ -523,6 +571,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.dry_run:
         return 0
 
+    model_fp = args.model_fp.strip().lower()
+    if model_fp and not re.fullmatch(r"[0-9a-f]{32}", model_fp):
+        raise ValueError(f"--model-fp must be 32 lowercase hex characters (got {args.model_fp!r})")
+
     execute_jobs(
         jobs=jobs,
         target=target,
@@ -532,6 +584,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         intra_threads=args.threads,
         ir_version=args.ir_version,
         allow_untested_qnn=args.allow_untested_qnn,
+        model_fp=model_fp,
     )
     return 0
 

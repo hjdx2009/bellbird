@@ -22,36 +22,89 @@ mod plugin;
 mod tests;
 
 pub use plugin::{
-    resolve_voxcpm_htp_bundle, PluginLmBackbone, PluginLocDiTSolver, PluginPatchEncoder,
+    parse_android_staged_manifest, resolve_voxcpm_accel_bundle, resolve_voxcpm_htp_bundle,
+    PluginLmBackbone, PluginLocDiTSolver, PluginPatchEncoder, ACCEL_STAGED_MANIFEST_FILENAME,
 };
 
-/// Closed execution profile: only silicon-validated combinations are representable.
+/// Compact `Copy` vendor-agnostic accelerator target tag (e.g. `"qnn:v79"`, `"vulkan:adreno"`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct AccelTarget {
+    bytes: [u8; 32],
+    len: u8,
+}
+
+impl AccelTarget {
+    /// Construct a validated `AccelTarget` from an ASCII `<backend_id>:<subtag>` tag.
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        if !voice_hal::plugin_abi::is_valid_target_tag(tag) {
+            return None;
+        }
+        let mut bytes = [0u8; 32];
+        let raw = tag.as_bytes();
+        bytes[..raw.len()].copy_from_slice(raw);
+        Some(Self {
+            bytes,
+            len: raw.len() as u8,
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..self.len as usize]).unwrap_or("")
+    }
+
+    pub fn backend_id(&self) -> &str {
+        self.as_str().split(':').next().unwrap_or("")
+    }
+
+    pub fn hexagon_arch(&self) -> Option<u16> {
+        voice_hal::plugin_abi::parse_qnn_target_arch(self.as_str())
+    }
+}
+
+impl fmt::Debug for AccelTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl fmt::Display for AccelTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Closed vendor-agnostic execution profile: only validated runtime combinations are representable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExecutionProfile {
     /// 100% built-in CPU KleidiAI (+ optional INT8 vocoder) fallback.
     #[default]
     CpuOnly,
-    /// v1 heterogeneous profile: CPU (LM + AudioVAE) + Qualcomm Hexagon HTP (LocDiT + optional LocEnc).
-    HybridHtpLocDiT { hexagon_arch: u16 },
-    /// v2 Full-NPU profile (Hexagon v73+/v79 native W4A16): HTP runs base_lm + res_lm + LocDiT + LocEnc;
+    /// Heterogeneous profile: CPU (LM + AudioVAE) + external accelerator (`LocDiT` + optional `LocEnc`).
+    HybridAccel(AccelTarget),
+    /// Full-accelerator profile: external accelerator runs `base_lm` + `res_lm` + `LocDiT` + `LocEnc`;
     /// CPU runs only scalar glue + single-core INT8 AudioVAE.
-    FullHtpVox2 { hexagon_arch: u16 },
+    FullAccel(AccelTarget),
 }
 
 impl ExecutionProfile {
     /// Returns true when `LocDiT` (`feat_decoder.*`) is offloaded to an external accelerator,
     /// enabling single-owner weight residency (CPU skips binding `feat_decoder.*`).
     pub const fn offloads_loc_dit(&self) -> bool {
-        matches!(
-            self,
-            Self::HybridHtpLocDiT { .. } | Self::FullHtpVox2 { .. }
-        )
+        matches!(self, Self::HybridAccel(_) | Self::FullAccel(_))
     }
 
     /// Returns true when `base_lm` and `residual_lm` are offloaded to an external accelerator,
     /// enabling single-owner weight residency (CPU skips binding `base_lm.*` & `residual_lm.*`).
     pub const fn offloads_lm(&self) -> bool {
-        matches!(self, Self::FullHtpVox2 { .. })
+        matches!(self, Self::FullAccel(_))
+    }
+
+    /// Return the active accelerator target when offloaded.
+    pub const fn target(&self) -> Option<AccelTarget> {
+        match *self {
+            Self::CpuOnly => None,
+            Self::HybridAccel(t) | Self::FullAccel(t) => Some(t),
+        }
     }
 }
 
@@ -59,12 +112,8 @@ impl fmt::Display for ExecutionProfile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::CpuOnly => f.write_str("CpuOnly"),
-            Self::HybridHtpLocDiT { hexagon_arch } => {
-                write!(f, "HybridHtpLocDiT(v{hexagon_arch})")
-            }
-            Self::FullHtpVox2 { hexagon_arch } => {
-                write!(f, "FullHtpVox2(v{hexagon_arch})")
-            }
+            Self::HybridAccel(t) => write!(f, "HybridAccel({t})"),
+            Self::FullAccel(t) => write!(f, "FullAccel({t})"),
         }
     }
 }
@@ -305,43 +354,68 @@ impl AccelBackendHealth {
     }
 }
 
-/// Pure profile selection decision (HAL-authoritative; never upgrades or infers an arch from
-/// packaged plugin libraries).
+/// Pure profile selection decision governed by HAL `AccelAuthPolicy` (fail-closed; never
+/// upgrades or infers a Qualcomm Hexagon arch from packaged plugin libraries).
 ///
-/// Returns `(ExecutionProfile, reason)` where `reason` is `"ok"` on HTP activation or a concise
+/// `plugin_probe` carries `Ok((backend_id, target_tag))` from `voice_accel_probe_v3` or `Err(reason)`.
+/// Returns `(ExecutionProfile, reason)` where `reason` is `"ok"` on activation or a concise
 /// diagnostic fallback reason when staying on `ExecutionProfile::CpuOnly`.
 pub fn select_execution_profile(
     hal_npu: NpuCapability,
-    plugin_probe: Result<u16, &str>,
+    plugin_probe: Result<(&str, &str), &str>,
     graph_open_ok: bool,
     backend_poisoned: bool,
 ) -> (ExecutionProfile, &'static str) {
+    use voice_hal::soc_registry::AccelAuthPolicy;
+
     if backend_poisoned {
         return (ExecutionProfile::CpuOnly, "backend_poisoned");
     }
-    let Some(hal_arch) = hal_npu.qualcomm_arch() else {
-        return (ExecutionProfile::CpuOnly, "unknown_or_non_qualcomm_device");
-    };
-    if !hal_npu.fast_rpc_accessible {
-        return (ExecutionProfile::CpuOnly, "fast_rpc_inaccessible");
-    }
-    let plugin_arch = match plugin_probe {
-        Ok(a) if a > 0 => a,
-        Ok(_) => return (ExecutionProfile::CpuOnly, "plugin_arch_unknown"),
+    let (p_backend, p_tag) = match plugin_probe {
+        Ok((b, t)) => (b, t),
         Err(_) => return (ExecutionProfile::CpuOnly, "plugin_probe_failed"),
     };
-    if plugin_arch != hal_arch {
-        return (ExecutionProfile::CpuOnly, "arch_conflict");
+    let Some(target) = AccelTarget::from_tag(p_tag) else {
+        return (ExecutionProfile::CpuOnly, "plugin_target_invalid");
+    };
+    if target.backend_id() != p_backend {
+        return (ExecutionProfile::CpuOnly, "plugin_backend_tag_mismatch");
     }
+
+    match hal_npu.auth_policy {
+        AccelAuthPolicy::Denied { reason } => {
+            return (ExecutionProfile::CpuOnly, reason);
+        }
+        AccelAuthPolicy::Authoritative {
+            backend_id: auth_backend,
+            target_tag: auth_tag,
+            ..
+        } => {
+            if p_backend == "qnn" {
+                if auth_backend != "qnn" {
+                    return (ExecutionProfile::CpuOnly, "qnn_not_authorized");
+                }
+                if !hal_npu.fast_rpc_accessible {
+                    return (ExecutionProfile::CpuOnly, "fast_rpc_inaccessible");
+                }
+                if p_tag != auth_tag {
+                    return (ExecutionProfile::CpuOnly, "target_conflict");
+                }
+            } else if auth_backend == p_backend && p_tag != auth_tag {
+                return (ExecutionProfile::CpuOnly, "target_conflict");
+            }
+        }
+        AccelAuthPolicy::AllowSelfProbe { .. } => {
+            if p_backend == "qnn" {
+                return (ExecutionProfile::CpuOnly, "qnn_requires_hal_auth");
+            }
+        }
+    }
+
     if !graph_open_ok {
         return (ExecutionProfile::CpuOnly, "graph_init_failed");
     }
-    (
-        ExecutionProfile::HybridHtpLocDiT {
-            hexagon_arch: hal_arch,
-        },
-        "ok",
-    )
+    (ExecutionProfile::HybridAccel(target), "ok")
 }
 
 /// Complete intent-level input for encoding `batch_size` acoustic patches `[B, P, D]`
@@ -603,21 +677,24 @@ impl VoxCpmHtpBundle {
     }
 }
 
-/// Explicit configuration for resolving optional Qualcomm Hexagon HTP subgraphs.
+/// Explicit configuration for resolving optional external accelerator subgraphs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HtpOffloadConfig {
-    /// Directory containing `libvoice_plugin_qnn.so` (`None` uses Android sibling auto-discovery
-    /// in pipelines, or stays `CpuOnly` in standalone resolution).
+    /// Directory containing `libvoice_plugin_<backend>.so` (`None` uses Android manifest-gated
+    /// sibling auto-discovery in pipelines, or stays `CpuOnly` in standalone resolution).
     pub plugin_dir: Option<PathBuf>,
     /// Offload 12-layer `LocEnc` (`feat_encoder` + `enc_to_lm_proj`) when available.
     pub enable_locenc: bool,
-    /// Also open `B=4` batched HTP subgraphs (used by batched CLI benchmarks).
+    /// Also open `B=4` batched subgraphs (used by batched CLI benchmarks).
     pub enable_batch4: bool,
-    /// Offload Full-NPU `base_lm` + `res_lm` shards on native-W4A16 Hexagon SoCs (v73+).
+    /// Offload Full-Accel `base_lm` + `res_lm` shards when hardware + plugin support native W4A16.
     pub enable_lm: bool,
-    /// Initial HTP performance hint used when opening QNN sessions.
+    /// Initial accelerator performance hint used when opening plugin sessions.
     pub initial_perf_hint: PerfHint,
 }
+
+/// Vendor-agnostic alias for [`HtpOffloadConfig`].
+pub type AccelOffloadConfig = HtpOffloadConfig;
 
 impl Default for HtpOffloadConfig {
     fn default() -> Self {

@@ -1250,7 +1250,7 @@ fn dlerror_string() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::topology::{NpuCapability, NpuVendor};
+    use crate::topology::NpuCapability;
     use std::ffi::CString;
 
     fn write_c_field<const N: usize>(dst: &mut [c_char; N], s: &str) {
@@ -1428,10 +1428,7 @@ mod tests {
             None
         );
 
-        let cap = NpuCapability {
-            vendor: NpuVendor::QualcommHexagon { arch: 69 },
-            fast_rpc_accessible: true,
-        };
+        let cap = NpuCapability::qualcomm(69, true);
         assert_eq!(cap.qualcomm_arch(), Some(69));
         assert_eq!(NpuCapability::default().qualcomm_arch(), None);
 

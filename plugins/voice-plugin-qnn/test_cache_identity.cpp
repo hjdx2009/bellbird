@@ -94,6 +94,55 @@ int main() {
         voice_qnn::compute_graph_export_identity(rdir, fp, sg, 79, 20, onnx_path);
     assert(id_new_rt != id_ext);
 
+    // 3. Precompiled bundle manifest identity binding (`accel_bundle_manifest.json`)
+    const std::string bdir = tmp + "/precompiled";
+    assert(::mkdir(bdir.c_str(), 0755) == 0);
+    const std::string ctx_name = sg + ".ctx.onnx";
+    write_file(bdir + "/" + ctx_name, "PRECOMPILED_QNN_CTX_BYTES_V79");
+    const std::string ctx_sha = voice_qnn::sha256_file_hex(bdir + "/" + ctx_name);
+    assert(ctx_sha.size() == 64);
+
+    // 3a. Missing manifest MUST fail-closed.
+    std::string merr;
+    assert(!voice_qnn::verify_precompiled_bundle_manifest(
+        bdir, fp, "qnn", "qnn:v79", sg, ctx_name, "", &merr));
+
+    // 3b. Valid manifest MUST pass.
+    const std::string fp_hex = voice_qnn::hex_fingerprint16(fp);
+    const std::string good_manifest =
+        "{\n"
+        "  \"schema_version\": 1,\n"
+        "  \"backend_id\": \"qnn\",\n"
+        "  \"target_tag\": \"qnn:v79\",\n"
+        "  \"model_fp\": \"" + fp_hex + "\",\n"
+        "  \"subgraphs\": {\n"
+        "    \"" + sg + "\": {\n"
+        "      \"files\": {\n"
+        "        \"" + ctx_name + "\": \"" + ctx_sha + "\"\n"
+        "      }\n"
+        "    }\n"
+        "  }\n"
+        "}\n";
+    write_file(bdir + "/accel_bundle_manifest.json", good_manifest);
+    assert(voice_qnn::verify_precompiled_bundle_manifest(
+        bdir, fp, "qnn", "qnn:v79", sg, ctx_name, "", &merr));
+
+    // 3c. Cross-model fingerprint mismatch MUST fail.
+    uint8_t wrong_fp[16];
+    std::memcpy(wrong_fp, fp, 16);
+    wrong_fp[0] ^= 0xFFu;
+    assert(!voice_qnn::verify_precompiled_bundle_manifest(
+        bdir, wrong_fp, "qnn", "qnn:v79", sg, ctx_name, "", &merr));
+
+    // 3d. Target tag mismatch (v69 vs v79) MUST fail.
+    assert(!voice_qnn::verify_precompiled_bundle_manifest(
+        bdir, fp, "qnn", "qnn:v69", sg, ctx_name, "", &merr));
+
+    // 3e. Corrupted/tampered context bytes MUST fail SHA-256 verification.
+    write_file(bdir + "/" + ctx_name, "TAMPERED_PRECOMPILED_QNN_CTX_BYTES");
+    assert(!voice_qnn::verify_precompiled_bundle_manifest(
+        bdir, fp, "qnn", "qnn:v79", sg, ctx_name, "", &merr));
+
     // Cleanup temp files
     std::string rm_cmd = "rm -rf " + tmp;
     (void)std::system(rm_cmd.c_str());

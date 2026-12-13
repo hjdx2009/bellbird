@@ -2,7 +2,7 @@ use std::path::Path;
 
 use super::plugin::{LmSessionGate, LmSessionPermit};
 use super::*;
-use voice_hal::{ClusterRole, DeviceProfile, IsaFeatures, NpuCapability, NpuVendor};
+use voice_hal::{ClusterRole, DeviceProfile, IsaFeatures, NpuCapability};
 
 struct MockSolver {
     emit_nan: bool,
@@ -42,15 +42,20 @@ fn execution_profile_offload_flag_and_display() {
     assert!(!cpu.offloads_lm());
     assert_eq!(cpu.to_string(), "CpuOnly");
 
-    let htp = ExecutionProfile::HybridHtpLocDiT { hexagon_arch: 69 };
+    let q69 = AccelTarget::from_tag("qnn:v69").unwrap();
+    let htp = ExecutionProfile::HybridAccel(q69);
     assert!(htp.offloads_loc_dit());
     assert!(!htp.offloads_lm());
-    assert_eq!(htp.to_string(), "HybridHtpLocDiT(v69)");
+    assert_eq!(htp.to_string(), "HybridAccel(qnn:v69)");
 
-    let full = ExecutionProfile::FullHtpVox2 { hexagon_arch: 79 };
+    let q79 = AccelTarget::from_tag("qnn:v79").unwrap();
+    let full = ExecutionProfile::FullAccel(q79);
     assert!(full.offloads_loc_dit());
     assert!(full.offloads_lm());
-    assert_eq!(full.to_string(), "FullHtpVox2(v79)");
+    assert_eq!(full.to_string(), "FullAccel(qnn:v79)");
+
+    let vk = AccelTarget::from_tag("vulkan:adreno").unwrap();
+    assert_eq!(ExecutionProfile::HybridAccel(vk).to_string(), "HybridAccel(vulkan:adreno)");
 }
 
 #[test]
@@ -266,10 +271,7 @@ fn resolve_htp_bundle_falls_back_gracefully_to_cpu_only() {
     assert!(b2.loc_dit_b1.is_none());
 
     // 3. plugin_dir = Some(missing) on simulated Qualcomm NPU -> exercises dlopen path & falls back
-    let qcom_profile = host_profile.with_npu(NpuCapability {
-        vendor: NpuVendor::QualcommHexagon { arch: 69 },
-        fast_rpc_accessible: true,
-    });
+    let qcom_profile = host_profile.with_npu(NpuCapability::qualcomm(69, true));
     let b3 = resolve_voxcpm_htp_bundle(
         &qcom_profile,
         cache,
@@ -289,15 +291,12 @@ fn resolve_htp_bundle_falls_back_gracefully_to_cpu_only() {
 
 #[test]
 fn pr1_device_compatibility_and_poison_regression_matrix() {
-    // Case 1: v69 device identified via Android SoC property (sysfs unreadable) + v69/v81 bundle -> selects v69, never v81.
+    // Case 1: v69 device identified via Android SoC property (sysfs unreadable) + v69/v81 bundle -> selects qnn:v69, never qnn:v81.
     let hal_v69_arch = NpuCapability::resolve_qualcomm_arch(Some("SM8475"), None, None);
     assert_eq!(hal_v69_arch, Some(69));
-    let hal_v69 = NpuCapability {
-        vendor: NpuVendor::QualcommHexagon { arch: 69 },
-        fast_rpc_accessible: true,
-    };
-    let (ep, reason) = select_execution_profile(hal_v69, Ok(69), true, false);
-    assert_eq!(ep, ExecutionProfile::HybridHtpLocDiT { hexagon_arch: 69 });
+    let hal_v69 = NpuCapability::qualcomm(69, true);
+    let (ep, reason) = select_execution_profile(hal_v69, Ok(("qnn", "qnn:v69")), true, false);
+    assert_eq!(ep, ExecutionProfile::HybridAccel(AccelTarget::from_tag("qnn:v69").unwrap()));
     assert_eq!(reason, "ok");
 
     // Case 2: v69 device + v81-only bundle -> probe mismatch / conflict -> CpuOnly.
@@ -305,22 +304,31 @@ fn pr1_device_compatibility_and_poison_regression_matrix() {
     assert_eq!(ep, ExecutionProfile::CpuOnly);
     assert_eq!(reason, "plugin_probe_failed");
 
-    // Case 3: Conflicting probe results (HAL v69 vs plugin v81) -> CpuOnly (never trust newer bundled lib).
-    let (ep, reason) = select_execution_profile(hal_v69, Ok(81), true, false);
+    // Case 3: Conflicting probe results (HAL qnn:v69 vs plugin qnn:v81) -> CpuOnly.
+    let (ep, reason) = select_execution_profile(hal_v69, Ok(("qnn", "qnn:v81")), true, false);
     assert_eq!(ep, ExecutionProfile::CpuOnly);
-    assert_eq!(reason, "arch_conflict");
+    assert_eq!(reason, "target_conflict");
 
-    // Case 4: Unknown / non-Qualcomm device (e.g. MediaTek / x86) -> CpuOnly.
-    let unknown = NpuCapability {
-        vendor: NpuVendor::None,
-        fast_rpc_accessible: true,
-    };
-    let (ep, reason) = select_execution_profile(unknown, Ok(79), true, false);
+    // Case 4a: Denied / unknown device -> CpuOnly.
+    let unknown = NpuCapability::default();
+    let (ep, reason) = select_execution_profile(unknown, Ok(("qnn", "qnn:v79")), true, false);
     assert_eq!(ep, ExecutionProfile::CpuOnly);
-    assert_eq!(reason, "unknown_or_non_qualcomm_device");
+    assert_eq!(reason, "unclassified_soc");
+
+    // Case 4b: Non-Qualcomm AllowSelfProbe rejects QNN, accepts Vulkan.
+    let mtk = NpuCapability::allow_self_probe("mediatek");
+    let (ep, reason) = select_execution_profile(mtk, Ok(("qnn", "qnn:v79")), true, false);
+    assert_eq!(ep, ExecutionProfile::CpuOnly);
+    assert_eq!(reason, "qnn_requires_hal_auth");
+    let (ep, reason) = select_execution_profile(mtk, Ok(("vulkan", "vulkan:mali")), true, false);
+    assert_eq!(
+        ep,
+        ExecutionProfile::HybridAccel(AccelTarget::from_tag("vulkan:mali").unwrap())
+    );
+    assert_eq!(reason, "ok");
 
     // Case 5: Failed graph initialization -> CpuOnly.
-    let (ep, reason) = select_execution_profile(hal_v69, Ok(69), false, false);
+    let (ep, reason) = select_execution_profile(hal_v69, Ok(("qnn", "qnn:v69")), false, false);
     assert_eq!(ep, ExecutionProfile::CpuOnly);
     assert_eq!(reason, "graph_init_failed");
 
@@ -329,7 +337,8 @@ fn pr1_device_compatibility_and_poison_regression_matrix() {
     assert!(!health.is_poisoned());
     health.poison();
     assert!(health.is_poisoned());
-    let (ep, reason) = select_execution_profile(hal_v69, Ok(69), true, health.is_poisoned());
+    let (ep, reason) =
+        select_execution_profile(hal_v69, Ok(("qnn", "qnn:v69")), true, health.is_poisoned());
     assert_eq!(ep, ExecutionProfile::CpuOnly);
     assert_eq!(reason, "backend_poisoned");
 }
@@ -1129,6 +1138,189 @@ fn plugin_locdit_v3_single_step_matches_rust_math_handles_b4_padding_cancel_and_
         .unwrap_err();
     assert!(matches!(err, TtsError::Internal(_)));
     assert!(solver_nan.is_poisoned());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn android_staged_manifest_gates_auto_discovery_and_blocks_cpu_fallback() {
+    let dir = std::env::temp_dir().join(format!(
+        "voice_models_staged_manifest_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Missing manifest -> None (zero dlopen).
+    assert!(parse_android_staged_manifest(&dir).is_none());
+
+    // 2. cpu_fallback directory is ALWAYS rejected even if a manifest exists inside it.
+    let fb = dir.join("cpu_fallback");
+    std::fs::create_dir_all(fb.join("accel/qnn")).unwrap();
+    std::fs::write(fb.join(ACCEL_STAGED_MANIFEST_FILENAME), "100:12345\nqnn\n").unwrap();
+    std::fs::write(fb.join("accel/qnn/.accel_backend_manifest"), "100:12345\n").unwrap();
+    assert!(parse_android_staged_manifest(&fb).is_none());
+
+    // 3. INCOMPLETE top-level stamp -> None.
+    std::fs::write(dir.join(ACCEL_STAGED_MANIFEST_FILENAME), "INCOMPLETE\nqnn\n").unwrap();
+    assert!(parse_android_staged_manifest(&dir).is_none());
+
+    // 4. Missing or mismatched per-backend manifest -> None.
+    std::fs::create_dir_all(dir.join("accel/qnn")).unwrap();
+    std::fs::write(dir.join(ACCEL_STAGED_MANIFEST_FILENAME), "100:12345\nqnn\n").unwrap();
+    assert!(parse_android_staged_manifest(&dir).is_none());
+    std::fs::write(dir.join("accel/qnn/.accel_backend_manifest"), "99:OLD\n").unwrap();
+    assert!(parse_android_staged_manifest(&dir).is_none());
+
+    // 5. Valid matching stamp across top-level and backend manifests -> Some(["qnn", "vulkan"]).
+    std::fs::create_dir_all(dir.join("accel/vulkan")).unwrap();
+    std::fs::write(
+        dir.join(ACCEL_STAGED_MANIFEST_FILENAME),
+        "100:12345\nqnn\nvulkan\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("accel/qnn/.accel_backend_manifest"), "100:12345\n").unwrap();
+    std::fs::write(dir.join("accel/vulkan/.accel_backend_manifest"), "100:12345\n").unwrap();
+    assert_eq!(
+        parse_android_staged_manifest(&dir),
+        Some(vec!["qnn".to_string(), "vulkan".to_string()])
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
+#[test]
+fn multi_plugin_discovery_falls_through_enforces_auth_and_four_iron_laws() {
+    use std::process::Command;
+
+    let dir = std::env::temp_dir().join(format!(
+        "voice_models_multi_plugin_s3_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let include_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("voice-hal")
+        .join("include");
+    let compile = |name: &str, so_name: &str, code: &str| {
+        let src = dir.join(name);
+        let so = dir.join(so_name);
+        std::fs::write(&src, code).unwrap();
+        let st = Command::new("cc")
+            .args(["-shared", "-fPIC", "-I"])
+            .arg(&include_dir)
+            .arg(&src)
+            .arg("-o")
+            .arg(&so)
+            .status()
+            .expect("compile mock plugin");
+        assert!(st.success(), "failed to compile {name}");
+    };
+
+    // Candidate 1 (higher priority `qnn`): aborts if ever probed on non-Qualcomm AllowSelfProbe!
+    compile(
+        "qnn_abort.c",
+        "libvoice_plugin_qnn.so",
+        r#"
+        #include "voice_accel_plugin.h"
+        #include <stdlib.h>
+        int32_t voice_accel_probe_v3(const char* a, const char* b, VoiceAccelInfo* c) { (void)a;(void)b;(void)c; abort(); }
+        int32_t voice_accel_open_v3(const char* a, const char* b, const uint8_t c[16], const char* d, const VoiceAccelOpenConfig* e, void** f) { (void)a;(void)b;(void)c;(void)d;(void)e;(void)f; abort(); }
+        int32_t voice_accel_run_v3(void* a, const VoiceAccelRunParams* b, const VoiceTensorIn* c, uint32_t d, const VoiceTensorOut* e, uint32_t f) { (void)a;(void)b;(void)c;(void)d;(void)e;(void)f; abort(); }
+        void voice_accel_close_v3(void* a) { (void)a; }
+        const char* voice_accel_last_error_v3(void* a) { (void)a; return "qnn"; }
+        "#,
+    );
+
+    // Candidate 2 (`litert`): probes OK, but fails to open required `voxcpm2.locdit.b1` -> MUST fall through!
+    compile(
+        "litert_open_fail.c",
+        "libvoice_plugin_litert.so",
+        r#"
+        #include "voice_accel_plugin.h"
+        #include <string.h>
+        int32_t voice_accel_probe_v3(const char* a, const char* b, VoiceAccelInfo* out) {
+            (void)a; (void)b; memset(out, 0, sizeof(*out));
+            out->abi_version = VOICE_ACCEL_ABI_VERSION; out->max_batch = 1;
+            strcpy(out->backend_id, "litert"); strcpy(out->target_tag, "litert:npu"); strcpy(out->backend_name, "litert-npu");
+            return VOICE_ACCEL_OK;
+        }
+        int32_t voice_accel_open_v3(const char* a, const char* b, const uint8_t c[16], const char* d, const VoiceAccelOpenConfig* e, void** out_h) {
+            (void)a;(void)b;(void)c;(void)d;(void)e; *out_h = NULL; return VOICE_ACCEL_ERR_IO;
+        }
+        int32_t voice_accel_run_v3(void* a, const VoiceAccelRunParams* b, const VoiceTensorIn* c, uint32_t d, const VoiceTensorOut* e, uint32_t f) { (void)a;(void)b;(void)c;(void)d;(void)e;(void)f; return VOICE_ACCEL_ERR_UNSUP; }
+        void voice_accel_close_v3(void* a) { (void)a; }
+        const char* voice_accel_last_error_v3(void* a) { (void)a; return "litert_open_fail"; }
+        "#,
+    );
+
+    // Candidate 3 (`vulkan`): succeeds on `locdit.b1`, supports `locenc.b4` ONLY (missing `locenc.b1`!),
+    // advertises NATIVE_W4A16, and fails on `res_lm` (partial LM shard failure -> must stay Hybrid!).
+    compile(
+        "vulkan_ok.c",
+        "libvoice_plugin_vulkan.so",
+        r#"
+        #include "voice_accel_plugin.h"
+        #include <stdlib.h>
+        #include <string.h>
+        int32_t voice_accel_probe_v3(const char* a, const char* b, VoiceAccelInfo* out) {
+            (void)a; (void)b; memset(out, 0, sizeof(*out));
+            out->abi_version = VOICE_ACCEL_ABI_VERSION; out->max_batch = 4;
+            out->flags = VOICE_ACCEL_FLAG_BALANCED | VOICE_ACCEL_FLAG_NATIVE_W4A16;
+            strcpy(out->backend_id, "vulkan"); strcpy(out->target_tag, "vulkan:mali"); strcpy(out->backend_name, "vulkan-mali");
+            return VOICE_ACCEL_OK;
+        }
+        int32_t voice_accel_open_v3(const char* a, const char* b, const uint8_t c[16], const char* sg, const VoiceAccelOpenConfig* e, void** out_h) {
+            (void)a;(void)b;(void)c;(void)e;
+            if (strcmp(sg, "voxcpm2.locdit.b1") == 0 ||
+                strcmp(sg, "voxcpm2.locenc.b4") == 0 ||
+                strcmp(sg, "voxcpm2.base_lm.p0") == 0 ||
+                strcmp(sg, "voxcpm2.base_lm.p1") == 0) {
+                *out_h = malloc(8);
+                return VOICE_ACCEL_OK;
+            }
+            *out_h = NULL;
+            return VOICE_ACCEL_ERR_UNSUP;
+        }
+        int32_t voice_accel_run_v3(void* a, const VoiceAccelRunParams* b, const VoiceTensorIn* c, uint32_t d, const VoiceTensorOut* e, uint32_t f) { (void)a;(void)b;(void)c;(void)d;(void)e;(void)f; return VOICE_ACCEL_OK; }
+        void voice_accel_close_v3(void* a) { free(a); }
+        const char* voice_accel_last_error_v3(void* a) { (void)a; return "vulkan"; }
+        "#,
+    );
+
+    let fp = [0x11u8; 16];
+    let cfg = HtpOffloadConfig {
+        plugin_dir: Some(dir.clone()),
+        enable_locenc: true,
+        enable_batch4: true,
+        enable_lm: true,
+        initial_perf_hint: PerfHint::Balanced,
+    };
+
+    // 1. Denied policy -> ZERO dlopen (qnn_abort must NOT be touched!), returns CpuOnly.
+    let denied_profile = DeviceProfile::probe().with_npu(NpuCapability::denied("detect_only_soc"));
+    let b_denied = resolve_voxcpm_accel_bundle(&denied_profile, &dir, fp, true, false, &cfg, None);
+    assert_eq!(b_denied.profile, ExecutionProfile::CpuOnly);
+    assert!(b_denied.loc_dit_b1.is_none());
+
+    // 2. Non-Qualcomm AllowSelfProbe -> skips qnn BEFORE dlopen (no abort!), tries litert (open fails -> falls through!),
+    //    commits vulkan! Verifies `locenc.b4` is NOT bound without `locenc.b1`, and partial LM stays Hybrid.
+    let mtk_profile = DeviceProfile::probe().with_npu(NpuCapability::allow_self_probe("mediatek"));
+    let b_mtk = resolve_voxcpm_accel_bundle(&mtk_profile, &dir, fp, true, false, &cfg, None);
+    assert_eq!(
+        b_mtk.profile,
+        ExecutionProfile::HybridAccel(AccelTarget::from_tag("vulkan:mali").unwrap())
+    );
+    assert!(b_mtk.loc_dit_b1.is_some());
+    assert!(b_mtk.loc_enc_b1.is_none());
+    assert!(
+        b_mtk.loc_enc_b4.is_none(),
+        "locenc.b4 must never be bound when locenc.b1 is unavailable"
+    );
+    assert!(b_mtk.lm_backbone.is_none());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -205,3 +205,23 @@ def test_cli_dry_run_exits_zero(tmp_path: Path) -> None:
         ]
     )
     assert rc == 0
+
+
+def test_build_accel_bundle_manifest_binds_model_fp_target_and_sha256(tmp_path: Path) -> None:
+    in_dir = tmp_path / "in"
+    out_dir = tmp_path / "out"
+    in_dir.mkdir()
+    out_dir.mkdir()
+
+    target = cho.HEXAGON_TARGETS["v79"]
+    jobs = cho.plan_compile_jobs(in_dir, out_dir, target, ["voxcpm2.locdit.b1"])
+    ctx_path = out_dir / "voxcpm2.locdit.b1.ctx.onnx"
+    ctx_path.write_bytes(b"MOCK_PRECOMPILED_V79")
+    fp = "0123456789abcdef0123456789abcdef"
+
+    bundle = cho.build_accel_bundle_manifest(out_dir, target, jobs, fp)
+    assert bundle["schema_version"] == 1
+    assert bundle["backend_id"] == "qnn"
+    assert bundle["target_tag"] == "qnn:v79"
+    assert bundle["model_fp"] == fp
+    assert bundle["subgraphs"]["voxcpm2.locdit.b1"]["files"]["voxcpm2.locdit.b1.ctx.onnx"] == cho.sha256_file(ctx_path)

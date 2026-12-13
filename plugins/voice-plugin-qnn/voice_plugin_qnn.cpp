@@ -1124,14 +1124,36 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
             }
             load_path = src_onnx;
         }
-    } else if (file_nonempty(rt_ctx)) {
-        load_path = rt_ctx;
     } else if (!cdir_ctx.empty() && file_nonempty(cdir_ctx)) {
         load_path = cdir_ctx;
+    } else if (file_nonempty(rt_ctx)) {
+        load_path = rt_ctx;
     } else {
-        set_global_error("voice_accel_open: no source ONNX or precompiled context found for subgraph '" + sg +
-                         "' (checked " + rt_onnx + ", " + cdir_onnx + ", " + rt_ctx + ", " + cdir_ctx + ")");
+        set_global_error("voice_accel_open_v3: no source ONNX or precompiled context found for subgraph '" + sg +
+                         "' (checked " + rt_onnx + ", " + cdir_onnx + ", " + cdir_ctx + ", " + rt_ctx + ")");
         return VOICE_ACCEL_ERR_IO;
+    }
+
+    // Optional weight-shared m=16 prefill sibling context (`<sg>.pf16.ctx.onnx`) in the same directory.
+    std::string pf16_path;
+    if (src_onnx.empty()) {
+        const auto slash = load_path.find_last_of('/');
+        const std::string parent = (slash == std::string::npos) ? std::string(".") : load_path.substr(0, slash);
+        const std::string primary_name = (slash == std::string::npos) ? load_path : load_path.substr(slash + 1);
+        std::string pf16_name;
+        if (is_lm_kind(kind)) {
+            const std::string candidate = join_path(parent, sg + ".pf16.ctx.onnx");
+            if (file_nonempty(candidate)) {
+                pf16_path = candidate;
+                pf16_name = sg + ".pf16.ctx.onnx";
+            }
+        }
+        std::string manifest_err;
+        if (!voice_qnn::verify_precompiled_bundle_manifest(
+                parent, model_fp, "qnn", std::string(info.target_tag), sg, primary_name, pf16_name, &manifest_err)) {
+            set_global_error("voice_accel_open_v3(" + sg + "): " + manifest_err);
+            return VOICE_ACCEL_ERR_INVALID;
+        }
     }
 
     try {
@@ -1142,17 +1164,6 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
         h->runtime_dir = rdir;
         h->model_path = load_path;
         h->hexagon_arch = probed_arch;
-
-        // Optional weight-shared m=16 prefill sibling context (`<sg>.pf16.ctx.onnx`) in the same directory.
-        std::string pf16_path;
-        if (is_lm_kind(kind) && src_onnx.empty()) {
-            const auto slash = load_path.find_last_of('/');
-            const std::string parent = (slash == std::string::npos) ? std::string() : load_path.substr(0, slash);
-            const std::string candidate = join_path(parent, sg + ".pf16.ctx.onnx");
-            if (file_nonempty(candidate)) {
-                pf16_path = candidate;
-            }
-        }
 
         auto make_qnn_opts = [&](bool share_ctx, bool stop_share) {
             Ort::SessionOptions opts;

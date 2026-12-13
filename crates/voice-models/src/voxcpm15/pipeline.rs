@@ -1,7 +1,9 @@
 //! Vox streaming orchestration. AR and AudioVAE own independent thread pools.
 //! The bounded patch channel preserves ordering across sentence boundaries.
 use super::*;
-use crate::runtime::subgraph::{resolve_voxcpm_htp_bundle, AccelBackendHealth};
+use crate::runtime::subgraph::{
+    parse_android_staged_manifest, resolve_voxcpm_accel_bundle, AccelBackendHealth,
+};
 
 /// Load-time telemetry for `VoxCpm15Pipeline`.
 #[derive(Debug, Clone)]
@@ -110,22 +112,31 @@ impl VoxCpm15Pipeline {
         // Eagerly parse 73K-vocab tokenizer ONCE and validate all tensors so broken bundles fail fast.
         let shared = Arc::new(VoxCpmSharedCache::from_qtts(&container)?);
 
-        // Opt-in pure B=1 HTP plugin path: use explicit `config.htp.plugin_dir` when set, else
-        // auto-discover a sibling `libvoice_plugin_qnn.so` on Android (`dladdr`).
+        // Opt-in accelerator plugin path:
+        // - Explicit `config.htp.plugin_dir` (CLI / host tests) uses flat `cache_dir`.
+        // - Android auto-discovery (`plugin_dir.is_none()`) is strictly gated on a committed
+        //   `.accel_staged_manifest` inside `cache_dir`; if missing, incomplete, or in
+        //   `cpu_fallback/`, zero `dlopen`/`probe` is executed (staying cleanly on `CpuOnly`).
         let dims_preview = VoxCpm15Dims::from_qtts(&container)?;
         let vocoder_precision = config.vocoder_precision.unwrap_or(VocoderPrecision::Auto);
         let mut htp_cfg = config.htp.clone();
+        let mut staged_backends: Option<Vec<String>> = None;
         if htp_cfg.plugin_dir.is_none() {
-            htp_cfg.plugin_dir = voice_hal::plugin_abi::discover_sibling_plugin_dir();
+            if let Some(backends) = parse_android_staged_manifest(cache_dir) {
+                htp_cfg.plugin_dir = voice_hal::plugin_abi::discover_sibling_plugin_dir();
+                staged_backends = Some(backends);
+            }
         }
         let htp_perf_hint = htp_cfg.initial_perf_hint;
         let htp_bundle = if dims_preview.is_v2 {
-            resolve_voxcpm_htp_bundle(
+            resolve_voxcpm_accel_bundle(
                 &profile,
                 cache_dir,
                 container.model_fingerprint,
                 true,
+                dims_preview.dit_mean_mode,
                 &htp_cfg,
+                staged_backends.as_deref(),
             )
         } else {
             VoxCpmHtpBundle::cpu_only()

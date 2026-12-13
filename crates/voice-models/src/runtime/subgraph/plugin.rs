@@ -869,67 +869,225 @@ impl LmBackboneSession for PluginLmSession<'_> {
     }
 }
 
-/// Resolve optional HTP subgraph handles for VoxCPM (`locdit.b1`, plus optional `locdit.b4`,
-/// `locenc.b1`, `locenc.b4`, and Full-NPU `base_lm`/`res_lm`), keeping `ExecutionProfile`
-/// strictly closed and HAL-authoritative.
-pub fn resolve_voxcpm_htp_bundle(
+/// Top-level manifest written atomically by Android `AccelAssetStaging.kt` inside `cacheDir`
+/// once all per-backend `assets/accel/<backend>/` assets have been SHA-256 verified and committed.
+pub const ACCEL_STAGED_MANIFEST_FILENAME: &str = ".accel_staged_manifest";
+const ACCEL_BACKEND_MANIFEST_FILENAME: &str = ".accel_backend_manifest";
+const ACCEL_INCOMPLETE_STAMP: &str = "INCOMPLETE";
+
+/// Verify and parse the Android top-level `.accel_staged_manifest` inside `cache_dir`.
+///
+/// Fail-closed rules (closes Android `cpu_fallback` plugin-escape):
+/// - Returns `None` if `cache_dir` ends with `cpu_fallback`, or if `.accel_staged_manifest` is
+///   missing, unreadable, empty, or stamped `INCOMPLETE`.
+/// - Every listed `backend_id` must pass `is_valid_backend_id` and have a committed, non-incomplete
+///   `cache_dir/accel/<backend_id>/.accel_backend_manifest` matching the top-level stamp.
+pub fn parse_android_staged_manifest(cache_dir: &Path) -> Option<Vec<String>> {
+    if cache_dir.file_name().and_then(|n| n.to_str()) == Some("cpu_fallback") {
+        return None;
+    }
+    let manifest_path = cache_dir.join(ACCEL_STAGED_MANIFEST_FILENAME);
+    let content = std::fs::read_to_string(&manifest_path).ok()?;
+    let mut lines = content.lines().map(str::trim);
+    let stamp = lines.next()?;
+    if stamp.is_empty() || stamp == ACCEL_INCOMPLETE_STAMP {
+        return None;
+    }
+    let mut backends = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        if !voice_hal::plugin_abi::is_valid_backend_id(line) {
+            return None;
+        }
+        let backend_manifest = cache_dir
+            .join("accel")
+            .join(line)
+            .join(ACCEL_BACKEND_MANIFEST_FILENAME);
+        let b_content = std::fs::read_to_string(&backend_manifest).ok()?;
+        let b_stamp = b_content.lines().next().map(str::trim).unwrap_or("");
+        if b_stamp != stamp {
+            return None;
+        }
+        if !backends.iter().any(|b| b == line) {
+            backends.push(line.to_string());
+        }
+    }
+    if backends.is_empty() {
+        None
+    } else {
+        Some(backends)
+    }
+}
+
+/// Resolve optional accelerator subgraph handles for VoxCPM (`locdit.b1`, plus optional
+/// `locdit.b4`, `locenc.b1`, `locenc.b4`, and Full-Accel `base_lm`/`res_lm`) using ordered
+/// multi-plugin discovery (`libvoice_plugin_<backend>.so`), keeping `ExecutionProfile` strictly
+/// closed and HAL-policy-governed.
+///
+/// When `android_staged_backends` is `Some(backends)`:
+/// - Only backends in `backends` are eligible;
+/// - Each backend's asset/cache directory is strictly scoped to `cache_dir/accel/<backend>/`
+///   (never scanning flat `cache_dir` or `runtime_dir` for stale graphs).
+pub fn resolve_voxcpm_accel_bundle(
     profile: &DeviceProfile,
     cache_dir: &Path,
     model_fp: [u8; 16],
     is_v2: bool,
+    dit_mean_mode: bool,
     config: &HtpOffloadConfig,
+    android_staged_backends: Option<&[String]>,
 ) -> VoxCpmHtpBundle {
+    use voice_hal::plugin_abi::{discover_plugin_candidates, DEFAULT_PLUGIN_BACKENDS};
+    use voice_hal::soc_registry::AccelAuthPolicy;
+
     let Some(dir) = config.plugin_dir.as_deref() else {
         return VoxCpmHtpBundle::cpu_only();
     };
 
-    let Some(hal_arch) = profile.npu.qualcomm_arch() else {
+    if let AccelAuthPolicy::Denied { reason } = profile.npu.auth_policy {
         crate::diagnostics::log(|| {
-            "[voice-hetero] HAL did not identify a supported Qualcomm Hexagon SoC; staying on CpuOnly"
-                .into()
-        });
-        return VoxCpmHtpBundle::cpu_only();
-    };
-    if !profile.npu.fast_rpc_accessible {
-        crate::diagnostics::log(|| {
-            "[voice-hetero] FastRPC is not accessible on this device; staying on CpuOnly".into()
+            format!("[voice-hetero] HAL denied accelerator offload ({reason}); staying on CpuOnly")
         });
         return VoxCpmHtpBundle::cpu_only();
     }
 
-    let lib = match AccelPluginLibrary::load_qnn_for_arch(dir, hal_arch) {
-        Ok(lib) => Arc::new(lib),
-        Err(err) => {
-            crate::diagnostics::log(|| {
-                format!("[voice-hetero] plugin load failed ({err}); falling back to CpuOnly")
-            });
-            return VoxCpmHtpBundle::cpu_only();
-        }
-    };
-
-    let (ep, reason) = select_execution_profile(
-        profile.npu,
-        lib.info()
-            .hexagon_arch()
-            .ok_or("plugin reported non-Hexagon target_tag"),
-        true,
-        false,
-    );
-    if !ep.offloads_loc_dit() {
+    let candidates = discover_plugin_candidates(dir, DEFAULT_PLUGIN_BACKENDS);
+    if candidates.is_empty() {
         crate::diagnostics::log(|| {
-            format!("[voice-hetero] profile selection declined HTP ({reason}); staying on CpuOnly")
+            format!(
+                "[voice-hetero] no libvoice_plugin_<backend>.so found in {}; staying on CpuOnly",
+                dir.display()
+            )
         });
         return VoxCpmHtpBundle::cpu_only();
     }
 
     let init_perf = config.initial_perf_hint.to_abi();
-    let health = Arc::new(AccelBackendHealth::new());
     let prefix = if is_v2 { "voxcpm2" } else { "voxcpm15" };
+    let locdit_b1_id = format!("{prefix}.locdit.b1");
+
+    // Candidate discovery loop: try plugins in priority order and commit ONLY after BOTH
+    // `voice_accel_probe_v3` AND required `locdit.b1` `voice_accel_open_v3` succeed.
+    let mut committed: Option<(
+        Arc<AccelPluginLibrary>,
+        AccelSubgraphHandle,
+        ExecutionProfile,
+        std::path::PathBuf,
+    )> = None;
+
+    for (backend_id, so_path) in candidates {
+        if let Some(staged) = android_staged_backends {
+            if !staged.iter().any(|b| b == &backend_id) {
+                continue;
+            }
+        }
+
+        let requested_tag: Option<&str> = match profile.npu.auth_policy {
+            AccelAuthPolicy::Denied { .. } => break,
+            AccelAuthPolicy::Authoritative {
+                backend_id: auth_backend,
+                target_tag: auth_tag,
+                ..
+            } => {
+                if backend_id == "qnn" {
+                    if auth_backend != "qnn" {
+                        continue;
+                    }
+                    if !profile.npu.fast_rpc_accessible {
+                        crate::diagnostics::log(|| {
+                            "[voice-hetero] FastRPC is not accessible; skipping qnn plugin before dlopen"
+                                .into()
+                        });
+                        continue;
+                    }
+                    Some(auth_tag)
+                } else if auth_backend == backend_id {
+                    Some(auth_tag)
+                } else {
+                    None
+                }
+            }
+            AccelAuthPolicy::AllowSelfProbe { .. } => {
+                if backend_id == "qnn" {
+                    // Never dlopen QNN on non-Qualcomm devices.
+                    continue;
+                }
+                None
+            }
+        };
+
+        let lib = match AccelPluginLibrary::load_plugin_file(
+            &so_path,
+            dir,
+            Some(&backend_id),
+            requested_tag,
+        ) {
+            Ok(lib) => Arc::new(lib),
+            Err(err) => {
+                crate::diagnostics::log(|| {
+                    format!(
+                        "[voice-hetero] candidate plugin `{backend_id}` probe failed ({err}); trying next"
+                    )
+                });
+                continue;
+            }
+        };
+
+        let (ep, reason) = select_execution_profile(
+            profile.npu,
+            Ok((lib.info().backend_id.as_str(), lib.info().target_tag.as_str())),
+            true,
+            false,
+        );
+        if !ep.offloads_loc_dit() {
+            crate::diagnostics::log(|| {
+                format!(
+                    "[voice-hetero] profile selection declined `{backend_id}` ({reason}); trying next"
+                )
+            });
+            continue;
+        }
+
+        let backend_cache_dir = if android_staged_backends.is_some() {
+            cache_dir.join("accel").join(&backend_id)
+        } else {
+            cache_dir.to_path_buf()
+        };
+
+        match AccelSubgraphHandle::open_with_perf(
+            Arc::clone(&lib),
+            dir,
+            &backend_cache_dir,
+            model_fp,
+            &locdit_b1_id,
+            init_perf,
+        ) {
+            Ok(handle) => {
+                committed = Some((lib, handle, ep, backend_cache_dir));
+                break;
+            }
+            Err(err) => {
+                crate::diagnostics::log(|| {
+                    format!(
+                        "[voice-hetero] candidate `{backend_id}` failed to open required `{locdit_b1_id}` ({err}); trying next"
+                    )
+                });
+            }
+        }
+    }
+
+    let Some((lib, loc_dit_b1_handle, ep, backend_cache_dir)) = committed else {
+        return VoxCpmHtpBundle::cpu_only();
+    };
+
+    let health = Arc::new(AccelBackendHealth::new());
     let open = |subgraph_id: &str| {
         AccelSubgraphHandle::open_with_perf(
             Arc::clone(&lib),
             dir,
-            cache_dir,
+            &backend_cache_dir,
             model_fp,
             subgraph_id,
             init_perf,
@@ -952,26 +1110,13 @@ pub fn resolve_voxcpm_htp_bundle(
         }
     };
 
-    let locdit_b1_id = format!("{prefix}.locdit.b1");
-    let loc_dit_b1_handle = match open(&locdit_b1_id) {
-        Ok(h) => h,
-        Err(err) => {
-            crate::diagnostics::log(|| {
-                format!(
-                    "[voice-hetero] subgraph `{locdit_b1_id}` open failed ({err}); falling back to CpuOnly"
-                )
-            });
-            return VoxCpmHtpBundle::cpu_only();
-        }
-    };
-    let loc_dit_b1: Arc<dyn PatchDiffusionSolver> = Arc::new(
-        PluginLocDiTSolver::with_max_batch_and_health(
-            loc_dit_b1_handle,
-            model_fp,
-            1,
-            Arc::clone(&health),
-        ),
-    );
+    let loc_dit_b1: Arc<dyn PatchDiffusionSolver> = Arc::new(PluginLocDiTSolver::with_options(
+        loc_dit_b1_handle,
+        model_fp,
+        1,
+        dit_mean_mode,
+        Arc::clone(&health),
+    ));
 
     let loc_dit_b4: Option<Arc<dyn PatchDiffusionSolver>> = open_optional(
         config.enable_batch4,
@@ -979,10 +1124,11 @@ pub fn resolve_voxcpm_htp_bundle(
         "B=4 will loop B=1",
     )
     .map(|h| {
-        Arc::new(PluginLocDiTSolver::with_max_batch_and_health(
+        Arc::new(PluginLocDiTSolver::with_options(
             h,
             model_fp,
             4,
+            dit_mean_mode,
             Arc::clone(&health),
         )) as Arc<dyn PatchDiffusionSolver>
     });
@@ -1001,8 +1147,9 @@ pub fn resolve_voxcpm_htp_bundle(
         )) as Arc<dyn PatchEncoder>
     });
 
+    // Iron law: `locenc.b4` requires `locenc.b1` (otherwise CPU encoder remains bound).
     let loc_enc_b4: Option<Arc<dyn PatchEncoder>> = open_optional(
-        config.enable_locenc && config.enable_batch4,
+        config.enable_locenc && config.enable_batch4 && loc_enc_b1.is_some(),
         &format!("{prefix}.locenc.b4"),
         "B=4 LocEnc will fall back",
     )
@@ -1015,13 +1162,19 @@ pub fn resolve_voxcpm_htp_bundle(
         )) as Arc<dyn PatchEncoder>
     });
 
-    // Declarative Full-NPU LM offload: only on native-W4A16 Hexagon SoCs (v73/v75/v79/v81)
-    // when pure B=1 LocDiT + LocEnc are active and all 3 LM shards open cleanly (short-circuiting
-    // on the first failure so unused shards are never loaded).
-    let native_w4a16 = profile
-        .npu
-        .hexagon_capabilities()
-        .is_some_and(|c| c.native_w4a16);
+    // Iron law: Full-Accel LM offload requires VoxCPM2 + pure B=1 + `locenc.b1` + `enable_lm`
+    // + plugin `VOICE_ACCEL_FLAG_NATIVE_W4A16` intersected with HAL capability (for QNN)
+    // + all 3 LM shards opening cleanly (any shard failure drops partial shards and stays Hybrid).
+    let hal_allows_w4a16 = if lib.info().backend_id == "qnn" {
+        profile
+            .npu
+            .hexagon_capabilities()
+            .is_some_and(|c| c.native_w4a16)
+    } else {
+        true
+    };
+    let native_w4a16 = lib.info().supports_native_w4a16() && hal_allows_w4a16;
+
     let (ep, lm_backbone) = if is_v2
         && !config.enable_batch4
         && loc_enc_b1.is_some()
@@ -1034,21 +1187,17 @@ pub fn resolve_voxcpm_htp_bundle(
         });
         match shards {
             Ok((p0, p1, res)) => {
+                let target = ep.target().expect("committed HybridAccel has target");
                 crate::diagnostics::log(|| format!(
-                    "[voice-hetero] Full-NPU VoxCPM2 active on Hexagon v{hal_arch} (base_lm.p0 + base_lm.p1 + res_lm + locdit.b1 + locenc.b1)"
+                    "[voice-hetero] Full-Accel VoxCPM2 active on {target} (base_lm.p0 + base_lm.p1 + res_lm + locdit.b1 + locenc.b1)"
                 ));
                 let lm: Arc<dyn LmBackboneAccel> =
                     Arc::new(PluginLmBackbone::new(p0, p1, res, Arc::clone(&health)));
-                (
-                    ExecutionProfile::FullHtpVox2 {
-                        hexagon_arch: hal_arch,
-                    },
-                    Some(lm),
-                )
+                (ExecutionProfile::FullAccel(target), Some(lm))
             }
             Err(first_err) => {
                 crate::diagnostics::log(|| format!(
-                    "[voice-hetero] optional Full-NPU LM shards unavailable ({first_err}); staying on {ep}"
+                    "[voice-hetero] optional Full-Accel LM shards unavailable ({first_err}); staying on {ep}"
                 ));
                 (ep, None)
             }
@@ -1066,5 +1215,17 @@ pub fn resolve_voxcpm_htp_bundle(
         lm_backbone,
         health,
     }
+}
+
+/// Backward-compatible wrapper around [`resolve_voxcpm_accel_bundle`] for explicit `plugin_dir`
+/// CLI/benchmark callers.
+pub fn resolve_voxcpm_htp_bundle(
+    profile: &DeviceProfile,
+    cache_dir: &Path,
+    model_fp: [u8; 16],
+    is_v2: bool,
+    config: &HtpOffloadConfig,
+) -> VoxCpmHtpBundle {
+    resolve_voxcpm_accel_bundle(profile, cache_dir, model_fp, is_v2, false, config, None)
 }
 
