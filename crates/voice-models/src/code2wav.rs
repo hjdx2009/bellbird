@@ -751,13 +751,10 @@ impl<'a> Code2WavDecoder<'a> {
         }
         check_cancel(cancel)?;
 
-        // For long sequences (> 64 frames = 5.12s), decode in stateful causal chunks with ZERO
-        // overlap recompute (exact match to unchunked decode, bounded ~60 MB peak RAM).
+        // Always run through the zero-overlap stateful causal pipeline in bounded chunks
+        // (<= 64 frames = 5.12s per step) so whole-sentence and streaming decode share one
+        // single implementation with bounded mobile RAM and bit-exact continuity.
         const MAX_CHUNK_FRAMES: usize = 64;
-        if frames.len() <= MAX_CHUNK_FRAMES {
-            return self.decode_chunk_raw(pool, frames, cancel);
-        }
-
         let up = self.dims.total_upsample_rate;
         let mut pcm_out = Vec::with_capacity(frames.len() * up);
         let mut state = self.new_stream_state();
@@ -963,12 +960,11 @@ impl<'a> Code2WavDecoder<'a> {
                     false,
                 );
                 ru.act2.apply_inplace_time_major(pool, &mut res_b, t_len);
-                causal_conv1d_tm(
+                causal_conv1d_1x1_tm(
                     pool,
                     &res_b,
                     t_len,
                     &ru.conv2,
-                    1,
                     &mut w_scratch,
                     &mut dec_x,
                     true,
@@ -993,149 +989,6 @@ impl<'a> Code2WavDecoder<'a> {
             false,
         );
 
-        for s in &mut wav {
-            if !s.is_finite() {
-                *s = 0.0;
-            } else {
-                *s = s.clamp(-1.0, 1.0);
-            }
-        }
-        Ok(wav)
-    }
-
-    /// Core causal forward pass for a contiguous chunk of `T` frames (`[T, 16]` -> `T * 1920` samples).
-    fn decode_chunk_raw(
-        &self,
-        pool: &ClusterThreadPool,
-        frames: &[[u16; NUM_CODEBOOKS]],
-        cancel: Option<&CancelToken>,
-    ) -> Result<Vec<f32>, TtsError> {
-        let mut t_len = frames.len();
-        let mut w_scratch = WeightScratch::default();
-
-        // --- Stage 1: RVQ Dequantize + output_proj sum -> [T, 512] ---
-        let mut x = self.decode_rvq(pool, frames);
-        check_cancel(cancel)?;
-
-        // --- Stage 2: pre_conv (Causal Conv1d 512 -> 1024, k=3) -> [T, 1024] ---
-        let mut y = vec![0.0f32; t_len * self.pre_conv.c_out];
-        causal_conv1d_tm(
-            pool,
-            &x,
-            t_len,
-            &self.pre_conv,
-            1,
-            &mut w_scratch,
-            &mut y,
-            false,
-        );
-        x = y;
-        check_cancel(cancel)?;
-
-        // --- Stage 3: pre_transformer (8L causal sliding-window W=72) -> [T, 1024] ---
-        x = self.run_pre_transformer(pool, &x, t_len, &mut w_scratch, cancel)?;
-        check_cancel(cancel)?;
-
-        // --- Stage 4: upsample.0..1 (2x TransConv1d + ConvNeXtBlock) -> [4T, 1024] ---
-        for stage in &self.upsample_stages {
-            check_cancel(cancel)?;
-            let next_t = t_len * stage.transconv.stride;
-            let mut up_buf = vec![0.0f32; next_t * stage.transconv.c_out];
-            causal_trans_conv1d_tm(
-                pool,
-                &x,
-                t_len,
-                &stage.transconv,
-                &mut w_scratch,
-                &mut up_buf,
-            );
-            t_len = next_t;
-            run_convnext_block(pool, &mut up_buf, t_len, &stage.convnext, &mut w_scratch);
-            x = up_buf;
-        }
-
-        // --- Stage 5: decoder.0 (Causal Conv1d 1024 -> 1536, k=7) ---
-        check_cancel(cancel)?;
-        let mut dec_x = vec![0.0f32; t_len * self.dec_init_conv.c_out];
-        causal_conv1d_tm(
-            pool,
-            &x,
-            t_len,
-            &self.dec_init_conv,
-            1,
-            &mut w_scratch,
-            &mut dec_x,
-            false,
-        );
-        drop(x);
-
-        // --- Stage 6: decoder.1..4 (SnakeBeta -> TransConv1d -> 3× ResidualUnit) ---
-        for block in &self.dec_blocks {
-            check_cancel(cancel)?;
-            block.act.apply_inplace_time_major(pool, &mut dec_x, t_len);
-
-            let next_t = t_len * block.transconv.stride;
-            let c_out = block.transconv.c_out;
-            let mut next_x = vec![0.0f32; next_t * c_out];
-            causal_trans_conv1d_tm(
-                pool,
-                &dec_x,
-                t_len,
-                &block.transconv,
-                &mut w_scratch,
-                &mut next_x,
-            );
-            dec_x = next_x;
-            t_len = next_t;
-
-            // Allocate two reusable buffers for the 3 ResidualUnits in this stage.
-            // `act1` fuses `dec_x -> res_a` copy + SnakeBeta, and `conv2` fuses `dec_x += bias + res_b @ W^T`.
-            let mut res_a = vec![0.0f32; t_len * c_out];
-            let mut res_b = vec![0.0f32; t_len * c_out];
-            for ru in &block.res_units {
-                check_cancel(cancel)?;
-                ru.act1.apply_into_time_major(pool, &dec_x, &mut res_a, t_len);
-                causal_conv1d_tm(
-                    pool,
-                    &res_a,
-                    t_len,
-                    &ru.conv1,
-                    ru.dilation,
-                    &mut w_scratch,
-                    &mut res_b,
-                    false,
-                );
-                ru.act2.apply_inplace_time_major(pool, &mut res_b, t_len);
-                causal_conv1d_tm(
-                    pool,
-                    &res_b,
-                    t_len,
-                    &ru.conv2,
-                    1,
-                    &mut w_scratch,
-                    &mut dec_x,
-                    true,
-                );
-            }
-        }
-
-        // --- Stage 7: decoder.5 (SnakeBeta 96) + decoder.6 (Causal Conv1d 96 -> 1, k=7) ---
-        check_cancel(cancel)?;
-        self.dec_final_act
-            .apply_inplace_time_major(pool, &mut dec_x, t_len);
-        let mut wav = vec![0.0f32; t_len * self.dec_final_conv.c_out];
-        causal_conv1d_tm(
-            pool,
-            &dec_x,
-            t_len,
-            &self.dec_final_conv,
-            1,
-            &mut w_scratch,
-            &mut wav,
-            false,
-        );
-
-        // Official Qwen3TTSTokenizerV2Decoder bounds final PCM waveform to [-1.0, 1.0].
         for s in &mut wav {
             if !s.is_finite() {
                 *s = 0.0;
@@ -1194,123 +1047,6 @@ impl<'a> Code2WavDecoder<'a> {
             1.0,
         );
         out
-    }
-
-    /// Stage 3: 8-layer causal sliding-window (`W=72`) `pre_transformer`.
-    fn run_pre_transformer(
-        &self,
-        pool: &ClusterThreadPool,
-        input: &[f32],
-        t_len: usize,
-        w_scratch: &mut WeightScratch,
-        cancel: Option<&CancelToken>,
-    ) -> Result<Vec<f32>, TtsError> {
-        let pt = &self.pre_transformer;
-        let h = pt.hidden_size;
-        let q_dim = pt.q_dim;
-        let inter = pt.intermediate_size;
-        let num_heads = pt.num_heads;
-        let head_dim = pt.head_dim;
-
-        // input_proj: [T, latent_dim] -> [T, H]
-        let mut hidden = vec![0.0f32; t_len * h];
-        linear_tm(pool, input, t_len, &pt.input_proj, w_scratch, &mut hidden);
-
-        let rope = RopeTable::new(head_dim, t_len.max(1), PRE_TRANSFORMER_ROPE_THETA);
-
-        let mut normed = vec![0.0f32; t_len * h];
-        let mut q = vec![0.0f32; t_len * q_dim];
-        let mut k = vec![0.0f32; t_len * q_dim];
-        let mut v = vec![0.0f32; t_len * q_dim];
-        let mut attn_out = vec![0.0f32; t_len * q_dim];
-        let mut proj = vec![0.0f32; t_len * h];
-        let mut gate = vec![0.0f32; t_len * inter];
-        let mut up = vec![0.0f32; t_len * inter];
-
-        for layer in &pt.layers {
-            check_cancel(cancel)?;
-
-            // 1. Pre-attention RMSNorm
-            for t in 0..t_len {
-                rmsnorm(
-                    &hidden[t * h..(t + 1) * h],
-                    &layer.input_norm,
-                    PRE_TRANSFORMER_RMS_EPS,
-                    &mut normed[t * h..(t + 1) * h],
-                );
-            }
-
-            // 2. Q / K / V projections
-            linear_tm(pool, &normed, t_len, &layer.q_proj, w_scratch, &mut q);
-            linear_tm(pool, &normed, t_len, &layer.k_proj, w_scratch, &mut k);
-            linear_tm(pool, &normed, t_len, &layer.v_proj, w_scratch, &mut v);
-
-            // 3. Apply RoPE to Q and K
-            for t in 0..t_len {
-                rope.apply_inplace(&mut q[t * q_dim..(t + 1) * q_dim], num_heads, t);
-                rope.apply_inplace(&mut k[t * q_dim..(t + 1) * q_dim], num_heads, t);
-            }
-
-            // 4. Causal sliding-window self-attention (W = 72) parallelized across heads
-            sliding_window_causal_attn(
-                pool,
-                &q,
-                &k,
-                &v,
-                t_len,
-                num_heads,
-                head_dim,
-                PRE_TRANSFORMER_SLIDING_WINDOW,
-                &mut attn_out,
-            );
-
-            // 5. Output projection + LayerScale residual
-            linear_tm(pool, &attn_out, t_len, &layer.o_proj, w_scratch, &mut proj);
-            for t in 0..t_len {
-                let h_row = &mut hidden[t * h..(t + 1) * h];
-                let p_row = &proj[t * h..(t + 1) * h];
-                for i in 0..h {
-                    h_row[i] += p_row[i] * layer.attn_layer_scale[i];
-                }
-            }
-
-            // 6. Post-attention RMSNorm + SwiGLU MLP + LayerScale residual
-            for t in 0..t_len {
-                rmsnorm(
-                    &hidden[t * h..(t + 1) * h],
-                    &layer.post_attn_norm,
-                    PRE_TRANSFORMER_RMS_EPS,
-                    &mut normed[t * h..(t + 1) * h],
-                );
-            }
-            linear_tm(pool, &normed, t_len, &layer.gate_proj, w_scratch, &mut gate);
-            linear_tm(pool, &normed, t_len, &layer.up_proj, w_scratch, &mut up);
-            for i in 0..gate.len() {
-                let g = gate[i];
-                gate[i] = (g / (1.0 + (-g).exp())) * up[i];
-            }
-            linear_tm(pool, &gate, t_len, &layer.down_proj, w_scratch, &mut proj);
-            for t in 0..t_len {
-                let h_row = &mut hidden[t * h..(t + 1) * h];
-                let p_row = &proj[t * h..(t + 1) * h];
-                for i in 0..h {
-                    h_row[i] += p_row[i] * layer.mlp_layer_scale[i];
-                }
-            }
-        }
-
-        // Final RMSNorm + output_proj -> [T, latent_dim]
-        for t in 0..t_len {
-            rmsnorm(
-                &hidden[t * h..(t + 1) * h],
-                &pt.norm,
-                PRE_TRANSFORMER_RMS_EPS,
-                &mut normed[t * h..(t + 1) * h],
-            );
-        }
-        let mut out = vec![0.0f32; t_len * pt.output_proj.out_dim];
-        linear_tm(pool, &normed, t_len, &pt.output_proj, w_scratch, &mut out);
-        Ok(out)
     }
 
     /// Stateful incremental Stage 3: 8-layer causal sliding-window (`W=72`) `pre_transformer`
@@ -1588,24 +1324,6 @@ fn check_cancel(cancel: Option<&CancelToken>) -> Result<(), TtsError> {
     Ok(())
 }
 
-/// Causal sliding-window multi-head self-attention (`[T, H*D]`).
-#[allow(clippy::too_many_arguments)]
-fn sliding_window_causal_attn(
-    pool: &ClusterThreadPool,
-    q: &[f32],
-    k: &[f32],
-    v: &[f32],
-    t_len: usize,
-    num_heads: usize,
-    head_dim: usize,
-    window: usize,
-    out: &mut [f32],
-) {
-    sliding_window_causal_attn_with_past(
-        pool, q, k, v, t_len, 0, num_heads, head_dim, window, out,
-    );
-}
-
 /// Causal sliding-window multi-head self-attention supporting `past_len` cached KV frames.
 #[allow(clippy::too_many_arguments)]
 fn sliding_window_causal_attn_with_past(
@@ -1765,148 +1483,77 @@ fn extract_conv1d_tap_f16(
     });
 }
 
-/// Time-major Causal 1D Convolution (`[T, C_in] -> [T, C_out]`, left-only padding `(K-1)*dilation`).
-///
-/// When `add_to_out == true`, fuses `out += conv(input)` directly inside the GEMM epilogue
-/// (used for `ResidualUnit::conv2`).
-/// Iterates `k` in reverse so the first tap (`k = K - 1`, `tap = 0`, `m = T`) fuses bias directly
-/// into the GEMM with zero separate bias-initialization memory pass.
+/// Pointwise (`k = 1`) 1D convolution with optional fused residual add (`out += conv(input)`).
 #[allow(clippy::too_many_arguments)]
-fn causal_conv1d_tm(
+fn causal_conv1d_1x1_tm(
     pool: &ClusterThreadPool,
     input: &[f32],
     t_len: usize,
     conv: &Conv1dWeights<'_>,
-    dilation: usize,
     w_scratch: &mut WeightScratch,
     out: &mut [f32],
     add_to_out: bool,
 ) {
     let c_in = conv.c_in;
     let c_out = conv.c_out;
-    let k_size = conv.kernel;
+    debug_assert_eq!(conv.kernel, 1);
     debug_assert_eq!(input.len(), t_len * c_in);
     debug_assert_eq!(out.len(), t_len * c_out);
     if t_len == 0 {
         return;
     }
 
-    let init_beta = if add_to_out { 1.0f32 } else { 0.0f32 };
-
     if let Some(taps) = conv.packed {
-        taps.convolve(pool, input, conv, dilation, 0, w_scratch, out, add_to_out);
+        taps.convolve(pool, input, conv, 1, 0, w_scratch, out, add_to_out);
         return;
     }
 
-    // Fast path for 1×1 conv: zero-copy direct FP16/FP32 GEMM (no tap extraction!).
-    if k_size == 1 {
-        if let Some(w_f16) = conv.weight.as_f16_slice() {
-            sgemm_nt_f32_f16(
-                pool,
-                t_len,
-                c_out,
-                c_in,
-                input,
-                c_in,
-                w_f16,
-                c_in,
-                Some(&conv.bias),
-                out,
-                c_out,
-                init_beta,
-            );
-        } else if let Some(w_f32) = conv.weight.as_f32_slice() {
-            sgemm_nt_f32_f32(
-                pool,
-                t_len,
-                c_out,
-                c_in,
-                input,
-                c_in,
-                w_f32,
-                c_in,
-                Some(&conv.bias),
-                out,
-                c_out,
-                init_beta,
-            );
-        } else {
-            conv.weight.decode_all_into(&mut w_scratch.f32_buf);
-            sgemm_nt_f32_f32(
-                pool,
-                t_len,
-                c_out,
-                c_in,
-                input,
-                c_in,
-                &w_scratch.f32_buf,
-                c_in,
-                Some(&conv.bias),
-                out,
-                c_out,
-                init_beta,
-            );
-        }
-        return;
-    }
-
-    if let Some(w_all_f16) = conv.weight.as_f16_slice() {
-        w_scratch.f16_buf.resize(c_out * c_in, 0);
-        // Iterate reverse so `k = k_size - 1` (`tap = 0`, `m = t_len`) initializes `out` with bias!
-        for k in (0..k_size).rev() {
-            let tap = (k_size - 1 - k) * dilation;
-            if tap >= t_len {
-                continue;
-            }
-            extract_conv1d_tap_f16(pool, w_all_f16, c_out, c_in, k_size, k, &mut w_scratch.f16_buf);
-            let m = t_len - tap;
-            let is_first = k == k_size - 1;
-            sgemm_nt_f32_f16(
-                pool,
-                m,
-                c_out,
-                c_in,
-                &input[..m * c_in],
-                c_in,
-                &w_scratch.f16_buf,
-                c_in,
-                if is_first { Some(&conv.bias) } else { None },
-                &mut out[tap * c_out..],
-                c_out,
-                if is_first { init_beta } else { 1.0 },
-            );
-        }
-        return;
-    }
-
-    w_scratch.f32_buf.resize(c_out * c_in, 0.0);
-    for k in (0..k_size).rev() {
-        let tap = (k_size - 1 - k) * dilation;
-        if tap >= t_len {
-            continue;
-        }
-        for oc in 0..c_out {
-            let w_base = oc * c_in * k_size;
-            let dst_row = &mut w_scratch.f32_buf[oc * c_in..(oc + 1) * c_in];
-            for (ic, slot) in dst_row.iter_mut().enumerate() {
-                *slot = conv.weight.get_f32(w_base + ic * k_size + k);
-            }
-        }
-        let m = t_len - tap;
-        let is_first = k == k_size - 1;
-        sgemm_nt_f32_f32(
+    let init_beta = if add_to_out { 1.0f32 } else { 0.0f32 };
+    if let Some(w_f16) = conv.weight.as_f16_slice() {
+        sgemm_nt_f32_f16(
             pool,
-            m,
+            t_len,
             c_out,
             c_in,
-            &input[..m * c_in],
+            input,
+            c_in,
+            w_f16,
+            c_in,
+            Some(&conv.bias),
+            out,
+            c_out,
+            init_beta,
+        );
+    } else if let Some(w_f32) = conv.weight.as_f32_slice() {
+        sgemm_nt_f32_f32(
+            pool,
+            t_len,
+            c_out,
+            c_in,
+            input,
+            c_in,
+            w_f32,
+            c_in,
+            Some(&conv.bias),
+            out,
+            c_out,
+            init_beta,
+        );
+    } else {
+        conv.weight.decode_all_into(&mut w_scratch.f32_buf);
+        sgemm_nt_f32_f32(
+            pool,
+            t_len,
+            c_out,
+            c_in,
+            input,
             c_in,
             &w_scratch.f32_buf,
             c_in,
-            if is_first { Some(&conv.bias) } else { None },
-            &mut out[tap * c_out..],
+            Some(&conv.bias),
+            out,
             c_out,
-            if is_first { init_beta } else { 1.0 },
+            init_beta,
         );
     }
 }
@@ -1933,7 +1580,7 @@ fn causal_conv1d_tm_stateful(
         return;
     }
     if k_size == 1 {
-        causal_conv1d_tm(pool, input, t_len, conv, dilation, w_scratch, out, add_to_out);
+        causal_conv1d_1x1_tm(pool, input, t_len, conv, w_scratch, out, add_to_out);
         return;
     }
 
@@ -2001,156 +1648,8 @@ fn causal_conv1d_tm_stateful(
     }
 }
 
-/// Polyphase Causal Transposed 1D Convolution (`[T_in, C_in] -> [T_in * stride, C_out]`)
-/// with `left_pad = 0, right_pad = kernel - stride` (`trim_right_ratio = 1.0`).
-///
-/// Eliminates all zero-insertion overhead: for each phase `r in 0..stride`, writes directly to
-/// strided output rows `out[(t_in * stride + r) * C_out ..]` via ARM64 NEON FP16/FP32 SGEMM.
-fn causal_trans_conv1d_tm(
-    pool: &ClusterThreadPool,
-    input: &[f32],
-    t_in: usize,
-    tc: &TransConv1dWeights<'_>,
-    w_scratch: &mut WeightScratch,
-    out: &mut [f32],
-) {
-    let c_in = tc.c_in;
-    let c_out = tc.c_out;
-    let k_size = tc.kernel;
-    let stride = tc.stride;
-    let t_out = t_in * stride;
-    debug_assert_eq!(input.len(), t_in * c_in);
-    debug_assert_eq!(out.len(), t_out * c_out);
-    if t_in == 0 {
-        return;
-    }
-
-    let ldc = stride * c_out;
-
-    if let Some(taps) = tc.packed {
-        taps.transpose(pool, input, tc, 0, w_scratch, out);
-        return;
-    }
-
-    if let Some(w_all_f16) = tc.weight.as_f16_slice() {
-        w_scratch.f16_buf.resize(c_out * c_in, 0);
-        for phase in 0..stride {
-            extract_trans_conv1d_tap_f16(
-                pool,
-                w_all_f16,
-                c_in,
-                c_out,
-                k_size,
-                phase,
-                &mut w_scratch.f16_buf,
-            );
-            sgemm_nt_f32_f16(
-                pool,
-                t_in,
-                c_out,
-                c_in,
-                input,
-                c_in,
-                &w_scratch.f16_buf,
-                c_in,
-                Some(&tc.bias),
-                &mut out[phase * c_out..],
-                ldc,
-                0.0,
-            );
-
-            let mut lag = 1usize;
-            while lag * stride + phase < k_size {
-                if t_in > lag {
-                    let k = lag * stride + phase;
-                    extract_trans_conv1d_tap_f16(
-                        pool,
-                        w_all_f16,
-                        c_in,
-                        c_out,
-                        k_size,
-                        k,
-                        &mut w_scratch.f16_buf,
-                    );
-                    let m = t_in - lag;
-                    let out_start = (lag * stride + phase) * c_out;
-                    sgemm_nt_f32_f16(
-                        pool,
-                        m,
-                        c_out,
-                        c_in,
-                        &input[..m * c_in],
-                        c_in,
-                        &w_scratch.f16_buf,
-                        c_in,
-                        None,
-                        &mut out[out_start..],
-                        ldc,
-                        1.0,
-                    );
-                }
-                lag += 1;
-            }
-        }
-        return;
-    }
-
-    w_scratch.f32_buf.resize(c_out * c_in, 0.0);
-    for phase in 0..stride {
-        for oc in 0..c_out {
-            let dst_row = &mut w_scratch.f32_buf[oc * c_in..(oc + 1) * c_in];
-            for (ic, slot) in dst_row.iter_mut().enumerate() {
-                *slot = tc.weight.get_f32((ic * c_out + oc) * k_size + phase);
-            }
-        }
-        sgemm_nt_f32_f32(
-            pool,
-            t_in,
-            c_out,
-            c_in,
-            input,
-            c_in,
-            &w_scratch.f32_buf,
-            c_in,
-            Some(&tc.bias),
-            &mut out[phase * c_out..],
-            ldc,
-            0.0,
-        );
-
-        let mut lag = 1usize;
-        while lag * stride + phase < k_size {
-            if t_in > lag {
-                let k = lag * stride + phase;
-                for oc in 0..c_out {
-                    let dst_row = &mut w_scratch.f32_buf[oc * c_in..(oc + 1) * c_in];
-                    for (ic, slot) in dst_row.iter_mut().enumerate() {
-                        *slot = tc.weight.get_f32((ic * c_out + oc) * k_size + k);
-                    }
-                }
-                let m = t_in - lag;
-                let out_start = (lag * stride + phase) * c_out;
-                sgemm_nt_f32_f32(
-                    pool,
-                    m,
-                    c_out,
-                    c_in,
-                    &input[..m * c_in],
-                    c_in,
-                    &w_scratch.f32_buf,
-                    c_in,
-                    None,
-                    &mut out[out_start..],
-                    ldc,
-                    1.0,
-                );
-            }
-            lag += 1;
-        }
-    }
-}
-
 /// Stateful Polyphase Causal Transposed 1D Convolution with exact input-frame history carry-over.
+/// Handles both `kernel > stride` (`hist_len > 0`) and `kernel <= stride` (`hist_len == 0`).
 fn causal_trans_conv1d_tm_stateful(
     pool: &ClusterThreadPool,
     input: &[f32],
@@ -2169,17 +1668,19 @@ fn causal_trans_conv1d_tm_stateful(
     if t_in == 0 {
         return;
     }
-    if state.hist_len == 0 {
-        causal_trans_conv1d_tm(pool, input, t_in, tc, w_scratch, out);
-        return;
-    }
 
     let hist_len = state.hist_len;
-    let ext = state.push_and_build_ext(input, t_in);
+    let ext_buf;
+    let ext: &[f32] = if hist_len == 0 {
+        input
+    } else {
+        ext_buf = state.push_and_build_ext(input, t_in);
+        &ext_buf
+    };
     let ldc = stride * c_out;
 
     if let Some(taps) = tc.packed {
-        taps.transpose(pool, &ext, tc, hist_len, w_scratch, out);
+        taps.transpose(pool, ext, tc, hist_len, w_scratch, out);
         return;
     }
 
@@ -2349,48 +1850,6 @@ fn layernorm_convnext_row(row: &mut [f32], ln_w: &[f32], ln_b: &[f32]) {
     }
 }
 
-/// `x = x + gamma * pwconv2(GELU(pwconv1(LayerNorm(causal_dwconv(x)))))`.
-fn run_convnext_block(
-    pool: &ClusterThreadPool,
-    x: &mut [f32],
-    t_len: usize,
-    block: &ConvNeXtBlock<'_>,
-    w_scratch: &mut WeightScratch,
-) {
-    let c = block.channels;
-    let k_size = block.dwconv_kernel;
-    debug_assert_eq!(x.len(), t_len * c);
-
-    // 1. Causal depthwise Conv1d + LayerNorm (fused per time step `t`, parallelized over `T`)
-    let mut normed = vec![0.0f32; t_len * c];
-    let x_ref: &[f32] = x;
-    let dw_w = &block.dwconv_weight;
-    let dw_b = &block.dwconv_bias;
-    let ln_w = &block.norm_weight;
-    let ln_b = &block.norm_bias;
-
-    pool.parallel_chunks_mut(&mut normed, 4 * c, |chunk_idx, out_chunk| {
-        let t_start = chunk_idx * 4;
-        for (dt, row) in out_chunk.chunks_exact_mut(c).enumerate() {
-            let t = t_start + dt;
-            row.copy_from_slice(dw_b);
-            for k in 0..k_size {
-                let tap = k_size - 1 - k;
-                if t >= tap {
-                    let src = &x_ref[(t - tap) * c..(t - tap + 1) * c];
-                    let w = &dw_w[k * c..(k + 1) * c];
-                    for ch in 0..c {
-                        row[ch] += src[ch] * w[ch];
-                    }
-                }
-            }
-            layernorm_convnext_row(row, ln_w, ln_b);
-        }
-    });
-
-    finish_convnext_block(pool, x, t_len, block, &mut normed, w_scratch);
-}
-
 /// Stateful `ConvNeXtBlock` preserving exact causal depthwise Conv1d history across chunks.
 fn run_convnext_block_stateful(
     pool: &ClusterThreadPool,
@@ -2556,7 +2015,16 @@ mod tests {
         };
         let mut scratch = WeightScratch::default();
         let mut got = vec![0.0f32; t_in * stride * c_out];
-        causal_trans_conv1d_tm(&pool, &input, t_in, &tc, &mut scratch, &mut got);
+        let mut tc_state = CausalTransConvState::new(kernel, stride, c_in);
+        causal_trans_conv1d_tm_stateful(
+            &pool,
+            &input,
+            t_in,
+            &tc,
+            &mut tc_state,
+            &mut scratch,
+            &mut got,
+        );
 
         for (i, (&g, &r)) in got.iter().zip(ref_trimmed.iter()).enumerate() {
             assert!(
@@ -2583,7 +2051,16 @@ mod tests {
             packed: None,
         };
         let mut got_f16 = vec![0.0f32; t_in * stride * c_out];
-        causal_trans_conv1d_tm(&pool, &input, t_in, &tc_f16, &mut scratch, &mut got_f16);
+        let mut tc_f16_state = CausalTransConvState::new(kernel, stride, c_in);
+        causal_trans_conv1d_tm_stateful(
+            &pool,
+            &input,
+            t_in,
+            &tc_f16,
+            &mut tc_f16_state,
+            &mut scratch,
+            &mut got_f16,
+        );
         let mut ref_f16_raw = vec![0.0f32; raw_len * c_out];
         for t in 0..raw_len {
             ref_f16_raw[t * c_out..(t + 1) * c_out].copy_from_slice(&tc.bias);
@@ -2640,7 +2117,18 @@ mod tests {
 
         let mut scratch = WeightScratch::default();
         let mut got = vec![99.0f32; t_len * c_out]; // sentinel values verify beta=0 overwrite
-        causal_conv1d_tm(&pool, &input, t_len, &conv, dilation, &mut scratch, &mut got, false);
+        let mut conv_state = CausalConvState::new(kernel, dilation, c_in);
+        causal_conv1d_tm_stateful(
+            &pool,
+            &input,
+            t_len,
+            &conv,
+            dilation,
+            &mut conv_state,
+            &mut scratch,
+            &mut got,
+            false,
+        );
 
         for t in 0..t_len {
             for oc in 0..c_out {
@@ -2684,7 +2172,7 @@ mod tests {
             .map(|i| ((i as f32) * 0.19).cos() * 0.5)
             .collect();
         let mut fused = base_out.clone();
-        causal_conv1d_tm(&pool, &input, t_len, &conv1x1, 1, &mut scratch, &mut fused, true);
+        causal_conv1d_1x1_tm(&pool, &input, t_len, &conv1x1, &mut scratch, &mut fused, true);
         for t in 0..t_len {
             for oc in 0..c_out {
                 let mut acc = base_out[t * c_out + oc] + bias[oc];
