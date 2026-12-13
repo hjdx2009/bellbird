@@ -24,11 +24,6 @@ class BellbirdTtsService : TextToSpeechService() {
     companion object {
         private const val TAG = "BellbirdTtsService"
         private const val WAKE_LOCK_TIMEOUT_MS = 10 * 60 * 1000L // 10 min safety cap per utterance
-        /**
-         * Golden clarity ceiling for closed-eye audiobook listening on native style-control models
-         * (VoxCPM2) using 3-zone adaptive TSM without unstable automatic prompt rewriting.
-         */
-        private const val MAX_STYLE_CONTROL_SPEECH_RATE = 1.5f
     }
 
     private val cancelLock = Any()
@@ -144,13 +139,7 @@ class BellbirdTtsService : TextToSpeechService() {
         // Native style-control models (VoxCPM2) respect reader speeds cleanly in [0.5x, 1.5x]
         // via 3-zone adaptive TSM without altering user/role control prompts, while snapping
         // near-1.0x requests to exact 1.0f zero-DSP passthrough.
-        val requestedRate = request.speechRate / 100f
-        val speechRate = if (supportsStyleControl) {
-            val clamped = requestedRate.coerceIn(0.5f, MAX_STYLE_CONTROL_SPEECH_RATE)
-            if (kotlin.math.abs(clamped - 1.0f) < 0.03f) 1.0f else clamped
-        } else {
-            requestedRate.coerceIn(0.5f, 2.5f)
-        }
+        val speechRate = resolveEffectiveSpeechRate(request.speechRate / 100f, supportsStyleControl)
         if (generation.get() != myGen) {
             callback.done()
             return

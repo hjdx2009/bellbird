@@ -1,11 +1,13 @@
 package io.bellbird.tts
 
+import kotlin.math.abs
 import kotlin.math.sqrt
 
 /**
  * Pure-Kotlin concurrency, validation, runway-gating, and PCM analysis helpers for
- * `BellbirdEngineService`. Kept free of Android framework dependencies so every invariant
- * is directly testable under fast JVM unit tests (`testReleaseUnitTest`).
+ * `BellbirdEngineService` and shared TTS playback paths. Kept free of Android framework
+ * dependencies so every invariant is directly testable under fast JVM unit tests
+ * (`testReleaseUnitTest`).
  */
 internal object BatchStreamLimits {
     const val API_VERSION = 1
@@ -14,6 +16,13 @@ internal object BatchStreamLimits {
     const val MAX_TOTAL_CHARS = 65_536
     const val MIN_SPEECH_RATE = 0.5f
     const val MAX_SPEECH_RATE = 2.0f
+    /**
+     * Golden clarity ceiling for closed-eye audiobook listening on native style-control models
+     * (VoxCPM2) using 3-zone adaptive TSM without unstable automatic prompt rewriting.
+     */
+    const val MAX_STYLE_CONTROL_SPEECH_RATE = 1.5f
+    const val MAX_STANDARD_SPEECH_RATE = 2.5f
+    const val UNITY_SPEECH_RATE_DEADBAND = 0.03f
     const val MAX_INTER_ITEM_PAUSE_MS = 2_000
     const val MIN_B4_RUNWAY_SEC = 6.0
 
@@ -26,6 +35,32 @@ internal object BatchStreamLimits {
     const val ERR_UNAUTHORIZED = 1006
     const val ERR_BUSY = 1007
     const val ERR_INTERNAL = 1099
+}
+
+/**
+ * Shared effective synthesis speech-rate policy for system TTS (`BellbirdTtsService`), in-app
+ * preview (`PreviewPlayer`), and AIDL batch streaming (`BellbirdEngineService`):
+ * - Non-finite inputs fall back safely to `1.0f`.
+ * - When [supportsStyleControl] is `true` (VoxCPM2), clamps into `[0.5f, 1.5f]` and snaps values
+ *   within `±0.03f` of `1.0f` to exact `1.0f` for bit-identical zero-DSP passthrough without ever
+ *   mutating user/role control prompts.
+ * - When [supportsStyleControl] is `false`, clamps into `[0.5f, fallbackMaxRate]`.
+ */
+internal fun resolveEffectiveSpeechRate(
+    requestedRate: Float,
+    supportsStyleControl: Boolean,
+    fallbackMaxRate: Float = BatchStreamLimits.MAX_STANDARD_SPEECH_RATE,
+): Float {
+    val finiteRate = if (requestedRate.isFinite()) requestedRate else 1.0f
+    return if (supportsStyleControl) {
+        val clamped = finiteRate.coerceIn(
+            BatchStreamLimits.MIN_SPEECH_RATE,
+            BatchStreamLimits.MAX_STYLE_CONTROL_SPEECH_RATE,
+        )
+        if (abs(clamped - 1.0f) < BatchStreamLimits.UNITY_SPEECH_RATE_DEADBAND) 1.0f else clamped
+    } else {
+        finiteRate.coerceIn(BatchStreamLimits.MIN_SPEECH_RATE, fallbackMaxRate)
+    }
 }
 
 internal enum class BatchMode {
@@ -109,15 +144,15 @@ internal class SafeCancelToken(
 
 /**
  * Computes real remaining playback runway in wall-clock seconds:
- *   `bufferedSeconds = (producedSamples - consumedSamples) / (sampleRate * playbackRate)`
- *
- * Uses client-reported progress from `IBellbirdSession.reportPlaybackProgress` when available
- * (extrapolated conservatively by elapsed wall time since the last report), or falls back to
- * elapsed wall time since the first PCM sample was emitted.
+ * - When the client explicitly reports progress via `IBellbirdSession.reportPlaybackProgress`,
+ *   extrapolates conservatively using the client-reported external `playbackRate`:
+ *   `bufferedSeconds = (producedSamples - consumedSamples) / (sampleRate * reportedPlaybackRate)`.
+ * - When no external playback speed has been reported, engine-emitted 24 kHz PCM is already
+ *   time-scaled by the synthesizer, so playable runway drains at real-time clock `1.0x`
+ *   (preventing double rate division).
  */
 internal class PlaybackRunwayTracker(
     private val sampleRate: Int = 24_000,
-    private val requestedSpeechRate: Float = 1.0f,
     private val minB4RunwaySec: Double = BatchStreamLimits.MIN_B4_RUNWAY_SEC,
     private val clockNs: () -> Long = { System.nanoTime() },
 ) {
@@ -170,16 +205,17 @@ internal class PlaybackRunwayTracker(
             val remainingSamples = (producedSamples - estimatedConsumed).coerceAtLeast(0L)
             remainingSamples.toDouble() / (sampleRate.toDouble() * rate)
         } else {
-            val rate = requestedSpeechRate.coerceAtLeast(1.0f).toDouble()
+            // Engine-emitted 24 kHz PCM is already time-scaled; do not divide by synthesis rate a
+            // second time when the client has not reported an external player speed multiplier.
             val elapsedSec = if (firstAudioEmittedNs == 0L) {
                 0.0
             } else {
                 ((now - firstAudioEmittedNs).coerceAtLeast(0L)) / 1_000_000_000.0
             }
-            val estimatedConsumed = (elapsedSec * sampleRate * rate).toLong()
+            val estimatedConsumed = (elapsedSec * sampleRate).toLong()
                 .coerceIn(0L, producedSamples)
             val remainingSamples = (producedSamples - estimatedConsumed).coerceAtLeast(0L)
-            remainingSamples.toDouble() / (sampleRate.toDouble() * rate)
+            remainingSamples.toDouble() / sampleRate.toDouble()
         }
     }
 

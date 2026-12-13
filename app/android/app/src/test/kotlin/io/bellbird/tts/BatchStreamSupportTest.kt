@@ -99,7 +99,6 @@ class BatchStreamSupportTest {
         val nowNs = AtomicLong(1_000_000_000L)
         val tracker = PlaybackRunwayTracker(
             sampleRate = 24_000,
-            requestedSpeechRate = 1.0f,
             minB4RunwaySec = 6.0,
             clockNs = { nowNs.get() },
         )
@@ -132,24 +131,57 @@ class BatchStreamSupportTest {
     }
 
     @Test
-    fun playbackRunwayTracker_wallClockFallbackWhenClientNeverReports() {
+    fun playbackRunwayTracker_wallClockFallbackMeasuresAlreadyScaledPcmAtRealTime() {
         val nowNs = AtomicLong(10_000_000_000L)
         val tracker = PlaybackRunwayTracker(
             sampleRate = 24_000,
-            requestedSpeechRate = 1.5f,
             minB4RunwaySec = 6.0,
             clockNs = { nowNs.get() },
         )
 
-        // Emit 12s of audio at 1.5x -> 8.0s wall time immediately
-        tracker.onSamplesProduced(12L * 24_000L)
+        // Emit 8.0s of already time-scaled 24kHz PCM -> 8.0s real wall-clock runway (no double division).
+        tracker.onSamplesProduced(8L * 24_000L)
         assertEquals(8.0, tracker.bufferedSeconds(), 1e-6)
         assertTrue(tracker.hasRunwayForBatch4())
 
-        // After 3.0s elapsed wall time -> 5.0s left -> drops below 6.0s
+        // After 3.0s elapsed wall time -> 5.0s left -> drops below 6.0s threshold.
         nowNs.addAndGet(3_000_000_000L)
         assertEquals(5.0, tracker.bufferedSeconds(), 1e-3)
         assertFalse(tracker.hasRunwayForBatch4())
+    }
+
+    @Test
+    fun resolveEffectiveSpeechRate_clampsAppliesDeadbandAndHandlesStyleControl() {
+        // Style-control models (VoxCPM2): [0.5, 1.5] with ±0.03 deadband around 1.0.
+        assertEquals(0.5f, resolveEffectiveSpeechRate(0.2f, supportsStyleControl = true), 1e-6f)
+        assertEquals(0.5f, resolveEffectiveSpeechRate(0.5f, supportsStyleControl = true), 1e-6f)
+        assertEquals(0.96f, resolveEffectiveSpeechRate(0.96f, supportsStyleControl = true), 1e-6f)
+        assertEquals(1.0f, resolveEffectiveSpeechRate(0.98f, supportsStyleControl = true), 1e-6f)
+        assertEquals(1.0f, resolveEffectiveSpeechRate(1.0f, supportsStyleControl = true), 1e-6f)
+        assertEquals(1.0f, resolveEffectiveSpeechRate(1.02f, supportsStyleControl = true), 1e-6f)
+        assertEquals(1.04f, resolveEffectiveSpeechRate(1.04f, supportsStyleControl = true), 1e-6f)
+        assertEquals(1.25f, resolveEffectiveSpeechRate(1.25f, supportsStyleControl = true), 1e-6f)
+        assertEquals(1.5f, resolveEffectiveSpeechRate(1.5f, supportsStyleControl = true), 1e-6f)
+        assertEquals(1.5f, resolveEffectiveSpeechRate(2.0f, supportsStyleControl = true), 1e-6f)
+        assertEquals(1.5f, resolveEffectiveSpeechRate(2.5f, supportsStyleControl = true), 1e-6f)
+        assertEquals(1.0f, resolveEffectiveSpeechRate(Float.NaN, supportsStyleControl = true), 1e-6f)
+        assertEquals(1.0f, resolveEffectiveSpeechRate(Float.POSITIVE_INFINITY, supportsStyleControl = true), 1e-6f)
+        assertEquals(1.0f, resolveEffectiveSpeechRate(Float.NEGATIVE_INFINITY, supportsStyleControl = true), 1e-6f)
+
+        // Non-style-control models (e.g. Qwen3): [0.5, fallbackMaxRate], no deadband snapping.
+        assertEquals(0.5f, resolveEffectiveSpeechRate(0.2f, supportsStyleControl = false), 1e-6f)
+        assertEquals(0.5f, resolveEffectiveSpeechRate(0.5f, supportsStyleControl = false), 1e-6f)
+        assertEquals(1.02f, resolveEffectiveSpeechRate(1.02f, supportsStyleControl = false), 1e-6f)
+        assertEquals(1.5f, resolveEffectiveSpeechRate(1.5f, supportsStyleControl = false), 1e-6f)
+        assertEquals(2.0f, resolveEffectiveSpeechRate(2.0f, supportsStyleControl = false), 1e-6f)
+        assertEquals(2.5f, resolveEffectiveSpeechRate(2.5f, supportsStyleControl = false), 1e-6f)
+        assertEquals(2.5f, resolveEffectiveSpeechRate(3.0f, supportsStyleControl = false), 1e-6f)
+        assertEquals(
+            2.0f,
+            resolveEffectiveSpeechRate(2.5f, supportsStyleControl = false, fallbackMaxRate = BatchStreamLimits.MAX_SPEECH_RATE),
+            1e-6f,
+        )
+        assertEquals(1.0f, resolveEffectiveSpeechRate(Float.NaN, supportsStyleControl = false), 1e-6f)
     }
 
     // -------------------------------------------------------------------------
