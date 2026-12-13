@@ -251,7 +251,7 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
         {
           'mode': mode,
           'intensity': intensity,
-          if (modelPath != null) 'modelPath': modelPath,
+          'modelPath': ?modelPath,
         },
       );
       if (raw == null) {
