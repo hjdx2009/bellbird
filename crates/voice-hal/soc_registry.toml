@@ -1,0 +1,227 @@
+# Single Source of Truth for Bellbird SoC hardware identity & NPU ISA capabilities.
+#
+# Consumers:
+#   - Rust HAL (`crates/voice-hal/build.rs` -> `OUT_DIR/soc_registry_gen.rs`)
+#   - C++ QNN plugin (`crates/voice-hal/include/voice_soc_arches.h`, synced via
+#     `python3 scripts/gen_soc_arches_header.py --check`)
+#   - Offline HTP compiler (`tools/qnn-locdit-export/compile_htp_offline.py`)
+#
+# Support status tiers:
+#   - "verified"    : End-to-end verified on real silicon in Bellbird (e.g. Xiaomi 15, Redmi K60).
+#   - "compat"      : Existing Snapdragon 8-series compatibility list preserved from main;
+#                     elevate to "verified" once real-device Level 1 report is recorded.
+#   - "detect_only" : Recognized and displayed by Bellbird-Detect / `voice-cli probe-device`,
+#                     but fail-closed to CPU in runtime until community verification passes.
+#
+# Rules:
+#   - Numeric `soc_ids` MUST only list values verified against Linux `qcom,ids.h` or real devices.
+#     Leave `soc_ids = []` when unverified.
+#   - `qnn_soc_model` is the QNN offline compiler `soc_model` (distinct from sysfs `soc_id`);
+#     set to 0 when not registered for offline compilation.
+
+schema_version = 1
+
+[[hexagon_arch]]
+arch = 69
+target_tag = "qnn:v69"
+default_qnn_soc_model = 42
+native_w4a16 = false
+preferred_weight_bits = 8
+example_socs = "SM8475 (Snapdragon 8+ Gen 1)"
+
+[[hexagon_arch]]
+arch = 73
+target_tag = "qnn:v73"
+default_qnn_soc_model = 43
+native_w4a16 = true
+preferred_weight_bits = 4
+example_socs = "SM8550 (Snapdragon 8 Gen 2)"
+
+[[hexagon_arch]]
+arch = 75
+target_tag = "qnn:v75"
+default_qnn_soc_model = 57
+native_w4a16 = true
+preferred_weight_bits = 4
+example_socs = "SM8650 (Snapdragon 8 Gen 3)"
+
+[[hexagon_arch]]
+arch = 79
+target_tag = "qnn:v79"
+default_qnn_soc_model = 69
+native_w4a16 = true
+preferred_weight_bits = 4
+example_socs = "SM8750 (Snapdragon 8 Elite)"
+
+[[hexagon_arch]]
+arch = 81
+target_tag = "qnn:v81"
+default_qnn_soc_model = 87
+native_w4a16 = true
+preferred_weight_bits = 4
+example_socs = "SM8850 (Snapdragon 8 Elite Gen 5)"
+
+# --- Real-silicon verified Qualcomm Snapdragon flagship SoCs ---
+
+[[soc]]
+id = "sm8750"
+vendor = "qualcomm"
+marketing_name = "Snapdragon 8 Elite"
+# soc_id 618 verified on Xiaomi 15 (dada / SM8750-AB); 639 is SM8750P variant in Linux qcom,ids.h.
+model_tokens = ["SM8750"]
+soc_ids = [618, 639]
+qnn_soc_model = 69
+backend = "qnn"
+target_tag = "qnn:v79"
+hexagon_arch = 79
+status = "verified"
+
+[[soc]]
+id = "sm8475"
+vendor = "qualcomm"
+marketing_name = "Snapdragon 8+ Gen 1"
+# soc_id 530 verified on Redmi K60 (mondrian); 531 is SM8475P variant in Linux qcom,ids.h.
+model_tokens = ["SM8475"]
+soc_ids = [530, 531]
+qnn_soc_model = 42
+backend = "qnn"
+target_tag = "qnn:v69"
+hexagon_arch = 69
+status = "verified"
+
+# --- Existing Snapdragon 8-series compatibility list (elevate to verified after real-device run) ---
+
+[[soc]]
+id = "sm8450"
+vendor = "qualcomm"
+marketing_name = "Snapdragon 8 Gen 1"
+# Preserved in compat list (Linux qcom,ids.h: 457=SM8450, 482=SM8450_2); pending real-device verify.
+model_tokens = ["SM8450"]
+soc_ids = [457, 482]
+qnn_soc_model = 36
+backend = "qnn"
+target_tag = "qnn:v69"
+hexagon_arch = 69
+status = "compat"
+
+[[soc]]
+id = "sm8550"
+vendor = "qualcomm"
+marketing_name = "Snapdragon 8 Gen 2"
+model_tokens = ["SM8550"]
+soc_ids = [519, 536]
+qnn_soc_model = 43
+backend = "qnn"
+target_tag = "qnn:v73"
+hexagon_arch = 73
+status = "compat"
+
+[[soc]]
+id = "sm8650"
+vendor = "qualcomm"
+marketing_name = "Snapdragon 8 Gen 3"
+model_tokens = ["SM8650"]
+soc_ids = [557, 577]
+qnn_soc_model = 57
+backend = "qnn"
+target_tag = "qnn:v75"
+hexagon_arch = 75
+status = "compat"
+
+[[soc]]
+id = "sm8850"
+vendor = "qualcomm"
+marketing_name = "Snapdragon 8 Elite Gen 5"
+model_tokens = ["SM8850"]
+soc_ids = [660]
+qnn_soc_model = 87
+backend = "qnn"
+target_tag = "qnn:v81"
+hexagon_arch = 81
+status = "compat"
+
+# --- Newly registered Snapdragon 8s / 7-series (detect_only until community verification) ---
+
+[[soc]]
+id = "sm8635"
+vendor = "qualcomm"
+marketing_name = "Snapdragon 8s Gen 3"
+model_tokens = ["SM8635"]
+soc_ids = []
+qnn_soc_model = 0
+backend = "qnn"
+target_tag = "qnn:v73"
+hexagon_arch = 73
+status = "detect_only"
+
+[[soc]]
+id = "sm8735"
+vendor = "qualcomm"
+marketing_name = "Snapdragon 8s Gen 4"
+model_tokens = ["SM8735"]
+soc_ids = []
+qnn_soc_model = 0
+backend = "qnn"
+target_tag = "qnn:v73"
+hexagon_arch = 73
+status = "detect_only"
+
+[[soc]]
+id = "sm7675"
+vendor = "qualcomm"
+marketing_name = "Snapdragon 7+ Gen 3"
+model_tokens = ["SM7675"]
+soc_ids = []
+qnn_soc_model = 0
+backend = "qnn"
+target_tag = "qnn:v73"
+hexagon_arch = 73
+status = "detect_only"
+
+[[soc]]
+id = "sm7475"
+vendor = "qualcomm"
+marketing_name = "Snapdragon 7+ Gen 2"
+model_tokens = ["SM7475"]
+soc_ids = []
+qnn_soc_model = 0
+backend = "qnn"
+target_tag = "qnn:v69"
+hexagon_arch = 69
+status = "detect_only"
+
+[[soc]]
+id = "sm7550"
+vendor = "qualcomm"
+marketing_name = "Snapdragon 7 Gen 3"
+model_tokens = ["SM7550"]
+soc_ids = []
+qnn_soc_model = 0
+backend = "qnn"
+target_tag = "qnn:v69"
+hexagon_arch = 69
+status = "detect_only"
+
+[[soc]]
+id = "sm7635"
+vendor = "qualcomm"
+marketing_name = "Snapdragon 7s Gen 3"
+model_tokens = ["SM7635"]
+soc_ids = []
+qnn_soc_model = 0
+backend = "qnn"
+target_tag = "qnn:v69"
+hexagon_arch = 69
+status = "detect_only"
+
+[[soc]]
+id = "sm7450"
+vendor = "qualcomm"
+marketing_name = "Snapdragon 7 Gen 1"
+model_tokens = ["SM7450"]
+soc_ids = []
+qnn_soc_model = 0
+backend = "qnn"
+target_tag = "qnn:v69"
+hexagon_arch = 69
+status = "detect_only"

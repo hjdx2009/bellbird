@@ -70,11 +70,13 @@ fn main() {
         "stress" => run_stress(&args[2..]),
         "stream-sim" => run_stream_sim(&args[2..]),
         "profile" => print_profile(&DeviceProfile::probe()),
+        "probe-device" => run_probe_device(&args[2..]),
         other => {
             eprintln!("Unknown subcommand: {other}");
             eprintln!("Usage:");
             eprintln!("  voice-cli smoke");
             eprintln!("  voice-cli profile");
+            eprintln!("  voice-cli probe-device [--json] [--markdown] [--skip-bench] [--bench-ms <ms>] [--out-json <file>] [--out-md <file>]");
             eprintln!("  {}", bench_stage::USAGE);
             eprintln!("  voice-cli bench-cp [--batch 1|4] [--threads N] [--frames F] [--warmup W]");
             eprintln!("  voice-cli inspect-qtts <file.qtts> [--repack-dir <dir>]");
@@ -1805,5 +1807,108 @@ fn run_bench_vox2_batch(args: &[String]) {
     );
     if let Some(wav_path) = out_wav.as_ref() {
         println!("  Saved WAV -> {}", wav_path.display());
+    }
+}
+
+fn run_probe_device(args: &[String]) {
+    let mut emit_json = false;
+    let mut emit_md = false;
+    let mut run_bench = true;
+    let mut bench_ms: u64 = 2000;
+    let mut out_json: Option<PathBuf> = None;
+    let mut out_md: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => emit_json = true,
+            "--markdown" | "--md" => emit_md = true,
+            "--skip-bench" => run_bench = false,
+            "--bench-ms" => {
+                i += 1;
+                let raw = args.get(i).unwrap_or_else(|| {
+                    eprintln!("probe-device: --bench-ms requires a value");
+                    std::process::exit(2);
+                });
+                bench_ms = raw.parse::<u64>().unwrap_or_else(|_| {
+                    eprintln!("probe-device: invalid --bench-ms value: {raw}");
+                    std::process::exit(2);
+                });
+            }
+            "--out-json" => {
+                i += 1;
+                let raw = args.get(i).unwrap_or_else(|| {
+                    eprintln!("probe-device: --out-json requires a path");
+                    std::process::exit(2);
+                });
+                out_json = Some(PathBuf::from(raw));
+            }
+            "--out-md" => {
+                i += 1;
+                let raw = args.get(i).unwrap_or_else(|| {
+                    eprintln!("probe-device: --out-md requires a path");
+                    std::process::exit(2);
+                });
+                out_md = Some(PathBuf::from(raw));
+            }
+            other => {
+                eprintln!("probe-device: unknown flag: {other}");
+                std::process::exit(2);
+            }
+        }
+        i += 1;
+    }
+
+    let mut opts = voice_hal::probe_report::ProbeOptions::cli_default(
+        env!("CARGO_PKG_VERSION"),
+        run_bench,
+    );
+    opts.bench_budget_ms = bench_ms;
+    let report = voice_hal::probe_report::DeviceProbeReport::collect(&opts);
+    let json = report.to_json();
+    let md = report.to_markdown();
+
+    if let Some(path) = out_json {
+        if let Err(e) = std::fs::write(&path, &json) {
+            eprintln!("probe-device: failed to write {}: {e}", path.display());
+            std::process::exit(1);
+        }
+    }
+    if let Some(path) = out_md {
+        if let Err(e) = std::fs::write(&path, &md) {
+            eprintln!("probe-device: failed to write {}: {e}", path.display());
+            std::process::exit(1);
+        }
+    }
+
+    if emit_json && !emit_md {
+        print!("{json}");
+    } else if emit_md && !emit_json {
+        print!("{md}");
+    } else if emit_json && emit_md {
+        println!("{md}");
+        println!("{json}");
+    } else {
+        print!("{md}");
+    }
+}
+
+#[cfg(test)]
+mod probe_device_tests {
+    #[test]
+    fn probe_report_json_parses_cleanly_with_serde_json() {
+        let opts = voice_hal::probe_report::ProbeOptions::cli_default("0.1.0", false);
+        let report = voice_hal::probe_report::DeviceProbeReport::collect(&opts);
+        let json = report.to_json();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&json).expect("probe_report JSON must be valid JSON");
+        assert_eq!(parsed["schema_version"], 1);
+        assert_eq!(parsed["report_kind"], "bellbird-device-report");
+        assert_eq!(parsed["collector"]["source"], "voice-cli");
+        assert!(parsed["cpu"]["logical_cores"].as_u64().unwrap_or(0) >= 1);
+        assert!(parsed["soc"]["registry_match"]["auth_policy"].is_string());
+        assert!(parsed["qualcomm_fastrpc"]["dlopen_libcdsprpc_status"].is_string());
+        assert!(parsed["nnapi"]["status"].is_string());
+        assert!(parsed["vulkan_compute"]["status"].is_string());
     }
 }

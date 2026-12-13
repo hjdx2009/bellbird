@@ -12,6 +12,7 @@
 //   7. "voxcpm2.res_lm"     (batch_size == 1,  8L W4A16 NoRoPE static KV-256 shard + norm)
 
 #include "voice_accel_plugin.h"
+#include "voice_soc_arches.h"
 #include "cache_identity.h"
 
 #include <onnxruntime_cxx_api.h>
@@ -206,7 +207,7 @@ bool configure_adsp_env(const std::string& runtime_dir, std::string* err_out) {
 }
 
 bool is_known_hexagon_arch(uint16_t arch) {
-    return arch == 69 || arch == 73 || arch == 75 || arch == 79 || arch == 81;
+    return voice_qnn_is_known_hexagon_arch(arch);
 }
 
 bool has_htp_arch_libs(const std::string& runtime_dir, uint16_t arch) {

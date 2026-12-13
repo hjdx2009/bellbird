@@ -27,6 +27,7 @@ import resource
 import sys
 import tempfile
 import time
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -43,44 +44,30 @@ class HexagonTarget:
     example_socs: str
 
 
-# Keep aligned with `crates/voice-hal/src/topology.rs` (`HexagonCapabilities`).
-HEXAGON_TARGETS: Dict[str, HexagonTarget] = {
-    "v69": HexagonTarget(
-        name="v69",
-        htp_arch="69",
-        soc_model="42",
-        native_w4a16=False,
-        example_socs="SM8475 (Snapdragon 8+ Gen 1)",
-    ),
-    "v73": HexagonTarget(
-        name="v73",
-        htp_arch="73",
-        soc_model="43",
-        native_w4a16=True,
-        example_socs="SM8550 (Snapdragon 8 Gen 2)",
-    ),
-    "v75": HexagonTarget(
-        name="v75",
-        htp_arch="75",
-        soc_model="57",
-        native_w4a16=True,
-        example_socs="SM8650 (Snapdragon 8 Gen 3)",
-    ),
-    "v79": HexagonTarget(
-        name="v79",
-        htp_arch="79",
-        soc_model="69",
-        native_w4a16=True,
-        example_socs="SM8750 (Snapdragon 8 Elite)",
-    ),
-    "v81": HexagonTarget(
-        name="v81",
-        htp_arch="81",
-        soc_model="87",
-        native_w4a16=True,
-        example_socs="SM8850 (Snapdragon 8 Elite Gen 5)",
-    ),
-}
+def _load_hexagon_targets_from_registry() -> Dict[str, HexagonTarget]:
+    """Load Hexagon HTP target buckets from the single source of truth `soc_registry.toml`."""
+    registry_path = Path(__file__).resolve().parents[2] / "crates" / "voice-hal" / "soc_registry.toml"
+    data = tomllib.loads(registry_path.read_text(encoding="utf-8"))
+    if data.get("schema_version") != 1:
+        raise RuntimeError(f"Unsupported soc_registry.toml schema_version: {data.get('schema_version')!r}")
+    targets: Dict[str, HexagonTarget] = {}
+    for entry in data.get("hexagon_arch", ()):
+        arch = int(entry["arch"])
+        name = f"v{arch}"
+        targets[name] = HexagonTarget(
+            name=name,
+            htp_arch=str(arch),
+            soc_model=str(int(entry["default_qnn_soc_model"])),
+            native_w4a16=bool(entry["native_w4a16"]),
+            example_socs=str(entry["example_socs"]),
+        )
+    if not targets:
+        raise RuntimeError(f"No [[hexagon_arch]] entries found in {registry_path}")
+    return targets
+
+
+# Single source of truth: `crates/voice-hal/soc_registry.toml`.
+HEXAGON_TARGETS: Dict[str, HexagonTarget] = _load_hexagon_targets_from_registry()
 
 DEFAULT_LM_SHARDS: Tuple[str, ...] = (
     "voxcpm2.base_lm.p0",

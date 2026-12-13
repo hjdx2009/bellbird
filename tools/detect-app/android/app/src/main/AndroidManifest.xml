@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- ZERO permissions: no INTERNET, no storage, no location, no phone-state/IMEI. -->
+
+    <application
+        android:allowBackup="false"
+        android:icon="@drawable/ic_launcher"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@android:style/Theme.DeviceDefault.DayNight">
+
+        <!-- Align 1:1 with Bellbird main app so FastRPC linker-namespace probing matches
+             real `untrusted_app` permissions on Android 12+. -->
+        <uses-native-library
+            android:name="libcdsprpc.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libadsprpc.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libsdsprpc.so"
+            android:required="false" />
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- Same-UID, non-exported worker process to isolate risky OEM driver probes
+             (FastRPC dlopen, ANeuralNetworks, Vulkan, KleidiAI bench) from the UI process. -->
+        <service
+            android:name=".ProbeWorkerService"
+            android:exported="false"
+            android:process=":probe" />
+    </application>
+</manifest>

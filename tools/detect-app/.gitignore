@@ -1,0 +1,8 @@
+native/target/
+native/Cargo.lock
+android/.gradle/
+android/.kotlin/
+android/local.properties
+android/build/
+android/app/build/
+android/app/src/main/jniLibs/

@@ -14,8 +14,11 @@ pub mod dsp;
 pub mod kleidiai;
 pub mod ops;
 pub mod plugin_abi;
+#[cfg(feature = "device-probe")]
+pub mod probe_report;
 pub mod quant;
 pub mod repack;
+pub mod soc_registry;
 pub mod thread_pool;
 pub mod topology;
 
@@ -25,6 +28,11 @@ pub use dsp::{f32_to_pcm16_le, SonicTimeScaler};
 pub use kleidiai::{has_arm_kleidiai_kernels, KleidiCpuBackend, RepackedQ4Matrix, RepackedQ4View};
 pub use quant::{CanonicalQ4G32, CanonicalQ8G32, CanonicalQ8G32View, QuantDType};
 pub use repack::{CanonicalQ4Source, RepackCache, REPACK_MAGIC};
+pub use soc_registry::{
+    authorize_accel, find_hexagon_arch, resolve_soc_identity, AccelAuthPolicy, HexagonArchSpec,
+    SocEntry, SocIdentityResolution, SocSignals, SocSupportStatus, HEXAGON_ARCH_SPECS,
+    SOC_REGISTRY_ENTRIES, SOC_REGISTRY_SCHEMA_VERSION,
+};
 pub use thread_pool::{
     pin_current_thread_to_mask, ClusterRole, ClusterThreadPool, WorkerCapGuard,
 };

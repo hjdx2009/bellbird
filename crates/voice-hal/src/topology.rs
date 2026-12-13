@@ -178,16 +178,14 @@ pub struct NpuCapability {
 }
 
 impl NpuCapability {
-    /// Return declarative HTP capabilities for the detected Hexagon generation, if any.
-    pub const fn hexagon_capabilities(&self) -> Option<HexagonCapabilities> {
-        let Some(arch) = self.qualcomm_arch() else {
-            return None;
-        };
-        let native_w4a16 = arch >= 73;
+    /// Return declarative HTP capabilities for the detected Hexagon generation from `soc_registry.toml`.
+    pub fn hexagon_capabilities(&self) -> Option<HexagonCapabilities> {
+        let arch = self.qualcomm_arch()?;
+        let spec = crate::soc_registry::find_hexagon_arch(arch)?;
         Some(HexagonCapabilities {
-            arch,
-            native_w4a16,
-            preferred_weight_bits: if native_w4a16 { 4 } else { 8 },
+            arch: spec.arch,
+            native_w4a16: spec.native_w4a16,
+            preferred_weight_bits: spec.preferred_weight_bits,
         })
     }
     /// Read-only probe for local NPU hardware and FastRPC accessibility.
@@ -217,72 +215,51 @@ impl NpuCapability {
         }
     }
 
-    /// Map a Qualcomm SoC model string (e.g. `"SM8475"`, `"SM8750"`, `"SM8650-AB"`) to Hexagon arch.
+    /// Map a Qualcomm SoC model string (e.g. `"SM8475"`, `"SM8750"`, `"SM8650-AB"`) to an
+    /// authorized Hexagon arch using `soc_registry.toml` token-boundary matching.
     pub fn parse_qualcomm_soc_model(raw: &str) -> Option<u16> {
-        let upper = raw.trim().to_ascii_uppercase();
-        if upper.is_empty() {
-            return None;
-        }
-        if upper.contains("SM8850") {
-            Some(81)
-        } else if upper.contains("SM8750") {
-            Some(79)
-        } else if upper.contains("SM8650") {
-            Some(75)
-        } else if upper.contains("SM8550") {
-            Some(73)
-        } else if upper.contains("SM8475") || upper.contains("SM8450") {
-            Some(69)
-        } else {
-            None
-        }
+        crate::soc_registry::parse_authorized_qualcomm_model(raw)
     }
 
-    /// Map a Qualcomm `/sys/devices/soc0/soc_id` numeric value to Hexagon arch.
+    /// Map a Qualcomm `/sys/devices/soc0/soc_id` numeric value to an authorized Hexagon arch
+    /// using `soc_registry.toml`.
     pub fn parse_qualcomm_soc_id(raw: &str) -> Option<u16> {
-        let id = raw.trim().parse::<u32>().ok()?;
-        match id {
-            // SM8450 (457/482) & SM8475 / Snapdragon 8+ Gen 1 (530/531) -> Hexagon v69
-            457 | 482 | 530 | 531 => Some(69),
-            // SM8550 / Snapdragon 8 Gen 2 -> Hexagon v73
-            519 | 536 => Some(73),
-            // SM8650 / Snapdragon 8 Gen 3 -> Hexagon v75
-            557 | 577 => Some(75),
-            // SM8750 / Snapdragon 8 Elite -> Hexagon v79
-            618 | 639 => Some(79),
-            // SM8850 / Snapdragon 8 Elite Gen 5 -> Hexagon v81
-            660 => Some(81),
-            _ => None,
-        }
+        crate::soc_registry::parse_authorized_qualcomm_soc_id(raw)
     }
 
     /// Resolve the authoritative Qualcomm Hexagon architecture from hardware identity signals
     /// (`ro.soc.model`, `/sys/devices/soc0/machine`, `/sys/devices/soc0/soc_id`).
     ///
-    /// Rules (single source of truth in HAL):
-    /// - Returns `None` when hardware signals are missing or unrecognized (never guesses a chip
-    ///   architecture from packaged stub library filenames).
-    /// - Returns `None` when two hardware identity sources disagree (conflicting evidence stays on CPU).
+    /// Rules (single source of truth in `soc_registry.toml`):
+    /// - Returns `None` when hardware signals are missing, unrecognized, or `detect_only`.
+    /// - Returns `None` when numeric `soc_id` lacks positive Qualcomm vendor evidence.
+    /// - Returns `None` when any hardware identity sources disagree on canonical `soc.id`.
     pub fn resolve_qualcomm_arch(
         soc_model: Option<&str>,
         soc_machine: Option<&str>,
         soc_id: Option<&str>,
     ) -> Option<u16> {
-        let from_model = soc_model.and_then(Self::parse_qualcomm_soc_model);
-        let from_machine = soc_machine.and_then(Self::parse_qualcomm_soc_model);
-        let from_id = soc_id.and_then(Self::parse_qualcomm_soc_id);
+        Self::resolve_qualcomm_arch_with_signals(&crate::soc_registry::SocSignals {
+            soc_model,
+            soc_machine,
+            soc_id,
+            ..Default::default()
+        })
+    }
 
-        let mut resolved: Option<u16> = None;
-        for candidate in [from_model, from_machine, from_id].into_iter().flatten() {
-            if let Some(prev) = resolved {
-                if prev != candidate {
-                    return None;
-                }
-            } else {
-                resolved = Some(candidate);
-            }
+    /// Resolve the authoritative Qualcomm Hexagon architecture from full hardware signals.
+    pub fn resolve_qualcomm_arch_with_signals(
+        signals: &crate::soc_registry::SocSignals<'_>,
+    ) -> Option<u16> {
+        let resolution = crate::soc_registry::resolve_soc_identity(signals);
+        match crate::soc_registry::authorize_accel(&resolution) {
+            crate::soc_registry::AccelAuthPolicy::Authoritative {
+                backend_id: "qnn",
+                hexagon_arch,
+                ..
+            } if hexagon_arch > 0 => Some(hexagon_arch),
+            _ => None,
         }
-        resolved
     }
 
     /// Availability-hint helper for vendor stub library filenames such as
@@ -942,14 +919,14 @@ fn is_path_readable(path: &str) -> bool {
     }
 }
 
-fn read_android_soc_model() -> Option<String> {
+pub(crate) fn read_android_sysprop(name: &str) -> Option<String> {
     #[cfg(target_os = "android")]
     {
         extern "C" {
             fn __system_property_get(name: *const libc::c_char, value: *mut libc::c_char) -> libc::c_int;
         }
         let mut buf = [0u8; 92]; // PROP_VALUE_MAX
-        if let Ok(key) = std::ffi::CString::new("ro.soc.model") {
+        if let Ok(key) = std::ffi::CString::new(name) {
             let len = unsafe {
                 __system_property_get(key.as_ptr(), buf.as_mut_ptr() as *mut libc::c_char)
             };
@@ -961,18 +938,122 @@ fn read_android_soc_model() -> Option<String> {
             }
         }
     }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = name;
+    }
     None
 }
 
+/// Owned raw hardware identity signals read from the local host.
+#[derive(Debug, Clone, Default)]
+pub struct OwnedSocSignals {
+    pub soc_manufacturer: Option<String>,
+    pub soc_model: Option<String>,
+    pub soc_machine: Option<String>,
+    pub soc_id: Option<String>,
+    pub soc_family: Option<String>,
+    pub hardware: Option<String>,
+    pub board_platform: Option<String>,
+}
+
+impl OwnedSocSignals {
+    pub fn probe() -> Self {
+        let read_trim = |path: &str| {
+            std::fs::read_to_string(path)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        Self {
+            soc_manufacturer: read_android_sysprop("ro.soc.manufacturer"),
+            soc_model: read_android_sysprop("ro.soc.model"),
+            soc_machine: read_trim("/sys/devices/soc0/machine"),
+            soc_id: read_trim("/sys/devices/soc0/soc_id"),
+            soc_family: read_trim("/sys/devices/soc0/family"),
+            hardware: read_android_sysprop("ro.hardware"),
+            board_platform: read_android_sysprop("ro.board.platform"),
+        }
+    }
+
+    pub fn as_borrowed(&self) -> crate::soc_registry::SocSignals<'_> {
+        crate::soc_registry::SocSignals {
+            soc_manufacturer: self.soc_manufacturer.as_deref(),
+            soc_model: self.soc_model.as_deref(),
+            soc_machine: self.soc_machine.as_deref(),
+            soc_id: self.soc_id.as_deref(),
+            soc_family: self.soc_family.as_deref(),
+            hardware: self.hardware.as_deref(),
+            board_platform: self.board_platform.as_deref(),
+        }
+    }
+}
+
 fn probe_qualcomm_hexagon_arch() -> Option<u16> {
-    let soc_model = read_android_soc_model();
-    let soc_machine = std::fs::read_to_string("/sys/devices/soc0/machine").ok();
-    let soc_id = std::fs::read_to_string("/sys/devices/soc0/soc_id").ok();
-    NpuCapability::resolve_qualcomm_arch(
-        soc_model.as_deref(),
-        soc_machine.as_deref(),
-        soc_id.as_deref(),
-    )
+    let owned = OwnedSocSignals::probe();
+    NpuCapability::resolve_qualcomm_arch_with_signals(&owned.as_borrowed())
+}
+
+/// Per-core raw sysfs discovery signals (retained for diagnostic reporting).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreRawSignals {
+    pub cpu_id: usize,
+    pub max_freq_khz: Option<u64>,
+    pub cpu_capacity: Option<u32>,
+    pub midr_el1: Option<u64>,
+    pub l2_cache_kb: Option<u64>,
+}
+
+/// Probe raw per-core sysfs signals without discarding nullable `cpu_capacity` / `midr_el1`.
+pub fn probe_raw_core_signals() -> Vec<CoreRawSignals> {
+    let avail = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let cpu_ids = probe_linux_cpu_ids(avail);
+    cpu_ids
+        .into_iter()
+        .map(|id| {
+            let max_freq_khz = std::fs::read_to_string(format!(
+                "/sys/devices/system/cpu/cpu{id}/cpufreq/cpuinfo_max_freq"
+            ))
+            .or_else(|_| {
+                std::fs::read_to_string(format!(
+                    "/sys/devices/system/cpu/cpu{id}/cpufreq/scaling_max_freq"
+                ))
+            })
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0);
+
+            let cpu_capacity = std::fs::read_to_string(format!(
+                "/sys/devices/system/cpu/cpu{id}/cpu_capacity"
+            ))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&v| v > 0);
+
+            let midr_el1 = std::fs::read_to_string(format!(
+                "/sys/devices/system/cpu/cpu{id}/regs/identification/midr_el1"
+            ))
+            .ok()
+            .and_then(|s| parse_hex_u64(&s));
+
+            let l2_cache_kb = std::fs::read_to_string(format!(
+                "/sys/devices/system/cpu/cpu{id}/cache/index2/size"
+            ))
+            .ok()
+            .map(|s| parse_sysfs_cache_kb(&s))
+            .filter(|&v| v > 0);
+
+            CoreRawSignals {
+                cpu_id: id,
+                max_freq_khz,
+                cpu_capacity,
+                midr_el1,
+                l2_cache_kb,
+            }
+        })
+        .collect()
 }
 
 /// Probe runtime CPU ISA features.

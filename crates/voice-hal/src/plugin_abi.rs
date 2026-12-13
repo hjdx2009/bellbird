@@ -970,7 +970,16 @@ mod tests {
         // Unknown / non-Qualcomm SoC or unverified ID 603 must return None
         assert_eq!(NpuCapability::resolve_qualcomm_arch(Some("MT6989"), None, None), None);
         assert_eq!(NpuCapability::resolve_qualcomm_arch(None, None, Some("603")), None);
-        assert_eq!(NpuCapability::resolve_qualcomm_arch(None, None, Some("639")), Some(79));
+        // Numeric soc_id alone without positive Qualcomm vendor evidence is fail-closed (candidate only).
+        assert_eq!(NpuCapability::resolve_qualcomm_arch(None, None, Some("639")), None);
+        assert_eq!(
+            NpuCapability::resolve_qualcomm_arch_with_signals(&crate::soc_registry::SocSignals {
+                soc_manufacturer: Some("Qualcomm"),
+                soc_id: Some("639"),
+                ..Default::default()
+            }),
+            Some(79)
+        );
     }
 
     #[test]

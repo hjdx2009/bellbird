@@ -1,0 +1,21 @@
+[package]
+name = "bellbird-detect-native"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace]
+
+[lib]
+name = "bellbird_detect"
+crate-type = ["cdylib"]
+
+[dependencies]
+voice-hal = { path = "../../../crates/voice-hal", features = ["device-probe"] }
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
