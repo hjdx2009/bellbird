@@ -1,8 +1,8 @@
-# Bellbird 端侧异构推理架构设计文档（v1 草案）
+# Bellbird 端侧异构推理架构设计文档（ABI v3）
 
-> **基线分支**：`main`（`a6ce84d`，已合入可选 INT8 `Code2Wav` 与 FP16 回退，已落地 `runtime/decoder.rs`、`runtime/thermal.rs`、`runtime/stream.rs` 与 `bench-stage`）
-> **实证基础**：红米 K60（`SM8475` / Hexagon `v69`）与小米 15（`SM8750`）真机 CPU / Vulkan / QNN HTP 实测（见 Track Report 第 24、32、33、36、38–41 节）
-> **设计目标**：在不破坏 `1.2 MB` 极简纯 CPU 核心与冻结 `voice-contract` 6-API 的前提下，以**最小复杂度**打开 **CPU + NPU（5×–10× 速度、超低功耗息屏听书）** 演进空间。
+> **当前主线基线**：`main`（已落地 `voice_accel_plugin.h` ABI v3、封闭式 `ExecutionProfile::{CpuOnly, HybridAccel, FullAccel}`、`PatchDiffusionSolver` / `PatchEncoder` / `LmBackbone` Stage Trait、Rust 侧统一 CFM 扩散循环，以及可选 INT8 `Code2Wav` / `AudioVAE` 回退）
+> **实证基础**：红米 K60（`SM8475` / Hexagon `v69`）与小米 15（`SM8750` / Hexagon `v79`）真机 CPU / Vulkan / QNN HTP 实测（见 Track Report 第 24、32、33、36、38–41、61–67、76–84 节）
+> **设计目标**：在不破坏 `~1.7 MB` 极简纯 CPU 核心与冻结 `voice-contract` 6-API 的前提下，以**最小复杂度**打开 **CPU + NPU（5×–10× 速度、超低功耗息屏听书）** 演进空间。
 
 ---
 
@@ -10,13 +10,13 @@
 
 很多端侧异构框架（如把 ORT、GGML、MNN、QNN 硬揉进一个壳）之所以失控，是因为试图做**通用图编译器**或**算子级（Op-by-Op）自动切图**。
 
-Bellbird 的业务极其聚焦——离线长听 TTS。我们在 `main` 里其实已经写出了最正确的种子：[runtime/decoder.rs](file:///mnt/data2/kenji/perga-4240/data/workspaces/trk_f349d62d7810469387431e8d3dbf2d40/trk_f349d62d7810469387431e8d3dbf2d40/crates/voice-models/src/runtime/decoder.rs) 的 `StreamingDecoder<I>` 工厂模式。
+Bellbird 的业务极其聚焦——离线长听 TTS。我们在 `main` 里其实已经写出了最正确的种子：[runtime/decoder.rs](../crates/voice-models/src/runtime/decoder.rs) 的 `StreamingDecoder<I>` 工厂模式。
 
-本设计只是把这一种模式干净地往前推一步，**整个异构底座只有 3 个小构件**（加起来不到 ~400 行核心 Rust）：
+本设计只是把这一种模式干净地往前推一步，**整个异构底座只有 3 个小构件**：
 
-1. **两个粗粒度 Stage Trait**：已有的 `StreamingDecoder<I>` + 新增的 `PatchDiffusionSolver`（代表整块扩散求解，而不是单个矩阵乘）；
-2. **一个加载前静态决议器 `PlacementPlan`**：在 `Engine::load` 之前决定每个 Stage 跑 CPU 还是 NPU，并让 CPU **跳过**已划归 NPU 的权重加载（消灭双份内存）；
-3. **一个 6 函数纯 C-ABI 动态插件接口（`voice_accel_plugin.h` v2）**：通过 `dlopen` 按需加载独立 `.so`（如 `libvoice_plugin_qnn.so`），核心 `libvoice_engine.so` 永远保持 `~1.2 MB`、零厂商 SDK 依赖、100% 纯 CPU 兜底。
+1. **粗粒度 Stage Trait**：已有的 `StreamingDecoder<I>` + `runtime/subgraph.rs` 中的 `PatchDiffusionSolver` / `PatchEncoder` / `LmBackbone`（代表整块扩散求解、特征编码或 LM 分片，而不是单个矩阵乘；Sway / CFG-Zero* / Euler 扩散数学统一由 Rust 持有，插件只做纯单步静态张量图执行）；
+2. **加载前封闭式档位决议 `ExecutionProfile`**：在 `Engine::load` 之前决定每个 Stage 跑 CPU 还是外置加速器（`CpuOnly` | `HybridAccel(AccelTarget)` | `FullAccel(AccelTarget)`），并让 CPU **跳过**已划归加速器的权重加载（消灭双份内存）；
+3. **6 函数纯 C-ABI 动态插件接口（`crates/voice-hal/include/voice_accel_plugin.h` ABI v3）**：通过 `dlopen` 按需加载独立 `.so`（如 `libvoice_plugin_qnn.so`），核心 `libvoice_engine.so` 永远保持零厂商 SDK 依赖、100% 纯 CPU 兜底。
 
 ---
 
@@ -81,16 +81,16 @@ sequenceDiagram
     participant HTP as Hexagon HTP NPU (LocDiT 静态图)
     participant CPU_VAE as CPU 声码器线程 (AudioVAE INT8)
 
-    Note over CPU_AR,HTP: Patch i 开始（CPU LM 与 HTP DiT 天然串行错峰，互不抢 LPDDR5）
-    CPU_AR->>CPU_AR: base_lm + res_lm 生成 mu (4 KB)
-    CPU_AR->>HTP: solve_patches(mu 4KB, cond 0.5KB, noise 0.5KB, perf_hint)
-    par HTP 执行 5 步 LocDiT (~48ms K60 / ~20ms XM15)
-        HTP->>HTP: 单图完成多步 CFG-Zero* 求解
+    Note over CPU_AR,HTP: Patch i 开始（Rust 持有 Sway / CFG-Zero* / Euler 循环，插件仅执行单步静态张量图）
+    CPU_AR->>CPU_AR: base_lm + res_lm 生成 mu (4 KB)（FullAccel 模式下同驻 HTP）
+    CPU_AR->>HTP: solve_patches -> 逐扩散步调用 voice_accel_run_v3(x_in, mu_in, cond_in, sin_t, sin_dt)
+    par HTP 执行静态 LocDiT 步 (~32ms XM15 v79 / ~79ms K60 v69)
+        HTP->>HTP: 纯单步静态图执行，返回 vel_out
     and CPU 轻量重叠解码上一块 (~25 MB 小权重)
         CPU_VAE->>CPU_VAE: AudioVAE INT8 解码 Patch i-1 -> PCM
     end
-    HTP-->>CPU_AR: 返回 pred_feat (0.5 KB)
-    CPU_AR->>CPU_AR: LocEnc 编码 pred_feat -> 推进下一步
+    HTP-->>CPU_AR: Rust 完成 CFG-Zero* Euler 更新得到 pred_feat (0.5 KB)
+    CPU_AR->>CPU_AR: LocEnc (CPU 或 HTP) 编码 pred_feat -> 推进下一步
 ```
 
 ---
@@ -99,51 +99,49 @@ sequenceDiagram
 
 设计哲学：**对安全与资源做硬约束，对落点、步数、批大小、内存句柄与厂商 SDK 留活口。**
 
-### 4.1 `crates/voice-hal/src/topology.rs`：只读硬件探针 `NpuProbe`
+### 4.1 `crates/voice-hal/src/topology.rs`：只读硬件探针 `NpuCapability`
 
-不引入任何第三方库，仅用标准 Linux/Android 文件与系统属性只读探测：
+不引入任何第三方库，仅用标准 Linux/Android 文件、`soc_registry.toml` 权威映射与系统属性只读探测：
 
 ```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NpuVendor {
+    #[default]
     None,
-    QualcommHexagon { arch: u16 }, // e.g. 69 (8+ Gen 1), 73 (8G2), 75 (8G3), 79 (8 Elite), 81
-    // 未来扩展: MediaTekApu, AppleAne, ...
+    QualcommHexagon { arch: u16 }, // e.g. 69 (8+ Gen 1), 73 (8G2), 75 (8G3), 79 (8 Elite), 81 (8 Elite Gen 5)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NpuCapability {
     pub vendor: NpuVendor,
-    pub fast_rpc_accessible: bool, // /dev/adsprpc-smd & /vendor/lib64/libcdsprpc.so 可读
+    pub fast_rpc_accessible: bool, // /dev/adsprpc-smd 或 /dev/fastrpc-cdsp* 与 libcdsprpc.so 可读
+    pub auth_policy: crate::soc_registry::AccelAuthPolicy, // Denied | Authoritative | AllowSelfProbe
 }
 ```
 
 ### 4.2 `crates/voice-models/src/runtime/subgraph.rs`：意图级 `PatchDiffusionSolver` Trait
 
 **关键设计点**：
-- 绝不暴露 `run_one_euler_step`，而是暴露**整块求解意图 `solve_patches`**（支持 `batch >= 1`、`steps`、未来 1–2 步 MeanFlow/CFG 蒸馏零改动）；
-- 预留 `TensorView<'a>` 枚举（v1 仅用 `HostF32`，几乎零代码成本，但为未来全 NPU 零拷贝流水线留门）；
+- 上层模型仅调用整块求解意图 `solve_patches`（支持 `batch >= 1`、`steps`、未来 1–2 步 MeanFlow/CFG 蒸馏零改动）；
+- 扩散调度数学（Sway 时间表、`CFG-Zero*` 缩放、Euler 积分）**全部由 Rust 持有**（见 `PluginLocDiTSolver`），C++ 插件仅作为纯单步静态张量图执行器，彻底杜绝 Rust/C++ 双写数学漂移；
+- 统一使用安全的宿主 `&[f32]` / `&mut [f32]` 切片传参（经 `TensorIn` / `TensorOut` 边界长度校验），不保留无调用方的空设备句柄枚举；
 - 暴露 `PerfHint` 直连现有 `runtime/thermal.rs` 与播放缓冲水位。
 
 ```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PerfHint {
     Burst,      // 首包 TTFA 突发
+    #[default]
     Sustained,  // 常规连续合成
-    Balanced,   // 息屏巡航（K60 实测 0 尖峰、+0.0°C）
+    Balanced,   // 息屏巡航（低抖动、低功耗）
     Eco,        // 温控 Moderate+ 主动降功耗
-}
-
-/// 预留零拷贝扩展位：v1 仅使用 HostF32，未来多 Stage 同驻 NPU 时可无缝引入 DeviceBuf。
-pub enum TensorView<'a> {
-    HostF32(&'a [f32]),
-    #[allow(dead_code)]
-    DeviceBuf { backend_tag: u32, handle: u64, byte_len: usize },
 }
 
 pub struct PatchSolveInput<'a> {
     pub batch_size: usize,         // 1 (首句秒开) 或 2..4 (听书跨句合批)
-    pub mu: TensorView<'a>,        // [B, mu_dim]
+    pub patch_size: usize,
+    pub feat_dim: usize,
+    pub mu: &'a [f32],             // [B, mu_dim]
     pub prefix_cond: &'a [f32],    // [B, P, D]
     pub init_noise: &'a [f32],     // [B, P, D] (由宿主按 seed 确定性生成，保证跨后端可复现)
     pub steps: usize,              // e.g. 6 (未来蒸馏模型可为 1 或 2)
@@ -154,7 +152,7 @@ pub struct PatchSolveInput<'a> {
 
 /// 与 StreamingDecoder<I> 完全对称的粗粒度静态子图契约。
 pub trait PatchDiffusionSolver: Send + Sync {
-    fn backend_name(&self) -> &'static str; // "cpu" | "qnn-htp-v69" | ...
+    fn backend_name(&self) -> &str;        // "cpu" | "qnn-htp-v79" | ...
     fn supported_batches(&self) -> &[usize]; // e.g. &[1] 或 &[1, 4]
     fn solve_patches(
         &self,
@@ -169,117 +167,132 @@ pub trait PatchDiffusionSolver: Send + Sync {
 > **为什么把 `init_noise` 放在宿主生成？**
 > 这样 CPU 与 HTP 在同一 `seed` 下输入**完全一致的初始高斯噪声**，才能在真机做严格的 **CPU vs HTP 逐样本 `SNR` & 盲听对照**（避免噪声 RNG 差异掩盖量化误差，吸取 Report 第 33 节的经验！）。
 
-### 4.3 `crates/voice-models/src/runtime/planner.rs`：封闭式执行档位（消灭笛卡尔组合爆炸） & 单份权重驻留
+### 4.3 `crates/voice-models/src/runtime/subgraph.rs`：封闭式执行档位（消灭笛卡尔组合爆炸） & 单份权重驻留
 
 > **反组合爆炸原则（用户评审拍板）**：绝不暴露 `LM × LocDiT × Vocoder` 的任意笛卡尔积开关（大多数跨后端组合在物理上毫无意义，只会造出测不完的矩阵与维护灾难）。系统只维护极少数**经过硅片验证的封闭式命名执行档位 `ExecutionProfile`**：
 
 ```rust
-/// 封闭式执行档位：只收录物理合理且经真机验证的组合，拒绝无意义的笛卡尔积。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 封闭式厂商无关执行档位：只收录物理合理且经真机验证的组合，拒绝无意义的笛卡尔积。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExecutionProfile {
     /// 全平台 100% 内置兜底：全部阶段运行在 CPU KleidiAI (+ 可选 INT8 声码器)。
+    #[default]
     CpuOnly,
-    /// v1 唯一异构档位：CPU(LM + AudioVAE INT8) + 高通 HTP(LocDiT 静态图)。
-    HybridHtpLocDiT { hexagon_arch: u16 },
-    // 未来只有出现经过真机实证的新形态（如全 HTP 跑通长上下文）时，才新增 1 个命名档位。
+    /// 混合异构档位：CPU(LM + AudioVAE INT8) + 外置加速器(LocDiT + 可选 LocEnc)。
+    HybridAccel(AccelTarget),
+    /// 全加速档位：外置加速器运行 base_lm + res_lm + LocDiT + LocEnc；CPU 仅跑轻量标量胶水与单核 INT8 AudioVAE。
+    FullAccel(AccelTarget),
 }
 
 impl ExecutionProfile {
-    pub fn offloads_loc_dit(&self) -> bool {
-        matches!(self, Self::HybridHtpLocDiT { .. })
+    pub const fn offloads_loc_dit(&self) -> bool {
+        matches!(self, Self::HybridAccel(_) | Self::FullAccel(_))
+    }
+
+    pub const fn offloads_lm(&self) -> bool {
+        matches!(self, Self::FullAccel(_))
     }
 }
 ```
 
 **核心硬约束（零双份内存）**：
-1. `VoxCpm15Engine::load(container, cache_dir, profile, plugin_registry)` 首先调用 `resolve_execution_profile(...)`：
-   - 仅当 **同时满足** `NpuProbe` 命中高通 Hexagon + 插件库 `dlopen` 成功 + `plugin.probe()` 返回 `Ok` + 对应 `.qnnctx` 缓存打开成功时，才选定 `ExecutionProfile::HybridHtpLocDiT { hexagon_arch }`；
-   - **任何一步不满足或出错 → 确定性降级为 `ExecutionProfile::CpuOnly`**（全系统只有这两条清晰路径，测试矩阵严格闭合为 `2`！）。
+1. `VoxCpm15Engine::load_with_shared(...)` 首先调用 `resolve_voxcpm_accel_bundle(...)`：
+   - 仅当 **同时满足** `NpuCapability` 授权通过 + 对应 `libvoice_plugin_<backend>.so` `dlopen` 成功 + `voice_accel_probe_v3` 通过 + 经 SHA-256 清单核验的上下文图打开成功时，才选定 `HybridAccel(target)` 或 `FullAccel(target)`；
+   - **任何一步不满足或出错 → 确定性降级为 `ExecutionProfile::CpuOnly`**（全系统只有 `CpuOnly` / `HybridAccel` / `FullAccel` 三条清晰路径）。
 2. 紧接着加载权重时：
-   - 若 `profile.offloads_loc_dit()` 为 `true`：**直接跳过 `container` 中所有 `feat_decoder.*` 张量的 CPU `Repack` 与绑定**！
-   - 算账（以 `VoxCPM2` 为例）：CPU 侧立省 **`~180 MB` RSS + Repack 耗时**，换成 HTP 独占映射 `~200 MB` 权重，整机总 RAM 与纯 CPU 基本持平甚至更低！
+   - 若 `profile.offloads_loc_dit()` 为 `true`：**直接跳过 `container` 中所有 `feat_decoder.*` 张量的 CPU `Repack` 与绑定**；
+   - 若 `profile.offloads_lm()` 为 `true`：**直接跳过 `base_lm.*` 与 `residual_lm.*` 的 CPU 绑定**，仅由插件独占持有设备端权重！
 
-### 4.4 `crates/voice-hal/src/plugin_abi.rs`：6 函数纯 C-ABI 插件协议
+### 4.4 `crates/voice-hal/include/voice_accel_plugin.h`：6 函数纯 C-ABI 插件协议（ABI v3）
 
-插件是独立动态库（如 `libvoice_plugin_qnn.so`），与核心引擎之间**不共享 Rust ABI、不共享 Allocator、不跨边界抛异常**，只暴露 6 个稳定 C 符号：
+插件是独立动态库（如 `libvoice_plugin_qnn.so`），与核心引擎之间**不共享 Rust ABI、不共享 Allocator、不跨边界抛异常**，所有 6 个入口符号均显式带 `_v3` 后缀并由 `dladdr` 验证同 DSO 归属（防旧版符号静默混用）：
 
 ```c
-// voice_accel_plugin.h (v2, 内部协议，不对 App 暴露；详见 crates/voice-hal/include/voice_accel_plugin.h)
-#define VOICE_ACCEL_ABI_VERSION 2u
+// voice_accel_plugin.h (ABI v3, 内部协议，不对 App 暴露；详见 crates/voice-hal/include/voice_accel_plugin.h)
+#define VOICE_ACCEL_ABI_VERSION 3u
 
+/* Vendor-agnostic accelerator capability metadata (104 bytes, 4-byte aligned). */
 typedef struct {
-    uint32_t abi_version;
-    uint32_t max_batch;
-    uint32_t flags;             // bit0: supports_balanced, bit1: supports_zero_copy, bit2: prepare
-    uint16_t hexagon_arch;      // 0 if non-Qualcomm; e.g. 69, 73, 75, 79, 81
-    uint16_t reserved;
-    char     backend_name[32];  // e.g. "qnn-htp-v79"
+    uint32_t abi_version;      /* must equal VOICE_ACCEL_ABI_VERSION (3u) */
+    uint32_t max_batch;        /* maximum supported batch size (>= 1) */
+    uint32_t flags;            /* bitmask of VOICE_ACCEL_FLAG_* (BALANCED/ZERO_COPY/PREPARE/NATIVE_W4A16) */
+    uint32_t reserved;         /* must be 0 */
+    char     backend_id[24];   /* NUL-terminated ASCII id, e.g. "qnn", "litert", "vulkan" */
+    char     target_tag[32];   /* NUL-terminated ASCII tag, e.g. "qnn:v79", "vulkan:adreno" */
+    char     backend_name[32]; /* NUL-terminated ASCII label, e.g. "qnn-htp-v79" */
 } VoiceAccelInfo;
 
 typedef struct {
-    uint32_t abi_version;       // must equal VOICE_ACCEL_ABI_VERSION
-    uint16_t target_arch;       // HAL-authoritative Hexagon arch (zero env vars)
-    uint16_t reserved;
-    uint32_t initial_perf_hint; // VOICE_PERF_* used when opening the session
-} VoiceAccelOpenConfig;
-
-typedef struct {
-    const char* name;
+    const char*  name;
     const float* data;
-    uint32_t rank;
-    uint32_t dims[4];
+    uint32_t     rank;
+    uint32_t     dims[4];
 } VoiceTensorIn;
 
 typedef struct {
     const char* name;
-    float* data;                // 宿主预分配输出缓冲，函数返回前必须写完
-    uint32_t rank;
-    uint32_t dims[4];
+    float*      data;          /* 宿主预分配输出缓冲，函数返回前必须写完 */
+    uint32_t    rank;
+    uint32_t    dims[4];
 } VoiceTensorOut;
 
+/* Subgraph open configuration (48 bytes, 4-byte aligned). */
 typedef struct {
-    uint32_t batch_size;
-    uint32_t steps;             // diffusion steps (LocDiT); 0 for non-diffusion subgraphs
-    float    cfg_scale;
-    uint32_t use_cfg_zero_star; // 0 or 1
-    uint32_t perf_hint;         // 0=Burst, 1=Sustained, 2=Balanced, 3=Eco
-    uint32_t seq_pos;           // autoregressive KV sequence position (LM shards)
-    uint32_t reserved[2];
+    uint32_t abi_version;       /* must equal VOICE_ACCEL_ABI_VERSION (3u) */
+    uint32_t initial_perf_hint; /* VOICE_PERF_* used when creating the runtime session */
+    uint32_t flags;             /* must be 0 in ABI v3 */
+    uint32_t reserved;          /* must be 0 */
+    char     target_tag[32];    /* NUL-terminated HAL/probe-verified target_tag (non-empty) */
+} VoiceAccelOpenConfig;
+
+/* Per-invocation static subgraph run parameters (32 bytes, 4-byte aligned).
+ * Model-specific diffusion math (Sway / CFG-Zero* / Euler) lives exclusively in Rust;
+ * plugins are pure single-step static tensor graph executors. */
+typedef struct {
+    uint32_t batch_size;        /* active batch lanes (>= 1) */
+    uint32_t perf_hint;         /* VOICE_PERF_* (0=Burst, 1=Sustained, 2=Balanced, 3=Eco) */
+    uint32_t seq_pos;           /* autoregressive KV sequence position (LM shards; 0 for stateless) */
+    uint32_t flags;             /* must be 0 in ABI v3 */
+    uint32_t reserved[4];       /* must be 0 */
 } VoiceAccelRunParams;
 
-// 1. 查询协议版本与硬件能力（显式传 HAL target_arch，无副作用、失败返回非 0）
-int32_t voice_accel_probe_v2(const char* runtime_dir, uint16_t target_arch, VoiceAccelInfo* out_info);
+// 1. 查询协议版本与硬件能力（显式传 HAL requested_target_tag，无副作用、失败返回非 0）
+int32_t voice_accel_probe_v3(
+    const char*     runtime_dir,
+    const char*     requested_target_tag,
+    VoiceAccelInfo* out_info
+);
 
 // 2. 打开已编译/缓存的静态子图会话（绑定模型 16B 指纹 + 子图 ID + 显式配置）
-int32_t voice_accel_open_v2(
-    const char* runtime_dir,
-    const char* cache_dir,
-    const uint8_t model_fp[16],
-    const char* subgraph_id,    // e.g. "voxcpm2.locdit.b1" | "voxcpm2.base_lm.p0"
+int32_t voice_accel_open_v3(
+    const char*                 runtime_dir,
+    const char*                 cache_dir,
+    const uint8_t               model_fp[16],
+    const char*                 subgraph_id,    // e.g. "voxcpm2.locdit.b1" | "voxcpm2.base_lm.p0"
     const VoiceAccelOpenConfig* config,
-    void** out_handle
+    void**                      out_handle
 );
 
-// 3. 同步执行一次静态子图（返回前设备计算必须完结）
-int32_t voice_accel_run(
-    void* handle,
+// 3. 同步执行一次单步静态子图（返回前设备计算必须完结）
+int32_t voice_accel_run_v3(
+    void*                      handle,
     const VoiceAccelRunParams* params,
-    const VoiceTensorIn* inputs,   uint32_t n_in,
-    const VoiceTensorOut* outputs, uint32_t n_out
+    const VoiceTensorIn*       inputs,   uint32_t n_in,
+    const VoiceTensorOut*      outputs,  uint32_t n_out
 );
 
-// 4. 释放会话与设备内存
-void voice_accel_close(void* handle);
+// 4. 释放会话与设备内存（允许传入 NULL）
+void voice_accel_close_v3(void* handle);
 
-// 5. 获取最近一次错误详情（纯 ASCII 诊断，非线程共享可放 handle 或 TLS）
-const char* voice_accel_last_error(void* handle);
+// 5. 获取最近一次错误详情（纯 ASCII 诊断）
+const char* voice_accel_last_error_v3(void* handle);
 
-// 6. 可选：从规范化校准/导出产物在设备端构建缓存（仅当带 prepare 能力时非空）
-int32_t voice_accel_prepare_cache(
+// 6. 可选：从规范化校准/导出产物在设备端构建缓存（仅当设置 VOICE_ACCEL_FLAG_PREPARE 时必须导出）
+int32_t voice_accel_prepare_cache_v3(
     const char* runtime_dir,
     const char* source_path,
     const char* out_ctx_path,
-    uint32_t opt_level
+    uint32_t    opt_level
 );
 ```
 

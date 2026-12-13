@@ -293,7 +293,7 @@ object EngineBridge {
             }
             "${pkg.longVersionCode}:${pkg.lastUpdateTime}"
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to query PackageInfo for HTP stamp: ${e.message}")
+            Log.w(TAG, "Failed to query PackageInfo for accelerator asset stamp: ${e.message}")
             ""
         }
     }
