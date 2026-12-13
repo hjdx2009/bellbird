@@ -38,10 +38,13 @@ void main() {
       );
       await _mount(tester, fake);
       expect(find.text('CPU'), findsNothing);
-      expect(find.text('NPU 加速'), findsNothing);
+      expect(find.text('NPU'), findsNothing);
       ready.complete();
       await tester.pumpAndSettle();
-      expect(find.text('NPU 加速'), findsOneWidget);
+      expect(find.text('NPU'), findsOneWidget);
+      await tester.tap(find.text('NPU'));
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(find.text('当前引擎使用 NPU 加速'), findsOneWidget);
       await _toggle(tester);
       void report(int id, bool active, {bool failed = false}) {
         fake.controller.add(
@@ -56,7 +59,7 @@ void main() {
 
       report(fake.lastRequest - 1, false);
       await tester.pump();
-      expect(find.text('NPU 加速'), findsOneWidget);
+      expect(find.text('NPU'), findsOneWidget);
       report(fake.lastRequest, false);
       await tester.pump();
       expect(find.text('CPU'), findsOneWidget);

@@ -2,7 +2,7 @@ import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
-enum PlayerSymbol { edit, settings, list, waveform }
+enum PlayerSymbol { edit, settings, list, waveform, cpu, npu }
 
 /// Secondary controls use a shared 24-unit grid and round stroke ends.
 class PlayerIcon extends StatelessWidget {
@@ -41,6 +41,42 @@ class _SymbolPainter extends CustomPainter {
     void line(double x1, double y1, double x2, double y2) =>
         canvas.drawLine(Offset(x1, y1), Offset(x2, y2), stroke);
     switch (symbol) {
+      case PlayerSymbol.cpu:
+      case PlayerSymbol.npu:
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            const Rect.fromLTWH(4, 4, 16, 16),
+            const Radius.circular(3.5),
+          ),
+          stroke,
+        );
+        for (final pin in [8.0, 12.0, 16.0]) {
+          line(pin, 1.5, pin, 4);
+          line(pin, 20, pin, 22.5);
+          line(1.5, pin, 4, pin);
+          line(20, pin, 22.5, pin);
+        }
+        if (symbol == PlayerSymbol.npu) {
+          canvas.drawPath(
+            Path()
+              ..moveTo(13.5, 5.9)
+              ..lineTo(7.7, 13)
+              ..lineTo(11.6, 13)
+              ..lineTo(10.5, 18.1)
+              ..lineTo(16.3, 10.8)
+              ..lineTo(12.5, 10.8)
+              ..close(),
+            Paint()..color = color,
+          );
+        } else {
+          canvas.drawRRect(
+            RRect.fromRectAndRadius(
+              const Rect.fromLTWH(8.5, 8.5, 7, 7),
+              const Radius.circular(1.2),
+            ),
+            stroke,
+          );
+        }
       case PlayerSymbol.edit:
         canvas.drawPath(
           Path()

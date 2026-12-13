@@ -12,14 +12,15 @@ class BraunTopSpeakerGrille extends StatefulWidget {
     required this.isPlaying,
     required this.amplitude,
     this.height = 122,
-    this.settingsCenter,
+    this.controlBounds,
   });
 
   final MorandiPalette palette;
   final bool isPlaying;
   final double amplitude;
   final double height;
-  final double? settingsCenter;
+  // Horizontal coordinates are measured from the right edge of the grille.
+  final Rect? controlBounds;
 
   @override
   State<BraunTopSpeakerGrille> createState() => _BraunTopSpeakerGrilleState();
@@ -68,7 +69,7 @@ class _BraunTopSpeakerGrilleState extends State<BraunTopSpeakerGrille>
         builder: (context, _) => CustomPaint(
           painter: _FullWidthWaveGrillePainter(
             palette: widget.palette,
-            settingsCenter: widget.settingsCenter,
+            controlBounds: widget.controlBounds,
             phase: widget.isPlaying ? _controller.value : 0.0,
             isPlaying: widget.isPlaying,
             amplitude: widget.amplitude.clamp(0.0, 1.0),
@@ -83,14 +84,14 @@ class _FullWidthWaveGrillePainter extends CustomPainter {
   _FullWidthWaveGrillePainter({
     required this.palette,
     required this.phase,
-    required this.settingsCenter,
+    required this.controlBounds,
     required this.isPlaying,
     required this.amplitude,
   });
 
   final MorandiPalette palette;
   final double phase;
-  final double? settingsCenter;
+  final Rect? controlBounds;
   final bool isPlaying;
   final double amplitude;
 
@@ -191,9 +192,10 @@ class _FullWidthWaveGrillePainter extends CustomPainter {
             _smoothstep(0.40, 0.82, nx) +
             (1 - _smoothstep(0.02, 0.28, ny)) * 0.68;
         var opacity = reveal.clamp(0.0, 1.0) * edgeFactor;
-        if (settingsCenter case final centerY?) {
-          final dx = size.width - 44 - x;
-          final dy = centerY - y;
+        if (controlBounds case final bounds?) {
+          final inset = size.width - x;
+          final dx = inset - inset.clamp(bounds.left, bounds.right);
+          final dy = bounds.center.dy - y;
           opacity *= _smoothstep(18 * 18, 42 * 42, dx * dx + dy * dy);
         }
         if (opacity < 0.015) continue;
@@ -211,7 +213,7 @@ class _FullWidthWaveGrillePainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _FullWidthWaveGrillePainter oldDelegate) {
-    return oldDelegate.settingsCenter != settingsCenter ||
+    return oldDelegate.controlBounds != controlBounds ||
         oldDelegate.palette != palette ||
         oldDelegate.phase != phase ||
         oldDelegate.isPlaying != isPlaying ||

@@ -431,7 +431,7 @@ void main() {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pumpAndSettle();
-      expect(find.text(active ? 'NPU 加速' : 'CPU'), findsOneWidget);
+      expect(find.text(active ? 'NPU' : 'CPU'), findsOneWidget);
       await snap(active ? 'backend-npu' : 'backend-cpu');
     }
     expect(find.text('夜航'), findsOneWidget);
