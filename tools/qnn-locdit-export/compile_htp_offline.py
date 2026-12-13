@@ -7,7 +7,7 @@ Compiles exported VoxCPM2 ONNX subgraphs into Android-ready QNN HTP context bina
   so decode and chunked prefill share a single `.ctx_qnn.bin` payload.
 - Diffusion/encoder subgraphs (`voxcpm2.locdit.b1`, `voxcpm2.locenc.b1`): compiled as
   standalone embedded context graphs (`ep.context_embed_mode=1`).
-- Emitted `.ctx.onnx` wrapper shells have `ir_version` downgraded to `10` for compatibility
+- Emitted `.ctx.onnx` wrapper shells have `ir_version` capped at `10` for compatibility
   with Android `onnxruntime-android-qnn:1.29.0`.
 
 Why x86_64 offline compilation?
@@ -22,8 +22,10 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import resource
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -92,8 +94,10 @@ DEFAULT_STANDALONE_GRAPHS: Tuple[str, ...] = (
 
 # Validated on Xiaomi 15 (v79) end-to-end: onnxruntime-qnn 2.4.0 bundles QNN 2.48.0.
 # onnxruntime-qnn 2.9.0 (QNN 2.53.0) exhibits silent m=16 LM numerical drift/NaN on v79.
-BLOCKED_QNN_VERSIONS: Tuple[str, ...] = ("2.53.",)
+BLOCKED_QNN_MAJOR_MINORS: Tuple[Tuple[int, int], ...] = ((2, 53),)
 ANDROID_COMPAT_IR_VERSION: int = 10
+
+_SAFE_SUBGRAPH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
 @dataclass(frozen=True)
@@ -102,25 +106,48 @@ class CompileJob:
 
     subgraph: str
     kind: str  # "lm_weight_shared" | "standalone"
+    is_lm: bool
     inputs: Tuple[Path, ...]
     outputs: Tuple[Path, ...]
 
 
+def validate_subgraph_name(subgraph: str) -> str:
+    """Ensure subgraph identifiers are safe basenames without path traversal."""
+    if not subgraph or "/" in subgraph or "\\" in subgraph or ".." in subgraph:
+        raise ValueError(f"Unsafe subgraph identifier: {subgraph!r}")
+    if not _SAFE_SUBGRAPH_RE.match(subgraph):
+        raise ValueError(f"Invalid subgraph identifier: {subgraph!r}")
+    return subgraph
+
+
+def is_lm_subgraph(subgraph: str) -> bool:
+    """Return True for any LM shard, including standalone `.pf16` variants."""
+    base_sg = subgraph.removesuffix(".pf16")
+    return base_sg in DEFAULT_LM_SHARDS
+
+
+def _parse_major_minor(version: str) -> Optional[Tuple[int, int]]:
+    m = re.match(r"^\s*(\d+)\.(\d+)(?:\b|\D)", version)
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2))
+
+
 def validate_qnn_sdk_version(
-    qnn_version: Optional[str],
+    qnn_sdk_version: Optional[str],
     has_lm_jobs: bool,
     allow_untested_qnn: bool = False,
 ) -> None:
-    """Refuse known-broken QNN SDK versions for m=16 LM compilation unless overridden."""
-    if not qnn_version or not has_lm_jobs or allow_untested_qnn:
+    """Refuse known-broken QNN SDK versions for LM compilation unless overridden."""
+    if not qnn_sdk_version or not has_lm_jobs or allow_untested_qnn:
         return
-    for prefix in BLOCKED_QNN_VERSIONS:
-        if qnn_version.startswith(prefix):
-            raise RuntimeError(
-                f"Refusing known-broken QNN SDK {qnn_version!r} for m=16 LM graphs "
-                f"(causes silent numerical drift/NaN on v79). Use onnxruntime-qnn==2.4.0 "
-                f"(QNN 2.48.x) or pass --allow-untested-qnn to override."
-            )
+    mm = _parse_major_minor(qnn_sdk_version)
+    if mm in BLOCKED_QNN_MAJOR_MINORS:
+        raise RuntimeError(
+            f"Refusing known-broken QNN SDK {qnn_sdk_version!r} for LM graphs "
+            f"(causes silent m=16 numerical drift/NaN on v79). Use onnxruntime-qnn==2.4.0 "
+            f"(QNN 2.48.x) or pass --allow-untested-qnn to override."
+        )
 
 
 def plan_compile_jobs(
@@ -131,46 +158,82 @@ def plan_compile_jobs(
 ) -> List[CompileJob]:
     """Build deterministic compile jobs from requested subgraph names."""
     jobs: List[CompileJob] = []
-    for sg in subgraphs:
+    seen: set[str] = set()
+    for raw_sg in subgraphs:
+        sg = validate_subgraph_name(raw_sg)
+        if sg in seen:
+            continue
+        seen.add(sg)
+        lm = is_lm_subgraph(sg)
+        if lm and not target.native_w4a16:
+            raise ValueError(
+                f"LM shard {sg!r} requires native W4A16 Hexagon target (v73+), "
+                f"but target is {target.name!r} ({target.example_socs})."
+            )
         src_main = in_dir / f"{sg}.onnx"
         src_pf16 = in_dir / f"{sg}.pf16.onnx"
-        if sg in DEFAULT_LM_SHARDS:
-            if not target.native_w4a16:
-                raise ValueError(
-                    f"LM shard {sg!r} requires native W4A16 Hexagon target (v73+), "
-                    f"but target is {target.name!r} ({target.example_socs})."
+        if sg in DEFAULT_LM_SHARDS and src_pf16.is_file():
+            jobs.append(
+                CompileJob(
+                    subgraph=sg,
+                    kind="lm_weight_shared",
+                    is_lm=True,
+                    inputs=(src_main, src_pf16),
+                    outputs=(
+                        out_dir / f"{sg}.ctx.onnx",
+                        out_dir / f"{sg}.pf16.ctx.onnx",
+                    ),
                 )
-            if src_pf16.is_file():
-                jobs.append(
-                    CompileJob(
-                        subgraph=sg,
-                        kind="lm_weight_shared",
-                        inputs=(src_main, src_pf16),
-                        outputs=(
-                            out_dir / f"{sg}.ctx.onnx",
-                            out_dir / f"{sg}.pf16.ctx.onnx",
-                        ),
-                    )
-                )
-            else:
-                jobs.append(
-                    CompileJob(
-                        subgraph=sg,
-                        kind="standalone",
-                        inputs=(src_main,),
-                        outputs=(out_dir / f"{sg}.ctx.onnx",),
-                    )
-                )
+            )
         else:
             jobs.append(
                 CompileJob(
                     subgraph=sg,
                     kind="standalone",
+                    is_lm=lm,
                     inputs=(src_main,),
                     outputs=(out_dir / f"{sg}.ctx.onnx",),
                 )
             )
     return jobs
+
+
+def validate_inputs_and_dirs(in_dir: Path, out_dir: Path, jobs: Sequence[CompileJob]) -> None:
+    """Validate output directory separation and all input ONNX files upfront."""
+    if in_dir.resolve() == out_dir.resolve():
+        raise ValueError(
+            f"Refusing to compile in-place with in_dir == out_dir ({in_dir.resolve()})."
+        )
+    missing = [inp for job in jobs for inp in job.inputs if not inp.is_file()]
+    if missing:
+        joined = ", ".join(str(p) for p in missing)
+        raise FileNotFoundError(f"Missing input ONNX graph(s): {joined}")
+
+
+def _job_artifact_paths(out_dir: Path, job: CompileJob) -> List[Path]:
+    """Return existing compiled artifacts belonging strictly to `job`."""
+    expected_names = {p.name for p in job.outputs}
+    bin_prefix = f"{job.subgraph}.ctx_"
+    paths: List[Path] = []
+    if not out_dir.is_dir():
+        return paths
+    for p in sorted(out_dir.iterdir()):
+        if not p.is_file():
+            continue
+        if p.name in expected_names or (
+            p.name.startswith(bin_prefix) and p.name.endswith(".bin")
+        ):
+            paths.append(p)
+    return paths
+
+
+def clear_previous_outputs(out_dir: Path, job: CompileJob) -> List[Path]:
+    """Remove only exact prior outputs/sidecars belonging to `job` (never sibling prefixes)."""
+    removed: List[Path] = []
+    for p in _job_artifact_paths(out_dir, job):
+        p.unlink()
+        removed.append(p)
+    return removed
 
 
 def sha256_file(path: Path) -> str:
@@ -184,23 +247,26 @@ def sha256_file(path: Path) -> str:
 def build_manifest(
     out_dir: Path,
     target: HexagonTarget,
+    jobs: Sequence[CompileJob],
     ort_version: str,
-    qnn_pkg_version: str,
+    ort_qnn_pkg_version: str,
+    qnn_sdk_version: str,
     ir_version: int,
 ) -> Dict[str, Any]:
-    """Inventory all generated `.ctx.onnx` and `.bin` artifacts with SHA-256 digests."""
-    artifacts: List[Dict[str, Any]] = []
-    for p in sorted(out_dir.iterdir()):
-        if not p.is_file():
-            continue
-        if p.name.endswith(".ctx.onnx") or p.name.endswith(".bin"):
-            artifacts.append(
-                {
-                    "name": p.name,
-                    "bytes": p.stat().st_size,
-                    "sha256": sha256_file(p),
-                }
-            )
+    """Inventory only the `.ctx.onnx` and `.bin` artifacts produced for `jobs`."""
+    scoped: Dict[str, Path] = {}
+    for job in jobs:
+        for p in _job_artifact_paths(out_dir, job):
+            scoped[p.name] = p
+
+    artifacts: List[Dict[str, Any]] = [
+        {
+            "name": name,
+            "bytes": p.stat().st_size,
+            "sha256": sha256_file(p),
+        }
+        for name, p in sorted(scoped.items())
+    ]
     return {
         "schema": "bellbird.htp.manifest.v1",
         "target_arch": target.name,
@@ -208,63 +274,80 @@ def build_manifest(
         "soc_model": target.soc_model,
         "native_w4a16": target.native_w4a16,
         "onnxruntime_version": ort_version,
-        "onnxruntime_qnn_version": qnn_pkg_version,
+        "onnxruntime_qnn_version": ort_qnn_pkg_version,
+        "qnn_sdk_version": qnn_sdk_version,
         "onnx_ir_version": ir_version,
         "artifacts": artifacts,
     }
 
 
-def _detect_qnn_sdk_version(qnn_dir: Path) -> Optional[str]:
-    """Best-effort detection of bundled QNN version from package metadata or filename."""
+def map_ort_qnn_to_sdk_version(ort_qnn_pkg_version: Optional[str]) -> Optional[str]:
+    """Map known `onnxruntime-qnn` wheel releases to their bundled Qualcomm QNN SDK version."""
+    if not ort_qnn_pkg_version:
+        return None
+    mm = _parse_major_minor(ort_qnn_pkg_version)
+    if mm == (2, 9):
+        return "2.53.0"
+    if mm == (2, 4):
+        return "2.48.0"
+    return None
+
+
+def _detect_qnn_versions() -> Tuple[str, Optional[str]]:
+    """Detect installed `onnxruntime-qnn` wheel version and mapped QNN SDK version."""
     try:
         import importlib.metadata as md
 
-        ver = md.version("onnxruntime-qnn")
-        # Known mapping: onnxruntime-qnn 2.9.x bundles QNN 2.53.x; 2.4.x bundles QNN 2.48.x.
-        if ver.startswith("2.9."):
-            return "2.53.0 (via onnxruntime-qnn " + ver + ")"
-        if ver.startswith("2.4."):
-            return "2.48.0 (via onnxruntime-qnn " + ver + ")"
-        return ver
+        pkg_ver = md.version("onnxruntime-qnn")
+        return pkg_ver, map_ort_qnn_to_sdk_version(pkg_ver)
     except Exception:
-        return None
+        return "unknown", None
 
 
-def _downgrade_ir_version(ctx_onnx_path: Path, ir_version: int) -> None:
+def cap_ir_version(ctx_onnx_path: Path, max_ir_version: int) -> bool:
+    """Downgrade `.ctx.onnx` shell `ir_version` atomically if higher than `max_ir_version`."""
     import onnx
 
     model = onnx.load(str(ctx_onnx_path), load_external_data=False)
-    if model.ir_version != ir_version:
-        model.ir_version = ir_version
-        onnx.save(model, str(ctx_onnx_path))
-
-
-def _clear_previous_outputs(out_dir: Path, subgraph: str) -> None:
-    prefix = f"{subgraph}."
-    for p in out_dir.iterdir():
-        if p.is_file() and p.name.startswith(prefix) and (
-            p.name.endswith(".ctx.onnx") or p.name.endswith(".bin")
-        ):
-            p.unlink()
+    if model.ir_version <= max_ir_version:
+        return False
+    model.ir_version = max_ir_version
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(ctx_onnx_path.parent),
+        prefix=f".{ctx_onnx_path.name}.",
+        suffix=".tmp",
+    )
+    os.close(fd)
+    try:
+        onnx.save(model, tmp_name)
+        os.replace(tmp_name, ctx_onnx_path)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+    return True
 
 
 def execute_jobs(
     jobs: Sequence[CompileJob],
     target: HexagonTarget,
+    in_dir: Path,
     out_dir: Path,
     opt_mode: str,
     intra_threads: int,
     ir_version: int,
     allow_untested_qnn: bool,
 ) -> Dict[str, Any]:
+    validate_inputs_and_dirs(in_dir, out_dir, jobs)
+
     import onnxruntime as ort
     import onnxruntime_qnn as oq
 
-    qnn_dir = Path(oq.__file__).resolve().parent
-    qnn_sdk_ver = _detect_qnn_sdk_version(qnn_dir)
-    has_lm_jobs = any(j.kind == "lm_weight_shared" for j in jobs)
+    ort_qnn_pkg_ver, qnn_sdk_ver = _detect_qnn_versions()
+    has_lm_jobs = any(j.is_lm for j in jobs)
     validate_qnn_sdk_version(qnn_sdk_ver, has_lm_jobs, allow_untested_qnn=allow_untested_qnn)
 
+    qnn_dir = Path(oq.__file__).resolve().parent
     ep_lib = qnn_dir / "libonnxruntime_providers_qnn.so"
     ort.register_execution_provider_library("QNNExecutionProvider", str(ep_lib))
     qnn_devs = [d for d in ort.get_ep_devices() if d.ep_name == "QNNExecutionProvider"]
@@ -274,11 +357,7 @@ def execute_jobs(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     for job in jobs:
-        for inp in job.inputs:
-            if not inp.is_file():
-                raise FileNotFoundError(f"Missing input ONNX graph: {inp}")
-
-        _clear_previous_outputs(out_dir, job.subgraph)
+        clear_previous_outputs(out_dir, job)
         t0 = time.time()
 
         if job.kind == "lm_weight_shared":
@@ -328,7 +407,7 @@ def execute_jobs(
             del sess
 
         for out_ctx in job.outputs:
-            _downgrade_ir_version(out_ctx, ir_version)
+            cap_ir_version(out_ctx, ir_version)
 
         rss_mib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
         print(
@@ -340,12 +419,24 @@ def execute_jobs(
     manifest = build_manifest(
         out_dir=out_dir,
         target=target,
+        jobs=jobs,
         ort_version=ort.__version__,
-        qnn_pkg_version=qnn_sdk_ver or "unknown",
+        ort_qnn_pkg_version=ort_qnn_pkg_ver,
+        qnn_sdk_version=qnn_sdk_ver or "unknown",
         ir_version=ir_version,
     )
     manifest_path = out_dir / "htp_manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    fd, tmp_manifest = tempfile.mkstemp(
+        dir=str(out_dir), prefix=".htp_manifest.", suffix=".tmp"
+    )
+    os.close(fd)
+    try:
+        Path(tmp_manifest).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_manifest, manifest_path)
+    except Exception:
+        if os.path.exists(tmp_manifest):
+            os.unlink(tmp_manifest)
+        raise
     print(f"Wrote manifest: {manifest_path} ({len(manifest['artifacts'])} artifacts)", flush=True)
     return manifest
 
@@ -384,7 +475,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--ir-version",
         type=int,
         default=ANDROID_COMPAT_IR_VERSION,
-        help="Target ONNX ir_version for Android ORT 1.29 compatibility (default: 10).",
+        help="Max ONNX ir_version for Android ORT 1.29 compatibility (default: 10).",
     )
     p.add_argument(
         "--allow-untested-qnn",
@@ -411,7 +502,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     for job in jobs:
         ins = ", ".join(p.name for p in job.inputs)
         outs = ", ".join(p.name for p in job.outputs)
-        print(f"  - {job.subgraph} [{job.kind}]: {ins} -> {outs}")
+        print(f"  - {job.subgraph} [{job.kind}, lm={job.is_lm}]: {ins} -> {outs}")
 
     if args.dry_run:
         return 0
@@ -419,6 +510,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     execute_jobs(
         jobs=jobs,
         target=target,
+        in_dir=args.in_dir,
         out_dir=args.out_dir,
         opt_mode=args.opt_mode,
         intra_threads=args.threads,

@@ -470,8 +470,20 @@ pub trait LmBackboneSession {
         x_out: &mut [f32],
         cancel: &CancelToken,
     ) -> Result<(), TtsError> {
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
         if seq_len == 0 {
             return Ok(());
+        }
+        match start_pos.checked_add(seq_len) {
+            Some(end) if end <= self.max_seq() => {}
+            _ => {
+                return Err(TtsError::InvalidArgument(format!(
+                    "prefill_base range [{start_pos}..+{seq_len}) exceeds max_seq={}",
+                    self.max_seq()
+                )));
+            }
         }
         if x_in.is_empty() || !x_in.len().is_multiple_of(seq_len) || x_out.len() != x_in.len() {
             return Err(TtsError::InvalidArgument(format!(
@@ -490,6 +502,9 @@ pub trait LmBackboneSession {
         let h = x_in.len() / seq_len;
         let hd = cos_t.len() / seq_len;
         for q in 0..seq_len {
+            if cancel.is_cancelled() {
+                return Err(TtsError::Cancelled);
+            }
             self.step_base(
                 &x_in[q * h..(q + 1) * h],
                 start_pos + q,
@@ -513,8 +528,20 @@ pub trait LmBackboneSession {
         x_out: &mut [f32],
         cancel: &CancelToken,
     ) -> Result<(), TtsError> {
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
         if seq_len == 0 {
             return Ok(());
+        }
+        match start_pos.checked_add(seq_len) {
+            Some(end) if end <= self.max_seq() => {}
+            _ => {
+                return Err(TtsError::InvalidArgument(format!(
+                    "prefill_res range [{start_pos}..+{seq_len}) exceeds max_seq={}",
+                    self.max_seq()
+                )));
+            }
         }
         if x_in.is_empty() || !x_in.len().is_multiple_of(seq_len) || x_out.len() != x_in.len() {
             return Err(TtsError::InvalidArgument(format!(
@@ -525,6 +552,9 @@ pub trait LmBackboneSession {
         }
         let h = x_in.len() / seq_len;
         for q in 0..seq_len {
+            if cancel.is_cancelled() {
+                return Err(TtsError::Cancelled);
+            }
             self.step_res(
                 &x_in[q * h..(q + 1) * h],
                 start_pos + q,

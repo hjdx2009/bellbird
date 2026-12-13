@@ -556,3 +556,166 @@ fn lm_session_gate_rejects_contending_stream_and_recovers_after_drop() {
         Err(TtsError::Internal(ref m)) if m.contains("disabled after prior backend failure")
     ));
 }
+
+#[test]
+fn lm_backbone_default_prefill_validates_bounds_slices_and_partitions_tokens() {
+    struct BaseStepRecord {
+        pos: usize,
+        x_in: Vec<f32>,
+        cos_t: Vec<f32>,
+        sin_t: Vec<f32>,
+    }
+
+    struct RecordingSession {
+        max_seq: usize,
+        base_calls: Vec<BaseStepRecord>,
+        res_calls: Vec<(usize, Vec<f32>)>,
+    }
+
+    impl LmBackboneSession for RecordingSession {
+        fn max_seq(&self) -> usize {
+            self.max_seq
+        }
+
+        fn step_base(
+            &mut self,
+            x_in: &[f32],
+            pos: usize,
+            cos_t: &[f32],
+            sin_t: &[f32],
+            _perf_hint: PerfHint,
+            x_out: &mut [f32],
+            _cancel: &CancelToken,
+        ) -> Result<(), TtsError> {
+            self.base_calls.push(BaseStepRecord {
+                pos,
+                x_in: x_in.to_vec(),
+                cos_t: cos_t.to_vec(),
+                sin_t: sin_t.to_vec(),
+            });
+            for (dst, &src) in x_out.iter_mut().zip(x_in.iter()) {
+                *dst = src + pos as f32 * 100.0 + cos_t[0] - sin_t[0];
+            }
+            Ok(())
+        }
+
+        fn step_res(
+            &mut self,
+            x_in: &[f32],
+            pos: usize,
+            _perf_hint: PerfHint,
+            x_out: &mut [f32],
+            _cancel: &CancelToken,
+        ) -> Result<(), TtsError> {
+            self.res_calls.push((pos, x_in.to_vec()));
+            for (dst, &src) in x_out.iter_mut().zip(x_in.iter()) {
+                *dst = src * 2.0 + pos as f32;
+            }
+            Ok(())
+        }
+    }
+
+    let cancel = CancelToken::new();
+    let mut sess = RecordingSession {
+        max_seq: 8,
+        base_calls: Vec::new(),
+        res_calls: Vec::new(),
+    };
+
+    // Happy path: 3 tokens of H=4, HD=2 starting at pos=2.
+    let x_in = vec![
+        1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0,
+    ];
+    let cos_t = vec![0.5, 0.25, 1.5, 1.25, 2.5, 2.25];
+    let sin_t = vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
+    let mut out_base = vec![0.0f32; 12];
+    sess.prefill_base(
+        &x_in,
+        2,
+        3,
+        &cos_t,
+        &sin_t,
+        PerfHint::Balanced,
+        &mut out_base,
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(sess.base_calls.len(), 3);
+    assert_eq!(sess.base_calls[0].pos, 2);
+    assert_eq!(sess.base_calls[1].pos, 3);
+    assert_eq!(sess.base_calls[2].pos, 4);
+    assert_eq!(sess.base_calls[1].x_in, vec![5.0, 6.0, 7.0, 8.0]);
+    assert_eq!(sess.base_calls[2].cos_t, vec![2.5, 2.25]);
+    assert_eq!(sess.base_calls[2].sin_t, vec![0.5, 0.6]);
+    assert!((out_base[0] - (1.0 + 200.0 + 0.5 - 0.1)).abs() < 1e-6);
+    assert!((out_base[8] - (9.0 + 400.0 + 2.5 - 0.5)).abs() < 1e-6);
+
+    let mut out_res = vec![0.0f32; 12];
+    sess.prefill_res(&x_in, 2, 3, PerfHint::Balanced, &mut out_res, &cancel)
+        .unwrap();
+    assert_eq!(sess.res_calls.len(), 3);
+    assert_eq!(sess.res_calls[2], (4, vec![9.0, 10.0, 11.0, 12.0]));
+    assert!((out_res[8] - (18.0 + 4.0)).abs() < 1e-6);
+
+    // seq_len == 0 is a no-op.
+    sess.base_calls.clear();
+    sess.res_calls.clear();
+    sess.prefill_base(&[], 0, 0, &[], &[], PerfHint::Balanced, &mut [], &cancel)
+        .unwrap();
+    sess.prefill_res(&[], 0, 0, PerfHint::Balanced, &mut [], &cancel)
+        .unwrap();
+    assert!(sess.base_calls.is_empty() && sess.res_calls.is_empty());
+
+    // Bounds exceed max_seq -> atomic failure with 0 calls to step_base/step_res.
+    assert!(matches!(
+        sess.prefill_base(&x_in, 6, 3, &cos_t, &sin_t, PerfHint::Balanced, &mut out_base, &cancel),
+        Err(TtsError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        sess.prefill_res(&x_in, 6, 3, PerfHint::Balanced, &mut out_res, &cancel),
+        Err(TtsError::InvalidArgument(_))
+    ));
+    // usize::MAX overflow -> atomic failure with 0 calls.
+    assert!(matches!(
+        sess.prefill_base(&x_in, usize::MAX, 3, &cos_t, &sin_t, PerfHint::Balanced, &mut out_base, &cancel),
+        Err(TtsError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        sess.prefill_res(&x_in, usize::MAX, 3, PerfHint::Balanced, &mut out_res, &cancel),
+        Err(TtsError::InvalidArgument(_))
+    ));
+    assert!(sess.base_calls.is_empty() && sess.res_calls.is_empty());
+
+    // Non-multiple / mismatched / empty slices rejected upfront.
+    let mut bad_out = vec![0.0f32; 10];
+    assert!(matches!(
+        sess.prefill_base(&x_in[..10], 0, 3, &cos_t, &sin_t, PerfHint::Balanced, &mut bad_out, &cancel),
+        Err(TtsError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        sess.prefill_base(&x_in, 0, 3, &cos_t, &sin_t[..4], PerfHint::Balanced, &mut out_base, &cancel),
+        Err(TtsError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        sess.prefill_base(&[], 0, 2, &[], &[], PerfHint::Balanced, &mut [], &cancel),
+        Err(TtsError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        sess.prefill_res(&x_in, 0, 3, PerfHint::Balanced, &mut bad_out, &cancel),
+        Err(TtsError::InvalidArgument(_))
+    ));
+    assert!(sess.base_calls.is_empty() && sess.res_calls.is_empty());
+
+    // Pre-cancelled token returns Cancelled immediately.
+    let cancelled = CancelToken::new();
+    cancelled.cancel();
+    assert_eq!(
+        sess.prefill_base(&x_in, 0, 3, &cos_t, &sin_t, PerfHint::Balanced, &mut out_base, &cancelled),
+        Err(TtsError::Cancelled)
+    );
+    assert_eq!(
+        sess.prefill_res(&x_in, 0, 3, PerfHint::Balanced, &mut out_res, &cancelled),
+        Err(TtsError::Cancelled)
+    );
+    assert!(sess.base_calls.is_empty() && sess.res_calls.is_empty());
+}

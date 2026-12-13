@@ -158,7 +158,7 @@ impl DepthwiseConv1d {
     }
 }
 
-pub(super) fn pack_f16_matrix_to_i8_smmla(w_f16: &[u16], n: usize, k: usize) -> (Vec<i8>, Vec<f32>) {
+fn pack_f16_matrix_to_i8_smmla(w_f16: &[u16], n: usize, k: usize) -> (Vec<i8>, Vec<f32>) {
     let mut b_i8 = vec![0i8; n * k];
     let mut b_sc = vec![0.0f32; n];
     for oc in 0..n {
@@ -326,7 +326,7 @@ pub(super) struct CausalTransConv1d<'a> {
 }
 
 impl<'a> CausalTransConv1d<'a> {
-    pub(super) fn pack_taps_i8_if_enabled(
+    fn pack_taps_i8_if_enabled(
         taps_f16: &[u16],
         kernel: usize,
         c_out: usize,
@@ -827,35 +827,35 @@ impl FinalAudioConv1d {
     }
 }
 
-pub(super) struct VaeResidualUnit<'a> {
-    pub(super) act1: Snake1dParams,
-    pub(super) dw_conv: DepthwiseConv1d,
-    pub(super) act2: Snake1dParams,
-    pub(super) pw_conv: PointwiseConv1d<'a>,
+struct VaeResidualUnit<'a> {
+    act1: Snake1dParams,
+    dw_conv: DepthwiseConv1d,
+    act2: Snake1dParams,
+    pw_conv: PointwiseConv1d<'a>,
 }
 
 pub(super) struct VaeDecoderBlock<'a> {
-    pub(super) sr_cond: Option<(Vec<f32>, Vec<f32>)>, // optional VoxCPM2 (scale[in_ch], bias[in_ch])
-    pub(super) act: Snake1dParams,
-    pub(super) transconv: CausalTransConv1d<'a>,
-    pub(super) res_units: Vec<VaeResidualUnit<'a>>,
+    sr_cond: Option<(Vec<f32>, Vec<f32>)>, // optional VoxCPM2 (scale[in_ch], bias[in_ch])
+    act: Snake1dParams,
+    transconv: CausalTransConv1d<'a>,
+    res_units: Vec<VaeResidualUnit<'a>>,
 }
 
 /// Stateful causal ring-buffer state for exact, zero-overlap-waste streaming `AudioVAE` decoding.
 pub struct AudioVaeStreamState {
     pub(super) init_dw_hist: Vec<f32>,
-    pub(super) block_prev_frames: Vec<(Vec<f32>, bool)>,
-    pub(super) res_dw_hists: Vec<Vec<Vec<f32>>>,
-    pub(super) final_conv_hist: Vec<f32>,
+    block_prev_frames: Vec<(Vec<f32>, bool)>,
+    res_dw_hists: Vec<Vec<Vec<f32>>>,
+    final_conv_hist: Vec<f32>,
     // Reusable activation scratch buffers
-    pub(super) buf_x: Vec<f32>,
-    pub(super) buf_y: Vec<f32>,
-    pub(super) buf_tmp1: Vec<f32>,
-    pub(super) buf_tmp2: Vec<f32>,
-    pub(super) w_f16_buf: Vec<u16>,
-    pub(super) w_f32_buf: Vec<f32>,
-    pub(super) a_q8_buf: Vec<i8>,
-    pub(super) a_sc_buf: Vec<f32>,
+    buf_x: Vec<f32>,
+    buf_y: Vec<f32>,
+    buf_tmp1: Vec<f32>,
+    buf_tmp2: Vec<f32>,
+    w_f16_buf: Vec<u16>,
+    w_f32_buf: Vec<f32>,
+    a_q8_buf: Vec<i8>,
+    a_sc_buf: Vec<f32>,
 }
 
 /// Zero-copy `VoxCPM 1.5` 44.1 kHz Causal `AudioVAE` Decoder (`[7, 7, 6, 3, 2]` = `1764×`).
@@ -1243,13 +1243,13 @@ impl<'a> AudioVaeDecoder<'a> {
 /// High-quality, click-free stateful streaming resampler from `44,100 Hz` -> `24,000 Hz`
 /// (ratio `147 / 80 = 1.8375`) using a 17-tap Hann-windowed low-pass sinc kernel.
 pub struct StreamingResampler {
-    pub(super) in_rate: f64,
-    pub(super) out_rate: f64,
-    pub(super) step: f64,
-    pub(super) cutoff: f64,
-    pub(super) half_taps: usize,
-    pub(super) pos: f64,
-    pub(super) history: Vec<f32>,
+    in_rate: f64,
+    out_rate: f64,
+    step: f64,
+    cutoff: f64,
+    half_taps: usize,
+    pos: f64,
+    history: Vec<f32>,
 }
 
 impl StreamingResampler {

@@ -19,21 +19,22 @@ def test_hexagon_target_table_matches_w4a16_boundary() -> None:
         assert cho.HEXAGON_TARGETS[arch].native_w4a16 is True
 
 
-def test_qnn_version_guard_blocks_known_broken_253_for_lm() -> None:
-    cho.validate_qnn_sdk_version("2.48.0 (via onnxruntime-qnn 2.4.0)", has_lm_jobs=True)
+def test_qnn_version_guard_and_mapping_block_known_broken_253() -> None:
+    assert cho.map_ort_qnn_to_sdk_version("2.4") == "2.48.0"
+    assert cho.map_ort_qnn_to_sdk_version("2.4.0") == "2.48.0"
+    assert cho.map_ort_qnn_to_sdk_version("2.9") == "2.53.0"
+    assert cho.map_ort_qnn_to_sdk_version("2.9.0") == "2.53.0"
+
+    cho.validate_qnn_sdk_version("2.48.0", has_lm_jobs=True)
     with pytest.raises(RuntimeError, match="known-broken QNN SDK"):
-        cho.validate_qnn_sdk_version("2.53.0 (via onnxruntime-qnn 2.9.0)", has_lm_jobs=True)
-    # Explicit override is allowed for upstream regression testing.
-    cho.validate_qnn_sdk_version(
-        "2.53.0 (via onnxruntime-qnn 2.9.0)",
-        has_lm_jobs=True,
-        allow_untested_qnn=True,
-    )
-    # Non-LM standalone graphs are not blocked by the m=16 LM regression guard.
-    cho.validate_qnn_sdk_version("2.53.0 (via onnxruntime-qnn 2.9.0)", has_lm_jobs=False)
+        cho.validate_qnn_sdk_version("2.53.0", has_lm_jobs=True)
+    with pytest.raises(RuntimeError, match="known-broken QNN SDK"):
+        cho.validate_qnn_sdk_version("2.53", has_lm_jobs=True)
+    cho.validate_qnn_sdk_version("2.53.0", has_lm_jobs=True, allow_untested_qnn=True)
+    cho.validate_qnn_sdk_version("2.53.0", has_lm_jobs=False)
 
 
-def test_plan_compile_jobs_weight_sharing_and_v69_guard(tmp_path: Path) -> None:
+def test_plan_compile_jobs_enforces_lm_guards_including_standalone_pf16(tmp_path: Path) -> None:
     in_dir = tmp_path / "in"
     out_dir = tmp_path / "out"
     in_dir.mkdir()
@@ -46,28 +47,110 @@ def test_plan_compile_jobs_weight_sharing_and_v69_guard(tmp_path: Path) -> None:
         in_dir,
         out_dir,
         cho.HEXAGON_TARGETS["v79"],
-        ["voxcpm2.base_lm.p0", "voxcpm2.res_lm", "voxcpm2.locdit.b1"],
+        [
+            "voxcpm2.base_lm.p0",
+            "voxcpm2.base_lm.p1.pf16",
+            "voxcpm2.res_lm",
+            "voxcpm2.locdit.b1",
+        ],
     )
-    assert [j.kind for j in jobs] == ["lm_weight_shared", "standalone", "standalone"]
+    assert [(j.subgraph, j.kind, j.is_lm) for j in jobs] == [
+        ("voxcpm2.base_lm.p0", "lm_weight_shared", True),
+        ("voxcpm2.base_lm.p1.pf16", "standalone", True),
+        ("voxcpm2.res_lm", "standalone", True),
+        ("voxcpm2.locdit.b1", "standalone", False),
+    ]
     assert len(jobs[0].outputs) == 2
     assert jobs[0].outputs[1].name == "voxcpm2.base_lm.p0.pf16.ctx.onnx"
 
-    # v69 does not support native W4A16 LM shards.
-    with pytest.raises(ValueError, match="requires native W4A16"):
-        cho.plan_compile_jobs(in_dir, out_dir, cho.HEXAGON_TARGETS["v69"], ["voxcpm2.base_lm.p0"])
+    # Both base and standalone `.pf16` LM shards are rejected on v69.
+    for sg in ("voxcpm2.base_lm.p0", "voxcpm2.base_lm.p0.pf16"):
+        with pytest.raises(ValueError, match="requires native W4A16"):
+            cho.plan_compile_jobs(in_dir, out_dir, cho.HEXAGON_TARGETS["v69"], [sg])
+
+    # Unsafe subgraph names are rejected.
+    for bad in ("", "../evil", "a/b", r"a\b", ".hidden"):
+        with pytest.raises(ValueError, match="Unsafe|Invalid"):
+            cho.plan_compile_jobs(in_dir, out_dir, cho.HEXAGON_TARGETS["v79"], [bad])
 
 
-def test_build_manifest_records_ctx_and_bin_digests(tmp_path: Path) -> None:
-    (tmp_path / "voxcpm2.res_lm.ctx.onnx").write_bytes(b"shell-m1")
-    (tmp_path / "voxcpm2.res_lm.pf16.ctx.onnx").write_bytes(b"shell-m16")
-    (tmp_path / "voxcpm2.res_lm.ctx_qnn.bin").write_bytes(b"shared-weights")
-    (tmp_path / "unrelated.txt").write_text("ignore", encoding="utf-8")
+def test_clear_previous_outputs_preserves_sibling_prefix_and_unrelated_files(tmp_path: Path) -> None:
+    in_dir = tmp_path / "in"
+    out_dir = tmp_path / "out"
+    in_dir.mkdir()
+    out_dir.mkdir()
+    (in_dir / "voxcpm2.res_lm.onnx").write_bytes(b"m1")
+    (in_dir / "voxcpm2.res_lm.pf16.onnx").write_bytes(b"m16")
+
+    jobs = cho.plan_compile_jobs(in_dir, out_dir, cho.HEXAGON_TARGETS["v79"], ["voxcpm2.res_lm"])
+    job = jobs[0]
+
+    # Files owned by job
+    owned = [
+        out_dir / "voxcpm2.res_lm.ctx.onnx",
+        out_dir / "voxcpm2.res_lm.pf16.ctx.onnx",
+        out_dir / "voxcpm2.res_lm.ctx_qnn.bin",
+    ]
+    # Sibling-prefix and unrelated files that MUST NOT be deleted
+    preserved = [
+        out_dir / "voxcpm2.res_lm.b4.ctx.onnx",
+        out_dir / "voxcpm2.res_lm.b4.ctx_qnn.bin",
+        out_dir / "voxcpm2.locdit.b1.ctx.onnx",
+    ]
+    for p in owned + preserved:
+        p.write_bytes(b"data")
+
+    removed = cho.clear_previous_outputs(out_dir, job)
+    assert {p.name for p in removed} == {p.name for p in owned}
+    for p in owned:
+        assert not p.exists()
+    for p in preserved:
+        assert p.exists()
+
+
+def test_validate_inputs_and_dirs_checks_inplace_and_all_inputs_upfront(tmp_path: Path) -> None:
+    in_dir = tmp_path / "in"
+    out_dir = tmp_path / "out"
+    in_dir.mkdir()
+    out_dir.mkdir()
+    (in_dir / "voxcpm2.locdit.b1.onnx").write_bytes(b"ok")
+
+    jobs = cho.plan_compile_jobs(
+        in_dir,
+        out_dir,
+        cho.HEXAGON_TARGETS["v79"],
+        ["voxcpm2.locdit.b1", "voxcpm2.locenc.b1"],
+    )
+    with pytest.raises(FileNotFoundError, match="voxcpm2.locenc.b1.onnx"):
+        cho.validate_inputs_and_dirs(in_dir, out_dir, jobs)
+
+    with pytest.raises(ValueError, match="in-place"):
+        cho.validate_inputs_and_dirs(in_dir, in_dir, jobs[:1])
+
+
+def test_build_manifest_scopes_strictly_to_compiled_jobs(tmp_path: Path) -> None:
+    in_dir = tmp_path / "in"
+    out_dir = tmp_path / "out"
+    in_dir.mkdir()
+    out_dir.mkdir()
+    (in_dir / "voxcpm2.res_lm.onnx").write_bytes(b"m1")
+    (in_dir / "voxcpm2.res_lm.pf16.onnx").write_bytes(b"m16")
+
+    jobs = cho.plan_compile_jobs(in_dir, out_dir, cho.HEXAGON_TARGETS["v79"], ["voxcpm2.res_lm"])
+    (out_dir / "voxcpm2.res_lm.ctx.onnx").write_bytes(b"shell-m1")
+    (out_dir / "voxcpm2.res_lm.pf16.ctx.onnx").write_bytes(b"shell-m16")
+    (out_dir / "voxcpm2.res_lm.ctx_qnn.bin").write_bytes(b"shared-weights")
+    # Stale artifact from another target/subgraph must NOT be stamped as v79.
+    (out_dir / "voxcpm2.locdit.b1.ctx.onnx").write_bytes(b"stale-v75")
+    (out_dir / "unrelated.txt").write_text("ignore", encoding="utf-8")
 
     manifest = cho.build_manifest(
-        out_dir=tmp_path,
+        out_dir=out_dir,
         target=cho.HEXAGON_TARGETS["v79"],
+        jobs=jobs,
         ort_version="1.32.0",
-        qnn_pkg_version="2.48.0",
+        ort_qnn_pkg_version="2.4.0",
+        qnn_sdk_version="2.48.0",
         ir_version=10,
     )
     names = [a["name"] for a in manifest["artifacts"]]
@@ -77,7 +160,30 @@ def test_build_manifest_records_ctx_and_bin_digests(tmp_path: Path) -> None:
         "voxcpm2.res_lm.pf16.ctx.onnx",
     ]
     assert manifest["onnx_ir_version"] == 10
+    assert manifest["onnxruntime_qnn_version"] == "2.4.0"
+    assert manifest["qnn_sdk_version"] == "2.48.0"
     assert json.loads(json.dumps(manifest))["target_arch"] == "v79"
+
+
+def test_cap_ir_version_downgrades_only_when_above_cap(tmp_path: Path) -> None:
+    onnx = pytest.importorskip("onnx")
+    from onnx import helper
+
+    def save_dummy(path: Path, ir_ver: int) -> None:
+        g = helper.make_graph([], "empty", [], [])
+        m = helper.make_model(g, ir_version=ir_ver)
+        onnx.save(m, str(path))
+
+    p_high = tmp_path / "high.ctx.onnx"
+    p_low = tmp_path / "low.ctx.onnx"
+    save_dummy(p_high, 14)
+    save_dummy(p_low, 9)
+
+    assert cho.cap_ir_version(p_high, 10) is True
+    assert onnx.load(str(p_high)).ir_version == 10
+
+    assert cho.cap_ir_version(p_low, 10) is False
+    assert onnx.load(str(p_low)).ir_version == 9
 
 
 def test_cli_dry_run_exits_zero(tmp_path: Path) -> None:

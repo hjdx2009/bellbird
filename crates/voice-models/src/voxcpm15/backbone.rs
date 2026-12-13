@@ -652,7 +652,7 @@ impl<'a> MiniCpmBackbone<'a> {
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
-pub(super) fn gqa_attend_single(
+fn gqa_attend_single(
     q_tok: &[f32],
     k_seq: &[f32],
     v_seq: &[f32],
@@ -727,7 +727,7 @@ impl BackboneKvCache {
         }
     }
 
-    pub(super) fn ensure_capacity(&mut self, needed: usize) {
+    fn ensure_capacity(&mut self, needed: usize) {
         if needed <= self.cap {
             return;
         }
@@ -740,27 +740,27 @@ impl BackboneKvCache {
     }
 
     #[inline]
-    pub(super) fn layer_mut(&mut self, layer: usize) -> (&mut [f32], &mut [f32]) {
+    fn layer_mut(&mut self, layer: usize) -> (&mut [f32], &mut [f32]) {
         (&mut self.k[layer], &mut self.v[layer])
     }
 }
 
 #[derive(Default)]
 pub(super) struct MiniCpmScratch {
-    pub(super) norm: Vec<f32>,
-    pub(super) q: Vec<f32>,
-    pub(super) k: Vec<f32>,
-    pub(super) v: Vec<f32>,
-    pub(super) attn_out: Vec<f32>,
-    pub(super) proj_out: Vec<f32>,
-    pub(super) gate: Vec<f32>,
-    pub(super) up: Vec<f32>,
-    pub(super) act: Vec<f32>,
-    pub(super) scores: Vec<f32>,
+    norm: Vec<f32>,
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    attn_out: Vec<f32>,
+    proj_out: Vec<f32>,
+    gate: Vec<f32>,
+    up: Vec<f32>,
+    act: Vec<f32>,
+    scores: Vec<f32>,
 }
 
 impl MiniCpmScratch {
-    pub(super) fn ensure(&mut self, m: usize, h: usize, q_dim: usize, kv_dim: usize, inter: usize) {
+    fn ensure(&mut self, m: usize, h: usize, q_dim: usize, kv_dim: usize, inter: usize) {
         if self.norm.len() < m * h {
             self.norm.resize(m * h, 0.0);
         }

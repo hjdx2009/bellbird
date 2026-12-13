@@ -51,6 +51,37 @@ use crate::runtime::{ModelLoadConfig, VocoderPrecision, INTER_SENTENCE_PAUSE_MS}
 use crate::text_frontend::split_sentences;
 use crate::{PcmStream, VoicePipeline};
 
+mod audio_vae;
+mod backbone;
+mod local_modules;
+mod pipeline;
+#[cfg(test)]
+mod tests;
+mod tokenizer;
+
+pub use audio_vae::{AudioVaeDecoder, AudioVaeStreamState, Snake1dParams, StreamingResampler};
+pub use backbone::LongRopeTable;
+pub use local_modules::{
+    cfg_zero_star_scale, cfm_sway_t_span, fill_deterministic_gaussian, fsq_quantize_inplace,
+    sinusoidal_pos_emb,
+};
+pub use pipeline::{VoxCpm15Pipeline, VoxCpmLoadStats};
+pub use tokenizer::VoxCpmTokenizer;
+
+#[cfg(test)]
+use std::f32::consts::PI;
+
+#[cfg(test)]
+use crate::nn::LinearWeight;
+#[cfg(test)]
+use audio_vae::{CausalTransConv1d, DepthwiseConv1d, FinalAudioConv1d, PointwiseConv1d};
+#[cfg(test)]
+use backbone::MiniCpmBlock;
+use backbone::{BackboneKvCache, BiasedLinear, MiniCpmBackbone, MiniCpmScratch};
+use local_modules::{
+    FsqLayer, LocDiTBuffers, RngState, StopPredictor, VoxCpmLocDiT, VoxCpmLocEnc,
+};
+
 pub const VOXCPM15_SAMPLE_RATE: u32 = 44_100;
 pub const VOXCPM15_AUDIO_START_TOKEN: u32 = 101;
 pub const VOXCPM15_AUDIO_END_TOKEN: u32 = 102;
@@ -389,32 +420,6 @@ impl VoxCpm15Dims {
         self.patch_size * self.hop_length
     }
 }
-
-mod audio_vae;
-mod backbone;
-mod local_modules;
-mod tokenizer;
-
-pub use audio_vae::{AudioVaeDecoder, AudioVaeStreamState, Snake1dParams, StreamingResampler};
-pub use backbone::LongRopeTable;
-pub use local_modules::{
-    cfg_zero_star_scale, cfm_sway_t_span, fill_deterministic_gaussian, fsq_quantize_inplace,
-    sinusoidal_pos_emb,
-};
-pub use tokenizer::VoxCpmTokenizer;
-
-use backbone::{BackboneKvCache, BiasedLinear, MiniCpmBackbone, MiniCpmScratch};
-use local_modules::{
-    FsqLayer, LocDiTBuffers, RngState, StopPredictor, VoxCpmLocDiT, VoxCpmLocEnc,
-};
-#[cfg(test)]
-use std::f32::consts::PI;
-#[cfg(test)]
-use audio_vae::{CausalTransConv1d, DepthwiseConv1d, FinalAudioConv1d, PointwiseConv1d};
-#[cfg(test)]
-use backbone::MiniCpmBlock;
-#[cfg(test)]
-use crate::nn::LinearWeight;
 
 // ============================================================================
 // 8. End-to-End `VoxCpm15Engine` & `VoxCpm15Pipeline` (`VoicePipeline`)
@@ -2453,8 +2458,3 @@ impl<'a> VoxCpm15Engine<'a> {
     }
 }
 
-mod pipeline;
-pub use pipeline::{VoxCpm15Pipeline, VoxCpmLoadStats};
-
-#[cfg(test)]
-mod tests;

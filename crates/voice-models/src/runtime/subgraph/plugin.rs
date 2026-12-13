@@ -497,14 +497,20 @@ impl LmBackboneSession for PluginLmSession<'_> {
         x_out: &mut [f32],
         cancel: &CancelToken,
     ) -> Result<(), TtsError> {
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
         if seq_len == 0 {
             return Ok(());
         }
-        if start_pos.saturating_add(seq_len) > self.parent.max_seq {
-            return Err(TtsError::InvalidArgument(format!(
-                "HTP base_lm prefill [{start_pos}..+{seq_len}) exceeds static KV max_seq={}",
-                self.parent.max_seq
-            )));
+        match start_pos.checked_add(seq_len) {
+            Some(end) if end <= self.parent.max_seq => {}
+            _ => {
+                return Err(TtsError::InvalidArgument(format!(
+                    "HTP base_lm prefill [{start_pos}..+{seq_len}) exceeds static KV max_seq={}",
+                    self.parent.max_seq
+                )));
+            }
         }
         let expected_h = seq_len.saturating_mul(PluginLmBackbone::HIDDEN_DIM);
         let expected_hd = seq_len.saturating_mul(PluginLmBackbone::HEAD_DIM);
@@ -588,14 +594,20 @@ impl LmBackboneSession for PluginLmSession<'_> {
         x_out: &mut [f32],
         cancel: &CancelToken,
     ) -> Result<(), TtsError> {
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
         if seq_len == 0 {
             return Ok(());
         }
-        if start_pos.saturating_add(seq_len) > self.parent.max_seq {
-            return Err(TtsError::InvalidArgument(format!(
-                "HTP res_lm prefill [{start_pos}..+{seq_len}) exceeds static KV max_seq={}",
-                self.parent.max_seq
-            )));
+        match start_pos.checked_add(seq_len) {
+            Some(end) if end <= self.parent.max_seq => {}
+            _ => {
+                return Err(TtsError::InvalidArgument(format!(
+                    "HTP res_lm prefill [{start_pos}..+{seq_len}) exceeds static KV max_seq={}",
+                    self.parent.max_seq
+                )));
+            }
         }
         let expected_h = seq_len.saturating_mul(PluginLmBackbone::HIDDEN_DIM);
         if x_in.len() != expected_h || x_out.len() != expected_h {

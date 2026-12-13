@@ -320,7 +320,7 @@ pub fn cfg_zero_star_scale(pos: &[f32], neg: &[f32]) -> f32 {
     (dot / (norm2 + 1e-8)) as f32
 }
 
-pub(super) struct TimestepMlp<'a> {
+struct TimestepMlp<'a> {
     pub(super) linear_1: BiasedLinear<'a>,
     pub(super) linear_2: BiasedLinear<'a>,
 }
@@ -357,10 +357,10 @@ impl<'a> TimestepMlp<'a> {
 
 pub(super) struct VoxCpmLocDiT<'a> {
     pub(super) in_proj: BiasedLinear<'a>,
-    pub(super) cond_proj: BiasedLinear<'a>,
+    cond_proj: BiasedLinear<'a>,
     pub(super) out_proj: BiasedLinear<'a>,
-    pub(super) time_mlp: TimestepMlp<'a>,
-    pub(super) delta_time_mlp: TimestepMlp<'a>,
+    time_mlp: TimestepMlp<'a>,
+    delta_time_mlp: TimestepMlp<'a>,
     pub(super) decoder: MiniCpmBackbone<'a>,
     pub(super) dt0_emb: Vec<f32>, // Precomputed `delta_time_mlp(sin_emb(0.0))` (non-zero!)
     pub(super) patch_size: usize,
@@ -598,15 +598,15 @@ impl<'a> VoxCpmLocDiT<'a> {
 }
 
 pub(super) struct LocDiTBuffers {
-    pub(super) sin_buf: Vec<f32>,
-    pub(super) time_tmp: Vec<f32>,
-    pub(super) t_emb: Vec<f32>,
-    pub(super) dt_emb: Vec<f32>,
-    pub(super) cond_emb: Vec<f32>,
-    pub(super) x_emb: Vec<f32>,
-    pub(super) seq: Vec<f32>,
-    pub(super) tail_hidden: Vec<f32>,
-    pub(super) vel: Vec<f32>,
+    sin_buf: Vec<f32>,
+    time_tmp: Vec<f32>,
+    t_emb: Vec<f32>,
+    dt_emb: Vec<f32>,
+    cond_emb: Vec<f32>,
+    x_emb: Vec<f32>,
+    seq: Vec<f32>,
+    tail_hidden: Vec<f32>,
+    vel: Vec<f32>,
 }
 
 impl LocDiTBuffers {
@@ -637,7 +637,7 @@ pub fn fill_deterministic_gaussian(seed: u64, scale: f32, out: &mut [f32]) {
 /// Deterministic SplitMix64 + Box-Muller Gaussian PRNG (reproducible per seed).
 pub(super) struct RngState {
     pub(super) rng: SplitMix64,
-    pub(super) spare: Option<f32>,
+    spare: Option<f32>,
 }
 
 impl RngState {
