@@ -185,32 +185,44 @@ def _assert_no_symlink_in_path(
     stop_at: Optional[Path] = None,
     label: str = "path",
 ) -> None:
-    """Reject a symlink at `path` itself and (when `stop_at` is an ancestor) any symlink component below `stop_at`."""
+    """Reject a symlink at `path` itself OR at ANY ancestor component (both inside `stop_at` and for external paths)."""
     if path is None:
         return
+    path_norm = Path(os.path.normpath(str(path)))
+    walk_root: Optional[Path] = None
+    rel_parts: Tuple[str, ...] = ()
     if stop_at is not None:
         stop_norm = Path(os.path.normpath(str(stop_at)))
-        path_norm = Path(os.path.normpath(str(path)))
         try:
             rel = path_norm.relative_to(stop_norm)
+            walk_root = stop_norm
+            rel_parts = rel.parts
         except ValueError:
-            rel = None
-        if rel is not None:
-            cur = stop_norm
-            for part in rel.parts:
-                cur = cur / part
-                try:
-                    st = os.lstat(cur)
-                except FileNotFoundError:
-                    break
-                if stat.S_ISLNK(st.st_mode):
-                    raise ValueError(f"Refusing symlink {label} component: {cur}")
+            walk_root = None
+    if walk_root is None:
+        if path_norm.is_absolute():
+            walk_root = Path(path_norm.anchor)
+            rel_parts = path_norm.parts[1:]
+        else:
+            walk_root = Path(".")
+            rel_parts = path_norm.parts
+
+    cur = walk_root
+    for part in rel_parts:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            break
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"Refusing symlink {label} component: {cur}")
+
     try:
-        st = os.lstat(path)
+        st = os.lstat(path_norm)
     except FileNotFoundError:
         return
     if stat.S_ISLNK(st.st_mode):
-        raise ValueError(f"Refusing symlink {label}: {path}")
+        raise ValueError(f"Refusing symlink {label}: {path_norm}")
 
 
 def _load_toml(path: Path) -> Dict[str, Any]:

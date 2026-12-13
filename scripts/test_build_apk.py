@@ -858,7 +858,37 @@ required_runtime_libs = ["libQnnHtp.so"]
     with pytest.raises(ValueError, match="symlink"):
         MOD.find_subgraph_artifacts([mixed_graphs], ["voxcpm2.locdit.b1"])
 
-    # 5. Legitimate relative regular paths still resolve cleanly without dereferencing symlinks
+    # 5. External path (outside REPO_ROOT) traversing a symlink parent directory MUST be rejected!
+    ext_root = tmp_path / "external_area"
+    ext_real = ext_root / "real_target"
+    ext_real.mkdir(parents=True)
+    ext_model = ext_real / "ext.qtts"
+    _make_fake_qtts(ext_model, "cd" * 16)
+    ext_graphs = ext_real / "graphs"
+    ext_graphs.mkdir()
+    (ext_graphs / "voxcpm2.locdit.b1.ctx.onnx").write_bytes(b"CTX")
+    ext_sym_parent = ext_root / "sym_parent"
+    ext_sym_parent.symlink_to(ext_real)
+
+    # Set REPO_ROOT to a sibling dir so ext_sym_parent is strictly OUTSIDE REPO_ROOT.
+    other_repo = tmp_path / "other_repo_root"
+    other_repo.mkdir()
+    monkeypatch.setattr(MOD, "REPO_ROOT", other_repo)
+    with pytest.raises(ValueError, match="symlink"):
+        MOD.resolve_plan(
+            MOD.parse_args(
+                ["--config", str(prof_toml), "--no-local-config", "--model", str(ext_sym_parent / "ext.qtts")]
+            )
+        )
+    with pytest.raises(ValueError, match="symlink"):
+        MOD.resolve_plan(
+            MOD.parse_args(
+                ["--config", str(prof_toml), "--no-local-config", "--graph-dir", str(ext_sym_parent / "graphs")]
+            )
+        )
+
+    # 6. Legitimate relative regular paths still resolve cleanly without dereferencing symlinks
+    monkeypatch.setattr(MOD, "REPO_ROOT", tmp_path)
     ok_plan = MOD.resolve_plan(
         MOD.parse_args(
             ["--config", str(prof_toml), "--no-local-config", "--graph-dir", "real_graphs"]
@@ -866,4 +896,3 @@ required_runtime_libs = ["libQnnHtp.so"]
     )
     assert ok_plan.graph_dirs == [real_graphs]
     assert ok_plan.model_qtts == real_qtts
-

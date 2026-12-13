@@ -705,7 +705,6 @@ object EngineBridge {
     }
 
     private fun tryInitFromAssetManager(
-        appCtx: Context,
         assets: AssetManager,
         assetName: String,
         sourceLabel: String,
@@ -721,12 +720,7 @@ object EngineBridge {
                 )
             }
             if (status == STATUS_OK) {
-                initialized = true
-                activeModelName = assetName
-                lastInitError = null
-                cachedVoices = parseVoicesJson(nativeListVoicesJson())
-                registerThermalObserver(appCtx)
-                Log.i(TAG, "Bellbird native engine initialized from $sourceLabel: $assetName")
+                Log.i(TAG, "Bellbird native engine opened from $sourceLabel: $assetName")
                 null
             } else {
                 val err = "模型加载失败（$sourceLabel / $assetName，错误码 $status）"
@@ -888,7 +882,6 @@ object EngineBridge {
                     when (val payload = source.payload) {
                         is ModelSourcePayload.AssetPayload -> {
                             tryInitFromAssetManager(
-                                appCtx = appCtx,
                                 assets = payload.assets,
                                 assetName = modelName,
                                 sourceLabel = source.sourceLabel,
@@ -902,12 +895,7 @@ object EngineBridge {
                             } else {
                                 val status = nativeInitFromPath(modelFile.absolutePath, cacheDir)
                                 if (status == STATUS_OK) {
-                                    initialized = true
-                                    activeModelName = modelFile.name
-                                    lastInitError = null
-                                    cachedVoices = parseVoicesJson(nativeListVoicesJson())
-                                    registerThermalObserver(appCtx)
-                                    Log.i(TAG, "Bellbird native engine initialized from local file: ${modelFile.absolutePath}")
+                                    Log.i(TAG, "Bellbird native engine opened from local file: ${modelFile.absolutePath}")
                                     null
                                 } else {
                                     val err = "本地模型加载失败（${modelFile.name}，错误码 $status）"
@@ -919,7 +907,7 @@ object EngineBridge {
                     }
                 },
                 onFirstError = { err -> firstFailure = err },
-                onModelOpened = { source, _ ->
+                onModelOpened = { source, modelName ->
                     // Seed bundled built-in voice anchors ONLY from the winning source, then re-call
                     // nativeSetVoicesDir so the initialized engine immediately loads any newly seeded
                     // `.bbvoice` anchors while preserving pre-existing user anchors.
@@ -934,11 +922,17 @@ object EngineBridge {
                         if (reloadStatus != STATUS_OK) {
                             Log.w(TAG, "Failed to reload custom voices dir after anchor seeding: status=$reloadStatus")
                         }
-                        cachedVoices = parseVoicesJson(nativeListVoicesJson())
                     }
+                    // Finalize ALL published engine metadata BEFORE releasing `@Volatile initialized = true`.
+                    activeModelName = modelName
+                    lastInitError = null
+                    cachedVoices = parseVoicesJson(nativeListVoicesJson())
+                    registerThermalObserver(appCtx)
                     if (source.sourceKey.isNotEmpty()) {
                         VoicePreferences.setLastModelSourceKey(appCtx, source.sourceKey)
                     }
+                    initialized = true
+                    Log.i(TAG, "Bellbird native engine initialized from ${source.sourceLabel}: $modelName")
                 },
             )
 

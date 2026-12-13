@@ -959,4 +959,115 @@ class AccelAssetStagingTest {
             cache.deleteRecursively()
         }
     }
+
+    @Test
+    fun duplicateJsonKeysAndLeadingZeroOrStringSchemaVersionFailClosedAndRevokeActiveGeneration() {
+        val cache = newTempDir("bellbird_accel_strict_json_")
+        try {
+            val goodBytes = "GOOD".toByteArray()
+            val wrongBytes = "WRNG".toByteArray()
+            val goodSha = sha256(goodBytes)
+            val wrongSha = sha256(wrongBytes)
+            val assets = mapOf("qnn" to listOf("g.onnx", ACCEL_BUNDLE_MANIFEST_NAME))
+
+            fun seedValidActiveGeneration() {
+                val validManifest = buildValidBundleManifestJson(
+                    backend = "qnn",
+                    filesBySubgraph = mapOf("sg" to mapOf("g.onnx" to goodSha)),
+                )
+                val payloads = mapOf(
+                    ("qnn" to "g.onnx") to goodBytes,
+                    ("qnn" to ACCEL_BUNDLE_MANIFEST_NAME) to validManifest,
+                )
+                val plan = resolveAccelContentStampAndDigests(assets, { validManifest }, fallbackStamp = "1:100")
+                assertFalse(plan.hasInvalidManifest)
+                assertTrue(
+                    syncAccelAssets(
+                        cacheDir = cache,
+                        currentStamp = plan.stamp,
+                        backendAssets = assets,
+                        expectedLength = { b, n -> payloads.getValue(b to n).size.toLong() },
+                        copyAsset = { b, n, tmp -> tmp.writeBytes(payloads.getValue(b to n)) },
+                        expectedDigests = plan.expectedDigestsByBackend,
+                        invalidManifestBackends = plan.invalidBackends,
+                    ),
+                )
+                assertTrue("valid generation must publish top-level manifest", File(cache, ".accel_staged_manifest").isFile)
+            }
+
+            // 1. Duplicate key inside `files` (`"g.onnx": SHA(GOOD), "g.onnx": SHA(WRNG)` with WRNG bytes)
+            //    MUST fail closed, revoke `.accel_staged_manifest`, and route to `cpu_fallback`!
+            seedValidActiveGeneration()
+            val dupFilesManifest = (
+                "{\"schema_version\":1,\"backend_id\":\"qnn\"," +
+                    "\"files\":{\"g.onnx\":\"$goodSha\",\"g.onnx\":\"$wrongSha\"}}"
+                ).toByteArray(Charsets.UTF_8)
+            val dupPlan = resolveAccelContentStampAndDigests(assets, { dupFilesManifest }, fallbackStamp = "2:200")
+            assertTrue("duplicate key in files must be rejected", dupPlan.hasInvalidManifest)
+            val dupSync = syncAccelAssets(
+                cacheDir = cache,
+                currentStamp = dupPlan.stamp,
+                backendAssets = assets,
+                expectedLength = { _, n -> if (n == "g.onnx") wrongBytes.size.toLong() else dupFilesManifest.size.toLong() },
+                copyAsset = { _, _, _ -> throw AssertionError("duplicate-key manifest must fail closed before copying") },
+                expectedDigests = dupPlan.expectedDigestsByBackend,
+                invalidManifestBackends = dupPlan.invalidBackends,
+            )
+            assertFalse("duplicate files key MUST fail closed (sync=false)", dupSync)
+            assertFalse("top-level .accel_staged_manifest MUST be revoked", File(cache, ".accel_staged_manifest").exists())
+            val dupFb = resolveEffectiveCacheDir(cache, dupSync)
+            assertEquals("cpu_fallback", dupFb.name)
+            assertFalse(File(dupFb, ".accel_staged_manifest").exists())
+
+            // 2. Leading-zero JSON number (`"schema_version": 01`) with GOOD bytes
+            //    MUST fail closed, revoke `.accel_staged_manifest`, and route to `cpu_fallback`!
+            seedValidActiveGeneration()
+            val leadingZeroManifest = (
+                "{\"schema_version\":01,\"backend_id\":\"qnn\",\"files\":{\"g.onnx\":\"$goodSha\"}}"
+                ).toByteArray(Charsets.UTF_8)
+            val lzPlan = resolveAccelContentStampAndDigests(assets, { leadingZeroManifest }, fallbackStamp = "3:300")
+            assertTrue("leading-zero schema_version 01 must be rejected", lzPlan.hasInvalidManifest)
+            val lzSync = syncAccelAssets(
+                cacheDir = cache,
+                currentStamp = lzPlan.stamp,
+                backendAssets = assets,
+                expectedLength = { _, n -> if (n == "g.onnx") goodBytes.size.toLong() else leadingZeroManifest.size.toLong() },
+                copyAsset = { _, _, _ -> throw AssertionError("leading-zero manifest must fail closed before copying") },
+                expectedDigests = lzPlan.expectedDigestsByBackend,
+                invalidManifestBackends = lzPlan.invalidBackends,
+            )
+            assertFalse("schema_version: 01 MUST fail closed (sync=false)", lzSync)
+            assertFalse("top-level .accel_staged_manifest MUST be revoked", File(cache, ".accel_staged_manifest").exists())
+            val lzFb = resolveEffectiveCacheDir(cache, lzSync)
+            assertEquals("cpu_fallback", lzFb.name)
+            assertFalse(File(lzFb, ".accel_staged_manifest").exists())
+
+            // 3. String `"schema_version": "1"` and duplicate root/subgraph keys MUST also be rejected.
+            val strVerManifest = (
+                "{\"schema_version\":\"1\",\"backend_id\":\"qnn\",\"files\":{\"g.onnx\":\"$goodSha\"}}"
+                ).toByteArray(Charsets.UTF_8)
+            assertTrue(
+                "string schema_version \"1\" must be rejected",
+                resolveAccelContentStampAndDigests(assets, { strVerManifest }, fallbackStamp = "4:400").hasInvalidManifest,
+            )
+            val dupRootManifest = (
+                "{\"schema_version\":1,\"schema_version\":1,\"backend_id\":\"qnn\",\"files\":{\"g.onnx\":\"$goodSha\"}}"
+                ).toByteArray(Charsets.UTF_8)
+            assertTrue(
+                "duplicate root key must be rejected",
+                resolveAccelContentStampAndDigests(assets, { dupRootManifest }, fallbackStamp = "5:500").hasInvalidManifest,
+            )
+            val dupSubgraphManifest = (
+                "{\"schema_version\":1,\"backend_id\":\"qnn\",\"subgraphs\":{" +
+                    "\"sg\":{\"files\":{\"g.onnx\":\"$goodSha\"}}," +
+                    "\"sg\":{\"files\":{\"g.onnx\":\"$goodSha\"}}}}"
+                ).toByteArray(Charsets.UTF_8)
+            assertTrue(
+                "duplicate subgraph key must be rejected",
+                resolveAccelContentStampAndDigests(assets, { dupSubgraphManifest }, fallbackStamp = "6:600").hasInvalidManifest,
+            )
+        } finally {
+            cache.deleteRecursively()
+        }
+    }
 }
