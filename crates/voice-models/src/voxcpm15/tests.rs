@@ -741,3 +741,37 @@ fn voxcpm_loc_enc_batch_matches_single_lane() {
         "encode_patches_batch diverged from single-lane: max_diff={max_diff}"
     );
 }
+
+#[test]
+fn tokenizer_after_control_omits_leading_sp_and_prefix_hash_tracks_control_tokens() {
+    let json = r#"{
+        "added_tokens": [{"id": 0, "content": "<unk>", "special": true}],
+        "model": {
+            "type": "BPE",
+            "unk_token": "<unk>",
+            "byte_fallback": true,
+            "fuse_unk": true,
+            "vocab": {
+                "<unk>": 0, "▁": 10, "(": 30, ")": 31, "▁(": 32,
+                "快": 33, "你": 11, "好": 12, "▁你": 13
+            },
+            "merges": ["▁ (", "▁ 你"]
+        }
+    }"#;
+    let tok = VoxCpmTokenizer::from_json_bytes(json.as_bytes()).expect("parse tokenizer");
+    let full = tok.encode("(快)你好");
+    let mut split = tok.encode("(快)");
+    let (after, after_len) = tok.encode_tts_prompt_after_control("你好");
+    assert_eq!(after.last().copied(), Some(VOXCPM15_AUDIO_START_TOKEN));
+    assert_eq!(after_len, after.len() - 1);
+    split.extend_from_slice(&after[..after_len]);
+    assert_eq!(split, full);
+
+    let ref_patches = vec![vec![0.25f32, -0.5, 0.75]];
+    let h_none = hash_ref_audio_prefix(&ref_patches, &[]);
+    let h_fast = hash_ref_audio_prefix(&ref_patches, &[32, 33, 31]);
+    let h_slow = hash_ref_audio_prefix(&ref_patches, &[32, 11, 31]);
+    assert_ne!(h_none, h_fast);
+    assert_ne!(h_fast, h_slow);
+    assert_eq!(h_fast, hash_ref_audio_prefix(&ref_patches, &[32, 33, 31]));
+}

@@ -17,6 +17,7 @@ use voice_models::qtts_format::{ModelArch, QttsContainer};
 use voice_models::qwen3_tts::Qwen3TtsPipeline;
 #[cfg(feature = "kleidiai-backend")]
 use voice_models::voxcpm15::VoxCpm15Pipeline;
+use voice_models::style::{builtin_style_presets, StylePreset};
 use voice_models::{PcmStream, VoicePipeline};
 
 /// Opaque Pull-mode stream handle exposed across the contract boundary.
@@ -184,14 +185,35 @@ pub fn list_voices() -> Vec<VoiceInfo> {
     }
 }
 
+/// Curated built-in speaking style / pace presets (Single Source of Truth).
+pub fn list_style_presets() -> &'static [StylePreset] {
+    builtin_style_presets()
+}
+
+/// Whether the currently initialized pipeline natively supports semantic style/pace control prompts.
+pub fn supports_style_control() -> bool {
+    current_engine().is_ok_and(|eng| eng.pipeline.supports_style_control())
+}
+
 /// API #3: Open a non-blocking Pull-mode synthesis stream.
 pub fn synthesize_stream(
     req: SynthesisRequest,
     cancel: CancelToken,
 ) -> Result<StreamHandle, TtsError> {
+    synthesize_stream_with_control(req, None, cancel)
+}
+
+/// Open a non-blocking Pull-mode synthesis stream with an optional semantic style/pace control prompt.
+pub fn synthesize_stream_with_control(
+    req: SynthesisRequest,
+    control_prompt: Option<String>,
+    cancel: CancelToken,
+) -> Result<StreamHandle, TtsError> {
     let eng = current_engine()?;
     let thermal = ThermalLevel::from(eng.thermal.load(Ordering::Acquire));
-    let stream = eng.pipeline.synthesize_stream(req, cancel, thermal)?;
+    let stream = eng
+        .pipeline
+        .synthesize_stream_with_control(req, control_prompt, cancel, thermal)?;
     Ok(StreamHandle { inner: stream })
 }
 

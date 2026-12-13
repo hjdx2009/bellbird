@@ -39,9 +39,10 @@ class PreviewPlayer(
     fun start(
         voiceId: String,
         text: String,
-        speechRate: Float,
+        speechRate: Float = 1.0f,
         startProgress: Double = 0.0,
         requestId: Long = 0L,
+        controlPromptOverride: String? = null,
     ) {
         stop(emitIdle = false)
         val myGen = generation.incrementAndGet()
@@ -109,13 +110,35 @@ class PreviewPlayer(
             }
 
             try {
-                streamHandle = EngineBridge.nativeSynthesizeStream(
-                    sliceText,
-                    voiceId,
-                    rate,
-                    cancelToken,
-                    statusBuf,
-                )
+                val supportsStyleControl = EngineBridge.supportsStyleControl(context)
+                streamHandle = if (supportsStyleControl) {
+                    val effectivePrompt = if (controlPromptOverride != null) {
+                        VoicePreferences.sanitizeControlPrompt(controlPromptOverride)
+                            .takeIf { it.isNotEmpty() }
+                    } else {
+                        VoicePreferences.resolveActiveControlPrompt(
+                            context,
+                            EngineBridge.listBuiltinStylePresets(),
+                        )
+                    }
+                    // No WSOLA stacking when native style control is active.
+                    EngineBridge.nativeSynthesizeStreamWithControl(
+                        sliceText,
+                        voiceId,
+                        1.0f,
+                        effectivePrompt,
+                        cancelToken,
+                        statusBuf,
+                    )
+                } else {
+                    EngineBridge.nativeSynthesizeStream(
+                        sliceText,
+                        voiceId,
+                        rate,
+                        cancelToken,
+                        statusBuf,
+                    )
+                }
                 if (streamHandle == 0L || statusBuf[0] != EngineBridge.STATUS_OK) {
                     Log.w(TAG, "Preview synthesize failed: status=${statusBuf[0]}")
                     return@Thread

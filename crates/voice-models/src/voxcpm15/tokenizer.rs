@@ -354,7 +354,17 @@ impl VoxCpmTokenizer {
 
     /// Encode text with VoxCPM's `mask_multichar_chinese_tokens` post-pass (no BOS `<s>`).
     pub fn encode(&self, text: &str) -> Vec<u32> {
-        let base_ids = self.encode_base(text);
+        self.encode_with_leading_space(text, true)
+    }
+
+    fn encode_with_leading_space(&self, text: &str, prepend_sp: bool) -> Vec<u32> {
+        let base_ids = if prepend_sp {
+            self.encode_base(text)
+        } else {
+            let mut out = Vec::new();
+            self.encode_bpe_segment(text, false, &mut out);
+            out
+        };
         let mut out = Vec::with_capacity(base_ids.len() * 2);
         for id in base_ids {
             if let Some(split) = self.multichar_chinese_split.get(&id) {
@@ -371,6 +381,16 @@ impl VoxCpmTokenizer {
     pub fn encode_tts_prompt(&self, raw_text: &str) -> (Vec<u32>, usize) {
         let norm = Self::normalize_input_text(raw_text);
         let mut tokens = self.encode(&norm);
+        let text_len = tokens.len();
+        tokens.push(VOXCPM15_AUDIO_START_TOKEN);
+        (tokens, text_len)
+    }
+
+    /// Normalize and encode text directly following a cached `({control})` prefix tag without
+    /// inserting SentencePiece's leading `▁`, matching official `f"({control}){text}"` encoding.
+    pub fn encode_tts_prompt_after_control(&self, raw_text: &str) -> (Vec<u32>, usize) {
+        let norm = Self::normalize_input_text(raw_text);
+        let mut tokens = self.encode_with_leading_space(&norm, false);
         let text_len = tokens.len();
         tokens.push(VOXCPM15_AUDIO_START_TOKEN);
         (tokens, text_len)

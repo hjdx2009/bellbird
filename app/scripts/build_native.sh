@@ -43,6 +43,12 @@ echo "==> [2/2] Building C JNI bridge libvoice_jni.so (aarch64-linux-android, 16
 echo "==> Verifying 16KB alignment and symbols..."
 "$READELF" -lW "$JNILIBS_DIR/libvoice_jni.so" | grep -E "LOAD|Align"
 "$READELF" --dyn-syms -W "$JNILIBS_DIR/libvoice_jni.so" | grep "Java_io_bellbird_tts_EngineBridge_" | awk '{print $NF}' | sort
-"$TOOLCHAIN/llvm-nm" -D --defined-only "$JNILIBS_DIR/libvoice_jni.so" |
-  awk '{print $3}' | grep -x 'Java_io_bellbird_tts_EngineBridge_nativeEnableAudiobookBuffer'
+for jni_sym in \
+  Java_io_bellbird_tts_EngineBridge_nativeEnableAudiobookBuffer \
+  Java_io_bellbird_tts_EngineBridge_nativeListStylePresetsJson \
+  Java_io_bellbird_tts_EngineBridge_nativeSupportsStyleControl \
+  Java_io_bellbird_tts_EngineBridge_nativeSynthesizeStreamWithControl; do
+  "$TOOLCHAIN/llvm-nm" -D --defined-only "$JNILIBS_DIR/libvoice_jni.so" |
+    awk '{print $3}' | grep -x "$jni_sym"
+done
 ls -lh "$JNILIBS_DIR"

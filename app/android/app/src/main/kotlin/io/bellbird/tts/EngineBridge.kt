@@ -16,6 +16,22 @@ data class VoiceEntry(
     val previewText: String,
 )
 
+data class StylePresetEntry(
+    val id: String,
+    val displayName: String,
+    val controlPrompt: String,
+    val description: String = "",
+    val isCustom: Boolean = false,
+) {
+    fun toMap(): Map<String, Any> = mapOf(
+        "id" to id,
+        "displayName" to displayName,
+        "controlPrompt" to controlPrompt,
+        "description" to description,
+        "isCustom" to isCustom,
+    )
+}
+
 /**
  * Singleton JNI bridge to the frozen 6-API Rust C-ABI (`libvoice_engine.so` via `libvoice_jni.so`).
  * Shared by both pure-native `BellbirdTtsService` (background, zero Flutter Engine) and foreground UI preview.
@@ -66,6 +82,12 @@ object EngineBridge {
     external fun nativeListVoicesJson(): String
 
     @JvmStatic
+    external fun nativeListStylePresetsJson(): String
+
+    @JvmStatic
+    external fun nativeSupportsStyleControl(): Boolean
+
+    @JvmStatic
     external fun nativeCancelTokenNew(): Long
 
     @JvmStatic
@@ -79,6 +101,16 @@ object EngineBridge {
         text: String,
         voiceId: String,
         speechRate: Float,
+        cancelTokenPtr: Long,
+        outStatus: IntArray,
+    ): Long
+
+    @JvmStatic
+    external fun nativeSynthesizeStreamWithControl(
+        text: String,
+        voiceId: String,
+        speechRate: Float,
+        controlPrompt: String?,
         cancelTokenPtr: Long,
         outStatus: IntArray,
     ): Long
@@ -269,7 +301,40 @@ object EngineBridge {
             "ready" to initialized,
             "modelName" to activeModelName,
             "error" to lastInitError,
+            "supportsStyleControl" to (initialized && nativeSupportsStyleControl()),
         )
+    }
+
+    fun supportsStyleControl(context: Context): Boolean {
+        if (!ensureInitialized(context)) return false
+        return nativeSupportsStyleControl()
+    }
+
+    fun listBuiltinStylePresetsJson(): String = nativeListStylePresetsJson()
+
+    fun listBuiltinStylePresets(): List<StylePresetEntry> {
+        val raw = listBuiltinStylePresetsJson()
+        val result = mutableListOf<StylePresetEntry>()
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                val id = obj.optString("id").trim()
+                if (id.isEmpty()) continue
+                result.add(
+                    StylePresetEntry(
+                        id = id,
+                        displayName = obj.optString("display_name", id),
+                        controlPrompt = obj.optString("control_prompt", ""),
+                        description = obj.optString("description", ""),
+                        isCustom = false,
+                    )
+                )
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to parse style presets JSON: ${e.message}")
+        }
+        return result
     }
 
     fun listVoicesJson(context: Context): String {

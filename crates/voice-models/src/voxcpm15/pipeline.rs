@@ -195,9 +195,23 @@ impl VoicePipeline for VoxCpm15Pipeline {
         self.voices.clone()
     }
 
+    fn supports_style_control(&self) -> bool {
+        self.load_stats.dims.is_v2
+    }
+
     fn synthesize_stream(
         &self,
         req: SynthesisRequest,
+        cancel: CancelToken,
+        thermal: ThermalLevel,
+    ) -> Result<Box<dyn PcmStream>, TtsError> {
+        self.synthesize_stream_with_control(req, None, cancel, thermal)
+    }
+
+    fn synthesize_stream_with_control(
+        &self,
+        req: SynthesisRequest,
+        control_prompt: Option<String>,
         cancel: CancelToken,
         thermal: ThermalLevel,
     ) -> Result<Box<dyn PcmStream>, TtsError> {
@@ -209,6 +223,13 @@ impl VoicePipeline for VoxCpm15Pipeline {
             return Err(TtsError::InvalidArgument("text must not be empty".into()));
         }
 
+        let style_control = if self.load_stats.dims.is_v2 {
+            control_prompt
+                .as_deref()
+                .and_then(crate::style::sanitize_control_prompt)
+        } else {
+            None
+        };
         let speech_rate = req.clamped_rate();
         let voice_id = req.voice_id;
         if !self.voices.iter().any(|voice| voice.voice_id == voice_id) {
@@ -570,6 +591,14 @@ impl VoicePipeline for VoxCpm15Pipeline {
                             seed: 42u64.wrapping_add(s_idx as u64),
                             prompt: active_prompt.clone(),
                             perf_hint,
+                            // Apply style control only once the voice anchor is locked so switching
+                            // presets modulates pace/tone on the same speaker instead of drawing a
+                            // different random cold-start speaker.
+                            style_control: if active_prompt.is_some() {
+                                style_control.clone()
+                            } else {
+                                None
+                            },
                             ..Default::default()
                         };
                         let mut captured_patches: Vec<Vec<f32>> = Vec::new();

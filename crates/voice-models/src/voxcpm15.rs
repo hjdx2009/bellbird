@@ -442,8 +442,9 @@ pub struct VoxCpmVoicePrompt {
     pub cached_feat_embeds: Option<Vec<f32>>,
 }
 
-/// Deterministic FNV-1a 64-bit fingerprint over reference audio patch latents for HTP KV prefix caching.
-fn hash_ref_audio_patches(patches: &[Vec<f32>]) -> u64 {
+/// Deterministic FNV-1a 64-bit fingerprint over reference audio patches + optional style control
+/// tokens for in-place HTP LM KV prefix caching.
+fn hash_ref_audio_prefix(patches: &[Vec<f32>], control_tokens: &[u32]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     let mix = |h: &mut u64, bytes: &[u8]| {
         for &b in bytes {
@@ -457,6 +458,10 @@ fn hash_ref_audio_patches(patches: &[Vec<f32>]) -> u64 {
         for &v in p {
             mix(&mut h, &v.to_bits().to_le_bytes());
         }
+    }
+    mix(&mut h, &(control_tokens.len() as u64).to_le_bytes());
+    for &tok in control_tokens {
+        mix(&mut h, &tok.to_le_bytes());
     }
     h
 }
@@ -506,6 +511,11 @@ pub struct VoxCpmGenerateConfig {
     /// On VoxCPM2, use native reference-only isolation `[103, ref_audio, 104, target_text, 101]`
     /// combined with in-place persistent HTP LM KV prefix caching across utterances.
     pub use_ref_audio_prefix_cache: bool,
+    /// Optional semantic style/pace control instruction (e.g. `"语速很快，紧凑利落"`).
+    /// Sanitized and formatted as `({control})` inside the cached KV prefix
+    /// `[103, ref_audio, 104, control_tokens...]` on VoxCPM2 for 0 extra warm prefill latency.
+    /// Ignored on VoxCPM 1.5 and when `prompt` is `None`.
+    pub style_control: Option<String>,
 }
 
 impl Default for VoxCpmGenerateConfig {
@@ -525,6 +535,7 @@ impl Default for VoxCpmGenerateConfig {
             perf_hint: PerfHint::Sustained,
             prompt: None,
             use_ref_audio_prefix_cache: true,
+            style_control: None,
         }
     }
 }
@@ -1061,12 +1072,25 @@ impl<'a> VoxCpm15Engine<'a> {
         let pd = self.dims.patch_size * self.dims.feat_dim;
         let kv_dim = self.dims.num_kv_heads * self.dims.head_dim;
 
-        let (target_tokens, target_text_len) = self.tokenizer.encode_tts_prompt(sentence);
+        let control_tokens: Vec<u32> = cfg
+            .style_control
+            .as_deref()
+            .and_then(crate::style::format_voxcpm2_control_tag)
+            .map(|tag| {
+                let norm_ctrl = VoxCpmTokenizer::normalize_input_text(&tag);
+                self.tokenizer.encode(&norm_ctrl)
+            })
+            .unwrap_or_default();
+        let (target_tokens, target_text_len) = if control_tokens.is_empty() {
+            self.tokenizer.encode_tts_prompt(sentence)
+        } else {
+            self.tokenizer.encode_tts_prompt_after_control(sentence)
+        };
         if target_tokens.is_empty() {
             return Ok(None);
         }
         let ref_len = pr.prompt_patches.len().min(VOXCPM2_REF_PREFIX_MAX_PATCHES);
-        let prefix_len = ref_len + 2; // 103 + ref_len + 104
+        let prefix_len = ref_len + 2 + control_tokens.len(); // 103 + ref_len + 104 + control_tokens
         let prefill_len = prefix_len + target_tokens.len();
 
         let effective_max_len = {
@@ -1104,7 +1128,7 @@ impl<'a> VoxCpm15Engine<'a> {
             1.0f32
         };
         let prefix_cond = vec![0.0f32; pd];
-        let prefix_hash = hash_ref_audio_patches(&pr.prompt_patches[..ref_len]);
+        let prefix_hash = hash_ref_audio_prefix(&pr.prompt_patches[..ref_len], &control_tokens);
         let prefix_hit = ext_lm
             .as_deref()
             .is_some_and(|lm| lm.has_cached_prefix(prefix_hash, prefix_len));
@@ -1225,6 +1249,14 @@ impl<'a> VoxCpm15Engine<'a> {
             scale_emb,
             &mut hidden[(1 + ref_len) * h..(2 + ref_len) * h],
         );
+        for (idx, &tok) in control_tokens.iter().enumerate() {
+            let pos_idx = (2 + ref_len) + idx;
+            self.embed_tokens.lookup_scaled(
+                tok as usize,
+                scale_emb,
+                &mut hidden[pos_idx * h..(pos_idx + 1) * h],
+            );
+        }
         for (idx, &tok) in target_tokens.iter().enumerate() {
             let pos_idx = prefix_len + idx;
             self.embed_tokens.lookup_scaled(

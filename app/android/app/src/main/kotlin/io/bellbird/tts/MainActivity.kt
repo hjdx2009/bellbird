@@ -78,6 +78,84 @@ class MainActivity : FlutterActivity() {
                         VoicePreferences.setSpeechRate(applicationContext, rate)
                         result.success(null)
                     }
+                    "listStylePresets" -> {
+                        Thread({
+                            val supported = EngineBridge.supportsStyleControl(applicationContext)
+                            val builtins = EngineBridge.listBuiltinStylePresets()
+                            val all = VoicePreferences.listAllStylePresets(applicationContext, builtins)
+                            val savedActiveId = VoicePreferences.getDefaultStylePresetId(applicationContext)
+                            val activeId = if (all.any { it.id == savedActiveId }) {
+                                savedActiveId
+                            } else {
+                                VoicePreferences.DEFAULT_STYLE_PRESET_ID
+                            }
+                            val payload = mapOf(
+                                "supported" to supported,
+                                "activePresetId" to activeId,
+                                "presets" to all.map { it.toMap() },
+                            )
+                            runOnUiThread { result.success(payload) }
+                        }, "BellbirdListStylePresets").start()
+                    }
+                    "getDefaultStylePresetId" -> {
+                        result.success(VoicePreferences.getDefaultStylePresetId(applicationContext))
+                    }
+                    "setDefaultStylePresetId" -> {
+                        val presetId = call.argument<String>("presetId")?.trim().orEmpty()
+                        if (presetId.isEmpty()) {
+                            result.error("INVALID_ARG", "presetId must not be empty", null)
+                        } else {
+                            Thread({
+                                val builtins = EngineBridge.listBuiltinStylePresets()
+                                val exists = VoicePreferences
+                                    .listAllStylePresets(applicationContext, builtins)
+                                    .any { it.id == presetId }
+                                runOnUiThread {
+                                    if (exists) {
+                                        VoicePreferences.setDefaultStylePresetId(applicationContext, presetId)
+                                        result.success(presetId)
+                                    } else {
+                                        result.error("UNKNOWN_PRESET", "Unknown style preset: $presetId", null)
+                                    }
+                                }
+                            }, "BellbirdSetStylePreset").start()
+                        }
+                    }
+                    "saveCustomStylePreset" -> {
+                        val displayName = call.argument<String>("displayName").orEmpty()
+                        val controlPrompt = call.argument<String>("controlPrompt").orEmpty()
+                        val description = call.argument<String>("description").orEmpty()
+                        val id = call.argument<String>("id")
+                        val setAsDefault = call.argument<Boolean>("setAsDefault") == true
+                        Thread({
+                            val builtinIds = EngineBridge.listBuiltinStylePresets().mapTo(HashSet()) { it.id }
+                            val saved = VoicePreferences.saveCustomStylePreset(
+                                context = applicationContext,
+                                displayName = displayName,
+                                controlPrompt = controlPrompt,
+                                description = description,
+                                id = id,
+                                builtinIds = builtinIds,
+                                setAsDefault = setAsDefault,
+                            )
+                            runOnUiThread {
+                                if (saved != null) {
+                                    result.success(saved.toMap())
+                                } else {
+                                    result.error("INVALID_ARG", "controlPrompt is empty or id collides with built-in preset", null)
+                                }
+                            }
+                        }, "BellbirdSaveStylePreset").start()
+                    }
+                    "deleteCustomStylePreset" -> {
+                        val presetId = call.argument<String>("presetId")?.trim().orEmpty()
+                        val removed = if (presetId.isNotEmpty()) {
+                            VoicePreferences.deleteCustomStylePreset(applicationContext, presetId)
+                        } else {
+                            false
+                        }
+                        result.success(removed)
+                    }
                     "openTtsSettings" -> {
                         val general = call.argument<Boolean>("general") == true
                         val destination = if (general) Settings.ACTION_SETTINGS else "com.android.settings.TTS_SETTINGS"
@@ -99,8 +177,40 @@ class MainActivity : FlutterActivity() {
                         val rate = call.argument<Double>("speechRate")?.toFloat() ?: 1.0f
                         val startProgress = call.argument<Double>("startProgress") ?: 0.0
                         val requestId = call.argument<Number>("requestId")?.toLong() ?: 0L
-                        previewPlayer.start(voiceId, text, rate, startProgress, requestId)
-                        result.success(null)
+                        val explicitPrompt = call.argument<String>("controlPrompt")
+                        val presetId = call.argument<String>("stylePresetId")?.trim()
+                        if (explicitPrompt != null || presetId.isNullOrEmpty()) {
+                            previewPlayer.start(
+                                voiceId = voiceId,
+                                text = text,
+                                speechRate = rate,
+                                startProgress = startProgress,
+                                requestId = requestId,
+                                controlPromptOverride = explicitPrompt,
+                            )
+                            result.success(null)
+                        } else {
+                            Thread({
+                                val resolved = VoicePreferences.resolveControlPromptById(
+                                    applicationContext,
+                                    presetId,
+                                    EngineBridge.listBuiltinStylePresets(),
+                                ) ?: ""
+                                runOnUiThread {
+                                    if (!isFinishing && !isDestroyed) {
+                                        previewPlayer.start(
+                                            voiceId = voiceId,
+                                            text = text,
+                                            speechRate = rate,
+                                            startProgress = startProgress,
+                                            requestId = requestId,
+                                            controlPromptOverride = resolved,
+                                        )
+                                    }
+                                    result.success(null)
+                                }
+                            }, "BellbirdResolvePreviewPreset").start()
+                        }
                     }
                     "stopPreview" -> {
                         previewPlayer.stop(emitIdle = true)
