@@ -37,18 +37,16 @@ Bellbird 是免费开源的 Android 离线 AI 朗读引擎，**当前聚焦于 2
 
 ---
 
-## 真机语音效果与 NPU 性能实测（VoxCPM2 2.0B · 48 kHz）
+## 关键真机数据（小米 15 · VoxCPM2 2.0B · 48 kHz）
 
-以下均为**拔电真机实测**（含电池库仑计整机功耗核算与 **SenseVoice-Small 零脑补盲测**；RTF 越低越快，`< 1.0` 即快于实时播放）：
+| 指标 | 拔电真机实测结果 |
+| :--- | :--- |
+| **速度与首包** | Full-NPU `B=1` **`1.60×` 实时**（**`232 ms`** 首包）· `B=4` 合批 **`2.67×` 实时** |
+| **内存占用** | 完整 2.0B 模型峰值仅 **`717 MB` RSS**（Slim W4 + 原地 KV 前缀缓存） |
+| **语音质量** | SenseVoice 盲测 **`0.00%` CER / `0.00%` 拼音 SER**（0 吞字、0 欠载、48 kHz） |
+| **整机功耗** | `B=4` 突发深睡压至 **`2.50 W`**（`-40%`，**边播边降温 `-0.3°C`**） |
 
-| 设备与 VoxCPM2 2.0B 运行模式 | 延迟 / 速度 | 峰值内存 RSS | 拔电功耗与语音质量实测 |
-| :--- | :--- | :---: | :--- |
-| **小米 15**（`SM8750` / `v79` Full-NPU `B=1`，`balanced`，KV 前缀缓存 + Slim W4） | Prefill **`112 ms`** · TTFA **`232 ms`** · **`RTF 0.625`（`1.60×` 实时）** | **`717 MB`** *(NPU `1.22 GB`)* | **`4.41 W`**（`14.36 mAh/分`），**`DEL=0`、`0.00%` CER / `0.00%` 拼音 SER**，48 kHz 录音棚级通透 |
-| **小米 15**（`SM8750` / `v79` Full-NPU `B=1`，`sustained`，`1.50×` 流式播放） | **`0` 次欠载（`0.0 ms` 停顿）** · CPU 耗时降 **`5.4×`** | `1,732 MB` *(W8 基线)* | 均值仅占 `0.42` 核 CPU，**`DEL=0`、`0.00%` CER / `0.00%` SER**，0 削波 / 0 爆音 |
-| **小米 15**（`SM8750` / `v79` Hybrid `B=4` 突发深睡，4 句合批） | **`RTF 0.375`（`2.67×` 实时）** | `2,245 MB` | **`2.50 W`（`-40%`）**、`8.27 mAh/分`，**边播边降温 `-0.3°C`** |
-| **红米 K60**（`SM8475` / `v69` Hybrid `B=4` `burst`，拔电息屏 Dozing） | **`RTF 1.37`**（较纯 CPU `4.34` 提速 **`3.18×`**）· `LocEnc` 提速 `8.2–15.9×` | `2,267 MB` | 110 字盲测 **`DEL=0`、`0.00%` CER**，`balanced` 档温度 **`+0.0°C`** |
-
-> **诚实的物理边界**：在骁龙 8 至尊版（`v79`）上，Full-NPU `B=1` 已将完整 2.0B 模型压进 **`717 MB` 峰值内存**、`232 ms` 首包、`1.60×` 实时与 `0.00%` 盲测吞字率，而 `Hybrid B=4` 突发深睡可进一步把整机功耗压至 **`2.50 W`**（`2.67×` 实时）；在 2022 年老芯片红米 K60（`v69`）上，6 步 `W8A16` 达到 `1.37 RTF`（较 CPU 提速 `3.18×`），击穿 `< 1.0 RTF` 需结合 2 步 MeanFlow 蒸馏。
+> 完整各机型测试明细（含红米 K60 `v69` 与社区机型实测表）已独立维护于 **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)**，欢迎社区提交自己的设备数据！
 
 ---
 
@@ -76,7 +74,7 @@ libvoice_engine.so  （~1.8 MB arm64-v8a · 仅依赖 Bionic · Android 15+ 16KB
 | `tools/eval-bench/` | 五层 SenseVoice 盲测吞字与真机播放稳定性评测链 |
 | `app/` | 极简单页 Flutter UI、纯原生 Android 系统 TTS 壳（`io.bellbird.tts`）与 C-JNI 零拷贝桥 |
 | `site/` | 中英双语在线试听官网，部署于 [keanji-x.github.io/bellbird](https://keanji-x.github.io/bellbird/) |
-| [`docs/`](docs/README.md) | 开发导航、[NPU 贡献指南](docs/CONTRIBUTING_NPU.zh-CN.md)、[异构加速架构](docs/HETEROGENEOUS_ARCHITECTURE.md)与[容器格式](docs/QTTS_FORMAT.md) |
+| [`docs/`](docs/README.md) | [机型实测性能表](docs/BENCHMARKS.md)、[NPU 贡献指南](docs/CONTRIBUTING_NPU.zh-CN.md)、[异构加速架构](docs/HETEROGENEOUS_ARCHITECTURE.md)与[容器格式](docs/QTTS_FORMAT.md) |
 
 ---
 

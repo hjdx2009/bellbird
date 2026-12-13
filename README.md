@@ -37,18 +37,16 @@ Bellbird is an open-source, fully offline Android text-to-speech engine **focuse
 
 ---
 
-## Real-Device Speech Quality & NPU Performance (VoxCPM2 2.0B · 48 kHz)
+## Key Highlights (Xiaomi 15 · VoxCPM2 2.0B · 48 kHz)
 
-All measurements below are from **unplugged real phones** using battery coulomb-counter power accounting and **blind SenseVoice-Small ASR** deletion/CER checks (lower RTF is faster; `< 1.0` is faster than real time):
+| Metric | Real-Device Result (Unplugged) |
+| :--- | :--- |
+| **Speed & Latency** | **`1.60×` real-time** (`232 ms` TTFA) in Full-NPU `B=1` · **`2.67×`** in `B=4` |
+| **Memory** | **`717 MB` Peak RSS** for the complete 2.0B model (Slim W4 + KV prefix cache) |
+| **Speech Quality** | **`0.00%` CER / `0.00%` SER** (SenseVoice blind ASR, `DEL=0`, 48 kHz, 0 underruns) |
+| **Power** | **`2.50 W`** whole-device power in `B=4` burst-sleep (`-40%`, cools **`-0.3°C`** while playing) |
 
-| Device & VoxCPM2 2.0B Profile | Latency / Speed | Peak RSS | Unplugged Power & Speech Quality |
-| :--- | :--- | :---: | :--- |
-| **Xiaomi 15** (`SM8750` / `v79` Full-NPU `B=1`, `balanced`, KV prefix cache + Slim W4) | Prefill **`112 ms`** · TTFA **`232 ms`** · **`RTF 0.625` (`1.60×`)** | **`717 MB`** *(NPU `1.22 GB`)* | **`4.41 W`** (`14.36 mAh/min`), **`DEL=0`, `0.00%` CER / `0.00%` SER**, studio-clean 48 kHz |
-| **Xiaomi 15** (`SM8750` / `v79` Full-NPU `B=1`, `sustained`, `1.50×` stream) | **`0` underruns (`0.0 ms` stalls)** · CPU time **`-5.4×`** | `1,732 MB` *(W8 baseline)* | `0.42` avg CPU core, **`DEL=0`, `0.00%` CER / `0.00%` SER**, 0 clipping / 0 pops |
-| **Xiaomi 15** (`SM8750` / `v79` Hybrid `B=4` burst-sleep, 4-sentence batch) | **`RTF 0.375` (`2.67×`)** | `2,245 MB` | **`2.50 W` (`-40%`)**, **`8.27 mAh/min`**, battery cools **`-0.3°C`** while playing |
-| **Redmi K60** (`SM8475` / `v69` Hybrid `B=4` `burst`, screen-off Dozing) | **`RTF 1.37`** (`3.18×` vs CPU `4.34`) · `LocEnc` `8.2–15.9×` | `2,267 MB` | `110/110` chars **`DEL=0`, `0.00%` CER**, `+0.0°C` steady in `balanced` |
-
-> **Honest physical boundaries:** On Snapdragon 8 Elite (`v79`), Full-NPU `B=1` fits the entire 2.0B model into **`717 MB` Peak RSS** at `1.60×` real-time (`232 ms` TTFA) with `0.00%` blind ASR error, while `Hybrid B=4` burst-sleep pushes power down to **`2.50 W`** (`2.67×` real-time). On 2022 Hexagon `v69` (Redmi K60), 6-step W8A16 hits the hardware compute floor around `1.37 RTF` (`3.18×` faster than CPU); pushing older `v69` chips below `1.0 RTF` requires 2-step MeanFlow distillation.
+> Detailed per-device benchmarks (including Redmi K60 `v69` & community submissions) live in **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)** — PRs for new devices welcome!
 
 ---
 
@@ -76,7 +74,7 @@ libvoice_engine.so  (~1.8 MB arm64-v8a · Bionic-only · Android 15+ 16KB Aligne
 | `tools/eval-bench/` | Five-layer blind SenseVoice deletion & live Android playback benchmark |
 | `app/` | Single-page Flutter UI, native Android `BellbirdTtsService` (`io.bellbird.tts`), and C-JNI bridge |
 | `site/` | Live bilingual listening demo published at [keanji-x.github.io/bellbird](https://keanji-x.github.io/bellbird/en.html) |
-| [`docs/`](docs/README.md) | Developer guide, [NPU contribution guide](docs/CONTRIBUTING_NPU.md), [heterogeneous architecture](docs/HETEROGENEOUS_ARCHITECTURE.md), and [model format](docs/QTTS_FORMAT.md) |
+| [`docs/`](docs/README.md) | [Device benchmarks](docs/BENCHMARKS.md), [NPU contribution guide](docs/CONTRIBUTING_NPU.md), [heterogeneous architecture](docs/HETEROGENEOUS_ARCHITECTURE.md), and [model format](docs/QTTS_FORMAT.md) |
 
 ---
 

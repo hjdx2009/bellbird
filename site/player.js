@@ -176,9 +176,9 @@ if (en) {
   $("#after").textContent = "Listen to your own books ↗";
   $("#install").textContent = "Read with Bellbird";
   $("#download p").textContent =
-    "Android · ARM64 · First public APK coming soon";
+    "Android · ARM64 · VoxCPM2 2.0B (48 kHz) On-Device NPU";
   $("#download ol").innerHTML =
-    "<li><b>Choose a bundled APK</b><br>Pick qwen3-1.7b for multiple voices or voxcpm15 for the smaller download. The shell build has no model.</li><li><b>Enable Bellbird</b><br>In Android’s text-to-speech settings, choose Bellbird as your preferred engine.</li><li><b>Open your reader</b><br>Choose system text-to-speech in a compatible reading app.</li>";
+    "<li><b>Check your phone with Bellbird-Detect</b><br>Install the 2.6 MB zero-permission Bellbird-Detect.apk to check NPU readiness and help adapt your chipset.</li><li><b>Install & enable Bellbird</b><br>Install the VoxCPM2 NPU APK and choose Bellbird as your preferred engine in Android’s text-to-speech settings.</li><li><b>Open your reader</b><br>Choose system text-to-speech in a compatible reading app.</li>";
   $("#download small").textContent =
     "English samples were generated offline with the Bellbird engine.";
   $("#download .primary").textContent = "Check GitHub Releases ↗";
