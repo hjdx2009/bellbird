@@ -11,6 +11,8 @@ Future<void> showVoiceListSheet({
   required List<VoiceItem> voices,
   required ValueListenable<VoicePlayback> playback,
   required ValueChanged<VoiceItem> onTap,
+  VoidCallback? onCreate,
+  ValueChanged<VoiceItem>? onManage,
 }) {
   return showModalBottomSheet<void>(
     context: context,
@@ -20,20 +22,63 @@ Future<void> showVoiceListSheet({
       valueListenable: playback,
       builder: (context, state, _) => SheetContainer(
         tint: state.voice.palette.surfaceFlat,
-        title: '选择音色',
+        title: onCreate == null ? '选择音色' : '选择角色',
+        action: onCreate == null
+            ? null
+            : TextButton.icon(
+                key: const Key('create_role'),
+                onPressed: onCreate,
+                icon: const Icon(Icons.add_rounded, size: 19),
+                label: const Text('新建'),
+                style: TextButton.styleFrom(
+                  foregroundColor: state.voice.palette.accent,
+                ),
+              ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            for (final voice in voices)
-              _VoiceSheetRow(
-                voice: voice,
-                selected: voice.voiceId == state.voice.voiceId,
-                phase: voice.voiceId == state.voice.voiceId
-                    ? state.phase
-                    : PreviewPhase.ready,
-                amplitude: state.amplitude,
-                onTap: () => onTap(voice),
-              ),
+            for (final custom in [true, false])
+              if (voices.any((v) => (v.style?.custom ?? false) == custom)) ...[
+                if (onCreate != null)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(6, 10, 0, 6),
+                    child: Text(
+                      custom ? '我的角色' : '内置风格',
+                      style: const TextStyle(fontSize: 13, color: sheetMuted),
+                    ),
+                  ),
+                for (final voice in voices.where(
+                  (v) => (v.style?.custom ?? false) == custom,
+                ))
+                  Row(
+                    children: [
+                      Expanded(
+                        child: _VoiceSheetRow(
+                          voice: voice,
+                          selected: voice.voiceId == state.voice.voiceId,
+                          phase: voice.voiceId == state.voice.voiceId
+                              ? state.phase
+                              : PreviewPhase.ready,
+                          amplitude: state.amplitude,
+                          onTap: () => onTap(voice),
+                        ),
+                      ),
+                      if (custom && onManage != null)
+                        IconButton(
+                          key: ValueKey('manage_${voice.voiceId}'),
+                          tooltip: '管理${voice.title}',
+                          icon: const Icon(
+                            Icons.more_horiz_rounded,
+                            color: sheetMuted,
+                          ),
+                          onPressed: () => onManage(voice),
+                        ),
+                    ],
+                  ),
+                if (custom)
+                  Divider(height: 16, color: sheetInk.withValues(alpha: 0.1)),
+              ],
           ],
         ),
       ),
@@ -70,26 +115,37 @@ class _VoiceSheetRow extends StatelessWidget {
         _ => selected ? '播放' : '切换并播放',
       },
       child: Material(
-        color: selected ? accent.withValues(alpha: 0.09) : Colors.transparent,
+        color: selected && voice.style == null
+            ? accent.withValues(alpha: 0.09)
+            : Colors.transparent,
         borderRadius: BorderRadius.circular(18),
         child: InkWell(
           key: ValueKey('voice_row_${voice.voiceId}'),
           onTap: onTap,
           borderRadius: BorderRadius.circular(18),
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 16),
+            padding: voice.style == null
+                ? const EdgeInsets.symmetric(horizontal: 10, vertical: 16)
+                : const EdgeInsets.symmetric(horizontal: 4, vertical: 13),
             child: Row(
               children: [
-                Container(
-                  width: 36,
-                  height: 36,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: accent.withValues(alpha: selected ? 0.95 : 0.12),
+                if (voice.style != null)
+                  SizedBox(
+                    height: 34,
+                    width: 24,
+                    child: Center(child: _symbol(accent)),
+                  )
+                else
+                  Container(
+                    width: 36,
+                    height: 36,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: accent.withValues(alpha: selected ? 0.95 : 0.12),
+                    ),
+                    alignment: Alignment.center,
+                    child: _symbol(accent),
                   ),
-                  alignment: Alignment.center,
-                  child: _symbol(accent),
-                ),
                 const SizedBox(width: 14),
                 Expanded(
                   child: Text(
@@ -112,7 +168,9 @@ class _VoiceSheetRow extends StatelessWidget {
   }
 
   Widget _symbol(Color accent) {
-    final color = selected ? voice.palette.surfaceBottom : accent;
+    final color = selected && voice.style == null
+        ? voice.palette.surfaceBottom
+        : accent;
     if (!playing) {
       final icon = switch (phase) {
         PreviewPhase.queued || PreviewPhase.generating => Icons.stop_rounded,

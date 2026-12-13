@@ -11,11 +11,13 @@ class SheetContainer extends StatelessWidget {
     required this.tint,
     required this.title,
     required this.child,
+    this.action,
   });
 
   final String title;
   final Color tint;
   final Widget child;
+  final Widget? action;
 
   @override
   Widget build(BuildContext context) {
@@ -42,14 +44,21 @@ class SheetContainer extends StatelessWidget {
               ),
             ),
             const SizedBox(height: 16),
-            Text(
-              title,
-              style: const TextStyle(
-                color: sheetInk,
-                fontSize: 18,
-                fontWeight: FontWeight.w700,
-                letterSpacing: -0.3,
-              ),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    title,
+                    style: const TextStyle(
+                      color: sheetInk,
+                      fontSize: 18,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: -0.3,
+                    ),
+                  ),
+                ),
+                ?action,
+              ],
             ),
             const SizedBox(height: 14),
             child,

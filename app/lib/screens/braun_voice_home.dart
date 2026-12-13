@@ -7,6 +7,9 @@ import '../models/passage_timeline.dart';
 import '../models/voice_models.dart';
 import '../models/reading_setup.dart';
 import '../services/tts_platform_channel.dart';
+import '../services/role_api.dart';
+import '../widgets/role_menu.dart';
+import 'role_editor.dart';
 import '../theme/morandi_palettes.dart';
 import '../widgets/excerpt_editor_sheet.dart';
 import '../widgets/reading_settings_sheet.dart';
@@ -18,7 +21,8 @@ import '../widgets/reading_window.dart';
 
 /// Single-page voice selection and audition controls.
 class BraunVoiceHome extends StatefulWidget {
-  const BraunVoiceHome({super.key, this.bridge});
+  const BraunVoiceHome({super.key, this.bridge, this.roleApi});
+  final RoleApi? roleApi;
 
   final VoicePlatformBridge? bridge;
 
@@ -31,6 +35,9 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   static const List<double> _speedStops = [1.0, 1.25, 1.5, 2.0];
 
   late final VoicePlatformBridge _bridge;
+  late final RoleApi? _roleApi =
+      widget.roleApi ?? (widget.bridge == null ? RoleApi() : null);
+  RoleCatalog? _catalog;
   StreamSubscription<PreviewPlaybackEvent>? _playbackSub;
 
   List<VoiceItem> _voices = VoiceItem.fallbackDefaults();
@@ -156,20 +163,22 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       setup,
       savedDefaultVoiceId,
       savedRate,
+      catalog,
     ) = await (
       _bridge.getEngineStatus(),
       _bridge.listVoices(),
       _bridge.readingSetup(),
       _bridge.getDefaultVoiceId(),
       _bridge.getSpeechRate(),
+      _readRoles(),
     ).wait;
     if (!mounted) return;
 
-    final voices = loadedVoices.isNotEmpty
-        ? loadedVoices
-        : VoiceItem.fallbackDefaults();
+    final voices =
+        catalog?.voices ??
+        (loadedVoices.isNotEmpty ? loadedVoices : VoiceItem.fallbackDefaults());
     final matchedIdx = voices.indexWhere(
-      (v) => v.voiceId == savedDefaultVoiceId,
+      (v) => v.voiceId == (catalog?.activeId ?? savedDefaultVoiceId),
     );
     final initialIdx = matchedIdx >= 0 ? matchedIdx : 0;
     final activeVoice = voices[initialIdx];
@@ -179,6 +188,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         _engineStatus = engineStatus;
         _reading.refresh(setup, modelReady: engineStatus.ready);
       }
+      _catalog = catalog;
       _voices = voices;
       _loading = false;
       _playback.value = (
@@ -296,7 +306,9 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
 
   void _recomputeEstimatedSeconds() {
     final chars = _timeline.text.replaceAll(RegExp(r'\s+'), '').length;
-    final secs = ((chars.clamp(1, 5000) * 0.18) / _speechRate).round();
+    final secs =
+        ((chars.clamp(1, 5000) * 0.18) / (_catalog == null ? _speechRate : 1.0))
+            .round();
     _totalSeconds = secs.clamp(2, 120);
   }
 
@@ -323,7 +335,11 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     final revision = ++_selectionRevision;
     _pendingVoice = voice;
     try {
-      await _bridge.setDefaultVoiceId(voice.voiceId);
+      if (voice.style != null) {
+        await _roleApi!.select(voice.voiceId);
+      } else {
+        await _bridge.setDefaultVoiceId(voice.voiceId);
+      }
     } on PlatformException {
       if (mounted && revision == _selectionRevision) {
         ScaffoldMessenger.of(context)
@@ -349,6 +365,13 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     };
     setState(() {
       _fromPalette = _currentVoice.palette;
+      if (_catalog case final catalog?) {
+        _catalog = RoleCatalog(
+          catalog.voices,
+          voice.voiceId,
+          catalog.canImport,
+        );
+      }
       _setPreview(PreviewPhase.ready, voice: voice);
       _progress = 0;
       if (!keep) {
@@ -413,9 +436,10 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     try {
       await _bridge.startPreview(
         requestId: id,
-        voiceId: _currentVoice.voiceId,
+        voiceId: _currentVoice.speakerId,
+        controlPrompt: _currentVoice.style?.prompt,
         text: _timeline.text,
-        speechRate: _speechRate,
+        speechRate: _catalog == null ? _speechRate : 1.0,
         startProgress: _progress,
       );
     } on Exception {
@@ -439,15 +463,100 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     await _startPreview(startProgress: _timeline.startOf(lineIndex));
   }
 
+  Future<RoleCatalog?> _readRoles() async {
+    try {
+      return await _roleApi?.load();
+    } on PlatformException {
+      return null;
+    }
+  }
+
   Future<void> _openVoiceSheet() async {
     await _voiceLoad;
     if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+    final catalog = _catalog;
+    bool create = false;
+    VoiceItem? manage;
     await showVoiceListSheet(
       context: context,
       voices: _voices,
       playback: _playback,
       onTap: (voice) => _selectVoice(voice, fromSheet: true),
+      onCreate: catalog == null
+          ? null
+          : () {
+              create = true;
+              Navigator.pop(context);
+            },
+      onManage: (voice) {
+        manage = voice;
+        Navigator.pop(context);
+      },
     );
+    if (!mounted || catalog == null || (!create && manage == null)) return;
+    await _manageRole(manage);
+  }
+
+  Future<void> _manageRole(VoiceItem? voice) async {
+    final api = _roleApi!;
+    final catalog = _catalog!;
+    final action = voice == null
+        ? RoleAction.edit
+        : await showRoleMenu(context, voice);
+    if (!mounted || action == null) return;
+    final deleting = action == RoleAction.delete;
+    if (deleting &&
+        !await confirmRoleDeletion(
+          context,
+          voice!,
+          voice.voiceId == _currentVoice.voiceId,
+        )) {
+      return;
+    }
+    if (!mounted) return;
+    if (_phase.active) await _stopPreview();
+    if (!mounted) return;
+    try {
+      if (deleting) {
+        await api.delete(voice!.voiceId);
+      } else {
+        final saved = await Navigator.push<bool>(
+          context,
+          MaterialPageRoute(
+            builder: (_) => RoleEditor(
+              api: api,
+              bridge: _bridge,
+              palette: _currentVoice.palette,
+              catalog: catalog,
+              initial: voice,
+              copy: action == RoleAction.duplicate,
+              sentence: _passage.lines[_activeLineIndex()],
+            ),
+          ),
+        );
+        if (saved != true) return;
+      }
+      final next = await api.load();
+      if (!mounted) return;
+      if (next == null) throw PlatformException(code: 'ROLE_UNAVAILABLE');
+      setState(() {
+        _fromPalette = _currentVoice.palette;
+        _catalog = next;
+        _voices = next.voices;
+        final selected = _voices.firstWhere(
+          (v) => v.voiceId == next.activeId,
+          orElse: () => _voices.first,
+        );
+        _setPreview(PreviewPhase.ready, voice: selected);
+      });
+    } on PlatformException {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('角色更新失败，请重试')));
+      }
+    } finally {
+      await api.cleanup();
+    }
   }
 
   void _openExcerptSheet() {
@@ -544,6 +653,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
                           compact: compact,
                           phase: _phase,
                           singleVoice: _voices.length == 1,
+                          roleMode: _catalog != null,
                           showWaitHint: _showWaitHint,
                           speed: _formatSpeed(_speechRate),
                           engineStatus: _engineStatus,

@@ -1,5 +1,13 @@
 import '../theme/morandi_palettes.dart';
 
+/// A role id identifies a saved preset. A source id identifies the actual speaker.
+class VoiceStyle {
+  const VoiceStyle({required this.prompt, required this.source, required this.custom});
+  final String prompt;
+  final String source;
+  final bool custom;
+}
+
 /// Parsed built-in voice metadata sourced from Rust `voice_list_voices_json()`.
 class VoiceItem {
   const VoiceItem({
@@ -10,6 +18,7 @@ class VoiceItem {
     required this.languageTag,
     required this.previewText,
     required this.palette,
+    this.style,
   });
 
   final String voiceId;
@@ -19,6 +28,9 @@ class VoiceItem {
   final String languageTag;
   final String previewText;
   final MorandiPalette palette;
+  final VoiceStyle? style;
+  String get speakerId => style == null ? voiceId :
+    style!.source.isEmpty ? 'voxcpm_default' : style!.source;
 
   bool get isEnglish => languageTag.toLowerCase().startsWith('en');
 

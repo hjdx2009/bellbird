@@ -33,6 +33,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   bool openedAutoStartSettings = false;
 
   String? lastPreviewVoiceId;
+  String? lastPrompt;
   String? lastPreviewText;
   double? lastPreviewRate;
   double lastStart = 0;
@@ -104,6 +105,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   @override
   Future<void> startPreview({
     required int requestId,
+    String? controlPrompt,
     required String voiceId,
     required String text,
     required double speechRate,
@@ -111,6 +113,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   }) async {
     lastStart = startProgress;
     lastPreviewVoiceId = voiceId;
+    lastPrompt = controlPrompt;
     lastPreviewText = text;
     lastPreviewRate = speechRate;
     starts++;

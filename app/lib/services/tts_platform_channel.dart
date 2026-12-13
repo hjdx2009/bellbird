@@ -21,6 +21,7 @@ abstract class VoicePlatformBridge {
   Future<bool> openHyperOsAutoStartSettings();
   Future<void> startPreview({
     required int requestId,
+    String? controlPrompt,
     required String voiceId,
     required String text,
     required double speechRate,
@@ -180,6 +181,7 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
   @override
   Future<void> startPreview({
     required int requestId,
+    String? controlPrompt,
     required String voiceId,
     required String text,
     required double speechRate,
@@ -187,6 +189,7 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
   }) async {
     await _channel.invokeMethod<void>('startPreview', {
       'requestId': requestId,
+      'controlPrompt': ?controlPrompt,
       'voiceId': voiceId,
       'text': text,
       'speechRate': speechRate,

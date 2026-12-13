@@ -28,6 +28,7 @@ class VoiceHeader extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final showSettings = onSelect == null || voice.style != null;
     final height = compact ? 106.0 : 134.0;
     const titleAlignment = Alignment(-1, 0.19);
     final settingsTop = (height - 48) * (1 + titleAlignment.y) / 2;
@@ -41,10 +42,10 @@ class VoiceHeader extends StatelessWidget {
               palette: palette,
               isPlaying: playing,
               amplitude: amplitude,
-              settingsCenter: onSelect == null ? settingsTop + 24 : null,
+              settingsCenter: showSettings ? settingsTop + 24 : null,
             ),
           ),
-          if (onSelect == null)
+          if (showSettings)
             Positioned(
               right: 20,
               top: settingsTop,
@@ -80,7 +81,11 @@ class VoiceHeader extends StatelessWidget {
   Widget _title() {
     return Semantics(
       button: onSelect != null,
-      hint: onSelect == null ? null : '选择音色',
+      hint: onSelect == null
+          ? null
+          : voice.style != null
+          ? '选择角色'
+          : '选择音色',
       child: GestureDetector(
         key: onSelect == null ? null : const Key('voice_title_picker_trigger'),
         behavior: HitTestBehavior.opaque,

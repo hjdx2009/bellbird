@@ -50,6 +50,7 @@ data class StylePresetEntry(
     val controlPrompt: String,
     val description: String = "",
     val isCustom: Boolean = false,
+    val sourceId: String = "",
 ) {
     fun toMap(): Map<String, Any> = mapOf(
         "id" to id,
@@ -57,6 +58,7 @@ data class StylePresetEntry(
         "controlPrompt" to controlPrompt,
         "description" to description,
         "isCustom" to isCustom,
+        "sourceId" to sourceId,
     )
 }
 
