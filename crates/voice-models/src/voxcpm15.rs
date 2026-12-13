@@ -56,8 +56,8 @@ use crate::runtime::profile::{Stage, StageTimer};
 use crate::runtime::stream::{StreamItem, StreamSender, WorkerPcmStream, WorkerPermit, STREAM_CHANNEL_CAPACITY};
 use crate::runtime::subgraph::{
     encode_patches_checked, solve_patches_checked, ExecutionProfile, LmBackboneAccel,
-    PatchDiffusionSolver, PatchEncodeInput, PatchEncoder, PatchSolveInput, PerfHint,
-    VoxCpmHtpBundle,
+    LmBackboneSession, PatchDiffusionSolver, PatchEncodeInput, PatchEncoder, PatchSolveInput,
+    PerfHint, VoxCpmHtpBundle,
 };
 use crate::runtime::{ModelLoadConfig, VocoderPrecision, INTER_SENTENCE_PAUSE_MS};
 use crate::text_frontend::split_sentences;
@@ -4125,7 +4125,7 @@ impl<'a> VoxCpm15Engine<'a> {
         sentence: &str,
         active_prompt: Option<&VoxCpmVoicePrompt>,
         cfg: &VoxCpmGenerateConfig,
-        allow_external_lm: bool,
+        mut ext_lm: Option<&mut (dyn LmBackboneSession + '_)>,
         enc_seq: &mut [f32],
         fsq_latent: &mut [f32],
         scratch: &mut MiniCpmScratch,
@@ -4134,11 +4134,6 @@ impl<'a> VoxCpm15Engine<'a> {
         let h = self.dims.hidden_size;
         let pd = self.dims.patch_size * self.dims.feat_dim;
         let kv_dim = self.dims.num_kv_heads * self.dims.head_dim;
-        let ext_lm = if allow_external_lm {
-            self.external_lm.as_ref()
-        } else {
-            None
-        };
 
         let (prompt_tokens, target_text_len) = if let Some(pr) = active_prompt {
             let mut combined = String::with_capacity(pr.prompt_text.len() + sentence.len());
@@ -4161,7 +4156,7 @@ impl<'a> VoxCpm15Engine<'a> {
             let cap = ((target_text_len.max(1) as f32) * cfg.retry_badcase_ratio_threshold + 10.0)
                 as usize;
             let base = cap.min(cfg.max_len).max(cfg.min_len + 1);
-            if let Some(ext_lm) = ext_lm {
+            if let Some(ext_lm) = ext_lm.as_deref() {
                 if prefill_len + 1 >= ext_lm.max_seq() {
                     return Err(TtsError::InvalidArgument(format!(
                         "VoxCPM HTP LM prefill_len={prefill_len} exceeds static KV max_seq={}",
@@ -4239,7 +4234,7 @@ impl<'a> VoxCpm15Engine<'a> {
             }
         }
 
-        if let Some(ext_lm) = ext_lm {
+        if let Some(ext_lm) = ext_lm.as_deref_mut() {
             let mut rope_cos_buf = vec![0.0f32; self.dims.head_dim];
             let mut rope_sin_buf = vec![0.0f32; self.dims.head_dim];
             let mut step_out = vec![0.0f32; h];
@@ -4547,13 +4542,19 @@ impl<'a> VoxCpm15Engine<'a> {
 
         // Prefill: [prompt_text + target_text + <|audio_start|>, feat_encoder(prompt_patches)]
         let t_prefill = Instant::now();
+        let mut lm_session = self
+            .external_lm
+            .as_deref()
+            .map(|lm| lm.acquire_session(cancel))
+            .transpose()?;
+
         let Some(pre) = self.prefill_sentence(
             pool,
             &arena,
             &cfg.text,
             active_prompt,
             cfg,
-            true,
+            lm_session.as_deref_mut(),
             &mut enc_seq,
             &mut fsq_latent,
             &mut scratch,
@@ -4701,7 +4702,7 @@ impl<'a> VoxCpm15Engine<'a> {
 
             // 6. Advance base_lm -> FSQ -> residual_lm
             let t_lm = Instant::now();
-            if let Some(ext_lm) = self.external_lm.as_ref() {
+            if let Some(ext_lm) = lm_session.as_deref_mut() {
                 self.rope
                     .fill_cos_sin_full(pos, &mut rope_cos_buf, &mut rope_sin_buf);
                 ext_lm.step_base(
@@ -4748,7 +4749,7 @@ impl<'a> VoxCpm15Engine<'a> {
                     res_in[i] = lm_hidden[i] + curr_embed[i];
                 }
             }
-            if let Some(ext_lm) = self.external_lm.as_ref() {
+            if let Some(ext_lm) = lm_session.as_deref_mut() {
                 ext_lm.step_res(&res_in, pos, active_perf_hint, &mut next_res, cancel)?;
             } else {
                 let residual_lm = self.residual_lm.as_ref().ok_or_else(|| {
@@ -5192,7 +5193,7 @@ impl<'a> VoxCpm15Engine<'a> {
                             sentence,
                             active_prompt,
                             cfg,
-                            false,
+                            None,
                             &mut enc_seq_single,
                             &mut fsq_single,
                             &mut scratch,

@@ -434,6 +434,15 @@ impl ClusterThreadPool {
         &self.core_ids
     }
 
+    /// Snapshot of the live cooperative core mask (reflecting any `update_affinity_mask` calls).
+    pub fn active_core_ids(&self) -> Vec<usize> {
+        self.shared
+            .affinity_mask
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// Workers that could not pin and retained their inherited OS affinity.
     pub fn affinity_failures(&self) -> usize {
         self.shared.affinity_failures.load(Ordering::Relaxed)

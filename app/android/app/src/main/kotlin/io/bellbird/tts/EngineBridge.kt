@@ -113,26 +113,81 @@ object EngineBridge {
         return preferred + remaining
     }
 
+    private const val HTP_MANIFEST_NAME = ".htp_staged_manifest"
+
+    @Suppress("DEPRECATION")
+    private fun appInstallStamp(appCtx: Context): String {
+        return try {
+            val pkg = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                appCtx.packageManager.getPackageInfo(
+                    appCtx.packageName,
+                    android.content.pm.PackageManager.PackageInfoFlags.of(0L),
+                )
+            } else {
+                appCtx.packageManager.getPackageInfo(appCtx.packageName, 0)
+            }
+            "${pkg.longVersionCode}:${pkg.lastUpdateTime}"
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to query PackageInfo for HTP stamp: ${e.message}")
+            ""
+        }
+    }
+
     /**
-     * If the optional QNN HTP accelerator plugin is packaged in this APK's `nativeLibraryDir`,
-     * stage any bundled `.onnx` subgraphs under `assets/htp/` into `cacheDir`.
-     * Native `libvoice_engine.so` discovers the sibling `libvoice_plugin_qnn.so` in
-     * `nativeLibraryDir` automatically via `dladdr` without mutating process env.
-     * Standard CPU builds without the plugin do nothing.
+     * Synchronize optional bundled HTP `.onnx` graphs under `assets/htp/` into `cacheDir`,
+     * bound to the current APK `(longVersionCode, lastUpdateTime)` stamp.
+     *
+     * Always prunes orphaned `.onnx` / `.onnx.tmp` files left by previous APK versions (while
+     * preserving `.repack`, `.c2wi8`, and content-addressed `.qnnctx` caches) so upgrades never
+     * silently run stale precompiled HTP subgraphs.
      */
     private fun configureOptionalHtpPlugin(appCtx: Context) {
-        val nativeDir = appCtx.applicationInfo.nativeLibraryDir ?: return
-        val pluginSo = File(nativeDir, "libvoice_plugin_qnn.so")
-        if (!pluginSo.isFile) return
+        val nativeDir = appCtx.applicationInfo.nativeLibraryDir
+        val hasPlugin = nativeDir != null && File(nativeDir, "libvoice_plugin_qnn.so").isFile
 
-        val htpAssets = try {
-            appCtx.assets.list("htp")
-                ?.filter { it.endsWith(".onnx", ignoreCase = true) }
-                .orEmpty()
-        } catch (e: IOException) {
-            Log.w(TAG, "Failed to list assets/htp: ${e.message}")
+        val htpAssets = if (hasPlugin) {
+            try {
+                appCtx.assets.list("htp")
+                    ?.filter { it.endsWith(".onnx", ignoreCase = true) }
+                    ?.sorted()
+                    .orEmpty()
+            } catch (e: IOException) {
+                Log.w(TAG, "Failed to list assets/htp: ${e.message}")
+                emptyList()
+            }
+        } else {
             emptyList()
         }
+        val activeSet = htpAssets.toSet()
+
+        // Remove stale/orphaned staged `.onnx` or temp files from earlier APK installs.
+        appCtx.cacheDir.listFiles()?.forEach { file ->
+            if (!file.isFile) return@forEach
+            val n = file.name
+            val isStagedGraph = n.endsWith(".onnx", ignoreCase = true) ||
+                n.endsWith(".onnx.tmp", ignoreCase = true)
+            if (isStagedGraph && n !in activeSet) {
+                if (file.delete()) {
+                    Log.i(TAG, "Pruned stale HTP graph asset: $n")
+                }
+            }
+        }
+
+        val manifestFile = File(appCtx.cacheDir, HTP_MANIFEST_NAME)
+        if (htpAssets.isEmpty()) {
+            if (manifestFile.exists()) manifestFile.delete()
+            return
+        }
+
+        val currentStamp = appInstallStamp(appCtx)
+        val previousStamp = try {
+            if (manifestFile.isFile) manifestFile.readLines().firstOrNull().orEmpty() else ""
+        } catch (_: IOException) {
+            ""
+        }
+        val stampMatches = currentStamp.isNotEmpty() && currentStamp == previousStamp
+
+        var allOk = true
         for (name in htpAssets) {
             val dst = File(appCtx.cacheDir, name)
             val expectedLen = try {
@@ -140,7 +195,7 @@ object EngineBridge {
             } catch (_: IOException) {
                 -1L
             }
-            if (dst.isFile && dst.length() > 0L && (expectedLen < 0L || dst.length() == expectedLen)) {
+            if (stampMatches && dst.isFile && expectedLen > 0L && dst.length() == expectedLen) {
                 continue
             }
             val tmp = File(appCtx.cacheDir, "$name.tmp")
@@ -151,13 +206,29 @@ object EngineBridge {
                 if (dst.exists()) dst.delete()
                 if (!tmp.renameTo(dst)) {
                     tmp.delete()
+                    allOk = false
                     Log.w(TAG, "Failed to rename staged HTP graph $name")
                 } else {
                     Log.i(TAG, "Staged HTP graph asset: ${dst.absolutePath} (${dst.length()} bytes)")
                 }
             } catch (e: IOException) {
                 tmp.delete()
+                allOk = false
                 Log.w(TAG, "Failed to stage HTP graph $name: ${e.message}")
+            }
+        }
+
+        if (allOk && currentStamp.isNotEmpty()) {
+            val tmpManifest = File(appCtx.cacheDir, "$HTP_MANIFEST_NAME.tmp")
+            try {
+                tmpManifest.writeText((listOf(currentStamp) + htpAssets).joinToString("\n"))
+                if (manifestFile.exists()) manifestFile.delete()
+                if (!tmpManifest.renameTo(manifestFile)) {
+                    tmpManifest.delete()
+                }
+            } catch (e: IOException) {
+                tmpManifest.delete()
+                Log.w(TAG, "Failed to write HTP manifest stamp: ${e.message}")
             }
         }
     }

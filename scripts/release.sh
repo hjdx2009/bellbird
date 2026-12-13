@@ -184,6 +184,13 @@ stage_model_exclusively() {
     STAGED_TMP_DIR=""
 }
 
+KEY_PROPERTIES="$REPO_ROOT/app/android/key.properties"
+if [[ ! -f "$KEY_PROPERTIES" ]]; then
+    echo "ERROR: Release signing config missing: $KEY_PROPERTIES (refusing debug fallback)." >&2
+    echo "       Run scripts/gen-release-keystore.sh or configure key.properties first." >&2
+    exit 1
+fi
+
 mkdir -p "$ASSETS_DIR" "$OUT_DIR"
 
 echo "==> Bellbird Release Pipeline"
@@ -247,7 +254,13 @@ build_apk_variant() {
     "$ZIPALIGN" -c -P 16 4 "$BUILT_APK"
 
     echo "==> Verifying APK signature (apksigner verify) for $out_apk_name..."
-    "$APKSIGNER" verify --print-certs "$BUILT_APK"
+    local cert_info=""
+    cert_info="$("$APKSIGNER" verify --print-certs "$BUILT_APK")"
+    echo "$cert_info"
+    if grep -q 'CN=Android Debug' <<< "$cert_info"; then
+        echo "ERROR: Refusing to package debug-signed APK ($out_apk_name)!" >&2
+        exit 1
+    fi
 
     cp -f "$BUILT_APK" "$OUT_DIR/$out_apk_name"
     cleanup_assets

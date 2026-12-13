@@ -667,17 +667,69 @@ impl PatchEncoder for PluginPatchEncoder {
     }
 }
 
-/// Coarse-grained static-KV autoregressive LM accelerator (`base_lm` 28L + `residual_lm` 8L).
+/// Exclusive utterance-level permit guarding stateful accelerator KV buffers.
 ///
-/// The accelerator owns persistent KV buffers internally (reset automatically at `pos == 0`),
-/// keeping cross-FFI I/O to 8 KB hidden vectors per step.
-pub trait LmBackboneAccel: Send + Sync {
-    fn backend_name(&self) -> &str;
+/// Concurrent streams sharing a resident `PluginLmBackbone` must acquire a permit for the full
+/// sentence (`prefill` through final decode step) so `pos == 0` KV resets and scatter writes
+/// never interleave across streams.
+#[derive(Debug, Default)]
+struct LmSessionGate {
+    busy: std::sync::Mutex<bool>,
+    free: std::sync::Condvar,
+}
+
+struct LmSessionPermit<'a> {
+    gate: &'a LmSessionGate,
+}
+
+impl Drop for LmSessionPermit<'_> {
+    fn drop(&mut self) {
+        let mut busy = self.gate.busy.lock().unwrap_or_else(|e| e.into_inner());
+        *busy = false;
+        self.gate.free.notify_all();
+    }
+}
+
+impl LmSessionGate {
+    fn acquire<'a>(
+        &'a self,
+        backend_name: &str,
+        health: &AccelBackendHealth,
+        cancel: &CancelToken,
+    ) -> Result<LmSessionPermit<'a>, TtsError> {
+        let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if cancel.is_cancelled() {
+                return Err(TtsError::Cancelled);
+            }
+            if health.is_poisoned() {
+                return Err(TtsError::Internal(format!(
+                    "HTP LM ({backend_name}) disabled after prior backend failure"
+                )));
+            }
+            if !*busy {
+                *busy = true;
+                return Ok(LmSessionPermit { gate: self });
+            }
+            let (guard, _) = self
+                .free
+                .wait_timeout(busy, std::time::Duration::from_millis(10))
+                .unwrap_or_else(|e| e.into_inner());
+            busy = guard;
+        }
+    }
+}
+
+/// Exclusive per-utterance session over a stateful static-KV LM accelerator.
+///
+/// Holding `&mut dyn LmBackboneSession` statically guarantees no other stream can reset or
+/// overwrite the accelerator's persistent KV cache until the utterance ends or cancels.
+pub trait LmBackboneSession {
     fn max_seq(&self) -> usize;
 
     #[allow(clippy::too_many_arguments)]
     fn step_base(
-        &self,
+        &mut self,
         x_in: &[f32],
         pos: usize,
         cos_t: &[f32],
@@ -688,13 +740,27 @@ pub trait LmBackboneAccel: Send + Sync {
     ) -> Result<(), TtsError>;
 
     fn step_res(
-        &self,
+        &mut self,
         x_in: &[f32],
         pos: usize,
         perf_hint: PerfHint,
         x_out: &mut [f32],
         cancel: &CancelToken,
     ) -> Result<(), TtsError>;
+}
+
+/// Coarse-grained static-KV autoregressive LM accelerator (`base_lm` 28L + `residual_lm` 8L).
+///
+/// The accelerator owns persistent KV buffers internally (reset automatically at `pos == 0`),
+/// keeping cross-FFI I/O to 8 KB hidden vectors per step. Callers must acquire an exclusive
+/// utterance-scoped [`LmBackboneSession`] before invoking `step_base` / `step_res`.
+pub trait LmBackboneAccel: Send + Sync {
+    fn backend_name(&self) -> &str;
+    fn max_seq(&self) -> usize;
+    fn acquire_session<'a>(
+        &'a self,
+        cancel: &CancelToken,
+    ) -> Result<Box<dyn LmBackboneSession + 'a>, TtsError>;
 }
 
 /// Plugin-backed 3-shard W4A16 LM accelerator (`base_lm.p0` + `base_lm.p1` + `res_lm`).
@@ -705,6 +771,7 @@ pub struct PluginLmBackbone {
     info: AccelInfo,
     max_seq: usize,
     health: Arc<AccelBackendHealth>,
+    session_gate: LmSessionGate,
 }
 
 impl PluginLmBackbone {
@@ -726,8 +793,14 @@ impl PluginLmBackbone {
             info,
             max_seq: Self::STATIC_MAX_SEQ,
             health,
+            session_gate: LmSessionGate::default(),
         }
     }
+}
+
+struct PluginLmSession<'a> {
+    parent: &'a PluginLmBackbone,
+    _permit: LmSessionPermit<'a>,
 }
 
 impl LmBackboneAccel for PluginLmBackbone {
@@ -739,8 +812,27 @@ impl LmBackboneAccel for PluginLmBackbone {
         self.max_seq
     }
 
+    fn acquire_session<'a>(
+        &'a self,
+        cancel: &CancelToken,
+    ) -> Result<Box<dyn LmBackboneSession + 'a>, TtsError> {
+        let permit = self
+            .session_gate
+            .acquire(&self.info.backend_name, &self.health, cancel)?;
+        Ok(Box::new(PluginLmSession {
+            parent: self,
+            _permit: permit,
+        }))
+    }
+}
+
+impl LmBackboneSession for PluginLmSession<'_> {
+    fn max_seq(&self) -> usize {
+        self.parent.max_seq
+    }
+
     fn step_base(
-        &self,
+        &mut self,
         x_in: &[f32],
         pos: usize,
         cos_t: &[f32],
@@ -752,16 +844,16 @@ impl LmBackboneAccel for PluginLmBackbone {
         if cancel.is_cancelled() {
             return Err(TtsError::Cancelled);
         }
-        if pos >= self.max_seq {
+        if pos >= self.parent.max_seq {
             return Err(TtsError::InvalidArgument(format!(
                 "HTP base_lm pos={pos} exceeds static KV max_seq={}",
-                self.max_seq
+                self.parent.max_seq
             )));
         }
-        if x_in.len() != Self::HIDDEN_DIM
-            || x_out.len() != Self::HIDDEN_DIM
-            || cos_t.len() != Self::HEAD_DIM
-            || sin_t.len() != Self::HEAD_DIM
+        if x_in.len() != PluginLmBackbone::HIDDEN_DIM
+            || x_out.len() != PluginLmBackbone::HIDDEN_DIM
+            || cos_t.len() != PluginLmBackbone::HEAD_DIM
+            || sin_t.len() != PluginLmBackbone::HEAD_DIM
         {
             return Err(TtsError::InvalidArgument(
                 "HTP base_lm input/output tensor length mismatch".into(),
@@ -769,12 +861,13 @@ impl LmBackboneAccel for PluginLmBackbone {
         }
 
         let params = AccelRunParams::for_lm_step(pos as u32, perf_hint.to_abi());
-        let h_dim = Self::HIDDEN_DIM as u32;
-        let hd = Self::HEAD_DIM as u32;
+        let h_dim = PluginLmBackbone::HIDDEN_DIM as u32;
+        let hd = PluginLmBackbone::HEAD_DIM as u32;
 
-        self.health
-            .execute_guarded("BaseLM", &self.info.backend_name, cancel, || {
-                let mut h_mid = [0.0f32; Self::HIDDEN_DIM];
+        self.parent
+            .health
+            .execute_guarded("BaseLM", &self.parent.info.backend_name, cancel, || {
+                let mut h_mid = [0.0f32; PluginLmBackbone::HIDDEN_DIM];
                 {
                     let in0 = [
                         TensorIn::new(c"x_in", x_in, 3, [1, 1, h_dim, 0]),
@@ -782,7 +875,8 @@ impl LmBackboneAccel for PluginLmBackbone {
                         TensorIn::new(c"sin_t", sin_t, 4, [1, 1, 1, hd]),
                     ];
                     let mut out0 = [TensorOut::new(c"x_out", &mut h_mid, 3, [1, 1, h_dim, 0])];
-                    self.base_p0
+                    self.parent
+                        .base_p0
                         .run(&params, &in0, &mut out0)
                         .map_err(|e| e.to_string())?;
                 }
@@ -793,7 +887,8 @@ impl LmBackboneAccel for PluginLmBackbone {
                         TensorIn::new(c"sin_t", sin_t, 4, [1, 1, 1, hd]),
                     ];
                     let mut out1 = [TensorOut::new(c"x_out", x_out, 3, [1, 1, h_dim, 0])];
-                    self.base_p1
+                    self.parent
+                        .base_p1
                         .run(&params, &in1, &mut out1)
                         .map_err(|e| e.to_string())?;
                 }
@@ -802,7 +897,7 @@ impl LmBackboneAccel for PluginLmBackbone {
     }
 
     fn step_res(
-        &self,
+        &mut self,
         x_in: &[f32],
         pos: usize,
         perf_hint: PerfHint,
@@ -812,27 +907,31 @@ impl LmBackboneAccel for PluginLmBackbone {
         if cancel.is_cancelled() {
             return Err(TtsError::Cancelled);
         }
-        if pos >= self.max_seq {
+        if pos >= self.parent.max_seq {
             return Err(TtsError::InvalidArgument(format!(
                 "HTP res_lm pos={pos} exceeds static KV max_seq={}",
-                self.max_seq
+                self.parent.max_seq
             )));
         }
-        if x_in.len() != Self::HIDDEN_DIM || x_out.len() != Self::HIDDEN_DIM {
+        if x_in.len() != PluginLmBackbone::HIDDEN_DIM
+            || x_out.len() != PluginLmBackbone::HIDDEN_DIM
+        {
             return Err(TtsError::InvalidArgument(
                 "HTP res_lm input/output tensor length mismatch".into(),
             ));
         }
 
         let params = AccelRunParams::for_lm_step(pos as u32, perf_hint.to_abi());
-        let h_dim = Self::HIDDEN_DIM as u32;
+        let h_dim = PluginLmBackbone::HIDDEN_DIM as u32;
 
-        self.health
-            .execute_guarded("ResLM", &self.info.backend_name, cancel, || {
+        self.parent
+            .health
+            .execute_guarded("ResLM", &self.parent.info.backend_name, cancel, || {
                 {
                     let ins = [TensorIn::new(c"x_in", x_in, 3, [1, 1, h_dim, 0])];
                     let mut outs = [TensorOut::new(c"x_out", x_out, 3, [1, 1, h_dim, 0])];
-                    self.res_lm
+                    self.parent
+                        .res_lm
                         .run(&params, &ins, &mut outs)
                         .map_err(|e| e.to_string())?;
                 }
@@ -1575,5 +1674,87 @@ mod tests {
         assert_eq!(tb.join().unwrap(), Err(TtsError::Cancelled));
         assert!(!healthy.is_poisoned());
         assert_eq!(calls2.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn lm_session_gate_serializes_full_utterances_and_cancels_waiters_promptly() {
+        use std::sync::Barrier;
+
+        let gate = Arc::new(LmSessionGate::default());
+        let health = Arc::new(AccelBackendHealth::new());
+        let trace = Arc::new(std::sync::Mutex::new(Vec::<(char, usize)>::new()));
+        let entered = Arc::new(Barrier::new(2));
+
+        let g1 = Arc::clone(&gate);
+        let h1 = Arc::clone(&health);
+        let tr1 = Arc::clone(&trace);
+        let e1 = Arc::clone(&entered);
+        let tok1 = CancelToken::new();
+        let t1 = std::thread::spawn(move || {
+            let _permit = g1.acquire("mock-htp", &h1, &tok1).unwrap();
+            e1.wait();
+            for step in 0..4 {
+                tr1.lock().unwrap().push(('A', step));
+                std::thread::sleep(std::time::Duration::from_millis(8));
+            }
+        });
+
+        // Wait until stream A owns the stateful LM KV session.
+        entered.wait();
+
+        // Stream B must block until A finishes all 4 steps, then execute B0..B3 contiguously.
+        let g2 = Arc::clone(&gate);
+        let h2 = Arc::clone(&health);
+        let tr2 = Arc::clone(&trace);
+        let tok2 = CancelToken::new();
+        let t2 = std::thread::spawn(move || {
+            let _permit = g2.acquire("mock-htp", &h2, &tok2).unwrap();
+            for step in 0..4 {
+                tr2.lock().unwrap().push(('B', step));
+            }
+        });
+
+        // Stream C is cancelled while waiting and must bail out promptly without running.
+        let g3 = Arc::clone(&gate);
+        let h3 = Arc::clone(&health);
+        let tok3 = CancelToken::new();
+        let tok3_cancel = tok3.clone();
+        let t3 = std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            let res = g3.acquire("mock-htp", &h3, &tok3);
+            (res.err(), start.elapsed())
+        });
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        tok3_cancel.cancel();
+
+        let (err3, wait3) = t3.join().unwrap();
+        assert_eq!(err3, Some(TtsError::Cancelled));
+        assert!(wait3 < std::time::Duration::from_millis(200));
+
+        t1.join().unwrap();
+        t2.join().unwrap();
+        let seq = trace.lock().unwrap().clone();
+        assert_eq!(
+            seq,
+            vec![
+                ('A', 0),
+                ('A', 1),
+                ('A', 2),
+                ('A', 3),
+                ('B', 0),
+                ('B', 1),
+                ('B', 2),
+                ('B', 3),
+            ],
+            "stateful LM utterances must never interleave KV writes"
+        );
+
+        // Poisoned health must reject session acquisition immediately.
+        health.poison();
+        let tok4 = CancelToken::new();
+        assert!(matches!(
+            gate.acquire("mock-htp", &health, &tok4),
+            Err(TtsError::Internal(ref m)) if m.contains("disabled after prior backend failure")
+        ));
     }
 }

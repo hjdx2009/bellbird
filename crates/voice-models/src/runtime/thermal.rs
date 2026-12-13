@@ -56,14 +56,20 @@ pub(crate) fn frame_pool<'p>(
         return original;
     }
     let limit = thermal_max_threads(level, false);
-    if original.num_threads() <= limit {
+    let active_cores = original.active_core_ids();
+    let effective_threads = original.num_threads().min(active_cores.len().max(1));
+    if effective_threads <= limit {
         return original;
     }
-    if limited.as_ref().is_none_or(|p| p.num_threads() != limit) {
-        *limited = Some(ClusterThreadPool::with_cores(
-            original.role(),
-            original.core_ids()[..limit].to_vec(),
-        ));
+    let target_cores: Vec<usize> = active_cores.into_iter().take(limit).collect();
+    if target_cores.is_empty() {
+        return original;
+    }
+    if limited
+        .as_ref()
+        .is_none_or(|p| p.core_ids() != target_cores.as_slice())
+    {
+        *limited = Some(ClusterThreadPool::with_cores(original.role(), target_cores));
     }
     limited.as_ref().unwrap()
 }
@@ -103,5 +109,30 @@ pub(crate) fn refresh_vocoder_pool(
     if pool.role() != role || pool.num_threads() != threads {
         *pool = ClusterThreadPool::for_role(profile, role, Some(threads));
         let _ = pin_current_thread_to_mask(pool.core_ids());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_pool_respects_live_affinity_mask_after_update() {
+        let orig = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0, 1, 2, 3, 4, 5]);
+        // Shift live cooperative mask away from cores 0..1 (e.g. core_ctl / cpuset change).
+        orig.update_affinity_mask(&[2, 3, 4, 5]);
+        assert_eq!(orig.active_core_ids(), vec![2, 3, 4, 5]);
+
+        let mut limited = None;
+        let severe = AtomicU8::new(ThermalLevel::Severe as u8);
+        let active = frame_pool(&orig, &mut limited, Some(&severe));
+        assert_eq!(active.core_ids(), &[2, 3]);
+
+        // Shrinking live mask down to 2 cores means original already satisfies Severe (limit=2).
+        orig.update_affinity_mask(&[4, 5]);
+        let mut limited2 = None;
+        let reused = frame_pool(&orig, &mut limited2, Some(&severe));
+        assert_eq!(reused.active_core_ids(), vec![4, 5]);
+        assert!(limited2.is_none());
     }
 }
