@@ -1559,7 +1559,7 @@ def _verify_apk_release_gates(
             "Refusing debug-signed APK (CN=Android Debug). Configure key.properties or pass --allow-debug-sign."
         )
     m_sha = re.search(
-        r"^Signer\s+(?:#1|\([^)\n]*\))\s+certificate SHA-256 digest:\s*([0-9a-fA-F:]{64,95})\s*$",
+        r"^(?:V\d+(?:\.\d+)?\s+)?Signer(?:\s+(?:#1|\([^)\n]*\))|:)\s+certificate SHA-256 digest:\s*([0-9a-fA-F:]{64,95})\s*$",
         cert_out,
         flags=re.MULTILINE,
     )
