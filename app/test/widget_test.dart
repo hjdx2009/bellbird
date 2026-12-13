@@ -157,12 +157,8 @@ void main() {
       expect(find.text('沉稳男旁白'), findsOneWidget);
       expect(find.text('设为默认'), findsNothing);
 
-      // A new installation starts at natural speed.
-      expect(find.text('1.0×'), findsOneWidget);
-      await tester.tap(find.byKey(const Key('speed_cycle_btn')));
-      await tester.pumpAndSettle();
-      expect(find.text('1.25×'), findsOneWidget);
-      expect(fake.speechRate, 1.25);
+      expect(find.byKey(const Key('speed_cycle_btn')), findsNothing);
+      expect(fake.lastPreviewRate, 1.0);
     },
   );
 
@@ -249,33 +245,33 @@ void main() {
     },
   );
 
-  testWidgets(
-    'Bottom 1.25x speed button never overflows at 1.35x HyperOS large font scale',
-    (WidgetTester tester) async {
-      tester.view.physicalSize = const Size(1176, 2616); // 392x872 dp @ 3.0x
-      tester.view.devicePixelRatio = 3.0;
-      addTearDown(tester.view.reset);
+  testWidgets('Legacy rate stays hidden at 1.35x font scale', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(1176, 2616); // 392x872 dp @ 3.0x
+    tester.view.devicePixelRatio = 3.0;
+    addTearDown(tester.view.reset);
 
-      final fake = FakeVoicePlatformBridge(
-        systemDefaultTts: true,
-        speechRate: 1.25,
-      );
-      await tester.pumpWidget(
-        MaterialApp(
-          builder: (context, child) => MediaQuery(
-            data: MediaQuery.of(context)
-                .copyWith(textScaler: const TextScaler.linear(1.35)),
-            child: child!,
-          ),
-          home: BraunVoiceHome(bridge: fake),
+    final fake = FakeVoicePlatformBridge(
+      systemDefaultTts: true,
+      speechRate: 1.25,
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(context)
+              .copyWith(textScaler: const TextScaler.linear(1.35)),
+          child: child!,
         ),
-      );
-      await tester.pumpAndSettle();
+        home: BraunVoiceHome(bridge: fake),
+      ),
+    );
+    await tester.pumpAndSettle();
 
-      expect(find.text('1.25×'), findsOneWidget);
-      expect(tester.takeException(), isNull);
-    },
-  );
+    expect(find.text('1.25×'), findsNothing);
+    expect(find.byKey(const Key('excerpt_editor_trigger')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets(
     'VoxCPM keeps play centered and hides all voice selection targets',
@@ -307,6 +303,7 @@ void main() {
 
       expect(find.text('VoxCPM 1.5'), findsOneWidget);
       for (final key in [
+        'speed_cycle_btn',
         'prev_voice_btn',
         'next_voice_btn',
         'voice_title_picker_trigger',
@@ -319,11 +316,7 @@ void main() {
         tester.getCenter(find.byKey(const Key('play_pause_btn'))).dx,
         closeTo(200, 0.1),
       );
-      for (final key in [
-        'system_settings_btn',
-        'excerpt_editor_trigger',
-        'speed_cycle_btn',
-      ]) {
+      for (final key in ['system_settings_btn', 'excerpt_editor_trigger']) {
         expect(find.byKey(Key(key)), findsOneWidget);
       }
       expect(tester.takeException(), isNull);

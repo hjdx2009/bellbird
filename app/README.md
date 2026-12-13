@@ -37,7 +37,7 @@ flutter build apk --debug --target-platform android-arm64
 
 ## 试听与单音色预览
 
-首次试听使用 1.0×，已保存的倍速继续生效。单音色时隐藏音色切换与列表，底部保留倍速、播放、编辑，设置移至右上角。
+首页试听始终使用原速，忽略旧版保存的倍速。单音色时底部显示编辑、播放和设置。多音色和角色模式的设置在右上角。
 
 [播放状态测试](test/preview_phase_test.dart) 覆盖等待、取消、失败重试及旧请求回调。每次试听都有独立的 `requestId`。准备期间再次点击可取消。Android 预缓冲后调用 `AudioTrack.play()` 并确认播放状态，Flutter 才展示暂停和声孔动效。该信号无法确认设备是否静音或扬声器实际出声。
 
@@ -51,7 +51,7 @@ flutter build apk --debug --target-platform android-arm64
 
 ## 声音笔记与角色
 
-支持原生风格控制的 VoxCPM2 使用[角色列表](lib/widgets/voice_list_sheet.dart)。点整行切换、保存并朗读，右上角「新建」进入[声音笔记](lib/screens/role_editor.dart)。当前模型不支持风格时沿用音色列表和倍速控件。只有具备音频编码能力的模型才显示导入入口。
+支持原生风格控制的 VoxCPM2 使用[角色列表](lib/widgets/voice_list_sheet.dart)。点整行切换、保存并朗读，右上角「新建」进入[声音笔记](lib/screens/role_editor.dart)。当前模型不支持风格时沿用音色列表。只有具备音频编码能力的模型才显示导入入口。
 
 - [RoleApi](lib/services/role_api.dart) 将预设 ID 与用于合成的声音 ID 分开。角色可包含文字、参考声音或两者。编辑页用独立的负请求编号试听，点击句子可换词，点击整条波形控制播放。草稿不会切换当前角色。保存新角色后自动使用，未命名时生成名称。修改其他角色时维持原选择。
 - [RoleMedia](android/app/src/main/kotlin/io/bellbird/tts/RoleMedia.kt) 使用 Android 系统文件选择器读取视频或音频，提取首条受支持音轨。长素材按约 30 秒窗口定位，解码精度与格式由设备决定。Flutter 仅接收文件名、时间和波形峰值。截取时必须确认授权；底层仍会筛选有效人声。导入不需要录音权限。
