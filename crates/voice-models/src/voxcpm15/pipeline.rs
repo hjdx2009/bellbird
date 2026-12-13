@@ -226,6 +226,34 @@ fn send_item_cancellable(tx: &StreamSender, item: StreamItem, cancel: &CancelTok
     tx.send(item, cancel).is_ok()
 }
 
+/// Synchronously validate `voice_id` and snapshot its current `VoxCpmVoicePrompt` while holding
+/// `custom_voices` (preserving the `custom_voices -> shared.prompts` lock order).
+///
+/// If `voice_id` is a custom voice ID whose prompt is missing (e.g. concurrently deleted or
+/// unloaded), returns `Err(TtsError::UnknownVoice)` instead of synthesizing a random speaker.
+fn snapshot_voice_prompt(
+    builtin_voices: &[VoiceInfo],
+    custom_voices: &std::sync::RwLock<Vec<StoredVoiceMeta>>,
+    shared: &VoxCpmSharedCache,
+    voice_id: &str,
+) -> Result<Option<(u64, VoxCpmVoicePrompt)>, TtsError> {
+    let is_custom = is_valid_custom_voice_id(voice_id);
+    if !is_custom && builtin_voices.iter().any(|voice| voice.voice_id == voice_id) {
+        return Ok(shared.get_prompt_snapshot(voice_id));
+    }
+    let customs = custom_voices.read().unwrap_or_else(|e| e.into_inner());
+    let exists = customs.iter().any(|voice| voice.voice_id == voice_id)
+        || builtin_voices.iter().any(|voice| voice.voice_id == voice_id);
+    if !exists {
+        return Err(TtsError::UnknownVoice(voice_id.to_owned()));
+    }
+    let prompt = shared.get_prompt_snapshot(voice_id);
+    if is_custom && prompt.is_none() {
+        return Err(TtsError::UnknownVoice(voice_id.to_owned()));
+    }
+    Ok(prompt)
+}
+
 impl VoicePipeline for VoxCpm15Pipeline {
     fn pipeline_name(&self) -> &'static str {
         if self.load_stats.dims.is_v2 {
@@ -620,16 +648,13 @@ impl VoicePipeline for VoxCpm15Pipeline {
         let stream_id = STREAM_SEQ.fetch_add(1, Ordering::Relaxed);
         let speech_rate = req.clamped_rate();
         let voice_id = req.voice_id;
-        let voice_exists = self.voices.iter().any(|voice| voice.voice_id == voice_id)
-            || self
-                .custom_voices
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .any(|voice| voice.voice_id == voice_id);
-        if !voice_exists {
-            return Err(TtsError::UnknownVoice(voice_id));
-        }
+        let is_custom_voice = is_valid_custom_voice_id(&voice_id);
+        let initial_prompt = snapshot_voice_prompt(
+            &self.voices,
+            &self.custom_voices,
+            &self.shared,
+            &voice_id,
+        )?;
         let decoder_factory = self.decoder_factory.clone();
         let prepared = Arc::clone(&self.prepared);
         let htp_health = Arc::clone(&self.htp_health);
@@ -953,7 +978,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
 
                     // Stream every sentence with persistent voice-locking prompt!
                     let mut ar_res: Result<(), TtsError> = Ok(());
-                    let mut active_prompt = None;
+                    let mut active_prompt = initial_prompt;
                     let mut prev_pause_ms = INTER_SENTENCE_PAUSE_MS as u32;
 
                     for (s_idx, sentence_obj) in sentences.iter().enumerate() {
@@ -982,13 +1007,8 @@ impl VoicePipeline for VoxCpm15Pipeline {
                             );
                             let _ = ar_pool.pin_caller_slot();
                         }
-                        if active_prompt.is_none() {
-                            active_prompt = shared
-                                .prompts
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .get(&voice_id)
-                                .cloned();
+                        if active_prompt.is_none() && !is_custom_voice {
+                            active_prompt = shared.get_prompt_snapshot(&voice_id);
                         }
                         let perf_hint = if htp_offloaded && level() < ThermalLevel::Moderate {
                             htp_perf_hint
@@ -997,7 +1017,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
                         };
                         // Lazily pre-encode `LocEnc` embeddings once for disk-loaded `.bbvoice`
                         // characters so all subsequent sentences skip `LocEnc` and hit KV cache.
-                        if let Some(ref mut pr) = active_prompt {
+                        if let Some((prompt_version, ref mut pr)) = active_prompt {
                             if pr.cached_feat_embeds.is_none() && !pr.prompt_patches.is_empty() {
                                 match eng.preencode_prompt_patches(
                                     &ar_pool,
@@ -1006,7 +1026,11 @@ impl VoicePipeline for VoxCpm15Pipeline {
                                     &cancel_worker,
                                 ) {
                                     Ok(embeds) => {
-                                        shared.update_cached_feat_embeds(&voice_id, embeds.clone());
+                                        let _ = shared.set_prompt_embeds_if_present(
+                                            &voice_id,
+                                            prompt_version,
+                                            embeds.clone(),
+                                        );
                                         pr.cached_feat_embeds = Some(embeds);
                                     }
                                     Err(err) => {
@@ -1068,7 +1092,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
                             if let Some(ref ctrl) = sent_control {
                                 let ref_patches = active_prompt
                                     .as_ref()
-                                    .map_or(0, |p| p.prompt_patches.len());
+                                    .map_or(0, |(_, p)| p.prompt_patches.len());
                                 let exact_prefill = eng.exact_controlled_prefill_len(
                                     ref_patches,
                                     sentence,
@@ -1118,7 +1142,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
                             text: sentence.clone(),
                             retry_badcase: false, // Streaming mode yields immediately
                             seed: 42u64.wrapping_add(s_idx as u64),
-                            prompt: active_prompt.clone(),
+                            prompt: active_prompt.as_ref().map(|(_, p)| p.clone()),
                             perf_hint,
                             style_control: sent_control,
                             ..Default::default()
@@ -1149,6 +1173,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
                                 // so long opening sentences still lock cleanly under HTP static KV.
                                 let max_lock_patches = if lm_offloaded && !eng.dims.is_v2 { 36 } else { 80 };
                                 if active_prompt.is_none()
+                                    && !is_custom_voice
                                     && stopped
                                     && (6..=max_lock_patches).contains(&captured_patches.len())
                                 {
@@ -1191,7 +1216,9 @@ impl VoicePipeline for VoxCpm15Pipeline {
                                         cached_feat_embeds: cached_embeds,
                                     };
                                     // Concurrent cold starts must adopt the same winning prompt.
-                                    active_prompt = Some(shared.publish_prompt(&voice_id, vp));
+                                    if let Some(published) = shared.publish_prompt(&voice_id, vp) {
+                                        active_prompt = Some(published);
+                                    }
                                 }
                             }
                             Err(e) => {
@@ -1332,12 +1359,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
                 };
                 let voc_pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, voc_cores);
 
-                let mut active_prompt = shared
-                    .prompts
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&voice_id)
-                    .cloned();
+                let mut active_prompt = shared.get_prompt(&voice_id);
                 if active_prompt.is_none() {
                     // Cold start: deterministically lock and publish a canonical voice prompt
                     // before multi-lane B=4 so all lanes share identical speaker timbre and
@@ -1387,7 +1409,8 @@ impl VoicePipeline for VoxCpm15Pipeline {
                                         prompt_patches: captured_patches,
                                         cached_feat_embeds: Some(embeds),
                                     };
-                                    active_prompt = Some(shared.publish_prompt(&voice_id, vp));
+                                    active_prompt =
+                                        shared.publish_prompt(&voice_id, vp).map(|(_, p)| p);
                                 }
                                 Err(e) => {
                                     let _ = send_batch_cancellable(
@@ -2030,5 +2053,139 @@ mod tests {
         let last = plan.segments.last().unwrap();
         assert_eq!(last.owner_idx, 5);
         assert!(last.is_last_for_owner);
+    }
+
+    fn tiny_shared_cache() -> VoxCpmSharedCache {
+        let json = r#"{
+            "added_tokens": [{"id": 0, "content": "<unk>", "special": true}],
+            "model": {"type": "BPE", "unk_token": "<unk>", "vocab": {"<unk>": 0, "a": 1}, "merges": []}
+        }"#;
+        let tok = VoxCpmTokenizer::from_json_bytes(json.as_bytes()).expect("parse tiny tokenizer");
+        VoxCpmSharedCache::with_tokenizer(tok)
+    }
+
+    #[test]
+    fn custom_voice_snapshot_rejects_missing_prompt_and_disallows_ghost_publish() {
+        let shared = tiny_shared_cache();
+        let builtin = vec![VoiceInfo {
+            voice_id: "voxcpm_default".into(),
+            display_name: "Default".into(),
+            language_tag: "zh-CN".into(),
+            preview_text: "hello".into(),
+        }];
+        let custom_id = "custom_0123456789abcdef";
+        assert!(is_valid_custom_voice_id(custom_id));
+        let custom_voices = std::sync::RwLock::new(vec![StoredVoiceMeta {
+            voice_id: custom_id.into(),
+            display_name: "Test Custom".into(),
+            language_tag: "zh-CN".into(),
+            preview_text: "hello".into(),
+            created_at_ms: 1,
+        }]);
+
+        // 1. Built-in voice on cold start is allowed with None prompt and may publish cold-start lock.
+        let builtin_snap =
+            snapshot_voice_prompt(&builtin, &custom_voices, &shared, "voxcpm_default")
+                .expect("built-in voice should resolve");
+        assert!(builtin_snap.is_none());
+        let candidate = VoxCpmVoicePrompt {
+            prompt_text: String::new(),
+            prompt_patches: vec![vec![0.25f32; 8]],
+            cached_feat_embeds: None,
+        };
+        assert!(shared
+            .publish_prompt("voxcpm_default", candidate.clone())
+            .is_some());
+        assert!(shared.get_prompt("voxcpm_default").is_some());
+
+        // 2. Custom voice listed in metadata but missing its enrolled prompt MUST fail with UnknownVoice
+        //    rather than synthesizing a random speaker!
+        let missing_err = snapshot_voice_prompt(&builtin, &custom_voices, &shared, custom_id)
+            .expect_err("custom voice without prompt must fail");
+        assert!(matches!(missing_err, TtsError::UnknownVoice(ref id) if id == custom_id));
+
+        // 3. Cold-start publish_prompt MUST refuse custom voice IDs so concurrent deletion cannot
+        //    resurrect an orphaned ghost prompt.
+        assert!(shared.publish_prompt(custom_id, candidate.clone()).is_none());
+        assert!(shared.get_prompt(custom_id).is_none());
+
+        // 4. Enrolled custom voice snapshots its prompt synchronously; deleting it afterwards
+        //    keeps the in-flight snapshot intact and never leaks a ghost prompt back into cache.
+        shared.set_prompt(custom_id, candidate.clone());
+        let (custom_ver, custom_snap) =
+            snapshot_voice_prompt(&builtin, &custom_voices, &shared, custom_id)
+                .expect("enrolled custom voice should snapshot")
+                .expect("custom voice prompt must be Some");
+        assert_eq!(custom_snap.prompt_patches, candidate.prompt_patches);
+
+        // Simulate concurrent delete_custom_voice:
+        custom_voices.write().unwrap().clear();
+        shared.remove_prompt(custom_id);
+        // Any subsequent request fails with UnknownVoice, and update/publish cannot resurrect it.
+        assert!(matches!(
+            snapshot_voice_prompt(&builtin, &custom_voices, &shared, custom_id),
+            Err(TtsError::UnknownVoice(_))
+        ));
+        assert!(!shared.set_prompt_embeds_if_present(custom_id, custom_ver, vec![1.0; 4]));
+        assert!(shared.publish_prompt(custom_id, candidate).is_none());
+        assert!(shared.get_prompt(custom_id).is_none());
+    }
+
+    #[test]
+    fn replacing_same_id_custom_voice_rejects_stale_prompt_embeds() {
+        let shared = tiny_shared_cache();
+        let builtin = vec![VoiceInfo {
+            voice_id: "voxcpm_default".into(),
+            display_name: "Default".into(),
+            language_tag: "zh-CN".into(),
+            preview_text: "hello".into(),
+        }];
+        let custom_id = "custom_abcdef0123456789";
+        let custom_voices = std::sync::RwLock::new(vec![StoredVoiceMeta {
+            voice_id: custom_id.into(),
+            display_name: "Voice A".into(),
+            language_tag: "zh-CN".into(),
+            preview_text: "hello".into(),
+            created_at_ms: 1,
+        }]);
+
+        let prompt_v1 = VoxCpmVoicePrompt {
+            prompt_text: String::new(),
+            prompt_patches: vec![vec![0.1f32; 8]],
+            cached_feat_embeds: None,
+        };
+        shared.set_prompt(custom_id, prompt_v1.clone());
+        let (ver1, snap1) = snapshot_voice_prompt(&builtin, &custom_voices, &shared, custom_id)
+            .expect("v1 should snapshot")
+            .expect("v1 prompt present");
+        assert_eq!(snap1.prompt_patches, prompt_v1.prompt_patches);
+
+        // Simulate reloading another voice directory containing a different voice under the same ID.
+        let prompt_v2 = VoxCpmVoicePrompt {
+            prompt_text: String::new(),
+            prompt_patches: vec![vec![0.9f32; 8]],
+            cached_feat_embeds: None,
+        };
+        shared.set_prompt(custom_id, prompt_v2.clone());
+
+        // Stale in-flight embeddings from v1 MUST be rejected and MUST NOT poison v2!
+        assert!(!shared.set_prompt_embeds_if_present(custom_id, ver1, vec![1.0f32; 4]));
+        let after_stale = shared
+            .get_prompt(custom_id)
+            .expect("v2 prompt must still be present");
+        assert_eq!(after_stale.prompt_patches, prompt_v2.prompt_patches);
+        assert!(after_stale.cached_feat_embeds.is_none());
+
+        // Fresh embeddings matching v2's version MUST be accepted.
+        let (ver2, snap2) = snapshot_voice_prompt(&builtin, &custom_voices, &shared, custom_id)
+            .expect("v2 should snapshot")
+            .expect("v2 prompt present");
+        assert!(ver2 > ver1);
+        assert_eq!(snap2.prompt_patches, prompt_v2.prompt_patches);
+        assert!(shared.set_prompt_embeds_if_present(custom_id, ver2, vec![2.0f32; 4]));
+        let after_fresh = shared
+            .get_prompt(custom_id)
+            .expect("v2 prompt must still be present");
+        assert_eq!(after_fresh.cached_feat_embeds, Some(vec![2.0f32; 4]));
     }
 }

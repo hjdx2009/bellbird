@@ -31,6 +31,7 @@ def _is_cjk_char(ch: str) -> bool:
         or 0x3400 <= cp <= 0x4DBF  # CJK Extension A
         or 0x3000 <= cp <= 0x303F  # CJK Symbols and Punctuation
         or 0xFF00 <= cp <= 0xFFEF  # Fullwidth forms (，。！？：；)
+        or 0x2000 <= cp <= 0x206F  # General Punctuation (“” ‘’ …… ——)
     )
 
 

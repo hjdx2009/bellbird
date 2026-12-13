@@ -362,8 +362,8 @@ fn lookup_q8_row(view: &CanonicalQ8G32View<'_>, row: usize, out: &mut [f32]) {
     let blocks = k / gs;
     let scale_row = &view.scales_bf16[row * blocks..(row + 1) * blocks];
     let q_row = &view.quants_i8[row * k..(row + 1) * k];
-    for b in 0..blocks {
-        let sc = bf16_to_f32(scale_row[b]);
+    for (b, &scale_bf16) in scale_row.iter().enumerate() {
+        let sc = bf16_to_f32(scale_bf16);
         let base = b * gs;
         for j in 0..gs {
             out[base + j] = (q_row[base + j] as f32) * sc;
@@ -667,9 +667,9 @@ fn forward_inner(
                     }
                     let valid_len = p_len + ti + 1;
                     let mut sum_e = 0.0f32;
-                    for s in 0..valid_len {
-                        let e = (scores[s] - max_s).exp();
-                        scores[s] = e;
+                    for sc in &mut scores[..valid_len] {
+                        let e = (*sc - max_s).exp();
+                        *sc = e;
                         sum_e += e;
                     }
                     let inv_e = if sum_e.is_finite() && sum_e > 0.0 {

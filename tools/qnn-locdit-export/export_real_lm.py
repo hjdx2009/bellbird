@@ -19,45 +19,22 @@ import numpy as np
 import onnx
 from onnx import TensorProto, helper, numpy_helper
 
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from export_common import (
+    build_longrope_tables,
+    default_voxcpm2_hf_dir,
+    make_int4_initializer,
+)
+
 
 def compute_act_qparams_u16(rmin: float, rmax: float) -> Tuple[np.float32, np.uint16]:
     span = max(float(rmax) - float(rmin), 1e-6)
     scale = np.float32(span / 65535.0)
     zp_int = max(0, min(65535, int(round(-float(rmin) / float(scale)))))
     return scale, np.uint16(zp_int)
-
-
-def make_int4_initializer(name: str, arr_i8: np.ndarray) -> onnx.TensorProto:
-    flat = (arr_i8.astype(np.int8).ravel() & 0x0F).astype(np.uint8)
-    if flat.size % 2 == 1:
-        flat = np.concatenate([flat, np.zeros(1, dtype=np.uint8)])
-    t = onnx.TensorProto()
-    t.name = name
-    t.data_type = TensorProto.INT4
-    t.dims.extend(int(d) for d in arr_i8.shape)
-    t.raw_data = (flat[0::2] | (flat[1::2] << 4)).tobytes()
-    return t
-
-
-def build_longrope_tables(
-    head_dim: int,
-    seq_len: int,
-    rope_theta: float,
-    max_pos: int,
-    orig_max_pos: int,
-    short_factor: List[float],
-) -> Tuple[np.ndarray, np.ndarray]:
-    half = head_dim // 2
-    scale = float(max_pos) / float(max(orig_max_pos, 2))
-    scaling_factor = math.sqrt(1.0 + math.log(scale) / math.log(float(max(orig_max_pos, 2))))
-    inv_freq = 1.0 / (float(rope_theta) ** (np.arange(0, head_dim, 2, dtype=np.float64) / float(head_dim)))
-    ext = np.array(short_factor[:half], dtype=np.float64)
-    t = np.arange(seq_len, dtype=np.float64)
-    freqs = np.outer(t, 1.0 / ext) * inv_freq[None, :]
-    emb = np.concatenate([freqs, freqs], axis=-1)
-    cos = (np.cos(emb) * scaling_factor).astype(np.float32).reshape(1, 1, seq_len, head_dim)
-    sin = (np.sin(emb) * scaling_factor).astype(np.float32).reshape(1, 1, seq_len, head_dim)
-    return cos, sin
 
 MAX_SEQ = 256
 MASK_NEG = -100.0
@@ -770,8 +747,17 @@ def main():
     ap.add_argument("--only", choices=["all", "p0", "p1", "res", "verify"], default="all")
     ap.add_argument("--seq-len", type=int, default=1)
     ap.add_argument("--force", action="store_true")
-    ap.add_argument("--out-dir", default="/tmp/bellbird-lm-onnx")
-    ap.add_argument("--calib-npz", default="/tmp/bellbird-lm-onnx/calib.npz")
+    ap.add_argument(
+        "--hf-dir",
+        default=default_voxcpm2_hf_dir(),
+        help="Path to openbmb/VoxCPM2 HF weights (default: $VOXCPM2_HF_DIR or ./voxcpm2-hf)",
+    )
+    ap.add_argument("--out-dir", default="./out/htp-onnx")
+    ap.add_argument(
+        "--calib-npz",
+        default="./out/htp-onnx/_calib_v2_cache.npz",
+        help="Calibration patches cache (.npz) produced by export_real_locdit.py (default: ./out/htp-onnx/_calib_v2_cache.npz)",
+    )
     ap.add_argument("--cache-path", default="")
     ap.add_argument("--down-bits", type=int, choices=[4, 8], default=8)
     ap.add_argument("--v-bits", type=int, choices=[4, 8], default=8)
@@ -779,9 +765,9 @@ def main():
     ap.add_argument("--w8-res-down", default="", help="Comma-separated res_lm layers kept in W8 down_proj")
     args = ap.parse_args()
 
-    hf_dir = "/tmp/voxcpm2-hf"
+    hf_dir = args.hf_dir
     out_dir = args.out_dir
-    calib_npz = args.calib_npz
+    calib_npz = args.calib_npz or "./out/htp-onnx/_calib_v2_cache.npz"
     sf_path = os.path.join(hf_dir, "model.safetensors")
     w8_base = {int(x) for x in args.w8_base_down.split(",") if x.strip()}
     w8_res = {int(x) for x in args.w8_res_down.split(",") if x.strip()}
@@ -805,10 +791,17 @@ def main():
     eval_prompt = "清晨的阳光穿过树叶洒在湖面上，远处的山峦被薄雾轻轻笼罩。"
 
     cache_path = args.cache_path or os.path.join(out_dir, "_lm_calib_cache.npz")
-    os.makedirs(os.path.dirname(cache_path) or ".", exist_ok=True)
     if os.path.exists(cache_path):
         base_trace, res_trace, eval_steps = load_lm_calib_cache(cache_path)
     else:
+        if not os.path.exists(calib_npz):
+            raise FileNotFoundError(
+                f"Calibration patches cache not found at '{calib_npz}' "
+                f"(and no cached LM stats at '{cache_path}'). "
+                "Producer-first workflow: run export_real_locdit.py first to generate "
+                "'./out/htp-onnx/_calib_v2_cache.npz', or pass --calib-npz <path>."
+            )
+        os.makedirs(os.path.dirname(cache_path) or ".", exist_ok=True)
         import torch
         from safetensors import safe_open
         torch.set_num_threads(4)

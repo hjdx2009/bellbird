@@ -15,8 +15,39 @@ READELF="$TOOLCHAIN/llvm-readelf"
 JNILIBS_DIR="$REPO_ROOT/app/android/app/src/main/jniLibs/arm64-v8a"
 mkdir -p "$JNILIBS_DIR"
 
+sh_quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+CARGO_HOME_DIR="${CARGO_HOME:-${HOME}/.cargo}"
+SEP=$'\x1f'
+ENCODED_RUSTFLAGS=""
+if [[ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]]; then
+  ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS}"
+elif [[ -n "${RUSTFLAGS:-}" ]]; then
+  read -r -a _legacy_rustflags <<< "${RUSTFLAGS}"
+  for _flag in "${_legacy_rustflags[@]}"; do
+    ENCODED_RUSTFLAGS="${ENCODED_RUSTFLAGS:+${ENCODED_RUSTFLAGS}${SEP}}${_flag}"
+  done
+fi
+for _flag in \
+  "--remap-path-prefix=${REPO_ROOT}=/src" \
+  "--remap-path-prefix=${CARGO_HOME_DIR}=/cargo" \
+  "--remap-path-prefix=${HOME}=/home" \
+  "-C" \
+  "link-arg=-Wl,-soname,libvoice_engine.so" \
+  "-C" \
+  "link-arg=-Wl,-z,max-page-size=16384"; do
+  ENCODED_RUSTFLAGS="${ENCODED_RUSTFLAGS:+${ENCODED_RUSTFLAGS}${SEP}}${_flag}"
+done
+
+CC_PREFIX_FLAGS="$(sh_quote "-ffile-prefix-map=${REPO_ROOT}=/src") $(sh_quote "-ffile-prefix-map=${HOME}=/home")"
+export CFLAGS_aarch64_linux_android="${CFLAGS_aarch64_linux_android:+${CFLAGS_aarch64_linux_android} }${CC_PREFIX_FLAGS}"
+export CXXFLAGS_aarch64_linux_android="${CXXFLAGS_aarch64_linux_android:+${CXXFLAGS_aarch64_linux_android} }${CC_PREFIX_FLAGS}"
+
 echo "==> [1/2] Building Rust libvoice_engine.so (aarch64-linux-android, backend=${VOICE_BACKEND}, 16KB aligned)..."
 cd "$REPO_ROOT"
+env -u RUSTFLAGS \
 CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CLANG" \
 CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$AR" \
 CC_aarch64_linux_android="$CLANG" \
@@ -25,7 +56,8 @@ AR_aarch64_linux_android="$AR" \
 RANLIB_aarch64_linux_android="$RANLIB" \
 ANDROID_NDK_HOME="$NDK" \
 ANDROID_API="$ANDROID_API" \
-RUSTFLAGS="-C link-arg=-Wl,-soname,libvoice_engine.so -C link-arg=-Wl,-z,max-page-size=16384" \
+CC_SHELL_ESCAPED_FLAGS=1 \
+CARGO_ENCODED_RUSTFLAGS="$ENCODED_RUSTFLAGS" \
 cargo build --release --target aarch64-linux-android -p voice-service --no-default-features --features "$VOICE_BACKEND"
 
 TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
@@ -33,6 +65,8 @@ cp -f "$TARGET_DIR/aarch64-linux-android/release/libvoice_engine.so" "$JNILIBS_D
 
 echo "==> [2/2] Building C JNI bridge libvoice_jni.so (aarch64-linux-android, 16KB aligned)..."
 "$CLANG" -shared -fPIC -O2 -Wall -Wextra \
+  -ffile-prefix-map="${REPO_ROOT}=/src" \
+  -ffile-prefix-map="${HOME}=/home" \
   -I"$REPO_ROOT/crates/voice-contract/include" \
   "$REPO_ROOT/app/android/app/src/main/cpp/voice_jni.c" \
   -L"$JNILIBS_DIR" -lvoice_engine -llog \
@@ -40,8 +74,32 @@ echo "==> [2/2] Building C JNI bridge libvoice_jni.so (aarch64-linux-android, 16
   -Wl,-z,defs -Wl,-soname,libvoice_jni.so \
   -o "$JNILIBS_DIR/libvoice_jni.so"
 
+verify_16kb_alignment() {
+  local bin="$1"
+  local load_lines
+  load_lines=$("$READELF" -l -W "$bin" | awk '$1 == "LOAD"')
+  if [[ -z "${load_lines}" ]]; then
+    echo "ERROR: No PT_LOAD segments found in $(basename "$bin")!" >&2
+    exit 1
+  fi
+  echo "  LOAD segments ($(basename "$bin")):"
+  echo "$load_lines" | sed 's/^/    /'
+  local bad=0
+  while read -r align; do
+    [[ -z "$align" ]] && continue
+    if (( align < 0x4000 )); then
+      echo "ERROR: $(basename "$bin") has LOAD alignment ${align} < 0x4000 (16 KB)!" >&2
+      bad=1
+    fi
+  done < <(echo "$load_lines" | awk '{print $NF}')
+  if [[ "$bad" -ne 0 ]]; then
+    exit 1
+  fi
+}
+
 echo "==> Verifying 16KB alignment and symbols..."
-"$READELF" -lW "$JNILIBS_DIR/libvoice_jni.so" | grep -E "LOAD|Align"
+verify_16kb_alignment "$JNILIBS_DIR/libvoice_engine.so"
+verify_16kb_alignment "$JNILIBS_DIR/libvoice_jni.so"
 "$READELF" --dyn-syms -W "$JNILIBS_DIR/libvoice_jni.so" | grep "Java_io_bellbird_tts_EngineBridge_" | awk '{print $NF}' | sort
 for jni_sym in \
   Java_io_bellbird_tts_EngineBridge_nativeEnableAudiobookBuffer \

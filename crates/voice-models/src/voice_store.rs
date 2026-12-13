@@ -13,7 +13,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use voice_contract::{TtsError, VoiceInfo};
-use voice_hal::quant::f16_to_f32;
+use voice_hal::quant::{f16_from_f32_finite, f16_to_f32};
+
+use crate::qtts_format::crc32_ieee;
 
 const BBVOICE_MAGIC: &[u8; 8] = b"BBVC0001";
 const BBVOICE_VERSION: u32 = 1;
@@ -74,68 +76,9 @@ impl StoredVoiceRecord {
 pub fn canonicalize_patches_f16(patches: &mut [Vec<f32>]) {
     for patch in patches.iter_mut() {
         for v in patch.iter_mut() {
-            *v = f16_to_f32(f32_to_f16(*v));
+            *v = f16_to_f32(f16_from_f32_finite(*v));
         }
     }
-}
-
-/// IEEE 754 binary32 -> binary16 (round-to-nearest-even) without external dependencies.
-fn f32_to_f16(value: f32) -> u16 {
-    let bits = value.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xFF) as i32;
-    let frac = bits & 0x007F_FFFF;
-
-    if exp == 0xFF {
-        // Inf or NaN
-        return if frac == 0 {
-            sign | 0x7C00
-        } else {
-            sign | 0x7E00
-        };
-    }
-
-    let unbiased = exp - 127;
-    if unbiased > 15 {
-        // Clamp overflow to max finite f16 instead of Inf so latents always stay finite.
-        return sign | 0x7BFF;
-    }
-    if unbiased < -14 {
-        // Subnormal or underflow to zero
-        let shift = (-14 - unbiased) as u32;
-        if shift > 24 {
-            return sign;
-        }
-        let mant = 0x0080_0000u32 | frac;
-        let round_bit = 1u32 << (shift + 12);
-        let half = (mant.wrapping_add(round_bit)) >> (shift + 13);
-        return sign | (half as u16);
-    }
-
-    let h_exp = ((unbiased + 15) as u16) << 10;
-    let h_frac = (frac >> 13) as u16;
-    let rem = frac & 0x1FFF;
-    let mut mag = h_exp | h_frac;
-    if rem > 0x1000 || (rem == 0x1000 && (mag & 1) != 0) {
-        mag = mag.wrapping_add(1);
-    }
-    if mag >= 0x7C00 {
-        // Finite f32 in [65520.0, 65536.0) must clamp to max finite f16, never ±Inf.
-        mag = 0x7BFF;
-    }
-    sign | mag
-}
-
-fn crc32_ieee(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in bytes {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
 }
 
 /// Validate a custom `voice_id` so it is strictly safe as a filename stem (no path traversal).
@@ -273,7 +216,7 @@ pub fn encode_bbvoice(record: &StoredVoiceRecord) -> Result<Vec<u8>, TtsError> {
     payload.extend_from_slice(&meta_bytes);
     for p in &record.prompt_patches {
         for &v in p {
-            payload.extend_from_slice(&f32_to_f16(v).to_le_bytes());
+            payload.extend_from_slice(&f16_from_f32_finite(v).to_le_bytes());
         }
     }
     let crc = crc32_ieee(&payload);
@@ -540,10 +483,10 @@ mod tests {
 
         // Finite f32 values in [65520.0, 65536.0) must clamp to max finite f16, never ±Inf
         for edge in [65520.0f32, 65535.0, -65520.0, -65535.0, 1e9, -1e9] {
-            let h = f32_to_f16(edge);
+            let h = f16_from_f32_finite(edge);
             assert!(
                 f16_to_f32(h).is_finite(),
-                "f32_to_f16({edge}) produced non-finite {h:#x}"
+                "f16_from_f32_finite({edge}) produced non-finite {h:#x}"
             );
         }
 

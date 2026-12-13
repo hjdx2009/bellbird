@@ -195,14 +195,13 @@ impl ProsodySlot {
             && self.active_leases == 0
             && self.retiring_drops == 0
             && !self.loading_active
+            && self.state == ProsodyState::Unloading
         {
-            if self.state == ProsodyState::Unloading {
-                self.state = match self.mode {
-                    ProsodyMode::Off => ProsodyState::Off,
-                    ProsodyMode::RulesOnly => ProsodyState::Ready,
-                    ProsodyMode::AutoModel => ProsodyState::Unloaded,
-                };
-            }
+            self.state = match self.mode {
+                ProsodyMode::Off => ProsodyState::Off,
+                ProsodyMode::RulesOnly => ProsodyState::Ready,
+                ProsodyMode::AutoModel => ProsodyState::Unloaded,
+            };
         }
     }
 }

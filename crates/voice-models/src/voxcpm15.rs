@@ -508,26 +508,72 @@ fn hash_ref_audio_prefix(patches: &[Vec<f32>], control_tokens: &[u32]) -> u64 {
     h
 }
 
+#[derive(Debug, Clone)]
+struct CachedVoicePrompt {
+    version: u64,
+    prompt: VoxCpmVoicePrompt,
+}
+
 /// Persistent process-wide VoxCPM state shared across `VoxCpm15Pipeline::synthesize_stream` calls
 /// so 73K-vocab Llama BPE tokenizer parsing (~95 ms) happens ONCE and speaker voice locking
 /// persists across every sentence and utterance!
 pub struct VoxCpmSharedCache {
     pub tokenizer: Arc<VoxCpmTokenizer>,
-    prompts: Mutex<HashMap<String, VoxCpmVoicePrompt>>,
+    prompts: Mutex<HashMap<String, CachedVoicePrompt>>,
+    next_prompt_version: std::sync::atomic::AtomicU64,
 }
 
 impl VoxCpmSharedCache {
-    fn publish_prompt(&self, voice_id: &str, candidate: VoxCpmVoicePrompt) -> VoxCpmVoicePrompt {
+    fn next_version(&self) -> u64 {
+        self.next_prompt_version.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub(crate) fn get_prompt(&self, voice_id: &str) -> Option<VoxCpmVoicePrompt> {
+        self.prompts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(voice_id)
+            .map(|entry| entry.prompt.clone())
+    }
+
+    pub(crate) fn get_prompt_snapshot(&self, voice_id: &str) -> Option<(u64, VoxCpmVoicePrompt)> {
+        self.prompts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(voice_id)
+            .map(|entry| (entry.version, entry.prompt.clone()))
+    }
+
+    pub(crate) fn publish_prompt(
+        &self,
+        voice_id: &str,
+        candidate: VoxCpmVoicePrompt,
+    ) -> Option<(u64, VoxCpmVoicePrompt)> {
+        // Custom voices MUST only get their enrolled prompt from `set_voices_dir` /
+        // `create_voice_from_pcm`, never from cold-start locking (otherwise a concurrent
+        // `delete_custom_voice` could be resurrected as an orphaned ghost prompt).
+        if crate::voice_store::is_valid_custom_voice_id(voice_id) {
+            return None;
+        }
         let mut prompts = self.prompts.lock().unwrap_or_else(|e| e.into_inner());
-        prompts
-            .entry(voice_id.to_owned())
-            .or_insert(candidate)
-            .clone()
+        let entry = prompts.entry(voice_id.to_owned()).or_insert_with(|| {
+            CachedVoicePrompt {
+                version: self.next_version(),
+                prompt: candidate,
+            }
+        });
+        Some((entry.version, entry.prompt.clone()))
     }
 
     pub(crate) fn set_prompt(&self, voice_id: &str, prompt: VoxCpmVoicePrompt) {
         let mut prompts = self.prompts.lock().unwrap_or_else(|e| e.into_inner());
-        prompts.insert(voice_id.to_owned(), prompt);
+        prompts.insert(
+            voice_id.to_owned(),
+            CachedVoicePrompt {
+                version: self.next_version(),
+                prompt,
+            },
+        );
     }
 
     pub(crate) fn remove_prompt(&self, voice_id: &str) {
@@ -535,20 +581,37 @@ impl VoxCpmSharedCache {
         prompts.remove(voice_id);
     }
 
-    pub(crate) fn update_cached_feat_embeds(&self, voice_id: &str, embeds: Vec<f32>) {
+    pub(crate) fn set_prompt_embeds_if_present(
+        &self,
+        voice_id: &str,
+        expected_version: u64,
+        embeds: Vec<f32>,
+    ) -> bool {
         let mut prompts = self.prompts.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = prompts.get_mut(voice_id) {
-            if entry.cached_feat_embeds.is_none() {
-                entry.cached_feat_embeds = Some(embeds);
+            if entry.version == expected_version && entry.prompt.cached_feat_embeds.is_none() {
+                entry.prompt.cached_feat_embeds = Some(embeds);
+                return true;
             }
         }
+        false
     }
 
     pub fn from_qtts(container: &QttsContainer) -> Result<Self, TtsError> {
         Ok(Self {
             tokenizer: Arc::new(VoxCpmTokenizer::from_qtts(container)?),
             prompts: Mutex::new(HashMap::new()),
+            next_prompt_version: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_tokenizer(tokenizer: VoxCpmTokenizer) -> Self {
+        Self {
+            tokenizer: Arc::new(tokenizer),
+            prompts: Mutex::new(HashMap::new()),
+            next_prompt_version: std::sync::atomic::AtomicU64::new(0),
+        }
     }
 }
 

@@ -46,11 +46,12 @@ jobs:
       - name: Run Python unit tests
         run: |
           python3 -m pip install --upgrade pip
-          python3 -m pip install --extra-index-url https://download.pytorch.org/whl/cpu \
-            "numpy>=1.26" "pytest>=8.0" torch
+          python3 -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          python3 -m pip install "numpy>=1.26" "pytest>=8.0" onnx
           PYTHONPATH=tools/qtts-packer pytest -q \
             tools/qtts-packer/tests \
             tools/qnn-locdit-export/test_compile_htp_offline.py \
+            tools/qnn-locdit-export/test_export_common.py \
             scripts/test_verify_npu_summary.py
 
       - name: Install Rust stable toolchain
@@ -65,11 +66,14 @@ jobs:
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
           cargo clippy -p voice-hal --features device-probe --all-targets -- -D warnings
+          cargo clippy -p voice-service --no-default-features --features kleidiai-backend --all-targets -- -D warnings
+          cargo check --manifest-path tools/detect-app/native/Cargo.toml
 
       - name: Rust workspace & device-probe tests
         run: |
           cargo test --workspace -- --test-threads=2
           cargo test -p voice-hal --features device-probe -- --test-threads=2
+          cargo test -p voice-service --no-default-features --features kleidiai-backend -- --test-threads=2
 
       - name: C++ cache_identity & ABI v3 template plugin verification
         run: |

@@ -101,6 +101,61 @@ pub fn f16_from_f32(v: f32) -> u16 {
     sign | ((new_exp as u16) << 10) | ((rounded >> 13) as u16)
 }
 
+/// Convert IEEE-754 `f32` to IEEE-754 `f16` (binary16) with round-to-nearest-even for normal
+/// and subnormal values, clamping finite overflow (`|v| >= 65520.0`) to max finite `f16`
+/// (`±0x7BFF`) so serialized latents remain finite while preserving `±Inf` and quiet `NaN`.
+#[inline]
+pub fn f16_from_f32_finite(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let frac = bits & 0x007F_FFFF;
+
+    if exp == 0xFF {
+        return if frac == 0 {
+            sign | 0x7C00
+        } else {
+            sign | 0x7E00
+        };
+    }
+
+    let unbiased = exp - 127;
+    if unbiased > 15 {
+        // Clamp finite overflow to max finite f16 instead of ±Inf so latents always stay finite.
+        return sign | 0x7BFF;
+    }
+    if unbiased < -14 {
+        // Subnormal or underflow to signed zero (round-to-nearest-even).
+        // Smallest f16 subnormal is 2^-24; halfway is 2^-25 (unbiased = -25, shift = 11).
+        let shift = (-14 - unbiased) as u32;
+        if shift > 11 {
+            return sign;
+        }
+        let total_shift = shift + 13; // 14..=24
+        let mant = 0x0080_0000u32 | frac;
+        let mut half = mant >> total_shift;
+        let rem = mant & ((1u32 << total_shift) - 1);
+        let halfway = 1u32 << (total_shift - 1);
+        if rem > halfway || (rem == halfway && (half & 1) != 0) {
+            half += 1;
+        }
+        return sign | (half as u16);
+    }
+
+    let h_exp = ((unbiased + 15) as u16) << 10;
+    let h_frac = (frac >> 13) as u16;
+    let rem = frac & 0x1FFF;
+    let mut mag = h_exp | h_frac;
+    if rem > 0x1000 || (rem == 0x1000 && (mag & 1) != 0) {
+        mag = mag.wrapping_add(1);
+    }
+    if mag >= 0x7C00 {
+        // Finite f32 in [65520.0, 65536.0) must clamp to max finite f16, never ±Inf.
+        mag = 0x7BFF;
+    }
+    sign | mag
+}
+
 /// Convert IEEE-754 `f16` (binary16) back to `f32`.
 #[inline]
 pub fn f16_to_f32(bits: u16) -> f32 {
@@ -506,5 +561,59 @@ mod tests {
             assert!(CanonicalQ4G32::split_payload(&[0; 128], n, k, g).is_none());
             assert!(CanonicalQ8G32View::from_payload(&[0; 128], n, k, g).is_none());
         }
+    }
+
+    #[test]
+    fn f16_from_f32_finite_clamps_overflow_and_rounds_to_even() {
+        // Signed zeros preserved
+        assert_eq!(f16_from_f32_finite(0.0), 0x0000);
+        assert_eq!(f16_from_f32_finite(-0.0), 0x8000);
+
+        // Non-finite inputs preserve ±Inf and quiet NaN
+        assert_eq!(f16_from_f32_finite(f32::INFINITY), 0x7C00);
+        assert_eq!(f16_from_f32_finite(f32::NEG_INFINITY), 0xFC00);
+        let nan_bits = f16_from_f32_finite(f32::NAN);
+        assert_eq!(nan_bits & 0x7FFF, 0x7E00);
+        assert!(f16_to_f32(nan_bits).is_nan());
+
+        // Finite overflow [65520.0, 1e5] clamps to max finite ±0x7BFF (65504.0), never ±Inf
+        for pos in [65520.0f32, 65535.0, 65536.0, 1e5, f32::MAX] {
+            assert_eq!(f16_from_f32_finite(pos), 0x7BFF, "pos={pos}");
+            assert!(f16_to_f32(f16_from_f32_finite(pos)).is_finite());
+            assert_eq!(f16_from_f32_finite(-pos), 0xFBFF, "neg=-{pos}");
+            assert!(f16_to_f32(f16_from_f32_finite(-pos)).is_finite());
+        }
+        assert_eq!(f16_from_f32_finite(65504.0), 0x7BFF);
+
+        // Normal round-to-nearest-even ties (ULP at [1.0, 2.0) is 2^-10, halfway is 2^-11)
+        let half_ulp = 2.0f32.powi(-11);
+        // 1.0 (0x3C00, even) + 0.5 ULP -> stays 0x3C00
+        assert_eq!(f16_from_f32_finite(1.0 + half_ulp), 0x3C00);
+        // 1.0 + 1 ULP (0x3C01, odd) + 0.5 ULP -> rounds up to 0x3C02
+        assert_eq!(f16_from_f32_finite(1.0 + 3.0 * half_ulp), 0x3C02);
+        // 1.0 + 2 ULP (0x3C02, even) + 0.5 ULP -> stays 0x3C02
+        assert_eq!(f16_from_f32_finite(1.0 + 5.0 * half_ulp), 0x3C02);
+
+        // Subnormal round-to-nearest-even and underflow
+        let min_sub = 2.0f32.powi(-24); // 0x0001
+        // Exact halfway between 0 (even) and 1 (odd) -> 0
+        assert_eq!(f16_from_f32_finite(0.5 * min_sub), 0x0000);
+        assert_eq!(f16_from_f32_finite(-0.5 * min_sub), 0x8000);
+        // Slightly above halfway -> 0x0001
+        assert_eq!(f16_from_f32_finite(0.5 * min_sub * 1.0001), 0x0001);
+        assert_eq!(f16_from_f32_finite(-0.5 * min_sub * 1.0001), 0x8001);
+        // Exact 1.5 * min_sub (odd=1 -> rounds to even=2)
+        assert_eq!(f16_from_f32_finite(1.5 * min_sub), 0x0002);
+        // Exact 2.5 * min_sub (even=2 -> stays 2)
+        assert_eq!(f16_from_f32_finite(2.5 * min_sub), 0x0002);
+        // Exact 3.5 * min_sub (odd=3 -> rounds to even=4)
+        assert_eq!(f16_from_f32_finite(3.5 * min_sub), 0x0004);
+        // Max subnormal rounding up into min normal (0x03FF + 0.5 ULP -> 0x0400 = 2^-14)
+        assert_eq!(f16_from_f32_finite(1023.5 * min_sub), 0x0400);
+        // Deep underflow preserves sign
+        assert_eq!(f16_from_f32_finite(2.0f32.powi(-30)), 0x0000);
+        assert_eq!(f16_from_f32_finite(-2.0f32.powi(-30)), 0x8000);
+        assert_eq!(f16_from_f32_finite(f32::MIN_POSITIVE), 0x0000);
+        assert_eq!(f16_from_f32_finite(-f32::MIN_POSITIVE), 0x8000);
     }
 }
