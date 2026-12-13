@@ -22,7 +22,7 @@
 
 Bellbird 是免费开源的 Android 离线 AI 朗读引擎。它能在手机上把书里的文字读出来，适用于支持系统朗读的阅读器。应用无需申请 `INTERNET` 权限。
 
-**[先听《秋风旧信》](https://keanji-x.github.io/bellbird/)** · [English samples](https://keanji-x.github.io/bellbird/en.html) · **[📱 让你的手机也支持 NPU 加速（1 分钟 / 扔给 AI 自动搞定）](#帮我们适配你的手机)**
+**[先听《秋风旧信》](https://keanji-x.github.io/bellbird/)** · [English samples](https://keanji-x.github.io/bellbird/en.html) · **[🗺️ 设备与芯片支持地图（1 分钟点亮你的手机）](#设备与芯片支持地图)**
 
 网页播放的是 Bellbird 预先合成的片段。安卓应用仍在开发中，首个公开安装包待发布，息屏连续播放还在优化。
 
@@ -94,6 +94,33 @@ PYTHONPATH=tools/qtts-packer python3 -m qtts_packer.cli pack \
 ```
 
 安装 APK 后，点击底部 **「设为手机朗读引擎」** 将 **Bellbird** 设为系统首选文字转语音引擎，再到支持系统朗读的阅读器中启用该功能。
+
+---
+
+## 设备与芯片支持地图
+
+> **所有 64 位（`arm64-v8a`）安卓手机均已支持离线 CPU 朗读（Arm KleidiAI 加速）。**
+> 下表记录各芯片的 **NPU 硬件加速** 适配与社区点亮进度（Bellbird 按芯片匹配，同一芯片不限手机品牌；真源同步自 [`soc_registry.toml`](crates/voice-hal/soc_registry.toml)）：
+
+**图例**：🟢 `已实机验证`（NPU 加速可用） · 🟡 `已内置兼容`（**急需真机点亮**） · 🔍 `仅识别`（默认走 CPU，待实测解锁） · ⚪ `欢迎点亮`（CPU 可用，待收录 / 跨厂商插件）
+
+| 芯片阵营 / 型号 | 芯片代号 | 加速目标 | 当前状态 | 实测机型 / 点亮进度 |
+| :--- | :--- | :--- | :---: | :--- |
+| **高通 骁龙 8 至尊版** | `SM8750` | `qnn:v79` | 🟢 已验证 | 小米 15（全管线 HTP + Detect）、三星 Galaxy S25+（Detect 沙箱） |
+| **高通 骁龙 8+ Gen 1** | `SM8475` | `qnn:v69` | 🟢 已验证 | 红米 K60（Detect 沙箱 + CLI 实测） |
+| **高通 骁龙 8 Elite Gen 5** | `SM8850` | `qnn:v81` | 🟡 待点亮 | 兼容配置已内置，等待首台真机提交报告 |
+| **高通 骁龙 8 Gen 3** | `SM8650` | `qnn:v75` | 🟡 待点亮 | 兼容配置已内置，等待首台真机提交报告 |
+| **高通 骁龙 8 Gen 2** | `SM8550` | `qnn:v73` | 🟡 待点亮 | 兼容配置已内置，等待首台真机提交报告 |
+| **高通 骁龙 8 Gen 1** | `SM8450` | `qnn:v69` | 🟡 待点亮 | 兼容配置已内置，等待首台真机提交报告 |
+| **高通 骁龙 8s Gen 4 / 8s Gen 3** | `SM8735` / `SM8635` | `qnn:v73` | 🔍 仅识别 | CPU 离线可用；等待社区实测与 `soc_id` 补录 |
+| **高通 骁龙 7+ Gen 3 / 7+ Gen 2** | `SM7675` / `SM7475` | `qnn:v73` / `v69` | 🔍 仅识别 | CPU 离线可用；等待社区实测与 `soc_id` 补录 |
+| **高通 骁龙 7 Gen 3 / 7s Gen 3 / 7 Gen 1** | `SM7550` / `SM7635` / `SM7450` | `qnn:v69` | 🔍 仅识别 | CPU 离线可用；等待社区实测与 `soc_id` 补录 |
+| **联发科 天玑 / Helio** | `MT*` | 独立插件通道 | ⚪ 欢迎点亮 | 已测 Detect：Redmi Note 11 Pro (`MT6781`)、三星 Galaxy A12；CPU 可用，开放跨厂商插件 |
+| **三星 Exynos / Google Tensor / 华为麒麟** | — | 独立插件通道 | ⚪ 欢迎点亮 | CPU 离线可用；欢迎提交 `Bellbird-Detect` 硬件档案与跨厂商插件 |
+| **旧款骁龙（如 骁龙 865 等）** | `SM8250` 等 | CPU 回退 | ⚪ CPU 可用 | 已测 Detect：小米 10；自动安全回退 CPU 离线朗读 |
+
+> **你的芯片还是 🟡 / 🔍 / ⚪，或者同芯片但不同品牌（如一加、OPPO、vivo、iQOO、荣耀、三星）？**
+> 只需要 1 分钟就能帮社区点亮它！
 
 ---
 
