@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>English</strong> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文（独立页）</a> &nbsp;|&nbsp; <a href="https://keanji-x.github.io/bellbird/en.html"><strong>Live Listening Demo ↗</strong></a>
+  <strong>English</strong> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <a href="https://keanji-x.github.io/bellbird/en.html"><strong>Live Listening Demo ↗</strong></a>
 </p>
 
 <p align="center">
@@ -16,7 +16,7 @@
 </p>
 
 <details>
-<summary><strong>🇨🇳 简体中文 — 点击直接在当前页下方展开阅读（无需跳转文件目录）</strong></summary>
+<summary><strong>简体中文</strong></summary>
 
 <br>
 
@@ -30,7 +30,7 @@
 
 Bellbird 是免费开源的安卓离线 AI 听书引擎，基于 **2.0B [VoxCPM2](https://github.com/OpenBMB/VoxCPM)（48 kHz）** 与可选 **0.6B 情感导演模型**深度打磨手机端侧 NPU 体验。无需联网、零 `INTERNET` 权限，直接接入阅读（Legado）、静读天下、微信读书等支持系统朗读的阅读器。
 
-**[先听《秋风旧信》](https://keanji-x.github.io/bellbird/)** · **[🗺️ 设备与芯片支持地图](#设备与芯片支持地图)** · **[⬇️ 下载 Bellbird-Detect.apk (v0.2.0)](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)** · [独立页打开简体中文 ↗](README.zh-CN.md)
+**[先听《秋风旧信》](https://keanji-x.github.io/bellbird/)** · **[🗺️ 设备与芯片支持地图](#设备与芯片支持地图)** · **[⬇️ 下载 Bellbird-Detect.apk (v0.2.0)](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)**
 
 零权限硬件检测工具 `Bellbird-Detect.apk` 已正式发布；VoxCPM2 2.0B NPU 主应用已在骁龙真机进入 beta 实测阶段。
 
