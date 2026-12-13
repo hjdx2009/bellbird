@@ -360,7 +360,7 @@ pub struct Q8LhsScratch {
 
 impl Q8LhsScratch {
     pub fn with_capacity(max_m: usize, max_k: usize, bl: usize) -> Self {
-        let blocks = if bl > 0 { max_k / bl } else { 0 };
+        let blocks = max_k.checked_div(bl).unwrap_or(0);
         Self {
             q8: Vec::with_capacity(elements(max_m, max_k)),
             scales: Vec::with_capacity(elements(max_m, blocks)),

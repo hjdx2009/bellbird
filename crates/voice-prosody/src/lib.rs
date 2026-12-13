@@ -459,8 +459,8 @@ mod tests {
         for b in 0xA1u8..=0xACu8 { is_direct[b as usize] = true; }
         for b in 0xAEu8..=0xFFu8 { is_direct[b as usize] = true; }
         let mut extra = 0u32;
-        for b in 0..256usize {
-            let ch = if is_direct[b] {
+        for (b, &direct) in is_direct.iter().enumerate() {
+            let ch = if direct {
                 char::from_u32(b as u32).unwrap()
             } else {
                 let c = char::from_u32(256 + extra).unwrap();

@@ -617,7 +617,7 @@ impl QttsContainer {
     /// bounded `File` IO without `mmap`-ing model weights). Suitable for Settings UI discovery.
     pub fn inspect_metadata_from_path(path: &Path) -> Result<(QttsMetadata, u64, [u8; 16]), TtsError> {
         use std::io::{Read, Seek, SeekFrom};
-        const MAX_META_BYTES: u64 = 1 * 1024 * 1024;
+        const MAX_META_BYTES: u64 = 1024 * 1024;
         let mut file = File::open(path)
             .map_err(|e| TtsError::InvalidModel(format!("cannot open {}: {e}", path.display())))?;
         let file_meta = file
@@ -681,7 +681,7 @@ impl QttsContainer {
         path: &Path,
     ) -> Result<QttsVerifiedIndex, TtsError> {
         use std::io::{Read, Seek, SeekFrom};
-        const MAX_META_BYTES: u64 = 1 * 1024 * 1024; // 1 MiB metadata JSON cap
+        const MAX_META_BYTES: u64 = 1024 * 1024; // 1 MiB metadata JSON cap
         const MAX_VOCAB_BYTES: u64 = 24 * 1024 * 1024; // 24 MiB vocab section cap
         const MAX_PREFIX_INDEX_BYTES: u64 = 4 * 1024 * 1024;
         const MAX_TENSOR_INDEX_BYTES: u64 = 4 * 1024 * 1024;
@@ -797,8 +797,8 @@ impl QttsContainer {
                         "prosody_lm requires unpruned identity vocab (vocab_count={vocab_count}, orig={orig_vocab_size})"
                     )));
                 }
-                for (i, chunk) in remap_slice.chunks_exact(4).enumerate() {
-                    let mapped = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                for (i, &chunk) in remap_slice.as_chunks::<4>().0.iter().enumerate() {
+                    let mapped = u32::from_le_bytes(chunk);
                     if mapped != i as u32 {
                         return Err(TtsError::InvalidModel(format!(
                             "prosody_lm vocab remap must be identity (index {i} -> {mapped})"
@@ -968,8 +968,8 @@ impl QttsContainer {
                 match blob.check {
                     PayloadCheck::Raw => {}
                     PayloadCheck::F32Finite => {
-                        for c in buf[..take_n].chunks_exact(4) {
-                            if !f32::from_le_bytes([c[0], c[1], c[2], c[3]]).is_finite() {
+                        for &c in buf[..take_n].as_chunks::<4>().0 {
+                            if !f32::from_le_bytes(c).is_finite() {
                                 return Err(TtsError::InvalidModel(
                                     "non-finite F32 weight detected during streaming verify".into(),
                                 ));
@@ -977,8 +977,8 @@ impl QttsContainer {
                         }
                     }
                     PayloadCheck::F16Finite => {
-                        for c in buf[..take_n].chunks_exact(2) {
-                            let bits = u16::from_le_bytes([c[0], c[1]]);
+                        for &c in buf[..take_n].as_chunks::<2>().0 {
+                            let bits = u16::from_le_bytes(c);
                             if (bits & 0x7C00) == 0x7C00 {
                                 return Err(TtsError::InvalidModel(
                                     "non-finite F16 weight detected during streaming verify".into(),
@@ -987,8 +987,8 @@ impl QttsContainer {
                         }
                     }
                     PayloadCheck::Bf16Finite => {
-                        for c in buf[..take_n].chunks_exact(2) {
-                            let bits = u16::from_le_bytes([c[0], c[1]]);
+                        for &c in buf[..take_n].as_chunks::<2>().0 {
+                            let bits = u16::from_le_bytes(c);
                             if (bits & 0x7F80) == 0x7F80 {
                                 return Err(TtsError::InvalidModel(
                                     "non-finite BF16 weight detected during streaming verify".into(),
@@ -1000,8 +1000,8 @@ impl QttsContainer {
                         // In CanonicalQ8G32 layout, scales_bf16 occupy [0..scale_bytes]
                         if pos_in_blob < scale_bytes {
                             let check_len = ((scale_bytes - pos_in_blob) as usize).min(take_n);
-                            for c in buf[..check_len].chunks_exact(2) {
-                                let bits = u16::from_le_bytes([c[0], c[1]]);
+                            for &c in buf[..check_len].as_chunks::<2>().0 {
+                                let bits = u16::from_le_bytes(c);
                                 if (bits & 0x7F80) == 0x7F80 {
                                     return Err(TtsError::InvalidModel(
                                         "non-finite BF16 scale in Q8_0_G32 tensor during streaming verify".into(),
@@ -1086,10 +1086,10 @@ impl Sha256 {
             w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
         }
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
-        for i in 0..64 {
+        for (&k, &wi) in Self::K.iter().zip(w.iter()) {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(Self::K[i]).wrapping_add(w[i]);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(k).wrapping_add(wi);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let t2 = s0.wrapping_add(maj);
