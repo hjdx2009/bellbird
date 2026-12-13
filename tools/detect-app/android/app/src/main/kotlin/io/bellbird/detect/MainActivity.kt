@@ -7,8 +7,10 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.content.res.Configuration
 import android.graphics.Typeface
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
@@ -18,6 +20,9 @@ import android.os.Messenger
 import android.os.RemoteException
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.Window
+import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -141,8 +146,10 @@ class MainActivity : Activity() {
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        requestWindowFeature(Window.FEATURE_NO_TITLE)
         super.onCreate(savedInstanceState)
         buildUi()
+        configureSystemBarAppearance()
     }
 
     override fun onDestroy() {
@@ -161,9 +168,33 @@ class MainActivity : Activity() {
     ).toInt()
 
     private fun buildUi() {
+        val padH = dp(16)
+        val padV = dp(16)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(16), dp(16), dp(16))
+            setPadding(padH, padV, padH, padV)
+            setOnApplyWindowInsetsListener { view, insets ->
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val bars = insets.getInsets(
+                        WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout(),
+                    )
+                    view.setPadding(
+                        padH + bars.left,
+                        padV + bars.top,
+                        padH + bars.right,
+                        padV + bars.bottom,
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    view.setPadding(
+                        padH + insets.systemWindowInsetLeft,
+                        padV + insets.systemWindowInsetTop,
+                        padH + insets.systemWindowInsetRight,
+                        padV + insets.systemWindowInsetBottom,
+                    )
+                }
+                insets
+            }
         }
 
         val title = TextView(this).apply {
@@ -251,6 +282,18 @@ class MainActivity : Activity() {
         root.addView(actionRow)
         root.addView(scroll)
         setContentView(root)
+        root.requestApplyInsets()
+    }
+
+    private fun configureSystemBarAppearance() {
+        val isNight = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            val appearance = if (isNight) 0 else mask
+            window.insetsController?.setSystemBarsAppearance(appearance, mask)
+        }
     }
 
     private fun startDetection() {
