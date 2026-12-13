@@ -739,7 +739,7 @@ impl<'a> Code2WavDecoder<'a> {
 
     /// Decode `[T, 16]` RVQ codec frames with optional `CancelToken` checks between major stages
     /// (and automatic zero-overlap stateful causal chunking for long utterances so peak RAM stays
-    /// bounded on mobile with bit-exact continuity).
+    /// bounded on mobile with continuity within float/INT8 rounding tolerance).
     pub fn decode_codes_cancellable(
         &self,
         pool: &ClusterThreadPool,

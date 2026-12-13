@@ -196,6 +196,8 @@ read_key_prop() {
     awk -F= -v k="$key" '$1 == k { sub(/^[^=]*=/, ""); gsub(/\r$/, ""); print; exit }' "$KEY_PROPERTIES"
 }
 
+# Pin EXPECTED_CERT_SHA256 in CI/release environments to enforce a specific release identity.
+# Otherwise derive it from the configured keystore to verify build-signing consistency.
 EXPECTED_CERT_SHA256="${EXPECTED_CERT_SHA256:-}"
 if [[ -z "$EXPECTED_CERT_SHA256" ]]; then
     STORE_FILE="$(read_key_prop storeFile)"
@@ -218,7 +220,9 @@ if [[ -z "$EXPECTED_CERT_SHA256" ]]; then
     fi
     if [[ -n "$KEYTOOL_CMD" && -x "$KEYTOOL_CMD" ]]; then
         EXPECTED_CERT_SHA256="$(
-            "$KEYTOOL_CMD" -list -v -keystore "$STORE_FILE" -alias "$KEY_ALIAS" -storepass "$STORE_PASS" 2>/dev/null \
+            KEYTOOL_STOREPASS="$STORE_PASS" \
+                "$KEYTOOL_CMD" -list -v -keystore "$STORE_FILE" -alias "$KEY_ALIAS" \
+                -storepass:env KEYTOOL_STOREPASS 2>/dev/null \
                 | awk '/SHA256:/ { gsub(/:/, "", $2); print tolower($2); exit }'
         )"
     fi
