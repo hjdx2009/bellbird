@@ -235,6 +235,17 @@ EXPECTED_CERT_SHA256="$(tr '[:upper:]' '[:lower:]' <<< "${EXPECTED_CERT_SHA256//
 
 mkdir -p "$ASSETS_DIR" "$OUT_DIR"
 
+check_no_stale_accel_assets() {
+    local stale_dir=""
+    for stale_dir in "$ASSETS_DIR/accel" "$ASSETS_DIR/htp"; do
+        if [[ -e "$stale_dir" || -L "$stale_dir" ]]; then
+            echo "ERROR: Unexpected stale accelerator assets found at $stale_dir. Remove it before running release.sh." >&2
+            exit 1
+        fi
+    done
+}
+check_no_stale_accel_assets
+
 echo "==> Bellbird Release Pipeline"
 echo "    Version     : $VERSION (build-name=$BUILD_NAME)"
 echo "    Target      : $TARGET"
@@ -267,6 +278,7 @@ build_apk_variant() {
         echo "ERROR: Pre-existing .qtts asset(s) found in $ASSETS_DIR: ${existing_assets[*]}. Move or remove them before running release.sh." >&2
         exit 1
     fi
+    check_no_stale_accel_assets
 
     if [[ -n "$src_model" ]]; then
         if [[ ! -f "$src_model" ]]; then
