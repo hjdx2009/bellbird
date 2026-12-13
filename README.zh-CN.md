@@ -22,7 +22,7 @@
 
 Bellbird 是免费开源的 Android 离线 AI 朗读引擎。它能在手机上把书里的文字读出来，适用于支持系统朗读的阅读器。应用无需申请 `INTERNET` 权限。
 
-**[先听《秋风旧信》](https://keanji-x.github.io/bellbird/)** · [English samples](https://keanji-x.github.io/bellbird/en.html) · **[🗺️ 设备与芯片支持地图（1 分钟点亮你的手机）](#设备与芯片支持地图)**
+**[先听《秋风旧信》](https://keanji-x.github.io/bellbird/)** · [English samples](https://keanji-x.github.io/bellbird/en.html) · **[🗺️ 设备与芯片支持地图](#设备与芯片支持地图)** · **[⬇️ 下载 Bellbird-Detect.apk (v0.2.0)](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)**
 
 网页播放的是 Bellbird 预先合成的片段。安卓应用仍在开发中，首个公开安装包待发布，息屏连续播放还在优化。
 
@@ -141,9 +141,9 @@ https://raw.githubusercontent.com/keanji-x/bellbird/main/docs/AI_ONBOARDING.zh-C
 
 ### 方式二：纯手机 1 分钟手动完成（不用电脑、不用开 ADB）
 
-1. 在手机上下载安装 [Releases](https://github.com/keanji-x/bellbird/releases) 中的 **`Bellbird-Detect.apk`**（约 2.5 MB，独立小工具，不会覆盖主应用）。
-2. 打开后点 **开始检测 / Run Hardware Detect**（约 2 秒完成；结果里看到 `denied` 或 `not_found` 完全正常，不是报错）。
-3. 点 **复制报告 / Copy MD**，粘贴提交到 **[设备硬件报告表单](https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml)** 即可！
+1. 在手机上直接下载安装 **[`Bellbird-Detect.apk`（v0.2.0 直链，~2.6 MB）](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)**（[发布页与 SHA-256 校验](https://github.com/keanji-x/bellbird/releases/tag/detect-v0.2.0) · 独立小工具，0 权限，不会覆盖主应用）。
+2. 打开后点 **运行硬件检测**（英文系统为 `Run Hardware Detect`，约 2 秒完成；结果里看到 `denied` 或 `not_found` 完全正常，不是报错）。
+3. 点 **复制报告**（英文为 `Copy MD`，一键复制 Markdown + 折叠 JSON），粘贴提交到 **[设备硬件报告表单](https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml)** 即可！
 
 <details>
 <summary><strong>开发者通道</strong>：新增芯片配置（12 行 PR）、真机 NPU 验收或编写独立加速插件</summary>

@@ -22,7 +22,7 @@
 
 Bellbird is an open-source text-to-speech engine for Android. It works offline with reading apps that support system TTS. Speech is generated on the phone. The app does not request the Android `INTERNET` permission.
 
-**[Listen to three English samples](https://keanji-x.github.io/bellbird/en.html)** · [中文试听](https://keanji-x.github.io/bellbird/) · **[🗺️ Device Support Map (Adapt Your Phone in 1 Min)](#device-support-map)**
+**[Listen to three English samples](https://keanji-x.github.io/bellbird/en.html)** · [中文试听](https://keanji-x.github.io/bellbird/) · **[🗺️ Device Support Map](#device-support-map)** · **[⬇️ Download Bellbird-Detect.apk (v0.2.0)](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)**
 
 The web player uses prerecorded Bellbird output. The Android app is in development. The first public APK is pending, and work on uninterrupted screen-off playback is ongoing.
 
@@ -141,9 +141,9 @@ https://raw.githubusercontent.com/keanji-x/bellbird/main/docs/AI_ONBOARDING.md
 
 ### Option 2: Phone-Only in 1 Minute (No PC, No ADB)
 
-1. Install **`Bellbird-Detect.apk`** from [Releases](https://github.com/keanji-x/bellbird/releases) (~2.5 MB, standalone app, never overwrites Bellbird).
+1. Download and install **[`Bellbird-Detect.apk` (v0.2.0 direct download, ~2.6 MB)](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)** ([Release notes & SHA-256](https://github.com/keanji-x/bellbird/releases/tag/detect-v0.2.0) — standalone 0-permission app, never overwrites Bellbird).
 2. Tap **Run Hardware Detect** (~2 seconds; seeing `denied` or `not_found` in the output is completely normal, not an error).
-3. Tap **Copy MD** and paste it into a **[Device Hardware Report](https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml)**.
+3. Tap **Copy MD** (copies Markdown + collapsible JSON) and paste it into a **[Device Hardware Report](https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml)**.
 
 <details>
 <summary><strong>For Developers</strong>: Add a new SoC (12-line PR), verify NPU on silicon, or build an ABI v3 plugin</summary>

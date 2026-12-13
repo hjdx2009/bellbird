@@ -25,10 +25,10 @@ Bellbird 按 **SoC 芯片型号**（`crates/voice-hal/soc_registry.toml`）而�
 **适合人群：** 任意安卓手机用户（骁龙 8/8s/7 系、天玑、Exynos、Tensor、麒麟等均可）。
 **硬性保障：** 仅需手机（无需电脑/ADB、不内置模型、**0 权限 / 无 `INTERNET` 权限**、不采集 IMEI / Android ID / 序列号 / MAC）。
 
-1. 从 [GitHub Releases](https://github.com/keanji-x/bellbird/releases) 下载安装 **`Bellbird-Detect.apk`**（或按下方命令自行编译）。它的独立包名是 `io.bellbird.detect`，不会覆盖你手机上原有的 Bellbird 主应用（`io.bellbird.tts`）。
-2. 点击 **开始硬件检测 / Run Hardware Detect**（约 2 秒完成）。所有原生驱动探测（`dlopen(libcdsprpc.so)`、`ANeuralNetworks`、`Vulkan` 及 2 秒 KleidiAI 微基准）均运行在独立的 `:probe` 同 UID 隔离进程中并配看门狗，即使 OEM 驱动异常也不会拖崩界面。结果中出现 `denied` 或 `not_found` 完全正常（不是报错），原样复制即可。
+1. 直接下载安装 **[`Bellbird-Detect.apk`（v0.2.0 直链）](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)**（[发布页与 SHA-256](https://github.com/keanji-x/bellbird/releases/tag/detect-v0.2.0)，或按下方命令自行编译）。它的独立包名是 `io.bellbird.detect`，不会覆盖你手机上原有的 Bellbird 主应用（`io.bellbird.tts`）。
+2. 点击 **运行硬件检测**（英文系统为 `Run Hardware Detect`，约 2 秒完成）。所有原生驱动探测（`dlopen(libcdsprpc.so)`、`ANeuralNetworks`、`Vulkan` 及 2 秒 KleidiAI 微基准）均运行在独立的 `:probe` 同 UID 隔离进程中并配看门狗，即使 OEM 驱动异常也不会拖崩界面。结果中出现 `denied` 或 `not_found` 完全正常（不是报错），原样复制即可。
 3. 核对页面上的脱敏预览确认无隐私信息。
-4. 点击 **复制报告 / Copy MD**（或 **Save JSON** 导出 `bellbird-device-report.json`），打开 **[Device Hardware Report](https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml)** 表单直接粘贴提交。
+4. 点击 **复制报告**（`Copy MD`，含 Markdown + 折叠 JSON；或点 **导出 JSON** 保存 `bellbird-device-report.json`），打开 **[Device Hardware Report](https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml)** 表单直接粘贴提交。
 
 ### 从源码构建 `Bellbird-Detect.apk`
 

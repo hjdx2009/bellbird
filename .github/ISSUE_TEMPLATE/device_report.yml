@@ -25,9 +25,9 @@ body:
   - type: textarea
     id: detect_markdown
     attributes:
-      label: Bellbird-Detect Markdown Report / 检测报告（点击 App 内「Copy MD」直接粘贴）
+      label: Bellbird-Detect Report / 检测报告（点击 App 内「复制报告 / Copy MD」直接粘贴）
       description: |
-        Install `Bellbird-Detect.apk` from Releases (or build via `./tools/detect-app/build.sh`), tap **Run Hardware Detect**, then tap **Copy MD** and paste the full report below.
+        Download `Bellbird-Detect.apk` (v0.2.0): https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk — tap **Run Hardware Detect** (运行硬件检测), then tap **Copy MD** (复制报告) and paste the full report below.
       placeholder: |
         ### Bellbird Device Hardware Report — ...
         | Field | Value |

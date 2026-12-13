@@ -26,7 +26,7 @@ Bellbird matches devices by **SoC chipset** (`crates/voice-hal/soc_registry.toml
 **Best for:** Anyone with an Android phone (Snapdragon 8/8s/7, Dimensity, Exynos, Tensor, Kirin, etc.).
 **Requirements:** Phone only (no PC, no ADB, no model weights, **0 network permissions**).
 
-1. Install **`Bellbird-Detect.apk`** from [GitHub Releases](https://github.com/keanji-x/bellbird/releases) (or build locally below). Its package ID is `io.bellbird.detect` — completely separate from the main `io.bellbird.tts` app, so it will never overwrite your Bellbird installation.
+1. Download and install **[`Bellbird-Detect.apk` (v0.2.0 direct download)](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)** ([Release notes & SHA-256](https://github.com/keanji-x/bellbird/releases/tag/detect-v0.2.0), or build locally below). Its package ID is `io.bellbird.detect` — completely separate from the main `io.bellbird.tts` app, so it will never overwrite your Bellbird installation.
 2. Tap **Run Hardware Detect** (~2 seconds). Risky native driver probes (`dlopen(libcdsprpc.so)`, `ANeuralNetworks`, `Vulkan`, and the 2-second KleidiAI microbenchmark) run inside a same-UID, non-exported `:probe` worker process with an in-process hang kill watchdog so buggy OEM drivers cannot crash or wedge the UI. Seeing `denied` or `not_found` in the output is completely normal (not an error) — copy it as-is.
 3. Review the sanitized preview (zero IMEI, Android ID, serial number, MAC, or private paths).
 4. Tap **Copy MD** (or **Save JSON** for `bellbird-device-report.json`) and submit it via the **[Device Hardware Report](https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml)** form.

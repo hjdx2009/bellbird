@@ -108,11 +108,11 @@ Run `./scripts/adb-probe-helper.sh check` (if inside the Bellbird repo) or `adb 
 
 Guide the user one step at a time:
 
-1. **Download & install `Bellbird-Detect.apk`:**
-   - Open `https://github.com/keanji-x/bellbird/releases` on the phone browser and download the latest **`Bellbird-Detect.apk`** (~2.5 MB, **0 permissions**, no `INTERNET`, separate package `io.bellbird.detect` so it never overwrites the main Bellbird app).
+1. **Download & install `Bellbird-Detect.apk` (v0.2.0):**
+   - Direct download on phone browser: `https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk` (~2.6 MB, **0 permissions**, no `INTERNET`, separate package `io.bellbird.detect`; release page & SHA-256: `https://github.com/keanji-x/bellbird/releases/tag/detect-v0.2.0`).
    - Tap to install (if Android prompts about unknown sources, allow installation from the browser/file manager).
-2. **Run detection & copy Markdown:**
-   - Open **Bellbird Detect**, tap **Run Hardware Detect** (~2 seconds), then tap **Copy MD**.
+2. **Run detection & copy report:**
+   - Open **Bellbird Detect**, tap **Run Hardware Detect** (~2 seconds), then tap **Copy MD** (copies Markdown + collapsible JSON).
    - Reassure the user: seeing `denied` or `not_found` in the result is totally normal (not a failure).
    - Paste the copied report straight back into this chat!
 
@@ -125,7 +125,15 @@ Once received, jump to **Phase 3**.
 > **Important reality check for the AI:** Most Xiaomi/Redmi (HyperOS/MIUI), OPPO/OnePlus/Realme (ColorOS), vivo/iQOO (OriginOS), and Huawei/Honor (HarmonyOS/MagicOS) phones **block silent `adb install` by default** — even with USB Debugging ON, `adb install` frequently fails with `INSTALL_FAILED_USER_RESTRICTED`, `INSTALL_FAILED_VERIFICATION_FAILURE`, `INSTALL_FAILED_ABORTED`, `SecurityException`, or hangs waiting for an on-screen lock-screen password.
 > **Rule:** **Never ask the user to sign in to a vendor account, insert a SIM card, or disable complex OEM security toggles just to make `adb install` work.** On ANY `adb install` failure or 25s timeout (or immediately via `--push-only` on those OEMs), push the APK to `/sdcard/Download/Bellbird-Detect.apk` and let the user tap-to-install manually!
 
-1. Use `target/detect-dist/Bellbird-Detect.apk` if built locally, or download `Bellbird-Detect.apk` from `https://github.com/keanji-x/bellbird/releases` (e.g., `gh release download --repo keanji-x/bellbird --pattern 'Bellbird-Detect.apk' -D /tmp/bellbird-detect`).
+1. Use `target/detect-dist/Bellbird-Detect.apk` if built locally, or download the published `v0.2.0` APK directly and verify SHA-256 (no GitHub login needed):
+   ```bash
+   mkdir -p /tmp/bellbird-detect
+   curl -fL -o /tmp/bellbird-detect/Bellbird-Detect.apk \
+     https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk
+   curl -fL -o /tmp/bellbird-detect/Bellbird-Detect.apk.sha256 \
+     https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk.sha256
+   (cd /tmp/bellbird-detect && sha256sum -c Bellbird-Detect.apk.sha256)
+   ```
 2. Install or auto-fallback to manual install (inside the repo run `./scripts/adb-probe-helper.sh install-detect <apk>` or pass `--push-only`; otherwise run):
 
 ```bash

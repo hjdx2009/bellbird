@@ -128,14 +128,16 @@ adb devices
 AI 逐条发给用户（每次 1–2 步）：
 
 1. **下载安装检测工具**：
-   - 在手机浏览器打开：`https://github.com/keanji-x/bellbird/releases`
-   - 下载最新的 **`Bellbird-Detect.apk`**（约 2.5 MB，**0 权限、无网络权限、不收集任何隐私**，包名 `io.bellbird.detect`，不会覆盖 Bellbird 主应用）。
+   - 在手机浏览器直接下载 **`Bellbird-Detect.apk`（v0.2.0）**：
+     `https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk`
+     （或访问发布页查看最新版与 SHA-256：`https://github.com/keanji-x/bellbird/releases/tag/detect-v0.2.0`）
+   - 大小约 2.6 MB，**0 权限、无网络权限、不收集任何隐私**，包名 `io.bellbird.detect`，不会覆盖 Bellbird 主应用。
    - 点击安装（如果手机提示“未知来源”或“纯净模式/安全守护”，按提示选择“继续安装 / 允许本次安装”即可）。
 2. **一键检测并复制报告**：
    - 打开手机上的 **Bellbird Detect**。
-   - 点击 **Run Hardware Detect**（如已汉化则点「开始硬件检测」），等约 2 秒跑完。
+   - 点击 **运行硬件检测**（英文系统为 `Run Hardware Detect`），等约 2 秒跑完。
    - 提前安抚用户：「结果里如果出现 `denied`、`not_found`、`unknown` 等英文字样**完全正常，不是报错**，直接复制就行！」
-   - 点击 **Copy MD**（或「复制报告」），直接回到这个聊天框 **粘贴发给我**！
+   - 点击 **复制报告**（英文为 `Copy MD`，自动复制完整 Markdown + 折叠 JSON），直接回到这个聊天框 **粘贴发给我**！
 
 拿到用户粘贴的 Markdown 后，直接跳到 **Phase 3**。
 
@@ -148,7 +150,16 @@ AI 逐条发给用户（每次 1–2 步）：
 
 1. **准备 APK**：
    - 如果在 `bellbird` 仓库中已有 `target/detect-dist/Bellbird-Detect.apk` 直接用；
-   - 否则从 GitHub Releases 下载最新版本（若已装 `gh`：`gh release download --repo keanji-x/bellbird --pattern 'Bellbird-Detect.apk' -D /tmp/bellbird-detect`；或让用户直接用手机浏览器/微信文件传输助手拿到 `Bellbird-Detect.apk`）。
+   - 否则直接下载已发布的 `v0.2.0`（支持 `curl` 一键下载并校验 SHA-256，无需登录 GitHub）：
+     ```bash
+     mkdir -p /tmp/bellbird-detect
+     curl -fL -o /tmp/bellbird-detect/Bellbird-Detect.apk \
+       https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk
+     curl -fL -o /tmp/bellbird-detect/Bellbird-Detect.apk.sha256 \
+       https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk.sha256
+     (cd /tmp/bellbird-detect && sha256sum -c Bellbird-Detect.apk.sha256)
+     ```
+     （也可用 `gh release download detect-v0.2.0 --repo keanji-x/bellbird -D /tmp/bellbird-detect`，或直接让用户用手机浏览器点下载链接）
 2. **安装或自动回退推送到手机下载目录**（在仓库内直接跑 `./scripts/adb-probe-helper.sh install-detect <apk路径>`，已知小米/OPPO/vivo/华为可直接加 `--push-only`；无仓库时运行下方命令）：
 
 ```bash
@@ -176,7 +187,7 @@ fi
        - **vivo / iQOO（OriginOS）**：提示安全检测时点「继续安装」（必要时输入锁屏密码）。
        - **华为 / 荣耀（HarmonyOS / MagicOS）**：如提示纯净模式拦截，按系统引导选择「本次单次授权安装」或临时在 `设置 → 系统和更新 → 纯净模式` 关闭增强防护后再点安装。
      - 用户回复“装好了”后，可直接运行 `./scripts/adb-probe-helper.sh launch-detect`（或 `adb shell am start -n io.bellbird.detect/.MainActivity`）帮用户打开，或让用户直接点桌面图标 **Bellbird Detect**。
-   - 若返回 `STATUS=INSTALLED_AND_LAUNCHED` 或 App 已打开：请用户在手机点 **Run Hardware Detect**（或「开始硬件检测」，约 2 秒）→ 点 **Copy MD**（或「复制报告」）贴回对话；或者点 **Save JSON**（或「保存 JSON」）存到 `Download/bellbird-device-report.json` 后由你用 `adb pull` 读取。同时提醒用户：看到 `denied` / `not_found` 完全正常，不是报错！
+   - 若返回 `STATUS=INSTALLED_AND_LAUNCHED` 或 App 已打开：请用户在手机点 **运行硬件检测**（英文为 `Run Hardware Detect`，约 2 秒）→ 点 **复制报告**（`Copy MD`）贴回对话；或者点 **导出 JSON**（`Save JSON`）存到 `Download/bellbird-device-report.json` 后由你用 `adb pull` 读取。同时提醒用户：看到 `denied` / `not_found` 完全正常，不是报错！
 
 > **极端兜底**：如果手机是企业/校园管控机完全禁止安装任何第三方 APK，直接转到 **Phase 2C**，用 `/data/local/tmp` 免安装运行 `voice-cli probe-device` 或只读白名单命令完成采集。
 
