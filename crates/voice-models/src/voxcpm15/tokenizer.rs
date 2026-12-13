@@ -354,19 +354,21 @@ impl VoxCpmTokenizer {
 
     /// Encode text with VoxCPM's `mask_multichar_chinese_tokens` post-pass (no BOS `<s>`).
     pub fn encode(&self, text: &str) -> Vec<u32> {
-        self.encode_with_leading_space(text, true)
+        let base_ids = self.encode_base(text);
+        self.apply_multichar_chinese_split(&base_ids)
     }
 
-    fn encode_with_leading_space(&self, text: &str, prepend_sp: bool) -> Vec<u32> {
-        let base_ids = if prepend_sp {
-            self.encode_base(text)
-        } else {
-            let mut out = Vec::new();
-            self.encode_bpe_segment(text, false, &mut out);
-            out
-        };
+    /// Encode plain BPE text WITHOUT matching special/protocol tokens (e.g. `<|audio_start|>`),
+    /// applying VoxCPM's `mask_multichar_chinese_tokens` post-pass.
+    fn encode_plain(&self, text: &str, prepend_sp: bool) -> Vec<u32> {
+        let mut base_ids = Vec::new();
+        self.encode_bpe_segment(text, prepend_sp, &mut base_ids);
+        self.apply_multichar_chinese_split(&base_ids)
+    }
+
+    fn apply_multichar_chinese_split(&self, base_ids: &[u32]) -> Vec<u32> {
         let mut out = Vec::with_capacity(base_ids.len() * 2);
-        for id in base_ids {
+        for &id in base_ids {
             if let Some(split) = self.multichar_chinese_split.get(&id) {
                 out.extend_from_slice(split);
             } else {
@@ -374,6 +376,35 @@ impl VoxCpmTokenizer {
             }
         }
         out
+    }
+
+    /// Sanitize and encode a VoxCPM2 `({control})` prefix tag without matching special tokens,
+    /// enforcing [`crate::style::MAX_CONTROL_PROMPT_TOKENS`] so byte-fallback inputs can never
+    /// overflow the 256-slot static HTP LM KV window.
+    pub fn encode_control_tag(&self, raw_control: &str) -> Vec<u32> {
+        let Some(clean) = crate::style::sanitize_control_prompt(raw_control) else {
+            return Vec::new();
+        };
+        let norm = Self::normalize_input_text(&clean);
+        let full = self.encode_plain(&format!("({norm})"), true);
+        if full.len() <= crate::style::MAX_CONTROL_PROMPT_TOKENS {
+            return full;
+        }
+        // Shrink by Unicode scalar char until the closed `({prefix})` fits the hard token budget.
+        let chars: Vec<char> = norm.chars().collect();
+        let mut hi = chars.len().saturating_sub(1);
+        while hi > 0 {
+            let prefix: String = chars[..hi].iter().collect();
+            let trimmed = prefix.trim_end();
+            if !trimmed.is_empty() {
+                let candidate = self.encode_plain(&format!("({trimmed})"), true);
+                if candidate.len() <= crate::style::MAX_CONTROL_PROMPT_TOKENS {
+                    return candidate;
+                }
+            }
+            hi -= 1;
+        }
+        Vec::new()
     }
 
     /// Normalize input text, tokenize with `mask_multichar_chinese_tokens`, and append
@@ -387,10 +418,12 @@ impl VoxCpmTokenizer {
     }
 
     /// Normalize and encode text directly following a cached `({control})` prefix tag without
-    /// inserting SentencePiece's leading `▁`, matching official `f"({control}){text}"` encoding.
+    /// inserting SentencePiece's leading `▁`. Matches official `f"({control}){text}"` for standard
+    /// Chinese/English utterances; intentionally preserves the fixed `)` boundary for KV caching
+    /// even if `text` starts with punctuation that could otherwise BPE-merge with `)`.
     pub fn encode_tts_prompt_after_control(&self, raw_text: &str) -> (Vec<u32>, usize) {
         let norm = Self::normalize_input_text(raw_text);
-        let mut tokens = self.encode_with_leading_space(&norm, false);
+        let mut tokens = self.encode_plain(&norm, false);
         let text_len = tokens.len();
         tokens.push(VOXCPM15_AUDIO_START_TOKEN);
         (tokens, text_len)

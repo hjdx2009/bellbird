@@ -63,11 +63,13 @@ class PreviewPlayer(
             return
         }
 
-        // Estimate full duration matching Bellbird speech cadence (~180ms/char / rate)
+        // Estimate full duration matching Bellbird speech cadence (~180ms/char / effectiveRate).
+        // When native style control is active, playback always runs at 1.0f without WSOLA scaling.
         val nonWsFull = cleanText.count { !it.isWhitespace() }.coerceAtLeast(1)
         val rate = speechRate.coerceIn(0.5f, 2.5f)
-        val estimatedTotalMs = ((nonWsFull * 180.0 / rate).toLong()).coerceIn(1_500L, 120_000L)
-        val baseElapsedMs = (estimatedTotalMs * clampedStart).toLong()
+        val initialRate = if (EngineBridge.isStyleControlActiveIfInitialized()) 1.0f else rate
+        var estimatedTotalMs = ((nonWsFull * 180.0 / initialRate).toLong()).coerceIn(1_500L, 120_000L)
+        var baseElapsedMs = (estimatedTotalMs * clampedStart).toLong()
 
         val thread = Thread({
             val cancelToken = try {
@@ -111,6 +113,9 @@ class PreviewPlayer(
 
             try {
                 val supportsStyleControl = EngineBridge.supportsStyleControl(context)
+                val effectiveRate = if (supportsStyleControl) 1.0f else rate
+                estimatedTotalMs = ((nonWsFull * 180.0 / effectiveRate).toLong()).coerceIn(1_500L, 120_000L)
+                baseElapsedMs = (estimatedTotalMs * clampedStart).toLong()
                 streamHandle = if (supportsStyleControl) {
                     val effectivePrompt = if (controlPromptOverride != null) {
                         VoicePreferences.sanitizeControlPrompt(controlPromptOverride)

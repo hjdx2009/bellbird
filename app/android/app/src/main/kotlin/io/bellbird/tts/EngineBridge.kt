@@ -65,7 +65,11 @@ object EngineBridge {
     @Volatile
     private var lastInitError: String? = null
 
+    @Volatile
+    private var cachedBuiltinStylePresets: List<StylePresetEntry>? = null
+
     private val initLock = Any()
+    private val presetCacheLock = Any()
 
     init {
         System.loadLibrary("voice_engine")
@@ -310,31 +314,48 @@ object EngineBridge {
         return nativeSupportsStyleControl()
     }
 
+    /** Non-blocking check for callers already on the UI thread (e.g. initial duration estimate). */
+    fun isStyleControlActiveIfInitialized(): Boolean =
+        initialized && nativeSupportsStyleControl()
+
     fun listBuiltinStylePresetsJson(): String = nativeListStylePresetsJson()
 
+    /**
+     * Return curated built-in style presets from Rust (cached once per process; reads a static
+     * constant array in native code with zero disk I/O and no model initialization).
+     */
     fun listBuiltinStylePresets(): List<StylePresetEntry> {
-        val raw = listBuiltinStylePresetsJson()
-        val result = mutableListOf<StylePresetEntry>()
-        try {
-            val arr = JSONArray(raw)
-            for (i in 0 until arr.length()) {
-                val obj = arr.getJSONObject(i)
-                val id = obj.optString("id").trim()
-                if (id.isEmpty()) continue
-                result.add(
-                    StylePresetEntry(
-                        id = id,
-                        displayName = obj.optString("display_name", id),
-                        controlPrompt = obj.optString("control_prompt", ""),
-                        description = obj.optString("description", ""),
-                        isCustom = false,
+        cachedBuiltinStylePresets?.let { return it }
+        synchronized(presetCacheLock) {
+            cachedBuiltinStylePresets?.let { return it }
+            val raw = listBuiltinStylePresetsJson()
+            val result = mutableListOf<StylePresetEntry>()
+            try {
+                val arr = JSONArray(raw)
+                for (i in 0 until arr.length()) {
+                    val obj = arr.getJSONObject(i)
+                    val id = obj.optString("id").trim()
+                    if (id.isEmpty()) continue
+                    result.add(
+                        StylePresetEntry(
+                            id = id,
+                            displayName = obj.optString("display_name", id),
+                            controlPrompt = obj.optString("control_prompt", ""),
+                            description = obj.optString("description", ""),
+                            isCustom = false,
+                        )
                     )
-                )
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to parse style presets JSON: ${e.message}")
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to parse style presets JSON: ${e.message}")
+            if (result.isNotEmpty()) {
+                val immutable = result.toList()
+                cachedBuiltinStylePresets = immutable
+                return immutable
+            }
+            return emptyList()
         }
-        return result
     }
 
     fun listVoicesJson(context: Context): String {

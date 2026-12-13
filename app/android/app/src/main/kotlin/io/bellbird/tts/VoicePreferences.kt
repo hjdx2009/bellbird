@@ -20,6 +20,10 @@ object VoicePreferences {
     const val DEFAULT_STYLE_PRESET_ID = "natural"
     const val MAX_CONTROL_PROMPT_CHARS = 32
     const val MAX_CUSTOM_PRESETS = 24
+    const val MAX_DISPLAY_NAME_CHARS = 24
+    const val MAX_DESCRIPTION_CHARS = 48
+
+    private val stylePrefsLock = Any()
 
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -39,23 +43,45 @@ object VoicePreferences {
     }
 
     /**
+     * Truncate a string by Unicode code points (never splitting a UTF-16 surrogate pair).
+     */
+    fun truncateCodePoints(raw: String, maxCodePoints: Int): String {
+        if (maxCodePoints <= 0 || raw.isEmpty()) return ""
+        val sb = StringBuilder(raw.length.coerceAtMost(maxCodePoints * 2))
+        var count = 0
+        var i = 0
+        while (i < raw.length && count < maxCodePoints) {
+            val cp = raw.codePointAt(i)
+            i += Character.charCount(cp)
+            sb.appendCodePoint(cp)
+            count += 1
+        }
+        return sb.toString()
+    }
+
+    /**
      * Sanitize a semantic style/pace control instruction identically to Rust's
-     * `voice_models::style::sanitize_control_prompt`: strip ASCII/CJK parentheses and
-     * control characters, collapse whitespace, and cap at [MAX_CONTROL_PROMPT_CHARS] code points.
+     * `voice_models::style::sanitize_control_prompt`:
+     * - Strips ASCII/CJK parentheses (`(`, `)`, `（`, `）`), special-token delimiters (`<`, `>`, `|`),
+     *   and ISO control characters.
+     * - Collapses Unicode whitespace (including NBSP `\u00A0` via `isSpaceChar`) into single spaces.
+     * - Caps at [MAX_CONTROL_PROMPT_CHARS] Unicode code points.
      */
     fun sanitizeControlPrompt(raw: String?): String {
         if (raw.isNullOrEmpty()) return ""
-        val sb = StringBuilder(raw.length.coerceAtMost(MAX_CONTROL_PROMPT_CHARS))
+        val sb = StringBuilder(raw.length.coerceAtMost(MAX_CONTROL_PROMPT_CHARS * 2))
         var codePointsWritten = 0
         var pendingSpace = false
         var i = 0
         while (i < raw.length) {
             val cp = raw.codePointAt(i)
             i += Character.charCount(cp)
-            val isBracket = cp == '('.code || cp == ')'.code || cp == '（'.code || cp == '）'.code
+            val isForbidden = cp == '('.code || cp == ')'.code ||
+                cp == '（'.code || cp == '）'.code ||
+                cp == '<'.code || cp == '>'.code || cp == '|'.code
             val isControl = Character.isISOControl(cp)
-            val isSpace = Character.isWhitespace(cp)
-            if (isBracket || isControl || isSpace) {
+            val isSpace = Character.isWhitespace(cp) || Character.isSpaceChar(cp)
+            if (isForbidden || isControl || isSpace) {
                 if (codePointsWritten > 0) {
                     pendingSpace = true
                 }
@@ -74,14 +100,47 @@ object VoicePreferences {
         return sb.toString()
     }
 
-    fun getDefaultStylePresetId(context: Context): String =
+    private fun getDefaultStylePresetIdLocked(context: Context): String =
         prefs(context).getString(KEY_DEFAULT_STYLE_PRESET_ID, DEFAULT_STYLE_PRESET_ID)
             ?.takeIf { it.isNotBlank() }
             ?: DEFAULT_STYLE_PRESET_ID
 
+    fun getDefaultStylePresetId(context: Context): String =
+        synchronized(stylePrefsLock) { getDefaultStylePresetIdLocked(context) }
+
+    fun getValidDefaultStylePresetId(
+        context: Context,
+        builtins: List<StylePresetEntry>,
+    ): String = synchronized(stylePrefsLock) {
+        val saved = getDefaultStylePresetIdLocked(context)
+        val all = listAllStylePresetsLocked(context, builtins)
+        if (all.any { it.id == saved }) saved else DEFAULT_STYLE_PRESET_ID
+    }
+
     fun setDefaultStylePresetId(context: Context, presetId: String) {
         val clean = presetId.trim().ifEmpty { DEFAULT_STYLE_PRESET_ID }
-        prefs(context).edit().putString(KEY_DEFAULT_STYLE_PRESET_ID, clean).apply()
+        synchronized(stylePrefsLock) {
+            prefs(context).edit().putString(KEY_DEFAULT_STYLE_PRESET_ID, clean).apply()
+        }
+    }
+
+    /**
+     * Atomically validate that [presetId] exists in built-ins or saved custom presets and persist
+     * it as the active default. Prevents TOCTOU races against concurrent [deleteCustomStylePreset].
+     */
+    fun setDefaultStylePresetIfExists(
+        context: Context,
+        presetId: String,
+        builtins: List<StylePresetEntry>,
+    ): Boolean {
+        val clean = presetId.trim()
+        if (clean.isEmpty()) return false
+        return synchronized(stylePrefsLock) {
+            val exists = listAllStylePresetsLocked(context, builtins).any { it.id == clean }
+            if (!exists) return@synchronized false
+            prefs(context).edit().putString(KEY_DEFAULT_STYLE_PRESET_ID, clean).apply()
+            true
+        }
     }
 
     fun parseCustomStylePresetsJson(raw: String?): List<StylePresetEntry> {
@@ -94,8 +153,9 @@ object VoicePreferences {
                 val id = obj.optString("id").trim()
                 val prompt = sanitizeControlPrompt(obj.optString("controlPrompt"))
                 if (id.isEmpty() || prompt.isEmpty()) continue
-                val displayName = obj.optString("displayName").trim().ifEmpty { prompt }
-                val description = obj.optString("description").trim()
+                val displayName = truncateCodePoints(obj.optString("displayName").trim(), MAX_DISPLAY_NAME_CHARS)
+                    .ifEmpty { truncateCodePoints(prompt, 12) }
+                val description = truncateCodePoints(obj.optString("description").trim(), MAX_DESCRIPTION_CHARS)
                 result.add(
                     StylePresetEntry(
                         id = id,
@@ -125,94 +185,132 @@ object VoicePreferences {
         return arr.toString()
     }
 
-    fun getCustomStylePresets(context: Context): List<StylePresetEntry> =
+    private fun getCustomStylePresetsLocked(context: Context): List<StylePresetEntry> =
         parseCustomStylePresetsJson(prefs(context).getString(KEY_CUSTOM_STYLE_PRESETS_JSON, null))
 
+    fun getCustomStylePresets(context: Context): List<StylePresetEntry> =
+        synchronized(stylePrefsLock) { getCustomStylePresetsLocked(context) }
+
     /**
-     * Create or update a user-defined style preset. Returns `null` if [controlPrompt] sanitizes
-     * to empty or if [id] collides with a built-in preset ID.
+     * Atomically create or update a user-defined style preset. Returns `null` if [controlPrompt]
+     * sanitizes to empty or if [id] collides with a built-in preset ID (including `"natural"`).
+     * When evicting at [MAX_CUSTOM_PRESETS], preserves the currently active custom preset so the
+     * active default ID never becomes dangling.
      */
     fun saveCustomStylePreset(
         context: Context,
         displayName: String,
         controlPrompt: String,
+        builtinIds: Set<String>,
         description: String = "",
         id: String? = null,
-        builtinIds: Set<String> = emptySet(),
         setAsDefault: Boolean = false,
     ): StylePresetEntry? {
         val cleanPrompt = sanitizeControlPrompt(controlPrompt)
         if (cleanPrompt.isEmpty()) return null
         val cleanId = id?.trim()?.takeIf { it.isNotEmpty() }
             ?: "custom_${UUID.randomUUID().toString().replace("-", "").take(12)}"
-        if (cleanId in builtinIds) return null
-        val cleanName = displayName.trim().take(24).ifEmpty { cleanPrompt.take(12) }
-        val cleanDesc = description.trim().take(48)
+        if (cleanId == DEFAULT_STYLE_PRESET_ID || cleanId in builtinIds) return null
+        val cleanName = truncateCodePoints(displayName.trim(), MAX_DISPLAY_NAME_CHARS)
+            .ifEmpty { truncateCodePoints(cleanPrompt, 12) }
+        val cleanDesc = truncateCodePoints(description.trim(), MAX_DESCRIPTION_CHARS)
 
-        val current = getCustomStylePresets(context).toMutableList()
-        val entry = StylePresetEntry(
-            id = cleanId,
-            displayName = cleanName,
-            controlPrompt = cleanPrompt,
-            description = cleanDesc,
-            isCustom = true,
-        )
-        val existingIdx = current.indexOfFirst { it.id == cleanId }
-        if (existingIdx >= 0) {
-            current[existingIdx] = entry
-        } else {
-            if (current.size >= MAX_CUSTOM_PRESETS) {
-                current.removeAt(0)
+        return synchronized(stylePrefsLock) {
+            val activeId = getDefaultStylePresetIdLocked(context)
+            val current = getCustomStylePresetsLocked(context).toMutableList()
+            val entry = StylePresetEntry(
+                id = cleanId,
+                displayName = cleanName,
+                controlPrompt = cleanPrompt,
+                description = cleanDesc,
+                isCustom = true,
+            )
+            var activeEvicted = false
+            val existingIdx = current.indexOfFirst { it.id == cleanId }
+            if (existingIdx >= 0) {
+                current[existingIdx] = entry
+            } else {
+                while (current.size >= MAX_CUSTOM_PRESETS) {
+                    val evictIdx = current.indexOfFirst { it.id != activeId }
+                    if (evictIdx >= 0) {
+                        current.removeAt(evictIdx)
+                    } else {
+                        val removed = current.removeAt(0)
+                        if (removed.id == activeId) activeEvicted = true
+                    }
+                }
+                current.add(entry)
             }
-            current.add(entry)
-        }
 
-        val editor = prefs(context).edit()
-            .putString(KEY_CUSTOM_STYLE_PRESETS_JSON, serializeCustomStylePresetsJson(current))
-        if (setAsDefault) {
-            editor.putString(KEY_DEFAULT_STYLE_PRESET_ID, cleanId)
+            val editor = prefs(context).edit()
+                .putString(KEY_CUSTOM_STYLE_PRESETS_JSON, serializeCustomStylePresetsJson(current))
+            if (setAsDefault) {
+                editor.putString(KEY_DEFAULT_STYLE_PRESET_ID, cleanId)
+            } else if (activeEvicted) {
+                editor.putString(KEY_DEFAULT_STYLE_PRESET_ID, DEFAULT_STYLE_PRESET_ID)
+            }
+            editor.apply()
+            entry
         }
-        editor.apply()
-        return entry
     }
 
     /**
-     * Delete a user-defined style preset by ID. If it was active, resets default to
+     * Atomically delete a user-defined style preset by ID. If it was active, resets default to
      * [DEFAULT_STYLE_PRESET_ID]. Returns `true` if a custom preset was removed.
      */
     fun deleteCustomStylePreset(context: Context, presetId: String): Boolean {
-        val current = getCustomStylePresets(context)
-        val updated = current.filterNot { it.id == presetId }
-        if (updated.size == current.size) return false
+        return synchronized(stylePrefsLock) {
+            val current = getCustomStylePresetsLocked(context)
+            val updated = current.filterNot { it.id == presetId }
+            if (updated.size == current.size) return@synchronized false
 
-        val editor = prefs(context).edit()
-            .putString(KEY_CUSTOM_STYLE_PRESETS_JSON, serializeCustomStylePresetsJson(updated))
-        if (getDefaultStylePresetId(context) == presetId) {
-            editor.putString(KEY_DEFAULT_STYLE_PRESET_ID, DEFAULT_STYLE_PRESET_ID)
+            val editor = prefs(context).edit()
+                .putString(KEY_CUSTOM_STYLE_PRESETS_JSON, serializeCustomStylePresetsJson(updated))
+            if (getDefaultStylePresetIdLocked(context) == presetId) {
+                editor.putString(KEY_DEFAULT_STYLE_PRESET_ID, DEFAULT_STYLE_PRESET_ID)
+            }
+            editor.apply()
+            true
         }
-        editor.apply()
-        return true
+    }
+
+    private fun listAllStylePresetsLocked(
+        context: Context,
+        builtins: List<StylePresetEntry>,
+    ): List<StylePresetEntry> {
+        val builtinIds = builtins.mapTo(HashSet()) { it.id }
+        val customs = getCustomStylePresetsLocked(context).filterNot { it.id in builtinIds }
+        return builtins + customs
     }
 
     fun listAllStylePresets(
         context: Context,
         builtins: List<StylePresetEntry>,
-    ): List<StylePresetEntry> {
-        val builtinIds = builtins.mapTo(HashSet()) { it.id }
-        val customs = getCustomStylePresets(context).filterNot { it.id in builtinIds }
-        return builtins + customs
+    ): List<StylePresetEntry> = synchronized(stylePrefsLock) {
+        listAllStylePresetsLocked(context, builtins)
     }
 
     /**
-     * Resolve a preset ID to its sanitized semantic control prompt, or `null` for neutral delivery.
+     * Look up [presetId] among built-ins and custom presets. Returns `null` if unknown, or the
+     * matching [StylePresetEntry] (whose `controlPrompt` is `""` for neutral `"natural"`).
+     */
+    fun findStylePresetById(
+        context: Context,
+        presetId: String,
+        builtins: List<StylePresetEntry>,
+    ): StylePresetEntry? = synchronized(stylePrefsLock) {
+        listAllStylePresetsLocked(context, builtins).firstOrNull { it.id == presetId }
+    }
+
+    /**
+     * Resolve a preset ID to its sanitized semantic control prompt, or `null` for neutral/unknown.
      */
     fun resolveControlPromptById(
         context: Context,
         presetId: String,
         builtins: List<StylePresetEntry>,
     ): String? {
-        val match = listAllStylePresets(context, builtins).firstOrNull { it.id == presetId }
-            ?: return null
+        val match = findStylePresetById(context, presetId, builtins) ?: return null
         return sanitizeControlPrompt(match.controlPrompt).takeIf { it.isNotEmpty() }
     }
 
@@ -222,7 +320,12 @@ object VoicePreferences {
     fun resolveActiveControlPrompt(
         context: Context,
         builtins: List<StylePresetEntry>,
-    ): String? = resolveControlPromptById(context, getDefaultStylePresetId(context), builtins)
+    ): String? = synchronized(stylePrefsLock) {
+        val activeId = getDefaultStylePresetIdLocked(context)
+        val match = listAllStylePresetsLocked(context, builtins).firstOrNull { it.id == activeId }
+            ?: return@synchronized null
+        sanitizeControlPrompt(match.controlPrompt).takeIf { it.isNotEmpty() }
+    }
 
     fun hasOpenedSetup(context: Context): Boolean =
         prefs(context).getBoolean("opened_tts_setup", false)

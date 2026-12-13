@@ -5,9 +5,12 @@
 //! with zero additional warm prefill latency and zero WSOLA audio stretching.
 
 /// Maximum character count accepted for a sanitized style/pace control instruction.
-/// Keeps control tokens compact (~10-24 tokens) so the 256-slot static HTP KV window
-/// retains ample headroom for long sentences and audio frames.
 pub const MAX_CONTROL_PROMPT_CHARS: usize = 32;
+
+/// Hard upper bound on tokenized `({control})` prefix tokens (including enclosing parentheses).
+/// Guarantees even pathological 4-byte UTF-8 byte-fallback prompts can never starve or overflow
+/// the 256-slot static HTP LM KV window.
+pub const MAX_CONTROL_PROMPT_TOKENS: usize = 24;
 
 /// Identifier of the built-in neutral preset (no control tag injected).
 pub const DEFAULT_STYLE_PRESET_ID: &str = "natural";
@@ -67,9 +70,11 @@ pub fn find_builtin_style_preset(id: &str) -> Option<&'static StylePreset> {
 
 /// Sanitize a caller-provided style/pace control instruction.
 ///
-/// - Strips ASCII/CJK parentheses (`(`, `)`, `（`, `）`) and control/newline characters
-///   so user input can never break the `({control})text` protocol framing.
-/// - Collapses runs of whitespace into a single ASCII space and trims ends.
+/// - Strips ASCII/CJK parentheses (`(`, `)`, `（`, `）`), special-token delimiters (`<`, `>`, `|`),
+///   and control/newline characters so user input can never break `({control})text` framing or
+///   mimic tokenizer control tags.
+/// - Collapses runs of Unicode whitespace (including NBSP `\u{00A0}`) into a single ASCII space
+///   and trims ends.
 /// - Caps length to [`MAX_CONTROL_PROMPT_CHARS`] Unicode scalar characters.
 /// - Returns `None` when the sanitized result is empty (equivalent to neutral reading).
 pub fn sanitize_control_prompt(raw: &str) -> Option<String> {
@@ -78,7 +83,7 @@ pub fn sanitize_control_prompt(raw: &str) -> Option<String> {
     let mut pending_space = false;
 
     for ch in raw.chars() {
-        if matches!(ch, '(' | ')' | '（' | '）') || ch.is_control() {
+        if matches!(ch, '(' | ')' | '（' | '）' | '<' | '>' | '|') || ch.is_control() {
             if chars_written > 0 {
                 pending_space = true;
             }
@@ -123,7 +128,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_presets_have_unique_ids_and_valid_prompts() {
+    fn builtin_presets_have_unique_ids_valid_prompts_and_bmp_strings() {
         let presets = builtin_style_presets();
         assert!(!presets.is_empty());
         assert!(find_builtin_style_preset(DEFAULT_STYLE_PRESET_ID).is_some());
@@ -131,6 +136,19 @@ mod tests {
         for preset in presets {
             assert!(ids.insert(preset.id), "duplicate preset id: {}", preset.id);
             assert!(!preset.display_name.is_empty());
+            // Keep built-in JSON strictly BMP so JNI `NewStringUTF` never encounters surrogates.
+            for field in [
+                preset.id,
+                preset.display_name,
+                preset.control_prompt,
+                preset.description,
+            ] {
+                assert!(
+                    field.chars().all(|ch| (ch as u32) <= 0xFFFF),
+                    "non-BMP char in built-in preset {}: {field}",
+                    preset.id
+                );
+            }
             if preset.id == DEFAULT_STYLE_PRESET_ID {
                 assert!(preset.control_prompt.is_empty());
             } else {
@@ -142,16 +160,20 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_strips_brackets_controls_and_caps_length() {
+    fn sanitize_strips_brackets_special_delims_nbsp_and_caps_length() {
         assert_eq!(sanitize_control_prompt(""), None);
-        assert_eq!(sanitize_control_prompt("   () （） \n\t "), None);
+        assert_eq!(sanitize_control_prompt("   () （） <>| \u{00A0}\u{2007}\u{202F}\n\t "), None);
         assert_eq!(
             sanitize_control_prompt(" (语速很快，紧凑利落)\n "),
             Some("语速很快，紧凑利落".to_string())
         );
         assert_eq!(
-            sanitize_control_prompt("（fast）  speaking\tpace"),
+            sanitize_control_prompt("（fast）\u{00A0}speaking\tpace"),
             Some("fast speaking pace".to_string())
+        );
+        assert_eq!(
+            sanitize_control_prompt("<|audio_start|>温柔</s>"),
+            Some("audio_start 温柔 /s".to_string())
         );
         assert_eq!(
             format_voxcpm2_control_tag("语速偏快，自然流畅"),

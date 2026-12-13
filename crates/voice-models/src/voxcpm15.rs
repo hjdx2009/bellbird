@@ -1075,11 +1075,7 @@ impl<'a> VoxCpm15Engine<'a> {
         let control_tokens: Vec<u32> = cfg
             .style_control
             .as_deref()
-            .and_then(crate::style::format_voxcpm2_control_tag)
-            .map(|tag| {
-                let norm_ctrl = VoxCpmTokenizer::normalize_input_text(&tag);
-                self.tokenizer.encode(&norm_ctrl)
-            })
+            .map(|raw| self.tokenizer.encode_control_tag(raw))
             .unwrap_or_default();
         let (target_tokens, target_text_len) = if control_tokens.is_empty() {
             self.tokenizer.encode_tts_prompt(sentence)

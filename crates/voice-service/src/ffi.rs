@@ -551,6 +551,19 @@ mod tests {
 
             assert_eq!(bellbird_supports_style_control(), 0); // mock backend reports false
 
+            // Null out_handle rejected cleanly
+            assert_eq!(
+                bellbird_synthesize_stream_with_control(
+                    c"text".as_ptr(),
+                    c"zh_story_warm".as_ptr(),
+                    1.0,
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null_mut()
+                ),
+                VoiceStatus::ErrInvalidArg
+            );
+
             let mut h2 = ptr::null_mut();
             let bad_utf8: [u8; 2] = [0xFF, 0x00];
             assert_eq!(
@@ -566,19 +579,23 @@ mod tests {
             );
             assert!(h2.is_null());
 
-            assert_eq!(
-                bellbird_synthesize_stream_with_control(
-                    c"text".as_ptr(),
-                    c"zh_story_warm".as_ptr(),
-                    1.0,
-                    c"语速很快，紧凑利落".as_ptr(),
-                    ptr::null(),
-                    &mut h2
-                ),
-                VoiceStatus::Ok
-            );
-            assert!(!h2.is_null());
-            voice_stream_free(h2);
+            // Null, empty, and UTF-8 Chinese control prompts all succeed cleanly
+            for ctrl in [ptr::null(), c"".as_ptr(), c"语速很快，紧凑利落".as_ptr()] {
+                assert_eq!(
+                    bellbird_synthesize_stream_with_control(
+                        c"text".as_ptr(),
+                        c"zh_story_warm".as_ptr(),
+                        1.0,
+                        ctrl,
+                        ptr::null(),
+                        &mut h2
+                    ),
+                    VoiceStatus::Ok
+                );
+                assert!(!h2.is_null());
+                voice_stream_free(h2);
+                h2 = ptr::null_mut();
+            }
         }
     }
 }
