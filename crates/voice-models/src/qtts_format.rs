@@ -792,18 +792,27 @@ impl QttsContainer {
                 .ok_or_else(size_error)?;
             let remap_slice = take(&mut vslice, remap_bytes, "vocab remap")?;
             if is_prosody {
-                if vocab_count == 0 || vocab_count != orig_vocab_size {
+                if vocab_count == 0 || vocab_count > orig_vocab_size {
                     return Err(TtsError::InvalidModel(format!(
-                        "prosody_lm requires unpruned identity vocab (vocab_count={vocab_count}, orig={orig_vocab_size})"
+                        "prosody_lm invalid vocab bounds (vocab_count={vocab_count}, orig={orig_vocab_size})"
                     )));
                 }
+                let mut prev: Option<u32> = None;
                 for (i, &chunk) in remap_slice.as_chunks::<4>().0.iter().enumerate() {
                     let mapped = u32::from_le_bytes(chunk);
-                    if mapped != i as u32 {
+                    if mapped >= orig_vocab_size {
                         return Err(TtsError::InvalidModel(format!(
-                            "prosody_lm vocab remap must be identity (index {i} -> {mapped})"
+                            "prosody_lm vocab remap out of range (index {i} -> {mapped} >= {orig_vocab_size})"
                         )));
                     }
+                    if let Some(p) = prev {
+                        if mapped <= p {
+                            return Err(TtsError::InvalidModel(format!(
+                                "prosody_lm vocab remap must be strictly increasing (index {i}: {mapped} <= {p})"
+                            )));
+                        }
+                    }
+                    prev = Some(mapped);
                 }
             }
             let tok_bytes = take(&mut vslice, tok_len, "tokenizer JSON")?;
@@ -1466,5 +1475,94 @@ mod tests {
         assert_eq!(meta.arch(), ModelArch::VoxCpm15);
         assert_eq!(meta.sample_rate, 44100);
         assert_eq!(meta.model_config["patch_size"], 4);
+    }
+
+    #[test]
+    fn prosody_lm_vocab_remap_accepts_pruned_monotonic_and_rejects_bad_remaps() {
+        use std::io::Write;
+
+        let build_prosody_qtts = |orig_vocab: u32, remap: &[u32]| -> Vec<u8> {
+            let meta = br#"{"model_arch":"prosody_lm","model_id":"tiny_prosody","preset":"q8","sample_rate":24000,"frame_rate_hz":0.0}"#;
+            let tok = br#"{"model":{"vocab":{},"merges":[]}}"#;
+            let mut vocab = Vec::new();
+            vocab.extend_from_slice(&(remap.len() as u32).to_le_bytes());
+            vocab.extend_from_slice(&orig_vocab.to_le_bytes());
+            vocab.extend_from_slice(&(tok.len() as u32).to_le_bytes());
+            vocab.extend_from_slice(&0u32.to_le_bytes());
+            for &id in remap {
+                vocab.extend_from_slice(&id.to_le_bytes());
+            }
+            vocab.extend_from_slice(tok);
+
+            let meta_off = 128u64;
+            let vocab_off = (meta_off + meta.len() as u64).div_ceil(64) * 64;
+            let index_off = (vocab_off + vocab.len() as u64).div_ceil(64) * 64;
+            let data_off = (index_off + 64).div_ceil(64) * 64;
+            let total = (data_off + 64) as usize;
+            let mut buf = vec![0u8; total];
+            buf[..8].copy_from_slice(QTTS_MAGIC);
+            buf[8..12].copy_from_slice(&QTTS_VERSION.to_le_bytes());
+            buf[32..40].copy_from_slice(&meta_off.to_le_bytes());
+            buf[40..48].copy_from_slice(&(meta.len() as u64).to_le_bytes());
+            buf[48..56].copy_from_slice(&vocab_off.to_le_bytes());
+            buf[56..64].copy_from_slice(&(vocab.len() as u64).to_le_bytes());
+            buf[80..88].copy_from_slice(&index_off.to_le_bytes());
+            buf[88..96].copy_from_slice(&64u64.to_le_bytes());
+            buf[96..100].copy_from_slice(&1u32.to_le_bytes());
+            buf[meta_off as usize..meta_off as usize + meta.len()].copy_from_slice(meta);
+            buf[vocab_off as usize..vocab_off as usize + vocab.len()].copy_from_slice(&vocab);
+            let entry = &mut buf[index_off as usize..index_off as usize + 64];
+            entry[..4].copy_from_slice(&4u32.to_le_bytes());
+            entry[4..8].copy_from_slice(b"head");
+            entry[10..12].copy_from_slice(&0u16.to_le_bytes()); // F32
+            entry[14..16].copy_from_slice(&2u16.to_le_bytes());
+            entry[16..24].copy_from_slice(&2u64.to_le_bytes());
+            entry[24..32].copy_from_slice(&2u64.to_le_bytes());
+            entry[48..56].copy_from_slice(&data_off.to_le_bytes());
+            entry[56..64].copy_from_slice(&16u64.to_le_bytes());
+
+            let mut sha = Sha256::new();
+            sha.update(meta);
+            sha.update(&vocab);
+            sha.update(&buf[index_off as usize..index_off as usize + 64]);
+            sha.update(&buf[data_off as usize..data_off as usize + 16]);
+            let digest = sha.finalize();
+            buf[16..32].copy_from_slice(&digest[..16]);
+            seal_header(&mut buf);
+            buf
+        };
+
+        let verify_bytes = |bytes: &[u8]| {
+            let p = std::env::temp_dir().join(format!(
+                "qtts-prosody-remap-{}-{}.qtts",
+                std::process::id(),
+                bytes.len()
+            ));
+            let mut f = File::create(&p).unwrap();
+            f.write_all(bytes).unwrap();
+            drop(f);
+            let res = QttsContainer::verify_canonical_fingerprint_file_with_index(&p);
+            let _ = std::fs::remove_file(&p);
+            res
+        };
+
+        // 1. Unpruned identity remap passes.
+        verify_bytes(&build_prosody_qtts(4, &[0, 1, 2, 3])).expect("identity remap must pass");
+        // 2. Pruned strictly increasing remap passes.
+        verify_bytes(&build_prosody_qtts(10, &[0, 2, 5, 9])).expect("pruned monotonic remap must pass");
+        // 3. Non-monotonic / duplicate remap rejected with exact reason.
+        let err_dup = verify_bytes(&build_prosody_qtts(10, &[0, 5, 5, 9]))
+            .unwrap_err()
+            .to_string();
+        assert!(err_dup.contains("strictly increasing"), "unexpected err: {err_dup}");
+        let err_dec = verify_bytes(&build_prosody_qtts(10, &[0, 6, 3, 9]))
+            .unwrap_err()
+            .to_string();
+        assert!(err_dec.contains("strictly increasing"), "unexpected err: {err_dec}");
+        // 4. Out-of-range remap rejected with exact reason.
+        let err_oor = verify_bytes(&build_prosody_qtts(10, &[0, 2, 10]))
+            .unwrap_err()
+            .to_string();
+        assert!(err_oor.contains("out of range"), "unexpected err: {err_oor}");
     }
 }

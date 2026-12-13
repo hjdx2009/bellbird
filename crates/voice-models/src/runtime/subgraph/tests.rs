@@ -2015,3 +2015,57 @@ fn lm_prefix_cache_default_and_stateful_rewind_contract() {
         Err(TtsError::InvalidArgument(_))
     ));
 }
+
+#[test]
+fn recover_resident_if_needed_supports_bounded_npu_only_reinit_with_fresh_health() {
+    struct FakeResident {
+        gen: usize,
+        health: Arc<AccelBackendHealth>,
+    }
+
+    let h0 = Arc::new(AccelBackendHealth::new());
+    let prepared = std::sync::RwLock::new(Arc::new(FakeResident {
+        gen: 0,
+        health: Arc::clone(&h0),
+    }));
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
+    const MAX_REINITS: usize = 2;
+
+    let run_once = || {
+        recover_resident_if_needed(
+            &prepared,
+            |cur| cur.health.is_poisoned(),
+            |cur| {
+                let n = attempts.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                if n >= MAX_REINITS {
+                    return Err(TtsError::InvalidModel("bounded NPU recovery exhausted".into()));
+                }
+                Ok(FakeResident {
+                    gen: cur.gen + 1,
+                    health: Arc::new(AccelBackendHealth::new()),
+                })
+            },
+        )
+    };
+
+    // Healthy fast-path reuses gen 0.
+    let (r0, reused0) = run_once().unwrap();
+    assert!(reused0 && r0.gen == 0);
+
+    // Poison gen 0 -> bounded re-init #1 installs fresh unpoisoned gen 1.
+    r0.health.poison();
+    let (r1, reused1) = run_once().unwrap();
+    assert!(!reused1 && r1.gen == 1 && !r1.health.is_poisoned());
+    let (r1_again, reused1_again) = run_once().unwrap();
+    assert!(reused1_again && r1_again.gen == 1);
+
+    // Poison gen 1 -> bounded re-init #2 installs fresh unpoisoned gen 2.
+    r1.health.poison();
+    let (r2, reused2) = run_once().unwrap();
+    assert!(!reused2 && r2.gen == 2 && !r2.health.is_poisoned());
+
+    // Poison gen 2 -> budget exhausted, fails cleanly without spin-looping.
+    r2.health.poison();
+    let err = run_once().err().expect("third poison must fail cleanly");
+    assert!(matches!(err, TtsError::InvalidModel(_)));
+}

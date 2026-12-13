@@ -199,14 +199,16 @@ def test_default_profile_is_full_npu_slim_and_supports_bundle_prosody():
     plan = MOD.resolve_plan(args)
     assert plan.profile_id == "voxcpm2-npu-v79"
     assert plan.slim_npu is True
+    assert plan.quantize_embed_q8 is True
     assert plan.bundle_prosody is False
     assert "Director" not in plan.artifact_name
 
     args_override = MOD.parse_args(
-        ["--no-local-config", "--no-slim-npu", "--bundle-prosody"]
+        ["--no-local-config", "--no-slim-npu", "--no-quantize-embed-q8", "--bundle-prosody"]
     )
     plan2 = MOD.resolve_plan(args_override)
     assert plan2.slim_npu is False
+    assert plan2.quantize_embed_q8 is False
     assert plan2.bundle_prosody is True
     assert "Director" in plan2.artifact_name
     assert "director" in plan2.build_name

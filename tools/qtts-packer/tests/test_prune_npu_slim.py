@@ -105,3 +105,35 @@ def test_prune_rejects_missing_embed_tokens(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="base_lm.embed_tokens.weight"):
         prune_qtts_for_full_npu(src, dst)
+
+
+def test_prune_quantize_embed_q8_matches_canonical_q8(tmp_path: Path) -> None:
+    from qtts_packer.quant import dequantize_q8_0_g32
+
+    src = tmp_path / "full.qtts"
+    dst = tmp_path / "slim_q8.qtts"
+    rng = np.random.default_rng(7)
+    emb_f16 = rng.normal(0.0, 0.25, size=(8, 64)).astype(np.float16)
+    write_qtts_container(
+        src,
+        {"model_id": "openbmb/VoxCPM2", "model_config": {"architecture": "voxcpm2"}},
+        [
+            _make_blob("base_lm.embed_tokens.weight", (8, 64), emb_f16.tobytes()),
+            _make_blob("base_lm.layers.0.weight", (8, 64), bytes(64)),
+        ],
+        vocab=None,
+        prefix_kvs=[],
+        flags=0,
+    )
+    res = prune_qtts_for_full_npu(src, dst, quantize_embed_q8=True)
+    assert res["embed_quantized_q8"] is True
+    rb = inspect_qtts_container(dst)
+    tinfo = rb.tensors["base_lm.embed_tokens.weight"]
+    assert tinfo["dtype"] == int(QuantDType.Q8_0G32)
+    assert tinfo["group_size"] == 32
+    raw = dst.read_bytes()
+    payload = raw[tinfo["data_offset"] : tinfo["data_offset"] + tinfo["data_len"]]
+    rec = dequantize_q8_0_g32(payload, 8, 64, group_size=32)
+    ref = emb_f16.astype(np.float32)
+    sqnr_db = 10.0 * np.log10(np.sum(ref**2) / np.sum((ref - rec) ** 2))
+    assert sqnr_db > 40.0

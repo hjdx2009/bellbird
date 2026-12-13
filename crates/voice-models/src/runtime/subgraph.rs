@@ -431,6 +431,34 @@ pub fn select_execution_profile(
     (ExecutionProfile::HybridAccel(target), "ok")
 }
 
+/// Generalized resident recovery helper parameterized by a per-resident poison predicate.
+///
+/// Fast-path: returns `(current, true)` under a read lock when healthy or recovery is unneeded.
+/// Recovery path: acquires the write lock, re-checks `needs_recovery` (so concurrent waiters share
+/// a single rebuild), invokes `rebuild` once, swaps the resident, and returns `(fresh, false)`.
+pub fn recover_resident_if_needed<T, NeedsRecovery, Rebuild>(
+    prepared: &std::sync::RwLock<Arc<T>>,
+    needs_recovery: NeedsRecovery,
+    rebuild: Rebuild,
+) -> Result<(Arc<T>, bool), TtsError>
+where
+    NeedsRecovery: Fn(&T) -> bool,
+    Rebuild: FnOnce(&T) -> Result<T, TtsError>,
+{
+    let current = Arc::clone(&prepared.read().unwrap_or_else(|e| e.into_inner()));
+    if !needs_recovery(&current) {
+        return Ok((current, true));
+    }
+    let mut slot = prepared.write().unwrap_or_else(|e| e.into_inner());
+    let mut reused = true;
+    if needs_recovery(&slot) {
+        let recovered = rebuild(&slot)?;
+        *slot = Arc::new(recovered);
+        reused = false;
+    }
+    Ok((Arc::clone(&slot), reused))
+}
+
 /// Production resident recovery entry point used on each request when an accelerator backend has
 /// been poisoned by a prior runtime fault.
 ///
@@ -447,22 +475,17 @@ where
     IsOffloaded: Fn(&T) -> bool,
     Rebuild: FnOnce(&T) -> Result<T, TtsError>,
 {
-    let current = Arc::clone(&prepared.read().unwrap_or_else(|e| e.into_inner()));
-    if !health.is_poisoned() || !is_offloaded(&current) {
-        return Ok((current, true));
-    }
-    let mut slot = prepared.write().unwrap_or_else(|e| e.into_inner());
-    let mut reused = true;
-    if is_offloaded(&slot) {
-        crate::diagnostics::log(|| {
-            "[voice-hetero] accelerator backend poisoned on prior request; recovering resident engine onto CpuOnly"
-                .into()
-        });
-        let cpu_resident = rebuild_cpu(&slot)?;
-        *slot = Arc::new(cpu_resident);
-        reused = false;
-    }
-    Ok((Arc::clone(&slot), reused))
+    recover_resident_if_needed(
+        prepared,
+        |cur| health.is_poisoned() && is_offloaded(cur),
+        |cur| {
+            crate::diagnostics::log(|| {
+                "[voice-hetero] accelerator backend poisoned on prior request; recovering resident engine onto CpuOnly"
+                    .into()
+            });
+            rebuild_cpu(cur)
+        },
+    )
 }
 
 /// Complete intent-level input for encoding `batch_size` acoustic patches `[B, P, D]`

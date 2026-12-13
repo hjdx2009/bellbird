@@ -23,6 +23,7 @@ qtts = "target/models/voxcpm2_with_enc.qtts"
 asset_name = "voxcpm2.qtts"
 require_voice_cloning = true
 slim_npu = true
+quantize_embed_q8 = true
 
 [accel]
 backend = "qnn"

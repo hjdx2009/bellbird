@@ -509,4 +509,78 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn pruned_45k_director_matches_151k_prod_parity() {
+        if std::env::var("PROSODY_PARITY_45K").is_err() {
+            return;
+        }
+        let prod_path = Path::new("/tmp/qwen3_0.6b_prosody_q8_prod.qtts");
+        let pruned_path = Path::new("/tmp/qwen3_0.6b_prosody_q8_45k.qtts");
+        if !prod_path.exists() || !pruned_path.exists() {
+            return;
+        }
+        let device = DeviceProfile::probe();
+        let cancel_load = AtomicBool::new(false);
+        let dir_full = QttsProsodyDirector::open(
+            &ModelSource::FilePath(prod_path.display().to_string()),
+            &device,
+            &cancel_load,
+        )
+        .expect("open 151K prod director");
+        let dir_45k = QttsProsodyDirector::open(
+            &ModelSource::FilePath(pruned_path.display().to_string()),
+            &device,
+            &cancel_load,
+        )
+        .expect("open 45K pruned director");
+
+        let sentences = [
+            "天色渐暗，雨丝顺着瓦檐落下来。",
+            "清晨的薄雾还未散去，演武场上已经站满了外门弟子。",
+            "“快走，他们已经包围院子了！”",
+            "黑衣人拔出匕首，嘴角勾起一抹冰冷的笑意。",
+            "“放肆！区区一个外门杂役，也敢在长老殿前胡言乱语！”",
+            "“住口！你还有脸提这件事！”",
+            "“别怕，有我在，一切都会好起来的。”",
+            "“外面起风了，快把衣服披上吧。”",
+            "“对不起，是我连累了大家……”",
+            "她低着头，眼泪无声地滴落在旧信纸上。",
+            "“哈哈，你小子总算活着回来了！”",
+            "“太好了，我们终于考上了！”",
+            "“嘘，小声点，巡逻的守卫刚从走廊那头转过去。”",
+            "“Wait—did you hear that footsteps behind the door?”",
+            "“Get out of here right now!”",
+            "他打开手电筒，沿着潮湿的石阶一步步往下走。",
+        ];
+
+        let stream_cancel = CancelToken::new();
+        let task_cancel = AtomicBool::new(false);
+        let mut exact_matches = 0usize;
+        for s in sentences {
+            let a = dir_full
+                .direct_sentence(s, ProsodyIntensity::Standard, &stream_cancel, &task_cancel)
+                .unwrap()
+                .unwrap();
+            let b = dir_45k
+                .direct_sentence(s, ProsodyIntensity::Standard, &stream_cancel, &task_cancel)
+                .unwrap()
+                .unwrap();
+            if a.control_prompt == b.control_prompt
+                && a.pause_after_ms == b.pause_after_ms
+                && (a.gain_db - b.gain_db).abs() < 1e-3
+            {
+                exact_matches += 1;
+            } else {
+                eprintln!("[parity diff] sentence={s}\n  151K={a:?}\n   45K={b:?}");
+            }
+        }
+        assert_eq!(
+            exact_matches,
+            sentences.len(),
+            "45K pruned director must match 151K prod director on all {} sentences (matched {})",
+            sentences.len(),
+            exact_matches
+        );
+    }
 }

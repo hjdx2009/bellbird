@@ -103,6 +103,7 @@ class ResolvedPlan:
     model_asset_name: str
     require_voice_cloning: bool
     slim_npu: bool
+    quantize_embed_q8: bool
     accel_backend: str
     target_tag: str
     hexagon_arch: str
@@ -356,6 +357,11 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
         if args.slim_npu is not None
         else bool(model.get("slim_npu", False))
     )
+    quantize_embed_q8 = (
+        bool(args.quantize_embed_q8)
+        if args.quantize_embed_q8 is not None
+        else bool(model.get("quantize_embed_q8", False))
+    )
 
     # Accel backend & paths
     accel_backend = str(accel.get("backend", "none")).strip().lower()
@@ -448,6 +454,7 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
         model_asset_name=model_asset_name,
         require_voice_cloning=bool(model.get("require_voice_cloning", False)),
         slim_npu=slim_npu,
+        quantize_embed_q8=quantize_embed_q8,
         accel_backend=accel_backend,
         target_tag=str(accel.get("target_tag", "")),
         hexagon_arch=str(accel.get("hexagon_arch", "")),
@@ -1155,7 +1162,11 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
                 f"==> [2.5/6] Pruning redundant CPU weights for Full-NPU slim .qtts ({plan.model_qtts.name})...",
                 flush=True,
             )
-            prune_res = prune_qtts_for_full_npu(plan.model_qtts, slim_dst)
+            prune_res = prune_qtts_for_full_npu(
+                plan.model_qtts,
+                slim_dst,
+                quantize_embed_q8=plan.quantize_embed_q8,
+            )
             print(
                 f"    Pruned {prune_res['pruned_tensors']}/{prune_res['src_tensors']} tensors: "
                 f"{prune_res['src_bytes'] / (1024**2):.1f} MiB -> {prune_res['dst_bytes'] / (1024**2):.1f} MiB "
@@ -1393,6 +1404,7 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
             "model_fp": qtts_info.model_fp if qtts_info else None,
             "model_bytes": qtts_info.size_bytes if qtts_info else 0,
             "slim_npu": plan.slim_npu,
+            "quantize_embed_q8": plan.quantize_embed_q8,
             "bundle_prosody": plan.bundle_prosody,
             "prosody_fp": prosody_bundled_fp,
             "voice_cloning": qtts_info.has_encoder if qtts_info else False,
@@ -1425,6 +1437,7 @@ def plan_to_dict(plan: ResolvedPlan) -> Dict[str, Any]:
         "model_asset_name": plan.model_asset_name,
         "require_voice_cloning": plan.require_voice_cloning,
         "slim_npu": plan.slim_npu,
+        "quantize_embed_q8": plan.quantize_embed_q8,
         "accel_backend": plan.accel_backend,
         "target_tag": plan.target_tag,
         "hexagon_arch": plan.hexagon_arch,
@@ -1493,6 +1506,19 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         dest="slim_npu",
         action="store_false",
         help="Keep full CPU fallback weights inside bundled .qtts even on Full-NPU profiles.",
+    )
+    p.add_argument(
+        "--quantize-embed-q8",
+        dest="quantize_embed_q8",
+        action="store_true",
+        default=None,
+        help="Quantize base_lm.embed_tokens F16 -> Q8_0_G32 (~134 MiB savings) when --slim-npu is enabled.",
+    )
+    p.add_argument(
+        "--no-quantize-embed-q8",
+        dest="quantize_embed_q8",
+        action="store_false",
+        help="Keep base_lm.embed_tokens in F16 when --slim-npu is enabled.",
     )
     p.add_argument(
         "--bundle-prosody",
