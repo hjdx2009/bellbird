@@ -28,10 +28,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use voice_contract::{
-    CancelToken, ModelSource, SynthesisRequest, ThermalLevel, TtsError, VoiceInfo,
-    AUDIO_BYTES_PER_SAMPLE, AUDIO_SAMPLE_RATE,
+    CancelToken, ModelSource, ProsodyControlIntent, ProsodyRequest, ProsodyResolver,
+    SynthesisRequest, ThermalLevel, TtsError, VoiceInfo, AUDIO_BYTES_PER_SAMPLE,
+    AUDIO_SAMPLE_RATE,
 };
-use voice_hal::dsp::{f32_to_pcm16_le, SonicStreamScaler};
+use voice_hal::dsp::{f32_to_pcm16_le_with_gain_limit, SonicStreamScaler};
 use voice_hal::{
     ClusterRole, ClusterThreadPool, DeviceProfile, IsaTier, KleidiCpuBackend, RepackCache,
     StaticArena,
@@ -48,7 +49,7 @@ use crate::runtime::subgraph::{
     PerfHint, VoxCpmHtpBundle,
 };
 use crate::runtime::{ModelLoadConfig, VocoderPrecision, INTER_SENTENCE_PAUSE_MS};
-use crate::text_frontend::split_sentences;
+use crate::text_frontend::split_with_ranges;
 use crate::{PcmStream, VoicePipeline};
 
 mod audio_vae;

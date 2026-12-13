@@ -70,6 +70,7 @@ impl From<QttsVoiceMeta> for VoiceInfo {
 pub enum ModelArch {
     Qwen3Tts,
     VoxCpm15,
+    ProsodyLm,
     Unknown(String),
 }
 
@@ -79,6 +80,7 @@ impl ModelArch {
             "" | "qwen3_tts" | "qwen3-tts" => Self::Qwen3Tts,
             "voxcpm15" | "voxcpm1.5" | "voxcpm-1.5" | "voxcpm" | "voxcpm2" | "voxcpm2.0"
             | "voxcpm-2" => Self::VoxCpm15,
+            "prosody_lm" | "prosody-lm" => Self::ProsodyLm,
             other => Self::Unknown(other.to_owned()),
         }
     }
@@ -87,6 +89,7 @@ impl ModelArch {
         match self {
             Self::Qwen3Tts => "qwen3_tts",
             Self::VoxCpm15 => "voxcpm15",
+            Self::ProsodyLm => "prosody_lm",
             Self::Unknown(s) => s.as_str(),
         }
     }
@@ -578,6 +581,333 @@ impl QttsContainer {
         }
         RepackCache::open_or_build(cache_dir, self.model_fingerprint, isa, &sources)
             .map_err(|e| TtsError::Internal(format!("repack cache error: {e}")))
+    }
+
+    /// Lightweight header-only metadata inspection (reads only 128B header + metadata JSON via
+    /// bounded `File` IO without `mmap`-ing model weights). Suitable for Settings UI discovery.
+    pub fn inspect_metadata_from_path(path: &Path) -> Result<(QttsMetadata, u64, [u8; 16]), TtsError> {
+        use std::io::{Read, Seek, SeekFrom};
+        const MAX_META_BYTES: u64 = 16 * 1024 * 1024;
+        let mut file = File::open(path)
+            .map_err(|e| TtsError::InvalidModel(format!("cannot open {}: {e}", path.display())))?;
+        let file_size = file
+            .metadata()
+            .map_err(|e| TtsError::InvalidModel(format!("cannot stat {}: {e}", path.display())))?
+            .len();
+        if file_size < QTTS_HEADER_LEN as u64 {
+            return Err(TtsError::InvalidModel("file smaller than 128B QTTS header".into()));
+        }
+        let mut hdr = [0u8; QTTS_HEADER_LEN];
+        file.read_exact(&mut hdr)
+            .map_err(|e| TtsError::InvalidModel(format!("failed to read QTTS header: {e}")))?;
+        if &hdr[0..8] != QTTS_MAGIC {
+            return Err(TtsError::InvalidModel("invalid QTTS magic".into()));
+        }
+        let version = read_u32_le(&hdr, 8);
+        if version != QTTS_VERSION {
+            return Err(TtsError::InvalidModel(format!("unsupported QTTS version {version}")));
+        }
+        let expected_crc = read_u32_le(&hdr, 100);
+        let actual_crc = crc32_ieee(&hdr[0..100]);
+        if actual_crc != expected_crc {
+            return Err(TtsError::InvalidModel(format!(
+                "QTTS header CRC32 mismatch: expected 0x{expected_crc:08x}, got 0x{actual_crc:08x}"
+            )));
+        }
+        let mut fp = [0u8; 16];
+        fp.copy_from_slice(&hdr[16..32]);
+        let meta_off = u64::from_le_bytes(hdr[32..40].try_into().unwrap());
+        let meta_len = u64::from_le_bytes(hdr[40..48].try_into().unwrap());
+        let meta_end = meta_off.checked_add(meta_len).ok_or_else(size_error)?;
+        if meta_off < QTTS_HEADER_LEN as u64 || meta_len == 0 || meta_len > MAX_META_BYTES || meta_end > file_size {
+            return Err(TtsError::InvalidModel("invalid QTTS metadata section bounds".into()));
+        }
+        file.seek(SeekFrom::Start(meta_off))
+            .map_err(|e| TtsError::InvalidModel(format!("seek metadata failed: {e}")))?;
+        let mut meta_bytes = vec![0u8; meta_len as usize];
+        file.read_exact(&mut meta_bytes)
+            .map_err(|e| TtsError::InvalidModel(format!("read metadata failed: {e}")))?;
+        let metadata: QttsMetadata = serde_json::from_slice(&meta_bytes)
+            .map_err(|e| TtsError::InvalidModel(format!("invalid metadata JSON: {e}")))?;
+        Ok((metadata, file_size, fp))
+    }
+
+    /// Streaming verification of the QTTS v1 canonical 128-bit SHA-256 fingerprint using bounded
+    /// 256 KiB heap buffers (zero `mmap`, safe against dual-residency spikes on 8 GB devices).
+    /// Also validates header CRC32, section bounds, tensor index layout, and non-overlapping payloads.
+    pub fn verify_canonical_fingerprint_file(path: &Path) -> Result<(QttsMetadata, u64, [u8; 16]), TtsError> {
+        use std::io::{Read, Seek, SeekFrom};
+        const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
+        const CHUNK: usize = 256 * 1024;
+
+        let mut file = File::open(path)
+            .map_err(|e| TtsError::InvalidModel(format!("cannot open {}: {e}", path.display())))?;
+        let file_size = file
+            .metadata()
+            .map_err(|e| TtsError::InvalidModel(format!("cannot stat {}: {e}", path.display())))?
+            .len();
+        if file_size < QTTS_HEADER_LEN as u64 {
+            return Err(TtsError::InvalidModel("file smaller than 128B QTTS header".into()));
+        }
+        let mut hdr = [0u8; QTTS_HEADER_LEN];
+        file.read_exact(&mut hdr)
+            .map_err(|e| TtsError::InvalidModel(format!("read header failed: {e}")))?;
+        if &hdr[0..8] != QTTS_MAGIC {
+            return Err(TtsError::InvalidModel("invalid QTTS magic".into()));
+        }
+        let version = read_u32_le(&hdr, 8);
+        if version != QTTS_VERSION {
+            return Err(TtsError::InvalidModel(format!("unsupported QTTS version {version}")));
+        }
+        let expected_crc = read_u32_le(&hdr, 100);
+        let actual_crc = crc32_ieee(&hdr[0..100]);
+        if actual_crc != expected_crc {
+            return Err(TtsError::InvalidModel("QTTS header CRC32 mismatch".into()));
+        }
+        let mut expected_fp = [0u8; 16];
+        expected_fp.copy_from_slice(&hdr[16..32]);
+
+        let read_u64 = |off: usize| u64::from_le_bytes(hdr[off..off + 8].try_into().unwrap());
+        let mut end = QTTS_HEADER_LEN as u64;
+        let mut check_sec = |off_field: usize, label: &str| -> Result<(u64, u64), TtsError> {
+            let off = read_u64(off_field);
+            let len = read_u64(off_field + 8);
+            if len == 0 {
+                return if off == 0 {
+                    Ok((0, 0))
+                } else {
+                    Err(TtsError::InvalidModel(format!("non-zero offset for empty {label}")))
+                };
+            }
+            let sec_end = off.checked_add(len).ok_or_else(size_error)?;
+            if off < end || sec_end > file_size || len > MAX_INDEX_BYTES {
+                return Err(TtsError::InvalidModel(format!("invalid {label} section bounds")));
+            }
+            end = sec_end;
+            Ok((off, len))
+        };
+        let (meta_off, meta_len) = check_sec(32, "metadata")?;
+        let (vocab_off, vocab_len) = check_sec(48, "vocab")?;
+        let (prefix_off, prefix_len) = check_sec(64, "prefix_kv")?;
+        let (index_off, index_len) = check_sec(80, "tensor_index")?;
+        let tensor_count = checked_size(read_u32_le(&hdr, 96).into())?;
+        if meta_len == 0 || tensor_count > MAX_TENSORS || (tensor_count as u64) > index_len / 60 {
+            return Err(TtsError::InvalidModel("invalid metadata or tensor_count".into()));
+        }
+
+        let mut sha = Sha256::new();
+        let mut buf = vec![0u8; CHUNK];
+        let hash_range = |f: &mut File, sha: &mut Sha256, off: u64, len: u64, buf: &mut [u8]| -> Result<(), TtsError> {
+            if len == 0 {
+                return Ok(());
+            }
+            f.seek(SeekFrom::Start(off))
+                .map_err(|e| TtsError::InvalidModel(format!("seek failed: {e}")))?;
+            let mut rem = len;
+            while rem > 0 {
+                let take = (rem as usize).min(buf.len());
+                f.read_exact(&mut buf[..take])
+                    .map_err(|e| TtsError::InvalidModel(format!("read failed: {e}")))?;
+                sha.update(&buf[..take]);
+                rem -= take as u64;
+            }
+            Ok(())
+        };
+
+        // 1. Metadata
+        file.seek(SeekFrom::Start(meta_off))
+            .map_err(|e| TtsError::InvalidModel(format!("seek metadata failed: {e}")))?;
+        let mut meta_bytes = vec![0u8; meta_len as usize];
+        file.read_exact(&mut meta_bytes)
+            .map_err(|e| TtsError::InvalidModel(format!("read metadata failed: {e}")))?;
+        let metadata: QttsMetadata = serde_json::from_slice(&meta_bytes)
+            .map_err(|e| TtsError::InvalidModel(format!("invalid metadata JSON: {e}")))?;
+        sha.update(&meta_bytes);
+
+        // 2. Vocab section
+        hash_range(&mut file, &mut sha, vocab_off, vocab_len, &mut buf)?;
+
+        // 3. Prefix KV index (collect payload ranges in order)
+        let mut payload_ranges: Vec<(u64, u64)> = Vec::with_capacity(tensor_count);
+        if prefix_len > 0 {
+            file.seek(SeekFrom::Start(prefix_off))
+                .map_err(|e| TtsError::InvalidModel(format!("seek prefix_kv failed: {e}")))?;
+            let mut pbytes = vec![0u8; prefix_len as usize];
+            file.read_exact(&mut pbytes)
+                .map_err(|e| TtsError::InvalidModel(format!("read prefix_kv failed: {e}")))?;
+            sha.update(&pbytes);
+            let mut slice = pbytes.as_slice();
+            let vcount = read_u32_le(take(&mut slice, 8, "prefix_kv header")?, 0);
+            for _ in 0..vcount {
+                let _vid = read_name(&mut slice, "voice_id")?;
+                let entry = take(&mut slice, 52, "prefix_kv entry")?;
+                let k_off = u64::from_le_bytes(entry[20..28].try_into().unwrap());
+                let k_len = u64::from_le_bytes(entry[28..36].try_into().unwrap());
+                let v_off = u64::from_le_bytes(entry[36..44].try_into().unwrap());
+                let v_len = u64::from_le_bytes(entry[44..52].try_into().unwrap());
+                if k_len == 0 || v_len == 0 || k_off < end || v_off < end
+                    || k_off.checked_add(k_len).is_none_or(|e| e > file_size)
+                    || v_off.checked_add(v_len).is_none_or(|e| e > file_size)
+                {
+                    return Err(TtsError::InvalidModel("invalid prefix_kv payload range".into()));
+                }
+                payload_ranges.push((k_off, k_len));
+                payload_ranges.push((v_off, v_len));
+            }
+        }
+
+        // 4. Tensor index (collect payload ranges in order & validate layout)
+        file.seek(SeekFrom::Start(index_off))
+            .map_err(|e| TtsError::InvalidModel(format!("seek tensor_index failed: {e}")))?;
+        let mut ibytes = vec![0u8; index_len as usize];
+        file.read_exact(&mut ibytes)
+            .map_err(|e| TtsError::InvalidModel(format!("read tensor_index failed: {e}")))?;
+        sha.update(&ibytes);
+        let mut islice = ibytes.as_slice();
+        for _ in 0..tensor_count {
+            let _name = read_name(&mut islice, "tensor name")?;
+            let entry = take(&mut islice, 56, "tensor_index entry")?;
+            let d_off = u64::from_le_bytes(entry[40..48].try_into().unwrap());
+            let d_len = u64::from_le_bytes(entry[48..56].try_into().unwrap());
+            if d_off < end || d_off.checked_add(d_len).is_none_or(|e| e > file_size) {
+                return Err(TtsError::InvalidModel("invalid tensor payload range".into()));
+            }
+            payload_ranges.push((d_off, d_len));
+        }
+
+        // 5. Stream-hash all payload blobs in file order (matching qtts_packer/format.py)
+        payload_ranges.sort_unstable_by_key(|&(off, _)| off);
+        for pair in payload_ranges.windows(2) {
+            if pair[0].0 + pair[0].1 > pair[1].0 {
+                return Err(TtsError::InvalidModel("overlapping QTTS payloads".into()));
+            }
+        }
+        for (off, len) in payload_ranges {
+            hash_range(&mut file, &mut sha, off, len, &mut buf)?;
+        }
+
+        let digest = sha.finalize();
+        if digest[..16] != expected_fp {
+            return Err(TtsError::InvalidModel(
+                "QTTS canonical SHA-256 fingerprint mismatch (file corrupted or truncated)".into(),
+            ));
+        }
+        Ok((metadata, file_size, expected_fp))
+    }
+}
+
+/// Minimal dependency-free RFC 6234 streaming SHA-256 hasher for QTTS integrity verification.
+struct Sha256 {
+    h: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bits: u64,
+}
+
+impl Sha256 {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bits: 0,
+        }
+    }
+
+    fn compress(h: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([block[i * 4], block[i * 4 + 1], block[i * 4 + 2], block[i * 4 + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(Self::K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bits = self.total_bits.wrapping_add((data.len() as u64).wrapping_mul(8));
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let blk = self.buf;
+                Self::compress(&mut self.h, &blk);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let blk: &[u8; 64] = data[..64].try_into().unwrap();
+            Self::compress(&mut self.h, blk);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        let bits = self.total_bits;
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            let blk = self.buf;
+            Self::compress(&mut self.h, &blk);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bits.to_be_bytes());
+        let blk = self.buf;
+        Self::compress(&mut self.h, &blk);
+        let mut out = [0u8; 32];
+        for (i, &w) in self.h.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        out
     }
 }
 

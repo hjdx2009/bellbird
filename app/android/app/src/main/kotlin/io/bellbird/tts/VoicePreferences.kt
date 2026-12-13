@@ -15,9 +15,20 @@ object VoicePreferences {
     private const val KEY_SPEECH_RATE = "speech_rate"
     private const val KEY_DEFAULT_STYLE_PRESET_ID = "default_style_preset_id"
     private const val KEY_CUSTOM_STYLE_PRESETS_JSON = "custom_style_presets_json"
+    private const val KEY_PROSODY_MODE = "prosody_mode"
+    private const val KEY_PROSODY_INTENSITY = "prosody_intensity"
+    private const val KEY_PROSODY_MODEL_PATH = "prosody_model_path"
     private const val FALLBACK_VOICE_ID = "zh_story_warm"
 
     private const val BASE_VOX_VOICE = "voxcpm_default"
+
+    const val PROSODY_MODE_OFF = 0
+    const val PROSODY_MODE_RULES_ONLY = 1
+    const val PROSODY_MODE_AUTO_MODEL = 2
+
+    const val PROSODY_INTENSITY_SUBTLE = 0
+    const val PROSODY_INTENSITY_STANDARD = 1
+    const val PROSODY_INTENSITY_DRAMATIC = 2
     const val DEFAULT_STYLE_PRESET_ID = "natural"
     const val MAX_CONTROL_PROMPT_CHARS = 32
     const val MAX_CUSTOM_PRESETS = 24
@@ -322,6 +333,33 @@ object VoicePreferences {
 
     fun hasOpenedSetup(context: Context): Boolean =
         prefs(context).getBoolean("opened_tts_setup", false)
+
+    fun getProsodyMode(context: Context): Int =
+        prefs(context).getInt(KEY_PROSODY_MODE, PROSODY_MODE_OFF).coerceIn(0, 2)
+
+    fun setProsodyMode(context: Context, mode: Int) {
+        prefs(context).edit().putInt(KEY_PROSODY_MODE, mode.coerceIn(0, 2)).apply()
+    }
+
+    fun getProsodyIntensity(context: Context): Int =
+        prefs(context).getInt(KEY_PROSODY_INTENSITY, PROSODY_INTENSITY_STANDARD).coerceIn(0, 2)
+
+    fun setProsodyIntensity(context: Context, intensity: Int) {
+        prefs(context).edit().putInt(KEY_PROSODY_INTENSITY, intensity.coerceIn(0, 2)).apply()
+    }
+
+    fun getProsodyModelPath(context: Context): String? =
+        prefs(context).getString(KEY_PROSODY_MODEL_PATH, null)?.takeIf { it.isNotBlank() }
+
+    fun setProsodyModelPath(context: Context, path: String?) {
+        val editor = prefs(context).edit()
+        if (path.isNullOrBlank()) {
+            editor.remove(KEY_PROSODY_MODEL_PATH)
+        } else {
+            editor.putString(KEY_PROSODY_MODEL_PATH, path)
+        }
+        editor.apply()
+    }
 
     fun markSetupOpened(context: Context) {
         prefs(context).edit().putBoolean("opened_tts_setup", true).apply()

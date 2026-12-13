@@ -1,13 +1,15 @@
 //! Layer 2: Cross-platform Global Singleton Voice Service implementing the 6 frozen APIs.
 
 pub mod ffi;
+pub mod prosody;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use voice_contract::{
-    CancelToken, ChunkMeta, ModelSource, SynthesisRequest, ThermalLevel, TtsError, VoiceInfo,
+    CancelToken, ChunkMeta, ModelSource, ProsodyControlIntent, SynthesisRequest, ThermalLevel,
+    TtsError, VoiceInfo,
 };
 use voice_hal::DeviceProfile;
 #[cfg(all(feature = "mock-backend", not(feature = "kleidiai-backend")))]
@@ -143,6 +145,11 @@ pub fn init_engine(source: ModelSource, cache_dir: String) -> Result<(), TtsErro
                 VoxCpm15Pipeline::from_container(container, cache_path, profile.clone())?
                     .with_thermal_status(thermal.clone()),
             ),
+            ModelArch::ProsodyLm => {
+                return Err(TtsError::InvalidModel(
+                    "prosody_lm model cannot be loaded as the primary TTS engine".into(),
+                ));
+            }
             ModelArch::Unknown(other) => {
                 return Err(TtsError::InvalidModel(format!(
                     "unsupported .qtts model_arch: {other}"
@@ -280,16 +287,35 @@ pub fn synthesize_stream(
 }
 
 /// Open a non-blocking Pull-mode synthesis stream with an optional semantic style/pace control prompt.
+/// Preserves existing static-control behavior (`ManualOverride`).
 pub fn synthesize_stream_with_control(
     req: SynthesisRequest,
     control_prompt: Option<String>,
     cancel: CancelToken,
 ) -> Result<StreamHandle, TtsError> {
+    synthesize_stream_with_intent(
+        req,
+        ProsodyControlIntent::ManualOverride(control_prompt),
+        cancel,
+    )
+}
+
+/// Open a non-blocking Pull-mode synthesis stream with explicit manual-vs-auto
+/// [`ProsodyControlIntent`], injecting the decoupled System 1 resolver when enabled.
+pub fn synthesize_stream_with_intent(
+    req: SynthesisRequest,
+    intent: ProsodyControlIntent,
+    cancel: CancelToken,
+) -> Result<StreamHandle, TtsError> {
     let eng = current_engine()?;
     let thermal = ThermalLevel::from(eng.thermal.load(Ordering::Acquire));
+    let resolver = match &intent {
+        ProsodyControlIntent::ManualOverride(_) => None,
+        ProsodyControlIntent::FollowSettings { .. } => prosody::active_resolver_if_enabled(),
+    };
     let stream = eng
         .pipeline
-        .synthesize_stream_with_control(req, control_prompt, cancel, thermal)?;
+        .synthesize_stream_with_intent(req, intent, resolver, cancel, thermal)?;
     Ok(StreamHandle { inner: stream })
 }
 

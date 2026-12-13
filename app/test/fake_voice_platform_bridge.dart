@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:qwen_voice/models/prosody_models.dart';
 import 'package:qwen_voice/models/voice_models.dart';
 import 'package:qwen_voice/models/reading_setup.dart';
 import 'package:qwen_voice/services/tts_platform_channel.dart';
@@ -149,4 +150,34 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
 
   @override
   Stream<PreviewPlaybackEvent> get playbackEvents => controller.stream;
+
+  ProsodyStatus prosodyStatus = const ProsodyStatus();
+
+  @override
+  Future<ProsodyStatus> getProsodyStatus() async => prosodyStatus;
+
+  @override
+  Future<ProsodyStatus> setProsodyConfig({
+    required int mode,
+    required int intensity,
+    String? modelPath,
+  }) async {
+    prosodyStatus = ProsodyStatus(
+      mode: mode,
+      intensity: intensity,
+      selectedModelPath: modelPath ?? prosodyStatus.selectedModelPath,
+      state: mode == 0 ? 'off' : 'ready',
+      activePath: mode == 2 ? (modelPath ?? prosodyStatus.selectedModelPath) : null,
+      models: prosodyStatus.models,
+    );
+    return prosodyStatus;
+  }
+
+  @override
+  Future<ProsodyActionResult> importProsodyModel() async =>
+      ProsodyActionResult(ok: true, status: prosodyStatus);
+
+  @override
+  Future<ProsodyActionResult> deleteProsodyModel(String modelPath) async =>
+      ProsodyActionResult(ok: true, status: prosodyStatus);
 }

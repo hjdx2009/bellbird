@@ -1419,6 +1419,10 @@ fn run_stress(args: &[String]) {
             }
             AUDIO_SAMPLE_RATE
         }
+        ModelArch::ProsodyLm => {
+            eprintln!("QTTS model is a prosody_lm director model, not a TTS engine");
+            std::process::exit(2);
+        }
         ModelArch::Unknown(other) => {
             eprintln!("Unsupported .qtts model architecture for stress test: {other}");
             std::process::exit(2);
@@ -1504,6 +1508,10 @@ fn run_stream_sim(args: &[String]) {
             VoxCpm15Pipeline::from_container_with_config(container, cache_path, profile, &load_cfg)
                 .expect("init VoxCpm15Pipeline"),
         ),
+        ModelArch::ProsodyLm => {
+            eprintln!("QTTS model is a prosody_lm director model, not a TTS engine");
+            std::process::exit(2);
+        }
         ModelArch::Unknown(other) => {
             eprintln!("Unsupported .qtts arch: {other}");
             std::process::exit(2);

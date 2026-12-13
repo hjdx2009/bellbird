@@ -588,6 +588,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       setup: _reading.snapshot,
       openBattery: _bridge.openHyperOsBatterySettings,
       openAutoStart: _bridge.openHyperOsAutoStartSettings,
+      bridge: _bridge,
     );
     if (!mounted || action == null) return;
     await _enableReading(showGuide: action == ReadingSettingsAction.guide);

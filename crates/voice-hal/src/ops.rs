@@ -347,6 +347,140 @@ pub fn matmul_q8_g32_view(
     });
 }
 
+/// Reusable LHS quantization scratch buffers for zero-allocation batched `Q8_0_G32` MatMul
+/// (allows sharing one LHS quantization across sibling projections such as Q/K/V and Gate/Up).
+#[derive(Default)]
+pub struct Q8LhsScratch {
+    q8: Vec<i8>,
+    scales: Vec<f32>,
+    m: usize,
+    k: usize,
+    bl: usize,
+}
+
+impl Q8LhsScratch {
+    pub fn with_capacity(max_m: usize, max_k: usize, bl: usize) -> Self {
+        let blocks = if bl > 0 { max_k / bl } else { 0 };
+        Self {
+            q8: Vec::with_capacity(elements(max_m, max_k)),
+            scales: Vec::with_capacity(elements(max_m, blocks)),
+            m: 0,
+            k: 0,
+            bl: 0,
+        }
+    }
+}
+
+/// Quantize `lhs_f32[M, K]` once into reusable [`Q8LhsScratch`] buffers (`bl=32`, symmetric INT8).
+pub fn quantize_lhs_q8_g32(
+    m: usize,
+    k: usize,
+    bl: usize,
+    lhs_f32: &[f32],
+    scratch: &mut Q8LhsScratch,
+) {
+    assert!(
+        k > 0
+            && bl > 0
+            && bl.is_multiple_of(32)
+            && k.is_multiple_of(bl)
+            && bl <= i32::MAX as usize / (128 * 128)
+    );
+    assert_eq!(lhs_f32.len(), elements(m, k));
+    scratch.m = m;
+    scratch.k = k;
+    scratch.bl = bl;
+    if m == 0 {
+        return;
+    }
+    let need_q8 = elements(m, k);
+    let need_sc = elements(m, k / bl);
+    if scratch.q8.len() < need_q8 {
+        scratch.q8.resize(need_q8, 0);
+    }
+    if scratch.scales.len() < need_sc {
+        scratch.scales.resize(need_sc, 0.0);
+    }
+    let rc_pack = unsafe {
+        voice_kai_quantize_lhs_q8_g32(
+            m,
+            k,
+            bl,
+            lhs_f32.as_ptr(),
+            scratch.q8.as_mut_ptr(),
+            scratch.scales.as_mut_ptr(),
+        )
+    };
+    assert_eq!(rc_pack, 0, "voice_kai_quantize_lhs_q8_g32 failed");
+}
+
+/// Zero-allocation `Q8_0_G32` MatMul using a pre-quantized [`Q8LhsScratch`] from
+/// [`quantize_lhs_q8_g32`] and a zero-copy `mmap`'d [`CanonicalQ8G32View`].
+pub fn matmul_q8_g32_prequant(
+    pool: &ClusterThreadPool,
+    scratch: &Q8LhsScratch,
+    weight: CanonicalQ8G32View<'_>,
+    dst_f32: &mut [f32],
+) {
+    let m = scratch.m;
+    let n = weight.n;
+    let k = weight.k;
+    let bl = weight.group_size;
+    assert_eq!(scratch.k, k);
+    assert_eq!(scratch.bl, bl);
+    assert!(
+        k > 0
+            && bl > 0
+            && bl.is_multiple_of(32)
+            && k.is_multiple_of(bl)
+            && bl <= i32::MAX as usize / (128 * 128)
+    );
+    let blocks_per_row = k / bl;
+    assert!(weight.quants_i8.len() >= elements(n, k));
+    assert!(weight.scales_bf16.len() >= elements(n, blocks_per_row));
+    assert_eq!(dst_f32.len(), elements(m, n));
+    if m == 0 || n == 0 {
+        return;
+    }
+
+    let lhs_q8_addr = scratch.q8.as_ptr() as usize;
+    let lhs_sc_addr = scratch.scales.as_ptr() as usize;
+    let rhs_q8_addr = weight.quants_i8.as_ptr() as usize;
+    let rhs_sc_addr = weight.scales_bf16.as_ptr() as usize;
+    let dst_addr = dst_f32.as_mut_ptr() as usize;
+    let grain = if n >= 64 { 16 } else { 4 };
+    let features = runtime_features();
+    let mut kernel =
+        voice_kai_matmul_q8_g32_slice as unsafe extern "C" fn(_, _, _, _, _, _, _, _, _, _, _) -> _;
+    #[cfg(target_arch = "aarch64")]
+    if features.arm_dotprod {
+        kernel = voice_kai_matmul_q8_g32_dotprod_slice;
+    }
+    if m >= 2 && features.arm_i8mm && features.arm_dotprod {
+        kernel = voice_kai_matmul_q8_g32_i8mm_slice;
+    }
+
+    pool.parallel_for(n, grain, |n_start, n_end| {
+        let n_count = n_end - n_start;
+        let rc = unsafe {
+            kernel(
+                m,
+                n_start,
+                n_count,
+                k,
+                bl,
+                lhs_q8_addr as *const i8,
+                lhs_sc_addr as *const f32,
+                rhs_q8_addr as *const i8,
+                rhs_sc_addr as *const u16,
+                dst_addr as *mut f32,
+                n,
+            )
+        };
+        assert_eq!(rc, 0, "voice_kai_matmul_q8_g32_slice failed");
+    });
+}
+
 /// Fused Snake activation used in Qwen3-TTS `Code2Wav` (BigVGAN/Mimi-derived Vocoder):
 /// `y[c, t] = x[c, t] + (1 / alpha[c]) * sin^2(alpha[c] * x[c, t])`.
 /// Always kept in FP32 accumulation to prevent metallic high-frequency artifacts.
