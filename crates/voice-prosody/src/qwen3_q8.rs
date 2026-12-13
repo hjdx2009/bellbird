@@ -142,6 +142,21 @@ fn check_finite(name: &str, v: &[f32]) -> Result<(), TtsError> {
     }
 }
 
+fn check_q8_scales_finite(name: &str, view: &CanonicalQ8G32View<'_>) -> Result<(), TtsError> {
+    // BF16 NaN/Inf has all 8 exponent bits set: (bits & 0x7F80) == 0x7F80.
+    if view
+        .scales_bf16
+        .iter()
+        .all(|&bits| (bits & 0x7F80) != 0x7F80)
+    {
+        Ok(())
+    } else {
+        Err(TtsError::InvalidModel(format!(
+            "non-finite BF16 scale in Q8_0_G32 tensor {name}"
+        )))
+    }
+}
+
 /// Select Perf cluster cores excluding the first 2 slots typically pinned by VoxCPM2 AR + AudioVAE.
 /// Falls back cleanly to available Perf cores if the device has fewer than 3 Perf cores.
 fn build_prosody_pool(profile: &DeviceProfile) -> ClusterThreadPool {
@@ -165,19 +180,25 @@ fn build_prosody_pool(profile: &DeviceProfile) -> ClusterThreadPool {
 }
 
 impl Qwen3Q8Backend {
-    pub fn load(
+    pub(crate) fn load(
         container: Arc<QttsContainer>,
         profile: &ProsodyLmProfile,
         device: &DeviceProfile,
         cancel: &AtomicBool,
     ) -> Result<Self, TtsError> {
-        let dims = profile.dims.clone();
+        // Defensively revalidate profile bounds & exact tensor descriptors before any allocation
+        // or unsafe NEON kernel execution.
+        let mut validated = profile.clone();
+        validated.validate_and_sanitize()?;
+        validated.validate_qwen3_q8_tensors(container.tensors())?;
+
+        let dims = validated.dims.clone();
         let h = dims.hidden_size;
         let q_dim = dims.num_attention_heads * dims.head_dim;
         let kv_dim = dims.num_key_value_heads * dims.head_dim;
         let inter = dims.intermediate_size;
 
-        // Validate embedding & label_head shapes and finiteness
+        // Validate embedding & label_head shapes and finiteness (length checked BEFORE allocation)
         let embed = container.tensor_q8_view("model.embed_tokens.weight")?;
         if embed.n != dims.vocab_size || embed.k != h || embed.group_size != 32 {
             return Err(TtsError::InvalidModel(format!(
@@ -185,22 +206,13 @@ impl Qwen3Q8Backend {
                 embed.n, embed.k, embed.group_size, dims.vocab_size, h
             )));
         }
+        check_q8_scales_finite("model.embed_tokens.weight", &embed)?;
 
-        let label_head = container.tensor_f32_vec("sys1.label_head.weight")?;
-        if label_head.len() != profile.labels.len() * h {
-            return Err(TtsError::InvalidModel(format!(
-                "sys1.label_head.weight len {} != {} * {}",
-                label_head.len(),
-                profile.labels.len(),
-                h
-            )));
-        }
+        let label_head = container
+            .tensor_f32_vec_checked("sys1.label_head.weight", validated.labels.len() * h)?;
         check_finite("sys1.label_head.weight", &label_head)?;
 
-        let final_norm = container.tensor_f32_vec("model.norm.weight")?;
-        if final_norm.len() != h {
-            return Err(TtsError::InvalidModel("model.norm.weight len mismatch".into()));
-        }
+        let final_norm = container.tensor_f32_vec_checked("model.norm.weight", h)?;
         check_finite("model.norm.weight", &final_norm)?;
 
         let mut layers = Vec::with_capacity(dims.num_hidden_layers);
@@ -209,13 +221,14 @@ impl Qwen3Q8Backend {
                 return Err(TtsError::Cancelled);
             }
             let p = format!("model.layers.{l}");
-            let in_norm = container.tensor_f32_vec(&format!("{p}.input_layernorm.weight"))?;
-            let post_norm = container.tensor_f32_vec(&format!("{p}.post_attention_layernorm.weight"))?;
-            let q_norm = container.tensor_f32_vec(&format!("{p}.self_attn.q_norm.weight"))?;
-            let k_norm = container.tensor_f32_vec(&format!("{p}.self_attn.k_norm.weight"))?;
-            if in_norm.len() != h || post_norm.len() != h || q_norm.len() != dims.head_dim || k_norm.len() != dims.head_dim {
-                return Err(TtsError::InvalidModel(format!("layer {l} norm shape mismatch")));
-            }
+            let in_norm =
+                container.tensor_f32_vec_checked(&format!("{p}.input_layernorm.weight"), h)?;
+            let post_norm = container
+                .tensor_f32_vec_checked(&format!("{p}.post_attention_layernorm.weight"), h)?;
+            let q_norm = container
+                .tensor_f32_vec_checked(&format!("{p}.self_attn.q_norm.weight"), dims.head_dim)?;
+            let k_norm = container
+                .tensor_f32_vec_checked(&format!("{p}.self_attn.k_norm.weight"), dims.head_dim)?;
             check_finite("in_norm", &in_norm)?;
             check_finite("post_norm", &post_norm)?;
             check_finite("q_norm", &q_norm)?;
@@ -237,7 +250,7 @@ impl Qwen3Q8Backend {
                         v.n, v.k, v.group_size
                     )));
                 }
-                Ok(())
+                check_q8_scales_finite(name, &v)
             };
             check_q8(&q_name, q_dim, h)?;
             check_q8(&k_name, kv_dim, h)?;
@@ -277,7 +290,7 @@ impl Qwen3Q8Backend {
             &rope,
             &pool,
             &mut work,
-            &profile.chat_template.prefix_ids,
+            &validated.chat_template.prefix_ids,
             None,
             true,
             &dummy_stream_cancel,
@@ -359,8 +372,7 @@ fn lookup_q8_row(view: &CanonicalQ8G32View<'_>, row: usize, out: &mut [f32]) {
 }
 
 #[inline(always)]
-fn dot_128_f32(a: &[f32], b: &[f32]) -> f32 {
-    debug_assert!(a.len() == 128 && b.len() == 128);
+fn dot_128_f32(a: &[f32; 128], b: &[f32; 128]) -> f32 {
     #[cfg(target_arch = "aarch64")]
     unsafe {
         use std::arch::aarch64::*;
@@ -391,8 +403,7 @@ fn dot_128_f32(a: &[f32], b: &[f32]) -> f32 {
 }
 
 #[inline(always)]
-fn dot_128_bf16(a: &[f32], b_bf16: &[u16]) -> f32 {
-    debug_assert!(a.len() == 128 && b_bf16.len() == 128);
+fn dot_128_bf16(a: &[f32; 128], b_bf16: &[u16; 128]) -> f32 {
     #[cfg(target_arch = "aarch64")]
     unsafe {
         use std::arch::aarch64::*;
@@ -427,8 +438,7 @@ fn dot_128_bf16(a: &[f32], b_bf16: &[u16]) -> f32 {
 }
 
 #[inline(always)]
-fn axpy_128_f32(out: &mut [f32], w: f32, v: &[f32]) {
-    debug_assert!(out.len() == 128 && v.len() == 128);
+fn axpy_128_f32(out: &mut [f32; 128], w: f32, v: &[f32; 128]) {
     #[cfg(target_arch = "aarch64")]
     unsafe {
         use std::arch::aarch64::*;
@@ -457,8 +467,7 @@ fn axpy_128_f32(out: &mut [f32], w: f32, v: &[f32]) {
 }
 
 #[inline(always)]
-fn axpy_128_bf16(out: &mut [f32], w: f32, v_bf16: &[u16]) {
-    debug_assert!(out.len() == 128 && v_bf16.len() == 128);
+fn axpy_128_bf16(out: &mut [f32; 128], w: f32, v_bf16: &[u16; 128]) {
     #[cfg(target_arch = "aarch64")]
     unsafe {
         use std::arch::aarch64::*;
@@ -513,6 +522,7 @@ fn forward_inner(
     let heads = dims.num_attention_heads;
     let kv_heads = dims.num_key_value_heads;
     let hd = dims.head_dim;
+    assert_eq!(hd, 128, "Qwen3Q8Backend requires head_dim == 128");
     let q_dim = heads * hd;
     let kv_dim = kv_heads * hd;
     let inter = dims.intermediate_size;
@@ -534,6 +544,7 @@ fn forward_inner(
     let mut out_k = if capture_kv { Vec::with_capacity(layers.len()) } else { Vec::new() };
     let mut out_v = if capture_kv { Vec::with_capacity(layers.len()) } else { Vec::new() };
 
+    pool.pin_caller_slot();
     pool.set_spin_iters(6_000);
     struct SpinReset<'a>(&'a ClusterThreadPool);
     impl Drop for SpinReset<'_> {
@@ -619,6 +630,9 @@ fn forward_inner(
         pool.parallel_for(heads, 1, |h_s, h_e| {
             let mut scores = vec![0.0f32; total_len];
             for hh in h_s..h_e {
+                if is_cancelled(stream_cancel, task_cancel) {
+                    return;
+                }
                 let kvh = hh / n_rep;
                 let pk_h = pk_layer.map(|pk| &pk[kvh * p_len * hd..(kvh + 1) * p_len * hd]);
                 let pv_h = pv_layer.map(|pv| &pv[kvh * p_len * hd..(kvh + 1) * p_len * hd]);
@@ -626,11 +640,17 @@ fn forward_inner(
                 let lv_h = &vhm_ro[kvh * t * hd..(kvh + 1) * t * hd];
 
                 for ti in 0..t {
-                    let qh = &q_ro[ti * q_dim + hh * hd..ti * q_dim + (hh + 1) * hd];
+                    if is_cancelled(stream_cancel, task_cancel) {
+                        return;
+                    }
+                    let qh: &[f32; 128] = q_ro[ti * q_dim + hh * hd..ti * q_dim + (hh + 1) * hd]
+                        .try_into()
+                        .unwrap();
                     let mut max_s = f32::NEG_INFINITY;
                     if let Some(pkh) = pk_h {
                         for s in 0..p_len {
-                            let sc = dot_128_bf16(qh, &pkh[s * hd..(s + 1) * hd]) * inv_sqrt_d;
+                            let pk_vec: &[u16; 128] = pkh[s * hd..(s + 1) * hd].try_into().unwrap();
+                            let sc = dot_128_bf16(qh, pk_vec) * inv_sqrt_d;
                             scores[s] = sc;
                             if sc > max_s {
                                 max_s = sc;
@@ -638,7 +658,8 @@ fn forward_inner(
                         }
                     }
                     for li in 0..=ti {
-                        let sc = dot_128_f32(qh, &lk_h[li * hd..(li + 1) * hd]) * inv_sqrt_d;
+                        let lk_vec: &[f32; 128] = lk_h[li * hd..(li + 1) * hd].try_into().unwrap();
+                        let sc = dot_128_f32(qh, lk_vec) * inv_sqrt_d;
                         scores[p_len + li] = sc;
                         if sc > max_s {
                             max_s = sc;
@@ -651,21 +672,29 @@ fn forward_inner(
                         scores[s] = e;
                         sum_e += e;
                     }
-                    let inv_e = 1.0 / sum_e;
-                    let oh = unsafe {
+                    let inv_e = if sum_e.is_finite() && sum_e > 0.0 {
+                        1.0 / sum_e
+                    } else {
+                        0.0
+                    };
+                    let oh: &mut [f32; 128] = unsafe {
                         std::slice::from_raw_parts_mut(
                             (attn_ptr as *mut f32).add(ti * q_dim + hh * hd),
-                            hd,
+                            128,
                         )
-                    };
+                    }
+                    .try_into()
+                    .unwrap();
                     oh.fill(0.0);
                     if let Some(pvh) = pv_h {
                         for s in 0..p_len {
-                            axpy_128_bf16(oh, scores[s] * inv_e, &pvh[s * hd..(s + 1) * hd]);
+                            let pv_vec: &[u16; 128] = pvh[s * hd..(s + 1) * hd].try_into().unwrap();
+                            axpy_128_bf16(oh, scores[s] * inv_e, pv_vec);
                         }
                     }
                     for li in 0..=ti {
-                        axpy_128_f32(oh, scores[p_len + li] * inv_e, &lv_h[li * hd..(li + 1) * hd]);
+                        let lv_vec: &[f32; 128] = lv_h[li * hd..(li + 1) * hd].try_into().unwrap();
+                        axpy_128_f32(oh, scores[p_len + li] * inv_e, lv_vec);
                     }
                 }
             }
@@ -725,8 +754,18 @@ fn forward_inner(
         logits[c] = dot;
     }
     let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    if !max_l.is_finite() || logits.iter().any(|x| !x.is_finite()) {
+        return Err(TtsError::InvalidModel(
+            "non-finite logits produced by prosody_lm forward".into(),
+        ));
+    }
     let exps: Vec<f32> = logits.iter().map(|&v| (v - max_l).exp()).collect();
     let sum_e: f32 = exps.iter().sum();
+    if !sum_e.is_finite() || sum_e <= 0.0 {
+        return Err(TtsError::InvalidModel(
+            "invalid softmax denominator in prosody_lm forward".into(),
+        ));
+    }
     let probs: Vec<f32> = exps.into_iter().map(|e| e / sum_e).collect();
     Ok((Some(probs), None))
 }

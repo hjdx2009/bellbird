@@ -46,10 +46,10 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         roleMedia.register(flutterEngine.dartExecutor.binaryMessenger)
-        // Warm up native .qtts mmap + optional prosody config off the Android UI thread.
+        // Warm up native .qtts mmap + serialized optional prosody config off the Android UI thread.
         Thread({
             EngineBridge.ensureInitialized(applicationContext)
-            ProsodyModelManager.syncFromPreferencesBlocking(applicationContext)
+            ProsodyModelManager.syncFromPreferencesAsync(applicationContext)
         }, "BellbirdInit").start()
 
         previewPlayer = PreviewPlayer(applicationContext) { payload ->

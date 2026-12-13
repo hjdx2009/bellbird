@@ -35,12 +35,32 @@ pub struct ByteLevelBpeTokenizer {
     byte_to_char: [char; 256],
 }
 
+pub const MAX_TOKENIZER_JSON_BYTES: usize = 32 * 1024 * 1024;
+
 impl ByteLevelBpeTokenizer {
     pub fn from_tokenizer_json_bytes(json_bytes: &[u8]) -> Result<Self, TtsError> {
+        if json_bytes.len() > MAX_TOKENIZER_JSON_BYTES {
+            return Err(TtsError::InvalidModel(format!(
+                "BPE tokenizer.json exceeds {} byte limit",
+                MAX_TOKENIZER_JSON_BYTES
+            )));
+        }
         let parsed: HfTokenizerJson = serde_json::from_slice(json_bytes)
             .map_err(|e| TtsError::InvalidModel(format!("invalid BPE tokenizer.json: {e}")))?;
         if parsed.model.vocab.is_empty() {
             return Err(TtsError::InvalidModel("empty BPE vocab in tokenizer.json".into()));
+        }
+        let byte_to_char = build_gpt2_byte_to_char();
+        // Verify all 256 GPT-2 byte-level base tokens exist so fallback can never drop bytes.
+        let mut buf = [0u8; 4];
+        for &ch in &byte_to_char {
+            let key = ch.encode_utf8(&mut buf);
+            if !parsed.model.vocab.contains_key(key) {
+                return Err(TtsError::InvalidModel(format!(
+                    "BPE vocab missing required byte-level base character U+{:04X}",
+                    ch as u32
+                )));
+            }
         }
         let mut merge_ranks = HashMap::with_capacity(parsed.model.merges.len());
         for (rank, entry) in parsed.model.merges.into_iter().enumerate() {
@@ -55,12 +75,25 @@ impl ByteLevelBpeTokenizer {
                 }
             }
         }
-        let byte_to_char = build_gpt2_byte_to_char();
         Ok(Self {
             vocab: parsed.model.vocab,
             merge_ranks,
             byte_to_char,
         })
+    }
+
+    /// Ensure every token ID present in the BPE vocabulary is strictly `< vocab_size`.
+    pub fn validate_vocab_bounds(&self, vocab_size: usize) -> Result<(), TtsError> {
+        let max_id = u32::try_from(vocab_size).unwrap_or(u32::MAX);
+        for (&id, tok) in self.vocab.iter().map(|(k, v)| (v, k)) {
+            if id >= max_id {
+                return Err(TtsError::InvalidModel(format!(
+                    "BPE vocab token '{}' id {} exceeds model vocab_size {}",
+                    tok, id, vocab_size
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Encode plain body text strictly via NFC + Qwen2 pre-tokenization + ByteLevel BPE.
@@ -327,7 +360,41 @@ pub fn qwen2_pretokenize(s: &str) -> Vec<&str> {
 
 #[inline]
 fn is_letter(c: char) -> bool {
-    c.is_alphabetic()
+    // Match Unicode General Category \p{L} rather than derived Alphabetic:
+    // exclude numeric letters (\p{Nl}, covered by is_number) and combining marks
+    // (Other_Alphabetic Mn/Mc signs such as Thai/Lao/Indic/Arabic vowel marks).
+    if !c.is_alphabetic() || c.is_numeric() {
+        return false;
+    }
+    if unicode_normalization::char::canonical_combining_class(c) != 0 {
+        return false;
+    }
+    !is_ccc0_combining_mark(c)
+}
+
+#[inline]
+fn is_ccc0_combining_mark(c: char) -> bool {
+    let u = c as u32;
+    matches!(
+        u,
+        // Thai & Lao non-spacing/spacing vowel & tone marks with ccc=0
+        0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E
+            | 0x0EB1 | 0x0EB4..=0x0EBC | 0x0EC8..=0x0ECE
+            // Devanagari / Bengali / Gurmukhi / Gujarati / Oriya / Tamil / Telugu / Kannada / Malayalam / Sinhala vowel signs
+            | 0x0900..=0x0903 | 0x093A..=0x094C | 0x094E..=0x094F | 0x0955..=0x0957 | 0x0962..=0x0963
+            | 0x0981..=0x0983 | 0x09BE..=0x09C4 | 0x09C7..=0x09C8 | 0x09CB..=0x09CC | 0x09D7 | 0x09E2..=0x09E3
+            | 0x0A01..=0x0A03 | 0x0A3E..=0x0A42 | 0x0A47..=0x0A48 | 0x0A4B..=0x0A4C | 0x0A70..=0x0A71 | 0x0A75
+            | 0x0A81..=0x0A83 | 0x0ABE..=0x0AC5 | 0x0AC7..=0x0AC9 | 0x0ACB..=0x0ACC | 0x0AE2..=0x0AE3
+            | 0x0B01..=0x0B03 | 0x0B3E..=0x0B44 | 0x0B47..=0x0B48 | 0x0B4B..=0x0B4C | 0x0B56..=0x0B57 | 0x0B62..=0x0B63
+            | 0x0B82 | 0x0BBE..=0x0BC2 | 0x0BC6..=0x0BC8 | 0x0BCA..=0x0BCC | 0x0BD7
+            | 0x0C00..=0x0C04 | 0x0C3E..=0x0C44 | 0x0C46..=0x0C48 | 0x0C4A..=0x0C4C | 0x0C62..=0x0C63
+            | 0x0C81..=0x0C83 | 0x0CBE..=0x0CC4 | 0x0CC6..=0x0CC8 | 0x0CCA..=0x0CCC | 0x0CD5..=0x0CD6 | 0x0CE2..=0x0CE3
+            | 0x0D00..=0x0D03 | 0x0D3E..=0x0D44 | 0x0D46..=0x0D48 | 0x0D4A..=0x0D4C | 0x0D57 | 0x0D62..=0x0D63
+            | 0x0D82..=0x0D83 | 0x0DCF..=0x0DD4 | 0x0DD6 | 0x0DD8..=0x0DDF | 0x0DF2..=0x0DF3
+            // Khmer / Myanmar / Tibetan dependent vowel signs
+            | 0x102B..=0x1036 | 0x103B..=0x103E | 0x1056..=0x1059 | 0x105E..=0x1060 | 0x1062 | 0x1067..=0x1068 | 0x1071..=0x1074 | 0x1082..=0x1086 | 0x109C..=0x109D
+            | 0x17B4..=0x17C8
+    )
 }
 
 #[inline]

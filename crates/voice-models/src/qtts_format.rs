@@ -445,6 +445,10 @@ impl QttsContainer {
         self.mmap.len()
     }
 
+    pub fn tensors(&self) -> &[QttsTensorEntry] {
+        &self.tensors
+    }
+
     pub fn voices(&self) -> Vec<VoiceInfo> {
         self.metadata
             .voices
@@ -488,6 +492,24 @@ impl QttsContainer {
 
     /// Read a small `F32`, `F16`, or `BF16` tensor (e.g. norms & biases) into an owned `Vec<f32>`.
     pub fn tensor_f32_vec(&self, name: &str) -> Result<Vec<f32>, TtsError> {
+        self.tensor_f32_vec_inner(name, None)
+    }
+
+    /// Read a float tensor into an owned `Vec<f32>`, validating the exact expected element count
+    /// BEFORE allocating heap memory (prevents OOM from malformed/adversarial containers).
+    pub fn tensor_f32_vec_checked(
+        &self,
+        name: &str,
+        expected_len: usize,
+    ) -> Result<Vec<f32>, TtsError> {
+        self.tensor_f32_vec_inner(name, Some(expected_len))
+    }
+
+    fn tensor_f32_vec_inner(
+        &self,
+        name: &str,
+        expected_len: Option<usize>,
+    ) -> Result<Vec<f32>, TtsError> {
         let (entry, bytes) = self
             .tensor_bytes(name)
             .ok_or_else(|| TtsError::InvalidModel(format!("missing tensor: {name}")))?;
@@ -501,8 +523,16 @@ impl QttsContainer {
                 )))
             }
         };
+        let elem_count = bytes.len() / width;
+        if let Some(exp) = expected_len {
+            if elem_count != exp {
+                return Err(TtsError::InvalidModel(format!(
+                    "tensor {name} length mismatch: got {elem_count}, expected {exp}"
+                )));
+            }
+        }
         let mut out = Vec::new();
-        out.try_reserve_exact(bytes.len() / width)
+        out.try_reserve_exact(elem_count)
             .map_err(|_| size_error())?;
         for chunk in bytes.chunks_exact(width) {
             out.push(if width == 4 {
@@ -590,10 +620,13 @@ impl QttsContainer {
         const MAX_META_BYTES: u64 = 16 * 1024 * 1024;
         let mut file = File::open(path)
             .map_err(|e| TtsError::InvalidModel(format!("cannot open {}: {e}", path.display())))?;
-        let file_size = file
+        let file_meta = file
             .metadata()
-            .map_err(|e| TtsError::InvalidModel(format!("cannot stat {}: {e}", path.display())))?
-            .len();
+            .map_err(|e| TtsError::InvalidModel(format!("cannot stat {}: {e}", path.display())))?;
+        if !file_meta.is_file() {
+            return Err(TtsError::InvalidModel("QTTS path is not a regular file".into()));
+        }
+        let file_size = file_meta.len();
         if file_size < QTTS_HEADER_LEN as u64 {
             return Err(TtsError::InvalidModel("file smaller than 128B QTTS header".into()));
         }
@@ -636,16 +669,30 @@ impl QttsContainer {
     /// 256 KiB heap buffers (zero `mmap`, safe against dual-residency spikes on 8 GB devices).
     /// Also validates header CRC32, section bounds, tensor index layout, and non-overlapping payloads.
     pub fn verify_canonical_fingerprint_file(path: &Path) -> Result<(QttsMetadata, u64, [u8; 16]), TtsError> {
+        let verified = Self::verify_canonical_fingerprint_file_with_index(path)?;
+        Ok((verified.metadata, verified.file_size, verified.fingerprint))
+    }
+
+    /// Full streaming verification returning parsed metadata, embedded tokenizer JSON, and validated
+    /// tensor index entries without `mmap`-ing the file. Enables import-time validation to enforce
+    /// the exact same tensor/schema/tokenizer invariants as runtime loading.
+    pub fn verify_canonical_fingerprint_file_with_index(
+        path: &Path,
+    ) -> Result<QttsVerifiedIndex, TtsError> {
         use std::io::{Read, Seek, SeekFrom};
         const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
+        const MAX_TOKENIZER_JSON_BYTES: usize = 32 * 1024 * 1024;
         const CHUNK: usize = 256 * 1024;
 
         let mut file = File::open(path)
             .map_err(|e| TtsError::InvalidModel(format!("cannot open {}: {e}", path.display())))?;
-        let file_size = file
+        let file_meta = file
             .metadata()
-            .map_err(|e| TtsError::InvalidModel(format!("cannot stat {}: {e}", path.display())))?
-            .len();
+            .map_err(|e| TtsError::InvalidModel(format!("cannot stat {}: {e}", path.display())))?;
+        if !file_meta.is_file() {
+            return Err(TtsError::InvalidModel("QTTS path is not a regular file".into()));
+        }
+        let file_size = file_meta.len();
         if file_size < QTTS_HEADER_LEN as u64 {
             return Err(TtsError::InvalidModel("file smaller than 128B QTTS header".into()));
         }
@@ -724,8 +771,32 @@ impl QttsContainer {
             .map_err(|e| TtsError::InvalidModel(format!("invalid metadata JSON: {e}")))?;
         sha.update(&meta_bytes);
 
-        // 2. Vocab section
-        hash_range(&mut file, &mut sha, vocab_off, vocab_len, &mut buf)?;
+        // 2. Vocab section (validate structure and capture embedded tokenizer JSON)
+        let mut tokenizer_json = None;
+        if vocab_len > 0 {
+            file.seek(SeekFrom::Start(vocab_off))
+                .map_err(|e| TtsError::InvalidModel(format!("seek vocab failed: {e}")))?;
+            let mut vbytes = vec![0u8; vocab_len as usize];
+            file.read_exact(&mut vbytes)
+                .map_err(|e| TtsError::InvalidModel(format!("read vocab failed: {e}")))?;
+            sha.update(&vbytes);
+            let mut vslice = vbytes.as_slice();
+            let vhdr = take(&mut vslice, 16, "vocab header")?;
+            let vocab_count = read_u32_le(vhdr, 0);
+            let _orig_vocab_size = read_u32_le(vhdr, 4);
+            let tok_len = checked_size(read_u32_le(vhdr, 8).into())?;
+            if tok_len > MAX_TOKENIZER_JSON_BYTES {
+                return Err(TtsError::InvalidModel("tokenizer JSON exceeds 32 MiB limit".into()));
+            }
+            let remap_bytes = checked_size(vocab_count.into())?
+                .checked_mul(4)
+                .ok_or_else(size_error)?;
+            take(&mut vslice, remap_bytes, "vocab remap")?;
+            let tok_bytes = take(&mut vslice, tok_len, "tokenizer JSON")?;
+            if tok_len > 0 {
+                tokenizer_json = Some(tok_bytes.to_vec());
+            }
+        }
 
         // 3. Prefix KV index (collect payload ranges in order)
         let mut payload_ranges: Vec<(u64, u64)> = Vec::with_capacity(tensor_count);
@@ -738,9 +809,17 @@ impl QttsContainer {
             sha.update(&pbytes);
             let mut slice = pbytes.as_slice();
             let vcount = read_u32_le(take(&mut slice, 8, "prefix_kv header")?, 0);
+            let mut seen_voices = std::collections::HashSet::new();
             for _ in 0..vcount {
-                let _vid = read_name(&mut slice, "voice_id")?;
+                let vid = read_name(&mut slice, "voice_id")?;
+                if !seen_voices.insert(vid.clone()) {
+                    return Err(TtsError::InvalidModel(format!("duplicate prefix_kv voice {vid}")));
+                }
                 let entry = take(&mut slice, 52, "prefix_kv entry")?;
+                let kv_dtype_raw = read_u16_le(entry, 16);
+                QuantDType::from_u16(kv_dtype_raw).ok_or_else(|| {
+                    TtsError::InvalidModel(format!("unknown prefix_kv dtype {kv_dtype_raw}"))
+                })?;
                 let k_off = u64::from_le_bytes(entry[20..28].try_into().unwrap());
                 let k_len = u64::from_le_bytes(entry[28..36].try_into().unwrap());
                 let v_off = u64::from_le_bytes(entry[36..44].try_into().unwrap());
@@ -756,7 +835,7 @@ impl QttsContainer {
             }
         }
 
-        // 4. Tensor index (collect payload ranges in order & validate layout)
+        // 4. Tensor index (parse full descriptors, reject duplicates, invalid layout, trailing bytes)
         file.seek(SeekFrom::Start(index_off))
             .map_err(|e| TtsError::InvalidModel(format!("seek tensor_index failed: {e}")))?;
         let mut ibytes = vec![0u8; index_len as usize];
@@ -764,15 +843,46 @@ impl QttsContainer {
             .map_err(|e| TtsError::InvalidModel(format!("read tensor_index failed: {e}")))?;
         sha.update(&ibytes);
         let mut islice = ibytes.as_slice();
+        let mut tensors = Vec::with_capacity(tensor_count);
+        let mut seen_tensors = std::collections::HashSet::with_capacity(tensor_count);
         for _ in 0..tensor_count {
-            let _name = read_name(&mut islice, "tensor name")?;
+            let name = read_name(&mut islice, "tensor name")?;
+            if !seen_tensors.insert(name.clone()) {
+                return Err(TtsError::InvalidModel(format!("duplicate tensor {name}")));
+            }
             let entry = take(&mut islice, 56, "tensor_index entry")?;
+            let dtype_raw = read_u16_le(entry, 2);
+            let dtype = QuantDType::from_u16(dtype_raw).ok_or_else(|| {
+                TtsError::InvalidModel(format!("unknown tensor dtype {dtype_raw} for {name}"))
+            })?;
             let d_off = u64::from_le_bytes(entry[40..48].try_into().unwrap());
             let d_len = u64::from_le_bytes(entry[48..56].try_into().unwrap());
             if d_off < end || d_off.checked_add(d_len).is_none_or(|e| e > file_size) {
-                return Err(TtsError::InvalidModel("invalid tensor payload range".into()));
+                return Err(TtsError::InvalidModel(format!(
+                    "invalid tensor payload range for {name}"
+                )));
             }
+            let tensor = QttsTensorEntry {
+                name,
+                module: TensorModule::from_u16(read_u16_le(entry, 0)),
+                dtype,
+                group_size: read_u16_le(entry, 4),
+                ndim: read_u16_le(entry, 6),
+                shape: [
+                    read_u64_le(entry, 8),
+                    read_u64_le(entry, 16),
+                    read_u64_le(entry, 24),
+                    read_u64_le(entry, 32),
+                ],
+                data_offset: checked_size(d_off)?,
+                data_len: checked_size(d_len)?,
+            };
+            tensor.validate_layout()?;
+            tensors.push(tensor);
             payload_ranges.push((d_off, d_len));
+        }
+        if !islice.is_empty() {
+            return Err(TtsError::InvalidModel("trailing tensor index data".into()));
         }
 
         // 5. Stream-hash all payload blobs in file order (matching qtts_packer/format.py)
@@ -792,8 +902,25 @@ impl QttsContainer {
                 "QTTS canonical SHA-256 fingerprint mismatch (file corrupted or truncated)".into(),
             ));
         }
-        Ok((metadata, file_size, expected_fp))
+        Ok(QttsVerifiedIndex {
+            metadata,
+            file_size,
+            fingerprint: expected_fp,
+            tokenizer_json,
+            tensors,
+        })
     }
+}
+
+/// Verified streaming index snapshot returned by
+/// [`QttsContainer::verify_canonical_fingerprint_file_with_index`].
+#[derive(Debug, Clone)]
+pub struct QttsVerifiedIndex {
+    pub metadata: QttsMetadata,
+    pub file_size: u64,
+    pub fingerprint: [u8; 16],
+    pub tokenizer_json: Option<Vec<u8>>,
+    pub tensors: Vec<QttsTensorEntry>,
 }
 
 /// Minimal dependency-free RFC 6234 streaming SHA-256 hasher for QTTS integrity verification.

@@ -311,7 +311,7 @@ pub fn synthesize_stream_with_intent(
     let thermal = ThermalLevel::from(eng.thermal.load(Ordering::Acquire));
     let resolver = match &intent {
         ProsodyControlIntent::ManualOverride(_) => None,
-        ProsodyControlIntent::FollowSettings { .. } => prosody::active_resolver_if_enabled(),
+        ProsodyControlIntent::FollowSettings { .. } => Some(prosody::service_resolver()),
     };
     let stream = eng
         .pipeline

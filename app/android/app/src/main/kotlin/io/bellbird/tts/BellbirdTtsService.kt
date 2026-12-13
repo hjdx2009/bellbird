@@ -40,11 +40,11 @@ class BellbirdTtsService : TextToSpeechService() {
 
     override fun onCreate() {
         super.onCreate()
-        // Warm up native engine + optional prosody config off the Android main thread so binding
+        // Warm up native engine + serialized optional prosody config off the Android main thread so binding
         // the TTS service (e.g. from Legado or system settings) never freezes the foreground UI.
         Thread({
             EngineBridge.ensureInitialized(applicationContext)
-            ProsodyModelManager.syncFromPreferencesBlocking(applicationContext)
+            ProsodyModelManager.syncFromPreferencesAsync(applicationContext)
         }, "BellbirdTtsInit").start()
     }
 

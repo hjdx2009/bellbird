@@ -334,31 +334,68 @@ object VoicePreferences {
     fun hasOpenedSetup(context: Context): Boolean =
         prefs(context).getBoolean("opened_tts_setup", false)
 
-    fun getProsodyMode(context: Context): Int =
-        prefs(context).getInt(KEY_PROSODY_MODE, PROSODY_MODE_OFF).coerceIn(0, 2)
+    data class ProsodySettingsSnapshot(
+        val mode: Int,
+        val intensity: Int,
+        val modelPath: String?,
+    )
+
+    private val prosodyPrefsLock = Any()
+
+    fun getProsodySettings(context: Context): ProsodySettingsSnapshot = synchronized(prosodyPrefsLock) {
+        val p = prefs(context)
+        ProsodySettingsSnapshot(
+            mode = p.getInt(KEY_PROSODY_MODE, PROSODY_MODE_OFF).coerceIn(0, 2),
+            intensity = p.getInt(KEY_PROSODY_INTENSITY, PROSODY_INTENSITY_STANDARD).coerceIn(0, 2),
+            modelPath = p.getString(KEY_PROSODY_MODEL_PATH, null)?.takeIf { it.isNotBlank() },
+        )
+    }
+
+    /**
+     * Atomically persist `(mode, intensity, modelPath)` in a single SharedPreferences edit.
+     */
+    fun setProsodySettings(context: Context, mode: Int, intensity: Int, modelPath: String?) {
+        synchronized(prosodyPrefsLock) {
+            val editor = prefs(context).edit()
+                .putInt(KEY_PROSODY_MODE, mode.coerceIn(0, 2))
+                .putInt(KEY_PROSODY_INTENSITY, intensity.coerceIn(0, 2))
+            if (modelPath.isNullOrBlank()) {
+                editor.remove(KEY_PROSODY_MODEL_PATH)
+            } else {
+                editor.putString(KEY_PROSODY_MODEL_PATH, modelPath)
+            }
+            editor.apply()
+        }
+    }
+
+    fun getProsodyMode(context: Context): Int = getProsodySettings(context).mode
 
     fun setProsodyMode(context: Context, mode: Int) {
-        prefs(context).edit().putInt(KEY_PROSODY_MODE, mode.coerceIn(0, 2)).apply()
+        synchronized(prosodyPrefsLock) {
+            prefs(context).edit().putInt(KEY_PROSODY_MODE, mode.coerceIn(0, 2)).apply()
+        }
     }
 
-    fun getProsodyIntensity(context: Context): Int =
-        prefs(context).getInt(KEY_PROSODY_INTENSITY, PROSODY_INTENSITY_STANDARD).coerceIn(0, 2)
+    fun getProsodyIntensity(context: Context): Int = getProsodySettings(context).intensity
 
     fun setProsodyIntensity(context: Context, intensity: Int) {
-        prefs(context).edit().putInt(KEY_PROSODY_INTENSITY, intensity.coerceIn(0, 2)).apply()
+        synchronized(prosodyPrefsLock) {
+            prefs(context).edit().putInt(KEY_PROSODY_INTENSITY, intensity.coerceIn(0, 2)).apply()
+        }
     }
 
-    fun getProsodyModelPath(context: Context): String? =
-        prefs(context).getString(KEY_PROSODY_MODEL_PATH, null)?.takeIf { it.isNotBlank() }
+    fun getProsodyModelPath(context: Context): String? = getProsodySettings(context).modelPath
 
     fun setProsodyModelPath(context: Context, path: String?) {
-        val editor = prefs(context).edit()
-        if (path.isNullOrBlank()) {
-            editor.remove(KEY_PROSODY_MODEL_PATH)
-        } else {
-            editor.putString(KEY_PROSODY_MODEL_PATH, path)
+        synchronized(prosodyPrefsLock) {
+            val editor = prefs(context).edit()
+            if (path.isNullOrBlank()) {
+                editor.remove(KEY_PROSODY_MODEL_PATH)
+            } else {
+                editor.putString(KEY_PROSODY_MODEL_PATH, path)
+            }
+            editor.apply()
         }
-        editor.apply()
     }
 
     fun markSetupOpened(context: Context) {

@@ -174,7 +174,12 @@ def main() -> None:
     tensors: list[TensorBlob] = []
     with safe_open(str(args.model_dir / "model.safetensors"), framework="pt", device="cpu") as f:
         keys = sorted(f.keys())
-        head_src = "lm_head.weight" if "lm_head.weight" in keys else "model.embed_tokens.weight"
+        if "lm_head.weight" in keys:
+            head_src = "lm_head.weight"
+        elif cfg.get("tie_word_embeddings", True):
+            head_src = "model.embed_tokens.weight"
+        else:
+            raise ValueError("Missing lm_head.weight while tie_word_embeddings=False")
         head_full = to_f32(f.get_tensor(head_src))
         lbl_w = np.ascontiguousarray(head_full[label_orig_ids], dtype="<f4")
         tensors.append(
@@ -194,7 +199,10 @@ def main() -> None:
                 continue
             w = to_f32(f.get_tensor(name))
             if name == "model.embed_tokens.weight":
-                assert w.shape[0] == vocab_size
+                if w.shape[0] != vocab_size:
+                    raise ValueError(
+                        f"embed_tokens rows {w.shape[0]} != config vocab_size {vocab_size}"
+                    )
                 payload = quantize_q8_0_g32(w, group_size=32)
                 tensors.append(
                     TensorBlob(

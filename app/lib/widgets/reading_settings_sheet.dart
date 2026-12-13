@@ -369,6 +369,7 @@ class _ProsodySettingsCardState extends State<_ProsodySettingsCard> {
   ProsodyStatus _status = const ProsodyStatus();
   bool _busy = false;
   String? _message;
+  int _reqSeq = 0;
 
   @override
   void initState() {
@@ -377,9 +378,15 @@ class _ProsodySettingsCardState extends State<_ProsodySettingsCard> {
   }
 
   Future<void> _refresh() async {
+    final seq = ++_reqSeq;
     final st = await widget.bridge.getProsodyStatus();
-    if (!mounted) return;
-    setState(() => _status = st);
+    if (!mounted || seq != _reqSeq) return;
+    setState(() {
+      _status = st;
+      if (st.lastError != null && st.lastError!.isNotEmpty) {
+        _message = st.lastError;
+      }
+    });
   }
 
   Future<void> _applyConfig({
@@ -387,6 +394,7 @@ class _ProsodySettingsCardState extends State<_ProsodySettingsCard> {
     required int intensity,
     String? modelPath,
   }) async {
+    final seq = ++_reqSeq;
     setState(() {
       _busy = true;
       _message = null;
@@ -396,7 +404,7 @@ class _ProsodySettingsCardState extends State<_ProsodySettingsCard> {
       intensity: intensity,
       modelPath: modelPath,
     );
-    if (!mounted) return;
+    if (!mounted || seq != _reqSeq) return;
     setState(() {
       _busy = false;
       _status = st;
@@ -405,12 +413,13 @@ class _ProsodySettingsCardState extends State<_ProsodySettingsCard> {
   }
 
   Future<void> _importModel() async {
+    final seq = ++_reqSeq;
     setState(() {
       _busy = true;
       _message = '正在校验并导入模型…';
     });
     final res = await widget.bridge.importProsodyModel();
-    if (!mounted) return;
+    if (!mounted || seq != _reqSeq) return;
     setState(() {
       _busy = false;
       if (res.status != null) {
@@ -427,12 +436,13 @@ class _ProsodySettingsCardState extends State<_ProsodySettingsCard> {
   }
 
   Future<void> _deleteModel(ProsodyModelItem item) async {
+    final seq = ++_reqSeq;
     setState(() {
       _busy = true;
       _message = null;
     });
     final res = await widget.bridge.deleteProsodyModel(item.path);
-    if (!mounted) return;
+    if (!mounted || seq != _reqSeq) return;
     setState(() {
       _busy = false;
       if (res.status != null) {
@@ -657,13 +667,15 @@ class _ProsodySettingsCardState extends State<_ProsodySettingsCard> {
   }
 
   Widget _buildModelRow(ProsodyModelItem item, Color accent) {
-    final active = _status.selectedModelPath == item.path ||
-        _status.activePath == item.path;
+    final isSelected = _status.selectedModelPath == item.path;
+    final isLoadedReady = _status.activePath == item.path && _status.state == 'ready';
+    // Allow tapping even the selected row when it is NOT ready (e.g. failed load -> retry).
+    final disableTap = _busy || isLoadedReady;
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 3),
       child: InkWell(
         borderRadius: BorderRadius.circular(10),
-        onTap: _busy || active
+        onTap: disableTap
             ? null
             : () => _applyConfig(
                   mode: 2,
@@ -673,7 +685,7 @@ class _ProsodySettingsCardState extends State<_ProsodySettingsCard> {
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
           decoration: BoxDecoration(
-            color: active
+            color: (isSelected || isLoadedReady)
                 ? accent.withValues(alpha: 0.10)
                 : sheetInk.withValues(alpha: 0.03),
             borderRadius: BorderRadius.circular(10),
@@ -681,11 +693,17 @@ class _ProsodySettingsCardState extends State<_ProsodySettingsCard> {
           child: Row(
             children: [
               Icon(
-                active
+                isLoadedReady
                     ? Icons.radio_button_checked_rounded
-                    : Icons.radio_button_unchecked_rounded,
+                    : isSelected
+                        ? Icons.error_outline_rounded
+                        : Icons.radio_button_unchecked_rounded,
                 size: 17,
-                color: active ? accent : sheetMuted,
+                color: isLoadedReady
+                    ? accent
+                    : isSelected
+                        ? const Color(0xFFB44C43)
+                        : sheetMuted,
               ),
               const SizedBox(width: 8),
               Expanded(

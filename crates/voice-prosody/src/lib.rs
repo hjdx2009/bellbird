@@ -106,10 +106,12 @@ impl QttsProsodyDirector {
     ) -> Result<Self, TtsError> {
         let container = Arc::new(QttsContainer::open(source)?);
         let profile = ProsodyLmProfile::from_metadata(&container.metadata)?;
+        profile.validate_qwen3_q8_tensors(container.tensors())?;
         let tok_bytes = container.tokenizer_json_bytes().ok_or_else(|| {
             TtsError::InvalidModel("prosody_lm .qtts missing embedded tokenizer.json in section 2".into())
         })?;
         let tokenizer = ByteLevelBpeTokenizer::from_tokenizer_json_bytes(tok_bytes)?;
+        tokenizer.validate_vocab_bounds(profile.dims.vocab_size)?;
         let summary = profile.to_summary(&container.metadata, container.file_size_bytes() as u64);
 
         let backend: Box<dyn ProsodyBackend> = match profile.backbone.as_str() {
@@ -201,12 +203,19 @@ pub fn inspect_prosody_qtts(path: &Path) -> Result<ProsodyModelSummary, TtsError
     Ok(profile.to_summary(&meta, file_size))
 }
 
-/// Full streaming integrity & schema verification (used during SAF local model import).
-/// Uses bounded 256 KiB buffers without `mmap`-ing the file, preventing dual-residency spikes.
+/// Full streaming integrity, tensor descriptor, tokenizer & schema verification (used during
+/// SAF local model import). Uses bounded 256 KiB buffers without `mmap`-ing the file, enforcing
+/// the exact same tensor/schema/tokenizer invariants as [`QttsProsodyDirector::open`].
 pub fn validate_prosody_qtts_streaming(path: &Path) -> Result<(ProsodyModelSummary, [u8; 16]), TtsError> {
-    let (meta, file_size, fp) = QttsContainer::verify_canonical_fingerprint_file(path)?;
-    let profile = ProsodyLmProfile::from_metadata(&meta)?;
-    Ok((profile.to_summary(&meta, file_size), fp))
+    let verified = QttsContainer::verify_canonical_fingerprint_file_with_index(path)?;
+    let profile = ProsodyLmProfile::from_metadata(&verified.metadata)?;
+    profile.validate_qwen3_q8_tensors(&verified.tensors)?;
+    let tok_bytes = verified.tokenizer_json.as_deref().ok_or_else(|| {
+        TtsError::InvalidModel("prosody_lm .qtts missing embedded tokenizer.json in section 2".into())
+    })?;
+    let tokenizer = ByteLevelBpeTokenizer::from_tokenizer_json_bytes(tok_bytes)?;
+    tokenizer.validate_vocab_bounds(profile.dims.vocab_size)?;
+    Ok((profile.to_summary(&verified.metadata, verified.file_size), verified.fingerprint))
 }
 
 #[cfg(test)]
@@ -349,5 +358,95 @@ mod tests {
             "expected Layer 0 whisper control, got {:?}",
             d_whisper
         );
+    }
+
+    #[test]
+    fn schema_and_descriptor_reject_invalid_dims_missing_neutral_and_bad_tensors() {
+        use voice_hal::quant::QuantDType;
+        use voice_models::qtts_format::{QttsMetadata, QttsTensorEntry, TensorModule};
+
+        let make_meta = |prosody_json: serde_json::Value| QttsMetadata {
+            model_arch: "prosody_lm".into(),
+            model_id: "test_bad".into(),
+            preset: "test".into(),
+            sample_rate: 0,
+            frame_rate_hz: 0.0,
+            num_codebooks: 0,
+            model_config: serde_json::json!({ "prosody_lm": prosody_json }),
+            voices: vec![],
+            speaker_ids: Default::default(),
+            language_ids: Default::default(),
+        };
+
+        let valid_profile_json = || {
+            serde_json::json!({
+                "schema_version": 1,
+                "backbone": "qwen3",
+                "quant": "q8_0_g32",
+                "display_name": "Test",
+                "dims": {
+                    "vocab_size": 1024,
+                    "hidden_size": 64,
+                    "intermediate_size": 128,
+                    "num_hidden_layers": 1,
+                    "num_attention_heads": 2,
+                    "num_key_value_heads": 1,
+                    "head_dim": 128,
+                    "max_seq": 128
+                },
+                "chat_template": {
+                    "prefix_ids": [1, 2, 3],
+                    "user_prefix_ids": [4],
+                    "user_suffix_ids": [5]
+                },
+                "labels": [
+                    { "id": "Neutral", "orig_token_id": 10, "control": "" },
+                    { "id": "Angry", "orig_token_id": 11, "control": "愤怒" }
+                ]
+            })
+        };
+
+        // 1. Valid profile parses
+        let prof = ProsodyLmProfile::from_metadata(&make_meta(valid_profile_json())).unwrap();
+
+        // 2. Reject head_dim != 128
+        let mut bad_hd = valid_profile_json();
+        bad_hd["dims"]["head_dim"] = serde_json::json!(64);
+        assert!(ProsodyLmProfile::from_metadata(&make_meta(bad_hd)).is_err());
+
+        // 3. Reject excessive attention heads (> 32)
+        let mut bad_heads = valid_profile_json();
+        bad_heads["dims"]["num_attention_heads"] = serde_json::json!(64);
+        bad_heads["dims"]["num_key_value_heads"] = serde_json::json!(8);
+        assert!(ProsodyLmProfile::from_metadata(&make_meta(bad_heads)).is_err());
+
+        // 4. Reject missing explicit Neutral label
+        let mut no_neutral = valid_profile_json();
+        no_neutral["labels"][0]["id"] = serde_json::json!("Calm");
+        assert!(ProsodyLmProfile::from_metadata(&make_meta(no_neutral)).is_err());
+
+        // 5. Reject missing required tensors / mismatched shapes
+        let empty_tensors: Vec<QttsTensorEntry> = vec![];
+        assert!(prof.validate_qwen3_q8_tensors(&empty_tensors).is_err());
+
+        let wrong_embed = vec![QttsTensorEntry {
+            name: "model.embed_tokens.weight".into(),
+            module: TensorModule::Talker,
+            dtype: QuantDType::Q8_0G32,
+            group_size: 32,
+            ndim: 2,
+            shape: [999, 64, 0, 0], // wrong vocab_size
+            data_offset: 0,
+            data_len: 0,
+        }];
+        assert!(prof.validate_qwen3_q8_tensors(&wrong_embed).is_err());
+    }
+
+    #[test]
+    fn bpe_pretokenize_splits_thai_combining_marks_like_unicode_p_l() {
+        // U+0E15 (THAI CHARACTER TO TAO, Lo) + U+0E34 (THAI CHARACTER SARA I, Mn)
+        // Regex \p{L}+ must NOT include Mn combining mark U+0E34 as a letter.
+        let parts = qwen2_pretokenize("ติ");
+        assert_eq!(parts, vec!["ต", "\u{0E34}"]);
     }
 }

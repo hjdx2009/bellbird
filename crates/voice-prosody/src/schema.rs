@@ -1,8 +1,10 @@
 //! Strongly-typed, versioned `model_config.prosody_lm` schema and strict validation.
 
+use std::collections::HashMap;
 use serde::Deserialize;
 use voice_contract::{ProsodyModelSummary, TtsError};
-use voice_models::qtts_format::{ModelArch, QttsMetadata};
+use voice_hal::quant::QuantDType;
+use voice_models::qtts_format::{ModelArch, QttsMetadata, QttsTensorEntry};
 use voice_models::style::sanitize_control_prompt;
 
 pub const SUPPORTED_SCHEMA_VERSION: u32 = 1;
@@ -12,6 +14,9 @@ pub const MAX_PREFIX_TOKENS: usize = 512;
 pub const MAX_TEMPLATE_TOKENS: usize = 64;
 pub const MAX_PAUSE_MS: u32 = 1_500;
 pub const MAX_ABS_GAIN_DB: f32 = 6.0;
+pub const MAX_ATTENTION_HEADS: usize = 32;
+pub const MAX_KV_HEADS: usize = 16;
+pub const MAX_PROSODY_RAM_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ProsodyChatTemplate {
@@ -146,7 +151,7 @@ impl ProsodyLmProfile {
         }
     }
 
-    fn validate_and_sanitize(&mut self) -> Result<(), TtsError> {
+    pub(crate) fn validate_and_sanitize(&mut self) -> Result<(), TtsError> {
         if self.schema_version != SUPPORTED_SCHEMA_VERSION {
             return Err(TtsError::InvalidModel(format!(
                 "unsupported prosody_lm schema_version {} (expected {})",
@@ -188,7 +193,10 @@ impl ProsodyLmProfile {
             || d.num_hidden_layers == 0
             || d.num_hidden_layers > 48
             || d.num_attention_heads == 0
+            || d.num_attention_heads > MAX_ATTENTION_HEADS
             || d.num_key_value_heads == 0
+            || d.num_key_value_heads > MAX_KV_HEADS
+            || d.num_attention_heads < d.num_key_value_heads
             || !d.num_attention_heads.is_multiple_of(d.num_key_value_heads)
             || d.head_dim != 128
             || !d.rms_norm_eps.is_finite()
@@ -201,6 +209,41 @@ impl ProsodyLmProfile {
             return Err(TtsError::InvalidModel(
                 "prosody_lm backbone dims outside verified Qwen3 bounds".into(),
             ));
+        }
+
+        // Checked arithmetic for projection dimensions and worst-case RAM budget (Prefix KV + WorkBuffers)
+        let q_dim = d
+            .num_attention_heads
+            .checked_mul(d.head_dim)
+            .ok_or_else(|| TtsError::InvalidModel("prosody_lm q_dim overflow".into()))?;
+        let kv_dim = d
+            .num_key_value_heads
+            .checked_mul(d.head_dim)
+            .ok_or_else(|| TtsError::InvalidModel("prosody_lm kv_dim overflow".into()))?;
+        let prefix_kv_bytes = d
+            .num_hidden_layers
+            .checked_mul(2)
+            .and_then(|v| v.checked_mul(kv_dim))
+            .and_then(|v| v.checked_mul(self.chat_template.prefix_ids.len()))
+            .and_then(|v| v.checked_mul(std::mem::size_of::<u16>()))
+            .ok_or_else(|| TtsError::InvalidModel("prosody_lm prefix_kv size overflow".into()))?;
+        let per_tok_work_floats = d
+            .hidden_size
+            .saturating_mul(3)
+            .saturating_add(q_dim.saturating_mul(2))
+            .saturating_add(kv_dim.saturating_mul(4))
+            .saturating_add(d.intermediate_size.saturating_mul(3));
+        let work_bytes = d
+            .max_seq
+            .checked_mul(per_tok_work_floats)
+            .and_then(|v| v.checked_mul(std::mem::size_of::<f32>()))
+            .ok_or_else(|| TtsError::InvalidModel("prosody_lm workspace size overflow".into()))?;
+        if prefix_kv_bytes.saturating_add(work_bytes) > MAX_PROSODY_RAM_BYTES {
+            return Err(TtsError::InvalidModel(format!(
+                "prosody_lm memory budget {} bytes exceeds {} byte cap",
+                prefix_kv_bytes.saturating_add(work_bytes),
+                MAX_PROSODY_RAM_BYTES
+            )));
         }
 
         // Validate chat template token IDs
@@ -232,7 +275,7 @@ impl ProsodyLmProfile {
             }
         }
 
-        // Validate label specs
+        // Validate label specs (require explicit, unique Neutral label with empty control)
         if self.labels.len() < 2 || self.labels.len() > MAX_PROSODY_LABELS {
             return Err(TtsError::InvalidModel(format!(
                 "invalid prosody label count {}",
@@ -241,8 +284,10 @@ impl ProsodyLmProfile {
         }
         let mut seen_ids = std::collections::HashSet::new();
         let mut seen_toks = std::collections::HashSet::new();
+        let mut neutral_count = 0usize;
         for lbl in &mut self.labels {
-            if lbl.id.trim().is_empty() || !seen_ids.insert(lbl.id.clone()) {
+            let trimmed_id = lbl.id.trim();
+            if trimmed_id.is_empty() || !seen_ids.insert(trimmed_id.to_ascii_lowercase()) {
                 return Err(TtsError::InvalidModel(format!(
                     "duplicate or empty label id '{}'",
                     lbl.id
@@ -255,6 +300,14 @@ impl ProsodyLmProfile {
                 )));
             }
             lbl.control = sanitize_control_prompt(&lbl.control).unwrap_or_default();
+            if trimmed_id.eq_ignore_ascii_case("neutral") {
+                if !lbl.control.is_empty() {
+                    return Err(TtsError::InvalidModel(
+                        "Neutral prosody label must have an empty control prompt".into(),
+                    ));
+                }
+                neutral_count += 1;
+            }
             lbl.pause_ms = lbl.pause_ms.min(MAX_PAUSE_MS);
             if !lbl.gain_db.is_finite() {
                 return Err(TtsError::InvalidModel("non-finite label gain_db".into()));
@@ -267,6 +320,11 @@ impl ProsodyLmProfile {
             {
                 return Err(TtsError::InvalidModel("invalid label confidence threshold".into()));
             }
+        }
+        if neutral_count != 1 {
+            return Err(TtsError::InvalidModel(format!(
+                "prosody_lm labels must include exactly one Neutral label (found {neutral_count})"
+            )));
         }
 
         // Sanitize whisper rules
@@ -282,6 +340,95 @@ impl ProsodyLmProfile {
             .clamp(-MAX_ABS_GAIN_DB, MAX_ABS_GAIN_DB);
         self.rules.whisper_keywords.retain(|k| !k.trim().is_empty() && k.chars().count() <= 16);
         self.rules.whisper_keywords.truncate(32);
+        Ok(())
+    }
+
+    /// Strict tensor descriptor contract shared identically by streaming import validation
+    /// (`validate_prosody_qtts_streaming`) and runtime loading (`Qwen3Q8Backend::load`).
+    pub fn validate_qwen3_q8_tensors(&self, tensors: &[QttsTensorEntry]) -> Result<(), TtsError> {
+        let mut by_name: HashMap<&str, &QttsTensorEntry> = HashMap::with_capacity(tensors.len());
+        for t in tensors {
+            if by_name.insert(t.name.as_str(), t).is_some() {
+                return Err(TtsError::InvalidModel(format!("duplicate tensor {}", t.name)));
+            }
+        }
+
+        let d = &self.dims;
+        let h = d.hidden_size as u64;
+        let q_dim = (d.num_attention_heads * d.head_dim) as u64;
+        let kv_dim = (d.num_key_value_heads * d.head_dim) as u64;
+        let inter = d.intermediate_size as u64;
+        let hd = d.head_dim as u64;
+
+        let check_q8 = |name: &str, exp_n: u64, exp_k: u64| -> Result<(), TtsError> {
+            let entry = by_name
+                .get(name)
+                .ok_or_else(|| TtsError::InvalidModel(format!("missing required tensor: {name}")))?;
+            if entry.dtype != QuantDType::Q8_0G32
+                || entry.group_size != 32
+                || entry.ndim != 2
+                || entry.shape[0] != exp_n
+                || entry.shape[1] != exp_k
+            {
+                return Err(TtsError::InvalidModel(format!(
+                    "tensor {name} mismatch: got {:?} g{} ndim={} shape=[{}, {}], expected Q8_0G32 g32 [{exp_n}, {exp_k}]",
+                    entry.dtype, entry.group_size, entry.ndim, entry.shape[0], entry.shape[1]
+                )));
+            }
+            Ok(())
+        };
+
+        let check_float_1d = |name: &str, exp_len: u64| -> Result<(), TtsError> {
+            let entry = by_name
+                .get(name)
+                .ok_or_else(|| TtsError::InvalidModel(format!("missing required tensor: {name}")))?;
+            if !matches!(entry.dtype, QuantDType::F32 | QuantDType::F16 | QuantDType::Bf16)
+                || entry.ndim != 1
+                || entry.shape[0] != exp_len
+            {
+                return Err(TtsError::InvalidModel(format!(
+                    "tensor {name} mismatch: got {:?} ndim={} shape=[{}], expected float 1D [{exp_len}]",
+                    entry.dtype, entry.ndim, entry.shape[0]
+                )));
+            }
+            Ok(())
+        };
+
+        let check_float_2d = |name: &str, exp_r: u64, exp_c: u64| -> Result<(), TtsError> {
+            let entry = by_name
+                .get(name)
+                .ok_or_else(|| TtsError::InvalidModel(format!("missing required tensor: {name}")))?;
+            if !matches!(entry.dtype, QuantDType::F32 | QuantDType::F16 | QuantDType::Bf16)
+                || entry.ndim != 2
+                || entry.shape[0] != exp_r
+                || entry.shape[1] != exp_c
+            {
+                return Err(TtsError::InvalidModel(format!(
+                    "tensor {name} mismatch: got {:?} ndim={} shape=[{}, {}], expected float 2D [{exp_r}, {exp_c}]",
+                    entry.dtype, entry.ndim, entry.shape[0], entry.shape[1]
+                )));
+            }
+            Ok(())
+        };
+
+        check_q8("model.embed_tokens.weight", d.vocab_size as u64, h)?;
+        check_float_2d("sys1.label_head.weight", self.labels.len() as u64, h)?;
+        check_float_1d("model.norm.weight", h)?;
+
+        for l in 0..d.num_hidden_layers {
+            let p = format!("model.layers.{l}");
+            check_float_1d(&format!("{p}.input_layernorm.weight"), h)?;
+            check_float_1d(&format!("{p}.post_attention_layernorm.weight"), h)?;
+            check_float_1d(&format!("{p}.self_attn.q_norm.weight"), hd)?;
+            check_float_1d(&format!("{p}.self_attn.k_norm.weight"), hd)?;
+            check_q8(&format!("{p}.self_attn.q_proj.weight"), q_dim, h)?;
+            check_q8(&format!("{p}.self_attn.k_proj.weight"), kv_dim, h)?;
+            check_q8(&format!("{p}.self_attn.v_proj.weight"), kv_dim, h)?;
+            check_q8(&format!("{p}.self_attn.o_proj.weight"), h, q_dim)?;
+            check_q8(&format!("{p}.mlp.gate_proj.weight"), inter, h)?;
+            check_q8(&format!("{p}.mlp.up_proj.weight"), inter, h)?;
+            check_q8(&format!("{p}.mlp.down_proj.weight"), h, inter)?;
+        }
         Ok(())
     }
 }

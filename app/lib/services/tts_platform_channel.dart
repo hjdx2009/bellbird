@@ -230,10 +230,12 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
       final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
         'getProsodyStatus',
       );
-      if (raw == null) return const ProsodyStatus();
+      if (raw == null) {
+        return const ProsodyStatus(state: 'error', lastError: '无法读取语气导演状态');
+      }
       return ProsodyStatus.fromMap(raw);
-    } on Exception {
-      return const ProsodyStatus();
+    } on Exception catch (e) {
+      return ProsodyStatus(state: 'error', lastError: '读取状态失败：$e');
     }
   }
 
@@ -252,10 +254,12 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
           if (modelPath != null) 'modelPath': modelPath,
         },
       );
-      if (raw == null) return const ProsodyStatus();
+      if (raw == null) {
+        return const ProsodyStatus(state: 'error', lastError: '更新语气导演配置未返回结果');
+      }
       return ProsodyStatus.fromMap(raw);
-    } on Exception {
-      return const ProsodyStatus();
+    } on Exception catch (e) {
+      return ProsodyStatus(state: 'error', lastError: '更新配置失败：$e');
     }
   }
 

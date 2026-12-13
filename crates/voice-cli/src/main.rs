@@ -250,6 +250,16 @@ fn run_bench_cp(args: &[String]) {
     );
 }
 
+fn reject_prosody_lm_for_tts_cli(container: &QttsContainer, cmd: &str) {
+    if container.arch() == ModelArch::ProsodyLm {
+        eprintln!(
+            "ERROR: `{cmd}` expects a TTS model (.qtts), but got model_arch=prosody_lm ({})",
+            container.metadata.model_id
+        );
+        std::process::exit(2);
+    }
+}
+
 fn run_inspect_qtts(args: &[String]) {
     let Some(path) = args.first() else {
         eprintln!("Usage: voice-cli inspect-qtts <file.qtts> [--repack-dir <dir>]");
@@ -399,6 +409,7 @@ fn run_synth_codes(args: &[String]) {
     let t_load = Instant::now();
     let container =
         QttsContainer::open(&ModelSource::FilePath(qtts_path.clone())).expect("open .qtts");
+    reject_prosody_lm_for_tts_cli(&container, "synth-codes");
     let open_ms = t_load.elapsed().as_secs_f64() * 1000.0;
 
     let t_repack = Instant::now();
@@ -655,6 +666,7 @@ fn run_synth(args: &[String]) {
     let t_open = Instant::now();
     let container =
         QttsContainer::open(&ModelSource::FilePath(qtts_path.clone())).expect("open .qtts");
+    reject_prosody_lm_for_tts_cli(&container, "synth");
     let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
 
     let t_repack = Instant::now();
@@ -1017,6 +1029,7 @@ fn run_bench_paragraph(args: &[String]) {
     let t_open = Instant::now();
     let container =
         QttsContainer::open(&ModelSource::FilePath(qtts_path.clone())).expect("open .qtts");
+    reject_prosody_lm_for_tts_cli(&container, "bench-paragraph");
     let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
 
     if container.arch() == ModelArch::VoxCpm15 {
@@ -1238,6 +1251,7 @@ fn run_stress(args: &[String]) {
     let t_open = Instant::now();
     let container =
         QttsContainer::open(&ModelSource::FilePath(qtts_path.clone())).expect("open .qtts");
+    reject_prosody_lm_for_tts_cli(&container, "synth");
     let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
     let t_repack = Instant::now();
     let repack = container
@@ -1498,6 +1512,7 @@ fn run_stream_sim(args: &[String]) {
     let container = std::sync::Arc::new(
         QttsContainer::open(&ModelSource::FilePath(qtts_path.clone())).expect("open qtts"),
     );
+    reject_prosody_lm_for_tts_cli(&container, "stream-sim");
     let cache_path = Path::new(&repack_dir);
     let pipeline: Box<dyn VoicePipeline> = match container.arch() {
         ModelArch::Qwen3Tts => Box::new(
