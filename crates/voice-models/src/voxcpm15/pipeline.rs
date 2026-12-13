@@ -184,7 +184,11 @@ fn send_item_cancellable(tx: &StreamSender, item: StreamItem, cancel: &CancelTok
 
 impl VoicePipeline for VoxCpm15Pipeline {
     fn pipeline_name(&self) -> &'static str {
-        "voxcpm-1.5-44khz-kleidiai"
+        if self.load_stats.dims.is_v2 {
+            "voxcpm2-48khz-kleidiai"
+        } else {
+            "voxcpm-1.5-44khz-kleidiai"
+        }
     }
 
     fn list_voices(&self) -> Vec<VoiceInfo> {

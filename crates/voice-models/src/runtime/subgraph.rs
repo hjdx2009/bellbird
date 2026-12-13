@@ -337,7 +337,7 @@ pub fn select_execution_profile(
     )
 }
 
-/// Accelerator plugin-backed `PatchDiffusionSolver` (`voice_accel_v1` C-ABI).
+/// Accelerator plugin-backed `PatchDiffusionSolver` (`voice_accel_v2` C-ABI).
 pub struct PluginLocDiTSolver {
     handle: AccelSubgraphHandle,
     info: AccelInfo,
@@ -550,7 +550,7 @@ fn validate_patch_encode_io(
     Ok(out_lm_embed.len() / input.batch_size)
 }
 
-/// Accelerator plugin-backed `PatchEncoder` (`voice_accel_v1` C-ABI).
+/// Accelerator plugin-backed `PatchEncoder` (`voice_accel_v2` C-ABI).
 ///
 /// Invokes subgraph `"patch_feat"` (`[B, P, D]`) -> `"lm_embed"` (`[B, H_lm]`).
 pub struct PluginPatchEncoder {
@@ -1042,15 +1042,35 @@ pub fn resolve_voxcpm_htp_bundle(
     let init_perf = config.initial_perf_hint.to_abi();
     let health = Arc::new(AccelBackendHealth::new());
     let prefix = if is_v2 { "voxcpm2" } else { "voxcpm15" };
+    let open = |subgraph_id: &str| {
+        AccelSubgraphHandle::open_with_perf(
+            Arc::clone(&lib),
+            dir,
+            cache_dir,
+            model_fp,
+            subgraph_id,
+            init_perf,
+        )
+    };
+    let open_optional = |enabled: bool, subgraph_id: &str, fallback_note: &str| {
+        if !enabled {
+            return None;
+        }
+        match open(subgraph_id) {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                crate::diagnostics::log(|| {
+                    format!(
+                        "[voice-hetero] optional subgraph `{subgraph_id}` unavailable ({err}); {fallback_note}"
+                    )
+                });
+                None
+            }
+        }
+    };
+
     let locdit_b1_id = format!("{prefix}.locdit.b1");
-    let loc_dit_b1_handle = match AccelSubgraphHandle::open_with_perf(
-        Arc::clone(&lib),
-        dir,
-        cache_dir,
-        model_fp,
-        &locdit_b1_id,
-        init_perf,
-    ) {
+    let loc_dit_b1_handle = match open(&locdit_b1_id) {
         Ok(h) => h,
         Err(err) => {
             crate::diagnostics::log(|| {
@@ -1070,110 +1090,51 @@ pub fn resolve_voxcpm_htp_bundle(
         ),
     );
 
-    let loc_dit_b4 = if config.enable_batch4 {
-        let locdit_b4_id = format!("{prefix}.locdit.b4");
-        match AccelSubgraphHandle::open_with_perf(
-            Arc::clone(&lib),
-            dir,
-            cache_dir,
+    let loc_dit_b4: Option<Arc<dyn PatchDiffusionSolver>> = open_optional(
+        config.enable_batch4,
+        &format!("{prefix}.locdit.b4"),
+        "B=4 will loop B=1",
+    )
+    .map(|h| {
+        Arc::new(PluginLocDiTSolver::with_max_batch_and_health(
+            h,
             model_fp,
-            &locdit_b4_id,
-            init_perf,
-        ) {
-            Ok(h) => {
-                let solver: Arc<dyn PatchDiffusionSolver> = Arc::new(
-                    PluginLocDiTSolver::with_max_batch_and_health(
-                        h,
-                        model_fp,
-                        4,
-                        Arc::clone(&health),
-                    ),
-                );
-                Some(solver)
-            }
-            Err(err) => {
-                crate::diagnostics::log(|| {
-                    format!(
-                        "[voice-hetero] optional subgraph `{locdit_b4_id}` unavailable ({err}); B=4 will loop B=1"
-                    )
-                });
-                None
-            }
-        }
-    } else {
-        None
-    };
+            4,
+            Arc::clone(&health),
+        )) as Arc<dyn PatchDiffusionSolver>
+    });
 
-    let loc_enc_b1 = if config.enable_locenc {
-        let locenc_b1_id = format!("{prefix}.locenc.b1");
-        match AccelSubgraphHandle::open_with_perf(
-            Arc::clone(&lib),
-            dir,
-            cache_dir,
+    let loc_enc_b1: Option<Arc<dyn PatchEncoder>> = open_optional(
+        config.enable_locenc,
+        &format!("{prefix}.locenc.b1"),
+        "LocEnc stays on CPU",
+    )
+    .map(|h| {
+        Arc::new(PluginPatchEncoder::with_max_batch_and_health(
+            h,
             model_fp,
-            &locenc_b1_id,
-            init_perf,
-        ) {
-            Ok(h) => {
-                let enc: Arc<dyn PatchEncoder> = Arc::new(
-                    PluginPatchEncoder::with_max_batch_and_health(
-                        h,
-                        model_fp,
-                        1,
-                        Arc::clone(&health),
-                    ),
-                );
-                Some(enc)
-            }
-            Err(err) => {
-                crate::diagnostics::log(|| {
-                    format!(
-                        "[voice-hetero] optional subgraph `{locenc_b1_id}` unavailable ({err}); LocEnc stays on CPU"
-                    )
-                });
-                None
-            }
-        }
-    } else {
-        None
-    };
+            1,
+            Arc::clone(&health),
+        )) as Arc<dyn PatchEncoder>
+    });
 
-    let loc_enc_b4 = if config.enable_locenc && config.enable_batch4 {
-        let locenc_b4_id = format!("{prefix}.locenc.b4");
-        match AccelSubgraphHandle::open_with_perf(
-            Arc::clone(&lib),
-            dir,
-            cache_dir,
+    let loc_enc_b4: Option<Arc<dyn PatchEncoder>> = open_optional(
+        config.enable_locenc && config.enable_batch4,
+        &format!("{prefix}.locenc.b4"),
+        "B=4 LocEnc will fall back",
+    )
+    .map(|h| {
+        Arc::new(PluginPatchEncoder::with_max_batch_and_health(
+            h,
             model_fp,
-            &locenc_b4_id,
-            init_perf,
-        ) {
-            Ok(h) => {
-                let enc: Arc<dyn PatchEncoder> = Arc::new(
-                    PluginPatchEncoder::with_max_batch_and_health(
-                        h,
-                        model_fp,
-                        4,
-                        Arc::clone(&health),
-                    ),
-                );
-                Some(enc)
-            }
-            Err(err) => {
-                crate::diagnostics::log(|| {
-                    format!(
-                        "[voice-hetero] optional subgraph `{locenc_b4_id}` unavailable ({err}); B=4 LocEnc will fall back"
-                    )
-                });
-                None
-            }
-        }
-    } else {
-        None
-    };
+            4,
+            Arc::clone(&health),
+        )) as Arc<dyn PatchEncoder>
+    });
 
     // Declarative Full-NPU LM offload: only on native-W4A16 Hexagon SoCs (v73/v75/v79/v81)
-    // when pure B=1 LocDiT + LocEnc are active and all 3 LM shards open cleanly.
+    // when pure B=1 LocDiT + LocEnc are active and all 3 LM shards open cleanly (short-circuiting
+    // on the first failure so unused shards are never loaded).
     let native_w4a16 = profile
         .npu
         .hexagon_capabilities()
@@ -1184,33 +1145,12 @@ pub fn resolve_voxcpm_htp_bundle(
         && native_w4a16
         && config.enable_lm
     {
-        match (
-            AccelSubgraphHandle::open_with_perf(
-                Arc::clone(&lib),
-                dir,
-                cache_dir,
-                model_fp,
-                "voxcpm2.base_lm.p0",
-                init_perf,
-            ),
-            AccelSubgraphHandle::open_with_perf(
-                Arc::clone(&lib),
-                dir,
-                cache_dir,
-                model_fp,
-                "voxcpm2.base_lm.p1",
-                init_perf,
-            ),
-            AccelSubgraphHandle::open_with_perf(
-                Arc::clone(&lib),
-                dir,
-                cache_dir,
-                model_fp,
-                "voxcpm2.res_lm",
-                init_perf,
-            ),
-        ) {
-            (Ok(p0), Ok(p1), Ok(res)) => {
+        let shards = open("voxcpm2.base_lm.p0").and_then(|p0| {
+            open("voxcpm2.base_lm.p1")
+                .and_then(|p1| open("voxcpm2.res_lm").map(|res| (p0, p1, res)))
+        });
+        match shards {
+            Ok((p0, p1, res)) => {
                 crate::diagnostics::log(|| format!(
                     "[voice-hetero] Full-NPU VoxCPM2 active on Hexagon v{hal_arch} (base_lm.p0 + base_lm.p1 + res_lm + locdit.b1 + locenc.b1)"
                 ));
@@ -1223,13 +1163,7 @@ pub fn resolve_voxcpm_htp_bundle(
                     Some(lm),
                 )
             }
-            (r0, r1, r2) => {
-                let first_err = r0
-                    .err()
-                    .or_else(|| r1.err())
-                    .or_else(|| r2.err())
-                    .map(|e| e.to_string())
-                    .unwrap_or_default();
+            Err(first_err) => {
                 crate::diagnostics::log(|| format!(
                     "[voice-hetero] optional Full-NPU LM shards unavailable ({first_err}); staying on {ep}"
                 ));
