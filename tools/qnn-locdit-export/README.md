@@ -1,0 +1,48 @@
+# VoxCPM2 QNN HTP Export & Multi-SoC Offline Compilation
+
+This directory contains the reproducible offline toolchain for exporting and compiling
+`VoxCPM2` static subgraphs for Qualcomm Hexagon HTP buckets (`v69` / `v73` / `v75` / `v79` / `v81`).
+
+## Architecture-Bucket Policy (Zero Per-Phone Hacks)
+
+Do **not** maintain per-phone model folders. Compile once per Hexagon architecture bucket
+(aligned with `HexagonCapabilities` in `crates/voice-hal/src/topology.rs`):
+
+| Bucket | Example SoCs | Native W4A16 | Recommended Offload |
+| :--- | :--- | :---: | :--- |
+| `v75` / `v79` / `v81` | Snapdragon 8 Gen 3 / 8 Elite / 8 Elite Gen 5 | Yes | Full-NPU: `base_lm.{p0,p1}` + `res_lm` (1x weight-shared `m=1`/`m=16`) + `locdit.b1` + `locenc.b1` |
+| `v69` | Snapdragon 8+ Gen 1 | No | Hybrid W8A16: `locdit.b1` + `locenc.b1` only (CPU fallback for LM) |
+| Non-Qualcomm / older ARM64 | Dimensity / Exynos / older Snapdragon | — | Built-in pure CPU KleidiAI (`i8mm` / `SME2`) — zero vendor NPU SDK required |
+
+## Reproducible 3-Step Pipeline (Linux x86_64)
+
+1. **Export quantized ONNX graphs** (pure NumPy streaming export when calibration JSON exists):
+   ```bash
+   python3 tools/qnn-locdit-export/export_real_lm.py --seq-len 1 ...
+   python3 tools/qnn-locdit-export/export_real_lm.py --seq-len 16 ...
+   python3 tools/qnn-locdit-export/export_real_locdit.py ...
+   python3 tools/qnn-locdit-export/export_real_locenc.py ...
+   ```
+2. **Offline compile with pinned QNN SDK (`onnxruntime-qnn==2.4.0` / QNN `2.48.x`)**:
+   ```bash
+   python3 tools/qnn-locdit-export/compile_htp_offline.py \
+     --arch v79 \
+     --in-dir /path/to/exported-onnx \
+     --out-dir /path/to/v79-ctx
+   ```
+   Use `--dry-run` to inspect the resolved compilation plan without QNN installed.
+3. **Stage compiled `.ctx.onnx` + `.ctx_qnn.bin`** into `assets/htp/` alongside matching
+   `libvoice_plugin_qnn.so` (v2 ABI) and `QNN 2.48.0` arm64-v8a runtime libraries.
+
+## Hard-Won Invariants (Do Not Break)
+
+- **Pin `onnxruntime-qnn==2.4.0` (QNN `2.48.x`) for `m=16` LM graphs**:
+  `onnxruntime-qnn==2.9.0` (QNN `2.53.0`) causes silent numerical drift/NaN on `v79` `m=16`
+  LM graphs. `compile_htp_offline.py` actively blocks `2.53.*` unless `--allow-untested-qnn`
+  is explicitly passed.
+- **Keep `ir_version = 10` on `.ctx.onnx` shells**:
+  Host ORT `1.32+` emits `ir_version = 14` wrappers which Android ORT `1.29.0` rejects.
+  `compile_htp_offline.py` downgrades only the tiny wrapper shells automatically.
+- **Weight sharing requires x86_64 offline compilation**:
+  Android ORT QNN EP forbids on-device weight sharing; compiling `(m=1, m=16)` offline yields
+  exact `1.00x` shared `.ctx_qnn.bin` payloads (~1.07 GiB instead of 2.17 GiB).
