@@ -4,7 +4,7 @@
 
 Bellbird 核心引擎 `libvoice_engine.so`（`~1.7 MB`）严守**零厂商 NPU SDK 污染**原则，将多设备与跨厂商加速支持拆分为**三级渐进式贡献通道**——即使没有电脑或 ADB，只要有一台安卓手机就能参与贡献。
 
-> **🤖 懒人模式（直接扔给 AI 帮你做）：** 如果你不想自己翻教程、装 ADB 或研究 TOML 格式，直接把 [`docs/AI_ONBOARDING.zh-CN.md`](AI_ONBOARDING.zh-CN.md)（raw 链接：`https://raw.githubusercontent.com/keanji-x/bellbird/main/docs/AI_ONBOARDING.zh-CN.md`）扔给任意 AI（ChatGPT / Claude / 豆包 / DeepSeek / Cursor / Claude Code / Codex / Antigravity），AI 会全程带你一步步完成，或直接在你的终端里帮你跑完！
+> **🤖 懒人模式（直接扔给 AI 帮你做）：** 不想自己翻教程、装 ADB 或研究配置？直接把 [`docs/AI_ONBOARDING.zh-CN.md`](AI_ONBOARDING.zh-CN.md)（raw 链接：`https://raw.githubusercontent.com/keanji-x/bellbird/main/docs/AI_ONBOARDING.zh-CN.md`）扔给任意 AI（豆包 / DeepSeek / ChatGPT / Claude / Cursor / Claude Code / Codex / Antigravity），AI 会全程带你一步步做完！如果 AI 打不开链接，点开手册复制全文发给它即可。
 
 ---
 
@@ -26,9 +26,9 @@ Bellbird 按 **SoC 芯片型号**（`crates/voice-hal/soc_registry.toml`）而�
 **硬性保障：** 仅需手机（无需电脑/ADB、不内置模型、**0 权限 / 无 `INTERNET` 权限**、不采集 IMEI / Android ID / 序列号 / MAC）。
 
 1. 从 [GitHub Releases](https://github.com/keanji-x/bellbird/releases) 下载安装 **`Bellbird-Detect.apk`**（或按下方命令自行编译）。它的独立包名是 `io.bellbird.detect`，不会覆盖你手机上原有的 Bellbird 主应用（`io.bellbird.tts`）。
-2. 点击 **Run Hardware Detect**（约 2 秒完成）。所有原生驱动探测（`dlopen(libcdsprpc.so)`、`ANeuralNetworks`、`Vulkan` 及 2 秒 KleidiAI 微基准）均运行在独立的 `:probe` 同 UID 隔离进程中并配看门狗，即使 OEM 驱动异常也不会拖崩界面。
+2. 点击 **开始硬件检测 / Run Hardware Detect**（约 2 秒完成）。所有原生驱动探测（`dlopen(libcdsprpc.so)`、`ANeuralNetworks`、`Vulkan` 及 2 秒 KleidiAI 微基准）均运行在独立的 `:probe` 同 UID 隔离进程中并配看门狗，即使 OEM 驱动异常也不会拖崩界面。结果中出现 `denied` 或 `not_found` 完全正常（不是报错），原样复制即可。
 3. 核对页面上的脱敏预览确认无隐私信息。
-4. 点击 **Copy MD**（或 **Save JSON** 导出 `bellbird-device-report.json`），打开 **[Device Hardware Report](https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml)** 表单直接粘贴提交。
+4. 点击 **复制报告 / Copy MD**（或 **Save JSON** 导出 `bellbird-device-report.json`），打开 **[Device Hardware Report](https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml)** 表单直接粘贴提交。
 
 ### 从源码构建 `Bellbird-Detect.apk`
 

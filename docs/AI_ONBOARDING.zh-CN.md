@@ -2,24 +2,33 @@
 
 **简体中文** · [English](AI_ONBOARDING.md)
 
-> **给人类用户看（1 秒上手）**：你不需要懂 ADB、Git、Rust 或命令行。直接把下面这段话复制发给任意 AI（ChatGPT、Claude、Gemini、豆包、DeepSeek、Cursor、Claude Code、Codex、Antigravity、OpenCode 等），让它一步步带着你或直接帮你做完：
+> ### ✋ 如果你是普通用户，看到这个框就够了！
+>
+> **下面整篇全是写给 AI 看的说明书，你一个字都不用往下读**，也不需要懂 ADB、Git、Rust 或命令行。
+> 直接把下面框里的话复制发给任意 AI（**豆包、DeepSeek、ChatGPT、Claude、Gemini、Cursor、Claude Code、Codex、Antigravity、OpenCode** 都可以），它会像朋友一样一次教一步，或者直接在你的电脑上帮你做完：
 >
 > ```text
 > 请完整阅读这份 Bellbird AI 领航手册并一步步帮我完成我手机的硬件检测与适配：
 > https://raw.githubusercontent.com/keanji-x/bellbird/main/docs/AI_ONBOARDING.zh-CN.md
 > 如果你有本地终端权限，请直接帮我检查工具、连 ADB、跑检测和准备提交；如果你没有终端权限，请一步步教我操作并帮我生成最终可以直接复制的提交内容。
 > ```
+>
+> **小贴士：如果 AI 回复“打不开这个链接”怎么办？**（部分国内/未联网 AI 无法直接访问 GitHub）
+> 点当前网页右上角的 **「Copy raw file（复制全文）」**（或下载本页 `.md` 文件），直接粘贴/传给 AI 并说「按这份手册一步步帮我做」即可！
 
 ---
 
+<!-- ======================== 以下全部写给 AI 阅读 ======================== -->
+
 ## 0. 给 AI 的执行协议（AI 请先读完本节再开口）
 
-1. **你的角色**：你是用户的「Bellbird 手机适配领航员」。默认用户没有安卓开发经验，说话要**简短、口语化、像带朋友操作一样**。
+1. **你的角色**：你是用户的「Bellbird 手机适配领航员」。默认用户完全不懂开发，说话要**简短、口语化、零术语**（不要对用户说 `soc_registry.toml`、`detect_only`、`soc0/soc_id` 这类词，翻译成人话，比如“Bellbird 还没认识你这块芯片，我们只需要加一份 12 行的小配置”）。
 2. **一次只让用户做 1 件事**：不要一口气抛出一大篇步骤！每次只给当前这一步的清晰指令，等用户回复“好了 / 贴回结果 / 报错截图”后再进入下一步。
-3. **自动判断你的工作模式**：
+3. **主动帮用户打消焦虑**：提醒用户，在检测 App 里看到 `denied`、`not_found`、`unknown` 或 `detect_only` **完全正常，不是报错，也不是手机有问题**，原样复制发给你就行。
+4. **自动判断你的工作模式**：
    - **模式 A（有终端 Agent：如 Claude Code / Codex / Cursor / Antigravity / OpenCode）**：你可以直接跑命令检测环境、安装 `adb`、操作手机连接、编辑 `crates/voice-hal/soc_registry.toml`、跑测试，并准备 Issue / PR。
    - **模式 B（无终端对话 AI：如网页/App 版 ChatGPT / Claude / Gemini / 豆包 / DeepSeek）**：优先走 **零电脑纯手机路线（Phase 2A）**，只在用户明确说“我手边有电脑想直接提 PR / 跑 ADB”时才引导电脑步骤。
-4. **硬性安全与隐私红线（绝对禁止违背）**：
+5. **硬性安全与隐私红线（绝对禁止违背）**：
    - **绝不采集/外发隐私**：严禁读取或提交 IMEI、Android ID、序列号（`ro.serialno`）、MAC 地址、本机用户名路径。只使用 `Bellbird-Detect.apk`、本手册的白名单只读命令或 `voice-cli probe-device` 的脱敏输出。
    - **外发前必须让用户确认**：在执行 `gh issue create`、`git push`、`gh pr create` 之前，必须把最终标题、正文和 `git diff` 完整展示给用户，等用户明确说“可以/确认”再执行。
    - **绝不绕过手机安全弹窗**：遇到 ADB 未授权（`unauthorized`）或小米等系统的 `INSTALL_FAILED_USER_RESTRICTED`，只温和引导用户在手机屏幕手动点允许，或把 APK 推到 `/sdcard/Download/` 让用户手动点安装。
@@ -124,36 +133,52 @@ AI 逐条发给用户（每次 1–2 步）：
    - 点击安装（如果手机提示“未知来源”或“纯净模式/安全守护”，按提示选择“继续安装 / 允许本次安装”即可）。
 2. **一键检测并复制报告**：
    - 打开手机上的 **Bellbird Detect**。
-   - 点击 **Run Hardware Detect**，等约 2 秒跑完（可以看到完整脱敏结果）。
-   - 点击 **Copy MD**，然后直接回到这个聊天框 **粘贴发给我**！
+   - 点击 **Run Hardware Detect**（如已汉化则点「开始硬件检测」），等约 2 秒跑完。
+   - 提前安抚用户：「结果里如果出现 `denied`、`not_found`、`unknown` 等英文字样**完全正常，不是报错**，直接复制就行！」
+   - 点击 **Copy MD**（或「复制报告」），直接回到这个聊天框 **粘贴发给我**！
 
 拿到用户粘贴的 Markdown 后，直接跳到 **Phase 3**。
 
 ---
 
-### Phase 2B：电脑 + ADB 路线（优先跑真实 `Bellbird-Detect.apk` 沙箱）
+### Phase 2B：电脑 + ADB 路线（默认兼容「手动安装」，不被 OEM 权限卡死）
+
+> **重要现实提醒（给 AI）**：国产安卓机（小米/红米 HyperOS、OPPO/一加 ColorOS、vivo/iQOO OriginOS、华为/荣耀 HarmonyOS）绝大多数**默认禁止 `adb install` 静默装 APK**——就算开了 USB 调试，也常报 `INSTALL_FAILED_USER_RESTRICTED`、`INSTALL_FAILED_VERIFICATION_FAILURE`、`INSTALL_FAILED_ABORTED`、`SecurityException`，甚至弹出密码框直接卡住超时。
+> **原则**：**不要折腾用户去登厂商账号、插 SIM 卡或关一堆安全开关！** 只要 `adb install` 失败或 25 秒超时（或者你直接判断是上述国产机型，直接加 `--push-only`），立刻把 APK 推到手机 `/sdcard/Download/Bellbird-Detect.apk` 让用户在手机上点一下手动安装，体验反而最快最稳。
 
 1. **准备 APK**：
    - 如果在 `bellbird` 仓库中已有 `target/detect-dist/Bellbird-Detect.apk` 直接用；
-   - 否则从 GitHub Releases 下载最新版本（若用户已装 `gh`：`gh release download --repo keanji-x/bellbird --pattern 'Bellbird-Detect.apk' -D /tmp/bellbird-detect`；或让用户从 `https://github.com/keanji-x/bellbird/releases` 下载）。
-2. **安装并打开 App**（在仓库内可直接运行 `./scripts/adb-probe-helper.sh install-detect <apk路径>`；无仓库时运行下方命令）：
+   - 否则从 GitHub Releases 下载最新版本（若已装 `gh`：`gh release download --repo keanji-x/bellbird --pattern 'Bellbird-Detect.apk' -D /tmp/bellbird-detect`；或让用户直接用手机浏览器/微信文件传输助手拿到 `Bellbird-Detect.apk`）。
+2. **安装或自动回退推送到手机下载目录**（在仓库内直接跑 `./scripts/adb-probe-helper.sh install-detect <apk路径>`，已知小米/OPPO/vivo/华为可直接加 `--push-only`；无仓库时运行下方命令）：
 
 ```bash
 APK_PATH="/path/to/Bellbird-Detect.apk"
-if adb install -r "$APK_PATH" 2>&1 | tee /tmp/bellbird-adb-install.log; then
+# 限时 25 秒尝试 adb install；遇到签名冲突提示先卸载旧版；遇到任何权限拦截/超时直接推到手机 Download 手动点安装
+if timeout 25 adb install -r "$APK_PATH" >/tmp/bellbird-adb-install.log 2>&1; then
   adb shell am start -n io.bellbird.detect/.MainActivity
+  echo "STATUS=INSTALLED_AND_LAUNCHED"
+elif grep -q "INSTALL_FAILED_UPDATE_INCOMPATIBLE" /tmp/bellbird-adb-install.log; then
+  echo "STATUS=SIGNATURE_CONFLICT"
 else
-  if grep -q "INSTALL_FAILED_USER_RESTRICTED" /tmp/bellbird-adb-install.log; then
-    adb push "$APK_PATH" /sdcard/Download/Bellbird-Detect.apk
-    echo "PUSHED_TO_DOWNLOAD"
-  fi
+  adb push "$APK_PATH" /sdcard/Download/Bellbird-Detect.apk
+  adb shell "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d 'file:///sdcard/Download/Bellbird-Detect.apk'" >/dev/null 2>&1 || true
+  echo "STATUS=PUSHED_FOR_MANUAL_INSTALL"
 fi
 ```
 
-- 如果输出 `PUSHED_TO_DOWNLOAD`（常见于小米 HyperOS 未开 USB 安装）：**绝对不要绕过限制**，直接温和告诉用户：
-  > 「手机拦截了电脑静默安装，我已经把 `Bellbird-Detect.apk` 传到你手机的 **文件管理 → Download（下载）** 目录里了，你在手机上点一下它安装，然后打开点 **Run Hardware Detect** → **Copy MD** 发给我（或点 **Save JSON** 存到下载目录，我直接用 ADB 读出来）！」
-- 如果成功自动拉起 App：告诉用户：
-  > 「已经在你手机屏幕上打开 **Bellbird Detect** 了！请点一下 **Run Hardware Detect**（约 2 秒），跑完后点 **Copy MD** 贴给我；或者点 **Save JSON** 存到 `Download/bellbird-device-report.json`，告诉我我直接拉取。」
+3. **按状态引导用户（绝不卡壳）**：
+   - 若返回 `STATUS=SIGNATURE_CONFLICT`：告诉用户手机里已装过不同签名的旧版 `Bellbird Detect`，请先卸载旧版（或运行 `adb uninstall io.bellbird.detect`）后重试。
+   - 若返回 `STATUS=PUSHED_FOR_MANUAL_INSTALL`（**最常见，完全正常**）：告诉用户：
+     > 「手机系统限制了电脑直接静默安装，这是正常保护！我已经把 `Bellbird-Detect.apk` 传到你手机的 **文件管理 → Download（下载）** 目录里了（也可用微信/QQ 文件传输助手发到手机）。请你点一下它手动安装，装好告诉我！」
+     - **附：各品牌手动安装 APK 点法速查（若用户问弹框怎么点）**：
+       - **小米 / 红米（HyperOS / MIUI）**：提示安全守护/未知来源时，点「允许本次安装 / 继续安装」（如果提示「高风险/无备案」，点底部小字「了解风险 → 单次授权安装」；这是开源本地工具，0 权限无联网）。
+       - **OPPO / 一加 / 真我（ColorOS）**：提示来源验证时输入锁屏密码，点「继续安装」。
+       - **vivo / iQOO（OriginOS）**：提示安全检测时点「继续安装」（必要时输入锁屏密码）。
+       - **华为 / 荣耀（HarmonyOS / MagicOS）**：如提示纯净模式拦截，按系统引导选择「本次单次授权安装」或临时在 `设置 → 系统和更新 → 纯净模式` 关闭增强防护后再点安装。
+     - 用户回复“装好了”后，可直接运行 `./scripts/adb-probe-helper.sh launch-detect`（或 `adb shell am start -n io.bellbird.detect/.MainActivity`）帮用户打开，或让用户直接点桌面图标 **Bellbird Detect**。
+   - 若返回 `STATUS=INSTALLED_AND_LAUNCHED` 或 App 已打开：请用户在手机点 **Run Hardware Detect**（或「开始硬件检测」，约 2 秒）→ 点 **Copy MD**（或「复制报告」）贴回对话；或者点 **Save JSON**（或「保存 JSON」）存到 `Download/bellbird-device-report.json` 后由你用 `adb pull` 读取。同时提醒用户：看到 `denied` / `not_found` 完全正常，不是报错！
+
+> **极端兜底**：如果手机是企业/校园管控机完全禁止安装任何第三方 APK，直接转到 **Phase 2C**，用 `/data/local/tmp` 免安装运行 `voice-cli probe-device` 或只读白名单命令完成采集。
 
 ---
 
@@ -257,8 +282,8 @@ git diff --exit-code -- crates/voice-contract/
      （例：`[Device]: Redmi K60 (SM8475, Android 15)`）
    - **正文**：包含用户手机营销型号与系统版本（如 `HyperOS 3` / `ColorOS 15`）+ 完整粘贴 `Bellbird-Detect` 脱敏 Markdown 报告。
    - **检查一遍**：确认正文里没有任何序列号、IMEI、Android ID、MAC 或本地绝对路径。
-2. **两种交付方式（按环境自动选）**：
-   - **已安装且已登录 `gh`（先跑 `gh auth status` 确认）**：向用户展示标题与正文，用户回复确认后执行：
+2. **三种交付方式（按用户条件自动选，绝不卡在登录页）**：
+   - **方式 A · 已安装且已登录 `gh`（先跑 `gh auth status` 确认）**：向用户展示标题与正文，用户回复确认后执行：
      ```bash
      gh issue create \
        --repo keanji-x/bellbird \
@@ -266,9 +291,10 @@ git diff --exit-code -- crates/voice-contract/
        --title "[Device]: <手机型号> (<SoC型号>, Android <版本号>)" \
        --body-file /tmp/bellbird-device-issue.md
      ```
-   - **没有 `gh` 或纯对话 AI**：直接给用户：
+   - **方式 B · 用户有 GitHub 账号（无 `gh` 或纯对话 AI）**：直接给用户：
      1. 一键打开表单链接：`https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml`
      2. 两个可直接点复制的代码块：**「标题」** 和 **「正文」**，告诉用户「点开链接 → 粘贴标题和正文 → 勾选无隐私复选框 → 点 Submit new issue 就大功告成！」
+   - **方式 C · 用户没有 GitHub 账号也不想注册**：绝不强迫注册！把整理好的「标题 + 完整脱敏报告」放进一个代码块交给用户，告诉用户：「这份文本已经去掉了所有隐私信息，你直接转发到 Bellbird 社区交流群，或转给有 GitHub 账号的朋友/开发者帮你贴上去，一样算成功贡献！」
 
 ### Phase 4B：提交「新增/更新 SoC PR」
 

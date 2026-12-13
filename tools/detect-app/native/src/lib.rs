@@ -8,11 +8,12 @@
 use std::ffi::{c_int, c_void};
 
 use voice_hal::probe_report::{
-    assemble_staged_report_json, assemble_staged_report_markdown, fastrpc_md_values,
-    fastrpc_to_json, kleidi_bench_md_value, kleidi_bench_to_json, nnapi_md_value, nnapi_to_json,
-    probe_base_info, probe_kleidiai_microbench, probe_nnapi, probe_qualcomm_fastrpc_dlopen,
-    probe_qualcomm_fastrpc_safe, probe_vulkan_compute, vulkan_md_value, vulkan_to_json,
-    KleidiBenchReport, NnapiProbeInfo, ProbeCollectorInfo, VulkanProbeInfo,
+    assemble_staged_report_json, assemble_staged_report_markdown, compute_readiness_verdict,
+    fastrpc_md_values, fastrpc_to_json, kleidi_bench_md_value, kleidi_bench_to_json,
+    nnapi_md_value, nnapi_to_json, probe_base_info, probe_kleidiai_microbench, probe_nnapi,
+    probe_qualcomm_fastrpc_runtime, probe_qualcomm_fastrpc_safe, probe_vulkan_compute,
+    vulkan_md_value, vulkan_to_json, FastRpcRuntimeProbe, KleidiBenchReport, NnapiProbeInfo,
+    ProbeCollectorInfo, VulkanProbeInfo,
 };
 
 // Exact JNINativeInterface slot layout verified against Android NDK r29 `<jni.h>`:
@@ -139,16 +140,16 @@ pub unsafe extern "C" fn Java_io_bellbird_detect_NativeProbe_probeKleidiBench(
     to_jstring_utf16(env, &packed)
 }
 
-/// Risky `dlopen("libcdsprpc.so")` step ONLY (run inside isolated `:probe` process).
-/// The 3 safe FastRPC layers are collected separately in `assembleReport` so a driver crash
+/// Risky runtime `dlopen` + CDSP silicon capability step (run inside isolated `:probe` process).
+/// The safe FastRPC layers are collected separately in `assembleReport` so a driver crash
 /// or timeout never loses node/stat/public-lib diagnostics.
 #[no_mangle]
 pub unsafe extern "C" fn Java_io_bellbird_detect_NativeProbe_probeFastRpcDlopen(
     env: JniEnv,
     _cls: JObject,
 ) -> JString {
-    let (status, err_code) = probe_qualcomm_fastrpc_dlopen();
-    let packed = pack_stage(&status, err_code.as_deref().unwrap_or(""));
+    let rt = probe_qualcomm_fastrpc_runtime();
+    let packed = pack_stage(&rt.encode_ipc(), rt.dlopen_error_code.as_deref().unwrap_or(""));
     to_jstring_utf16(env, &packed)
 }
 
@@ -216,6 +217,8 @@ pub unsafe extern "C" fn Java_io_bellbird_detect_NativeProbe_assembleReport(
     nnapi_md: JString,
     vulkan_json: JString,
     vulkan_md: JString,
+    audio_sample_rate_hz: c_int,
+    audio_frames_per_buffer: c_int,
 ) -> JString {
     let Ok(ver) = read_jstring_utf16(env, app_version) else {
         return std::ptr::null_mut();
@@ -245,26 +248,30 @@ pub unsafe extern "C" fn Java_io_bellbird_detect_NativeProbe_assembleReport(
         return std::ptr::null_mut();
     };
 
-    let collector = ProbeCollectorInfo::detect_apk(if ver.is_empty() { "0.1.0" } else { &ver });
-    let (device, soc, cpu) = probe_base_info();
-    // Safe 3 layers (nodes, /vendor/lib64 stat, public.libraries*.txt) are ALWAYS collected here
-    // and combined with `:probe`'s isolated `dlopen("libcdsprpc.so")` result.
-    let fastrpc = probe_qualcomm_fastrpc_safe().with_dlopen_result(
-        if dl_status.is_empty() {
-            "skipped"
-        } else {
-            &dl_status
-        },
+    let collector = ProbeCollectorInfo::detect_apk(if ver.is_empty() { "0.2.0" } else { &ver });
+    let (mut device, soc, cpu) = probe_base_info();
+    if audio_sample_rate_hz > 0 {
+        device.audio_output_sample_rate_hz = Some(audio_sample_rate_hz as u32);
+    }
+    if audio_frames_per_buffer > 0 {
+        device.audio_output_frames_per_buffer = Some(audio_frames_per_buffer as u32);
+    }
+    // Safe layers (nodes, /vendor stats, public.libraries*.txt) are ALWAYS collected here
+    // and combined with `:probe`'s isolated runtime dlopen + CDSP capability result.
+    let rt = FastRpcRuntimeProbe::decode_ipc(
+        &dl_status,
         (!dl_err.is_empty()).then_some(dl_err.as_str()),
     );
+    let fastrpc = probe_qualcomm_fastrpc_safe().with_runtime_probe(rt);
     let f_json = fastrpc_to_json(&fastrpc);
     let (f_md, l_md) = fastrpc_md_values(&fastrpc);
+    let readiness = compute_readiness_verdict(&soc, &cpu, &fastrpc, &v_md);
 
     let full_json = assemble_staged_report_json(
         &collector, &device, &soc, &cpu, &b_json, &f_json, &n_json, &v_json,
     );
     let full_md = assemble_staged_report_markdown(
-        &collector, &device, &soc, &cpu, &b_md, &f_md, &l_md, &n_md, &v_md,
+        &collector, &device, &soc, &cpu, &readiness, &b_md, &f_md, &l_md, &n_md, &v_md,
     );
 
     let mut out = String::with_capacity(full_json.len() + full_md.len() + 1);

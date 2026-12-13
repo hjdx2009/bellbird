@@ -69,7 +69,13 @@ pub struct DeviceOsInfo {
     pub sdk_int: Option<u32>,
     pub abi: String,
     pub total_ram_mb: Option<u64>,
+    pub available_ram_mb: Option<u64>,
+    pub swap_total_mb: Option<u64>,
     pub page_size_bytes: u64,
+    pub adpf_hint_api: bool,
+    pub thermal_api: bool,
+    pub audio_output_sample_rate_hz: Option<u32>,
+    pub audio_output_frames_per_buffer: Option<u32>,
 }
 
 /// Sanitized SoC identity and registry match outcome.
@@ -78,7 +84,10 @@ pub struct SocProbeInfo {
     pub ro_soc_manufacturer: Option<String>,
     pub ro_soc_model: Option<String>,
     pub ro_hardware: Option<String>,
+    pub ro_hardware_chipname: Option<String>,
     pub ro_board_platform: Option<String>,
+    pub ro_mediatek_platform: Option<String>,
+    pub ro_product_board: Option<String>,
     pub soc0_machine: Option<String>,
     pub soc0_id: Option<String>,
     pub soc0_family: Option<String>,
@@ -186,14 +195,131 @@ impl PathAccessStatus {
     }
 }
 
-/// Layered Qualcomm FastRPC sandbox diagnostic.
+/// Isolated runtime `dlopen` + Qualcomm CDSP silicon capability probe result.
+#[derive(Debug, Clone)]
+pub struct FastRpcRuntimeProbe {
+    pub dlopen_status: String,
+    pub dlopen_error_code: Option<String>,
+    pub cdsp_hexagon_arch: Option<u16>,
+    pub cdsp_arch_ver_hex: Option<String>,
+    pub cdsp_vtcm_mb: Option<u32>,
+    pub cdsp_hvx_128b_units: Option<u32>,
+    pub cdsp_unsigned_pd: Option<bool>,
+    pub opencl_dlopen_status: String,
+    pub mtk_neuron_dlopen_status: String,
+}
+
+impl FastRpcRuntimeProbe {
+    pub fn failed(status: &str) -> Self {
+        let st = sanitize_token(status, 24);
+        Self {
+            dlopen_status: st.clone(),
+            dlopen_error_code: Some(st),
+            cdsp_hexagon_arch: None,
+            cdsp_arch_ver_hex: None,
+            cdsp_vtcm_mb: None,
+            cdsp_hvx_128b_units: None,
+            cdsp_unsigned_pd: None,
+            opencl_dlopen_status: "skipped".to_string(),
+            mtk_neuron_dlopen_status: "skipped".to_string(),
+        }
+    }
+
+    /// Encode as a compact, single-line ASCII `key=val;` string for IPC between `:probe` and UI.
+    pub fn encode_ipc(&self) -> String {
+        let mut parts = Vec::with_capacity(9);
+        parts.push(format!("dl={}", sanitize_token(&self.dlopen_status, 24)));
+        if let Some(err) = &self.dlopen_error_code {
+            let clean = sanitize_token(err, 32);
+            if !clean.is_empty() {
+                parts.push(format!("err={clean}"));
+            }
+        }
+        if let Some(arch) = self.cdsp_hexagon_arch {
+            parts.push(format!("arch={arch}"));
+        }
+        if let Some(hex) = &self.cdsp_arch_ver_hex {
+            let clean = sanitize_token(hex, 24);
+            if !clean.is_empty() {
+                parts.push(format!("arch_hex={clean}"));
+            }
+        }
+        if let Some(vtcm) = self.cdsp_vtcm_mb {
+            parts.push(format!("vtcm_mb={vtcm}"));
+        }
+        if let Some(hvx) = self.cdsp_hvx_128b_units {
+            parts.push(format!("hvx128={hvx}"));
+        }
+        if let Some(upd) = self.cdsp_unsigned_pd {
+            parts.push(format!("upd={}", if upd { 1 } else { 0 }));
+        }
+        parts.push(format!("ocl={}", sanitize_token(&self.opencl_dlopen_status, 24)));
+        parts.push(format!(
+            "mtk={}",
+            sanitize_token(&self.mtk_neuron_dlopen_status, 24)
+        ));
+        parts.join(";")
+    }
+
+    /// Decode an IPC string (also accepts legacy plain status strings like `"crashed"` / `"timeout"`).
+    pub fn decode_ipc(raw: &str, legacy_err: Option<&str>) -> Self {
+        let trimmed = raw.trim();
+        if !trimmed.contains('=') {
+            let st = if trimmed.is_empty() { "skipped" } else { trimmed };
+            let mut out = Self::failed(st);
+            out.dlopen_error_code = legacy_err
+                .filter(|s| !s.is_empty())
+                .map(|s| sanitize_token(s, 32));
+            return out;
+        }
+        let mut out = Self {
+            dlopen_status: "skipped".to_string(),
+            dlopen_error_code: None,
+            cdsp_hexagon_arch: None,
+            cdsp_arch_ver_hex: None,
+            cdsp_vtcm_mb: None,
+            cdsp_hvx_128b_units: None,
+            cdsp_unsigned_pd: None,
+            opencl_dlopen_status: "skipped".to_string(),
+            mtk_neuron_dlopen_status: "skipped".to_string(),
+        };
+        for pair in trimmed.split(';') {
+            let Some((k, v)) = pair.split_once('=') else {
+                continue;
+            };
+            match k {
+                "dl" => out.dlopen_status = sanitize_token(v, 24),
+                "err" => out.dlopen_error_code = Some(sanitize_token(v, 32)),
+                "arch" => out.cdsp_hexagon_arch = v.parse::<u16>().ok(),
+                "arch_hex" => out.cdsp_arch_ver_hex = Some(sanitize_token(v, 24)),
+                "vtcm_mb" => out.cdsp_vtcm_mb = v.parse::<u32>().ok(),
+                "hvx128" => out.cdsp_hvx_128b_units = v.parse::<u32>().ok(),
+                "upd" => out.cdsp_unsigned_pd = Some(v == "1"),
+                "ocl" => out.opencl_dlopen_status = sanitize_token(v, 24),
+                "mtk" => out.mtk_neuron_dlopen_status = sanitize_token(v, 24),
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+/// Layered Qualcomm FastRPC & cross-vendor runtime library sandbox diagnostic.
 #[derive(Debug, Clone)]
 pub struct FastRpcProbeInfo {
     pub status: String,
     pub nodes: Vec<(String, PathAccessStatus)>,
     pub vendor_libcdsprpc_stat: PathAccessStatus,
+    pub vendor_dsp_cdsp_stat: PathAccessStatus,
     pub dlopen_libcdsprpc_status: String,
     pub dlopen_error_code: Option<String>,
+    pub cdsp_hexagon_arch: Option<u16>,
+    pub cdsp_arch_ver_hex: Option<String>,
+    pub cdsp_vtcm_mb: Option<u32>,
+    pub cdsp_hvx_128b_units: Option<u32>,
+    pub cdsp_unsigned_pd: Option<bool>,
+    pub opencl_dlopen_status: String,
+    pub mtk_neuron_dlopen_status: String,
     pub public_libs_status: String,
     pub vendor_public_libs: Vec<String>,
 }
@@ -204,8 +330,16 @@ impl FastRpcProbeInfo {
             status: sanitize_token(status, 24),
             nodes: Vec::new(),
             vendor_libcdsprpc_stat: PathAccessStatus::Other,
+            vendor_dsp_cdsp_stat: PathAccessStatus::Other,
             dlopen_libcdsprpc_status: sanitize_token(status, 24),
             dlopen_error_code: Some(sanitize_token(status, 32)),
+            cdsp_hexagon_arch: None,
+            cdsp_arch_ver_hex: None,
+            cdsp_vtcm_mb: None,
+            cdsp_hvx_128b_units: None,
+            cdsp_unsigned_pd: None,
+            opencl_dlopen_status: "skipped".to_string(),
+            mtk_neuron_dlopen_status: "skipped".to_string(),
             public_libs_status: sanitize_token(status, 24),
             vendor_public_libs: Vec::new(),
         }
@@ -220,6 +354,24 @@ impl FastRpcProbeInfo {
     ) -> Self {
         self.dlopen_libcdsprpc_status = sanitize_token(dlopen_status, 24);
         self.dlopen_error_code = dlopen_error_code.map(|s| sanitize_token(s, 32));
+        if self.dlopen_libcdsprpc_status == "crashed" || self.dlopen_libcdsprpc_status == "timeout"
+        {
+            self.status = "partial".to_string();
+        }
+        self
+    }
+
+    /// Combine safe layers with the full isolated runtime probe (FastRPC + CDSP caps + OpenCL/Neuron).
+    pub fn with_runtime_probe(mut self, rt: FastRpcRuntimeProbe) -> Self {
+        self.dlopen_libcdsprpc_status = sanitize_token(&rt.dlopen_status, 24);
+        self.dlopen_error_code = rt.dlopen_error_code.map(|s| sanitize_token(&s, 32));
+        self.cdsp_hexagon_arch = rt.cdsp_hexagon_arch;
+        self.cdsp_arch_ver_hex = rt.cdsp_arch_ver_hex;
+        self.cdsp_vtcm_mb = rt.cdsp_vtcm_mb;
+        self.cdsp_hvx_128b_units = rt.cdsp_hvx_128b_units;
+        self.cdsp_unsigned_pd = rt.cdsp_unsigned_pd;
+        self.opencl_dlopen_status = sanitize_token(&rt.opencl_dlopen_status, 24);
+        self.mtk_neuron_dlopen_status = sanitize_token(&rt.mtk_neuron_dlopen_status, 24);
         if self.dlopen_libcdsprpc_status == "crashed" || self.dlopen_libcdsprpc_status == "timeout"
         {
             self.status = "partial".to_string();
@@ -264,12 +416,18 @@ pub struct VulkanDeviceInfo {
     pub api_version: String,
     pub driver_version_hex: String,
     pub compute_queue_count: u32,
+    pub max_compute_shared_memory_bytes: u32,
     pub max_compute_workgroup_invocations: u32,
+    pub max_compute_workgroup_size: [u32; 3],
     pub subgroup_size: Option<u32>,
+    pub subgroup_arithmetic: Option<bool>,
+    pub subgroup_shuffle: Option<bool>,
     pub shader_float16: Option<bool>,
     pub shader_int8: Option<bool>,
     pub storage_16bit: Option<bool>,
     pub storage_8bit: Option<bool>,
+    pub shader_integer_dot_product: Option<bool>,
+    pub cooperative_matrix: Option<bool>,
     pub device_local_mb: u64,
     pub uma_inferred: bool,
 }
@@ -383,11 +541,13 @@ impl DeviceProbeReport {
         let (fastrpc_row, libs_row) = fastrpc_md_values(&self.qualcomm_fastrpc);
         let nnapi_row = nnapi_md_value(&self.nnapi);
         let vulkan_row = vulkan_md_value(&self.vulkan_compute);
+        let readiness = compute_readiness_verdict(&self.soc, &self.cpu, &self.qualcomm_fastrpc, &vulkan_row);
         assemble_staged_report_markdown(
             &self.collector,
             &self.device,
             &self.soc,
             &self.cpu,
+            &readiness,
             &bench_row,
             &fastrpc_row,
             &libs_row,
@@ -416,9 +576,67 @@ pub fn kleidi_bench_to_json(b: &KleidiBenchReport) -> String {
     s
 }
 
+/// Compute a concise developer readiness summary from real probed hardware & sandbox facts.
+pub fn compute_readiness_verdict(
+    soc: &SocProbeInfo,
+    cpu: &CpuProbeInfo,
+    fastrpc: &FastRpcProbeInfo,
+    vulkan_row: &str,
+) -> String {
+    let mut parts = Vec::new();
+    if soc.vendor.as_deref() == Some("qualcomm") || fastrpc.dlopen_libcdsprpc_status == "ok" {
+        if fastrpc.dlopen_libcdsprpc_status == "ok" {
+            let mut si = Vec::new();
+            if let Some(a) = fastrpc.cdsp_hexagon_arch {
+                si.push(format!("silicon=v{a}"));
+            }
+            if let Some(v) = fastrpc.cdsp_vtcm_mb {
+                si.push(format!("VTCM={v}MB"));
+            }
+            if let Some(h) = fastrpc.cdsp_hvx_128b_units {
+                si.push(format!("HVX={h}x128B"));
+            }
+            if let Some(u) = fastrpc.cdsp_unsigned_pd {
+                si.push(format!("unsigned_pd={u}"));
+            }
+            let detail = if si.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", si.join(", "))
+            };
+            match soc.auth_policy.as_str() {
+                "authoritative" => {
+                    let tag = soc.target_tag.as_deref().unwrap_or("qnn");
+                    parts.push(format!("QNN HTP: READY [{tag}]{detail}"));
+                }
+                _ => {
+                    let st = &soc.status;
+                    parts.push(format!("QNN HTP: CANDIDATE [{st}]{detail}"));
+                }
+            }
+        } else if soc.auth_policy == "authoritative" {
+            parts.push(format!(
+                "QNN HTP: BLOCKED (FastRPC={} -> CPU fallback)",
+                fastrpc.dlopen_libcdsprpc_status
+            ));
+        }
+    }
+    parts.push(format!("CPU KleidiAI: {}", cpu.isa_tier));
+    if fastrpc.opencl_dlopen_status == "ok" {
+        parts.push("OpenCL: ok".to_string());
+    }
+    if fastrpc.mtk_neuron_dlopen_status == "ok" {
+        parts.push("MTK Neuron: ok".to_string());
+    }
+    if !vulkan_row.starts_with("status=") && !vulkan_row.is_empty() {
+        parts.push("Vulkan: ok".to_string());
+    }
+    parts.join(" · ")
+}
+
 /// Serialize `FastRpcProbeInfo` as a JSON object fragment.
 pub fn fastrpc_to_json(f: &FastRpcProbeInfo) -> String {
-    let mut s = String::with_capacity(384);
+    let mut s = String::with_capacity(512);
     s.push_str("{\n");
     let _ = writeln!(s, "    \"status\": {},", json_str(&f.status));
     s.push_str("    \"nodes\": {");
@@ -436,6 +654,11 @@ pub fn fastrpc_to_json(f: &FastRpcProbeInfo) -> String {
     );
     let _ = writeln!(
         s,
+        "    \"vendor_dsp_cdsp_stat\": {},",
+        json_str(f.vendor_dsp_cdsp_stat.as_str())
+    );
+    let _ = writeln!(
+        s,
         "    \"dlopen_libcdsprpc_status\": {},",
         json_str(&f.dlopen_libcdsprpc_status)
     );
@@ -443,6 +666,41 @@ pub fn fastrpc_to_json(f: &FastRpcProbeInfo) -> String {
         s,
         "    \"dlopen_error_code\": {},",
         json_opt_str(&f.dlopen_error_code)
+    );
+    let _ = writeln!(
+        s,
+        "    \"cdsp_hexagon_arch\": {},",
+        json_opt_u64(f.cdsp_hexagon_arch.map(u64::from))
+    );
+    let _ = writeln!(
+        s,
+        "    \"cdsp_arch_ver_hex\": {},",
+        json_opt_str(&f.cdsp_arch_ver_hex)
+    );
+    let _ = writeln!(
+        s,
+        "    \"cdsp_vtcm_mb\": {},",
+        json_opt_u64(f.cdsp_vtcm_mb.map(u64::from))
+    );
+    let _ = writeln!(
+        s,
+        "    \"cdsp_hvx_128b_units\": {},",
+        json_opt_u64(f.cdsp_hvx_128b_units.map(u64::from))
+    );
+    let _ = writeln!(
+        s,
+        "    \"cdsp_unsigned_pd\": {},",
+        json_opt_bool(f.cdsp_unsigned_pd)
+    );
+    let _ = writeln!(
+        s,
+        "    \"opencl_dlopen_status\": {},",
+        json_str(&f.opencl_dlopen_status)
+    );
+    let _ = writeln!(
+        s,
+        "    \"mtk_neuron_dlopen_status\": {},",
+        json_str(&f.mtk_neuron_dlopen_status)
     );
     let _ = writeln!(
         s,
@@ -505,19 +763,27 @@ pub fn vulkan_to_json(v: &VulkanProbeInfo) -> String {
         s.push('\n');
         let _ = write!(
             s,
-            "      {{\"name\": {}, \"vendor_id\": {}, \"device_type\": {}, \"api_version\": {}, \"driver_version\": {}, \"compute_queue_count\": {}, \"max_compute_workgroup_invocations\": {}, \"subgroup_size\": {}, \"shader_float16\": {}, \"shader_int8\": {}, \"storage_16bit\": {}, \"storage_8bit\": {}, \"device_local_mb\": {}, \"uma_inferred\": {}}}",
+            "      {{\"name\": {}, \"vendor_id\": {}, \"device_type\": {}, \"api_version\": {}, \"driver_version\": {}, \"compute_queue_count\": {}, \"max_compute_shared_memory_bytes\": {}, \"max_compute_workgroup_invocations\": {}, \"max_compute_workgroup_size\": [{}, {}, {}], \"subgroup_size\": {}, \"subgroup_arithmetic\": {}, \"subgroup_shuffle\": {}, \"shader_float16\": {}, \"shader_int8\": {}, \"storage_16bit\": {}, \"storage_8bit\": {}, \"shader_integer_dot_product\": {}, \"cooperative_matrix\": {}, \"device_local_mb\": {}, \"uma_inferred\": {}}}",
             json_str(&d.name),
             json_str(&d.vendor_id_hex),
             json_str(&d.device_type),
             json_str(&d.api_version),
             json_str(&d.driver_version_hex),
             d.compute_queue_count,
+            d.max_compute_shared_memory_bytes,
             d.max_compute_workgroup_invocations,
+            d.max_compute_workgroup_size[0],
+            d.max_compute_workgroup_size[1],
+            d.max_compute_workgroup_size[2],
             json_opt_u64(d.subgroup_size.map(u64::from)),
+            json_opt_bool(d.subgroup_arithmetic),
+            json_opt_bool(d.subgroup_shuffle),
             json_opt_bool(d.shader_float16),
             json_opt_bool(d.shader_int8),
             json_opt_bool(d.storage_16bit),
             json_opt_bool(d.storage_8bit),
+            json_opt_bool(d.shader_integer_dot_product),
+            json_opt_bool(d.cooperative_matrix),
             d.device_local_mb,
             d.uma_inferred
         );
@@ -552,11 +818,33 @@ pub fn fastrpc_md_values(f: &FastRpcProbeInfo) -> (String, String) {
         .map(|(n, st)| format!("{}={}", n, st.as_str()))
         .collect::<Vec<_>>()
         .join(", ");
+    let mut cdsp_parts = Vec::new();
+    if let Some(a) = f.cdsp_hexagon_arch {
+        cdsp_parts.push(format!("v{a}"));
+    }
+    if let Some(v) = f.cdsp_vtcm_mb {
+        cdsp_parts.push(format!("VTCM={v}MB"));
+    }
+    if let Some(h) = f.cdsp_hvx_128b_units {
+        cdsp_parts.push(format!("HVX={h}x128B"));
+    }
+    if let Some(u) = f.cdsp_unsigned_pd {
+        cdsp_parts.push(format!("unsigned_pd={u}"));
+    }
+    let cdsp_seg = if cdsp_parts.is_empty() {
+        String::new()
+    } else {
+        format!(" · CDSP: {}", cdsp_parts.join(", "))
+    };
     let fastrpc_row = format!(
-        "dlopen(libcdsprpc.so)={} · /vendor/lib64/libcdsprpc.so={} · nodes: {}",
+        "dlopen(libcdsprpc.so)={}{} · /vendor/lib64/libcdsprpc.so={} · /vendor/dsp/cdsp={} · nodes: {} · OpenCL={} · MTK-Neuron={}",
         f.dlopen_libcdsprpc_status,
+        cdsp_seg,
         f.vendor_libcdsprpc_stat.as_str(),
+        f.vendor_dsp_cdsp_stat.as_str(),
         if nodes_str.is_empty() { "none" } else { &nodes_str },
+        f.opencl_dlopen_status,
+        f.mtk_neuron_dlopen_status,
     );
     let libs_row = if f.vendor_public_libs.is_empty() {
         format!("none (status={})", f.public_libs_status)
@@ -600,14 +888,21 @@ pub fn vulkan_md_value(v: &VulkanProbeInfo) -> String {
             .iter()
             .map(|d| {
                 format!(
-                    "{} (API {}, fp16={}, int8={}, sg={}, uma_inferred={})",
+                    "{} (API {}, shmem={}KB, sg={}, sg_arith={}, sg_shuf={}, fp16={}, int8={}, s16={}, s8={}, int8_dot={}, coop_mat={}, uma_inferred={})",
                     d.name,
                     d.api_version,
-                    fmt_opt_b(d.shader_float16),
-                    fmt_opt_b(d.shader_int8),
+                    d.max_compute_shared_memory_bytes / 1024,
                     d.subgroup_size
                         .map(|s| s.to_string())
                         .unwrap_or_else(|| "N/A".to_string()),
+                    fmt_opt_b(d.subgroup_arithmetic),
+                    fmt_opt_b(d.subgroup_shuffle),
+                    fmt_opt_b(d.shader_float16),
+                    fmt_opt_b(d.shader_int8),
+                    fmt_opt_b(d.storage_16bit),
+                    fmt_opt_b(d.storage_8bit),
+                    fmt_opt_b(d.shader_integer_dot_product),
+                    fmt_opt_b(d.cooperative_matrix),
                     d.uma_inferred
                 )
             })
@@ -668,7 +963,29 @@ pub fn assemble_staged_report_json(
         "    \"total_ram_mb\": {},",
         json_opt_u64(device.total_ram_mb)
     );
-    let _ = writeln!(s, "    \"page_size_bytes\": {}", device.page_size_bytes);
+    let _ = writeln!(
+        s,
+        "    \"available_ram_mb\": {},",
+        json_opt_u64(device.available_ram_mb)
+    );
+    let _ = writeln!(
+        s,
+        "    \"swap_total_mb\": {},",
+        json_opt_u64(device.swap_total_mb)
+    );
+    let _ = writeln!(s, "    \"page_size_bytes\": {},", device.page_size_bytes);
+    let _ = writeln!(s, "    \"adpf_hint_api\": {},", device.adpf_hint_api);
+    let _ = writeln!(s, "    \"thermal_api\": {},", device.thermal_api);
+    let _ = writeln!(
+        s,
+        "    \"audio_output_sample_rate_hz\": {},",
+        json_opt_u64(device.audio_output_sample_rate_hz.map(u64::from))
+    );
+    let _ = writeln!(
+        s,
+        "    \"audio_output_frames_per_buffer\": {}",
+        json_opt_u64(device.audio_output_frames_per_buffer.map(u64::from))
+    );
     s.push_str("  },\n");
 
     s.push_str("  \"soc\": {\n");
@@ -689,8 +1006,23 @@ pub fn assemble_staged_report_json(
     );
     let _ = writeln!(
         s,
+        "    \"ro_hardware_chipname\": {},",
+        json_opt_str(&soc.ro_hardware_chipname)
+    );
+    let _ = writeln!(
+        s,
         "    \"ro_board_platform\": {},",
         json_opt_str(&soc.ro_board_platform)
+    );
+    let _ = writeln!(
+        s,
+        "    \"ro_mediatek_platform\": {},",
+        json_opt_str(&soc.ro_mediatek_platform)
+    );
+    let _ = writeln!(
+        s,
+        "    \"ro_product_board\": {},",
+        json_opt_str(&soc.ro_product_board)
     );
     let _ = writeln!(
         s,
@@ -802,6 +1134,7 @@ pub fn assemble_staged_report_markdown(
     device: &DeviceOsInfo,
     soc: &SocProbeInfo,
     cpu: &CpuProbeInfo,
+    readiness: &str,
     bench_row: &str,
     fastrpc_row: &str,
     libs_row: &str,
@@ -829,11 +1162,21 @@ pub fn assemble_staged_report_markdown(
     md.push('\n');
 
     md.push_str("| Field | Value |\n| :--- | :--- |\n");
+    let _ = writeln!(md, "| Readiness | {} |", md_escape(readiness));
+    let avail_ram = device
+        .available_ram_mb
+        .map(|v| format!("{v} MB avail"))
+        .unwrap_or_else(|| "avail N/A".to_string());
+    let swap_ram = device
+        .swap_total_mb
+        .map(|v| format!("{v} MB swap"))
+        .unwrap_or_else(|| "swap N/A".to_string());
     let _ = writeln!(
         md,
-        "| Device / OS | {} {} · Android {} (SDK {}) · {} · {} MB RAM · Page {} B |",
+        "| Device / OS | {} {} (`{}`) · Android {} (SDK {}) · {} · {} MB RAM ({}, {}) · Page {} B |",
         md_escape(brand),
         md_escape(model),
+        md_code_span(device.device.as_deref().unwrap_or("N/A")),
         md_escape(device.android_release.as_deref().unwrap_or("N/A")),
         device
             .sdk_int
@@ -844,15 +1187,41 @@ pub fn assemble_staged_report_markdown(
             .total_ram_mb
             .map(|v| v.to_string())
             .unwrap_or_else(|| "N/A".to_string()),
+        avail_ram,
+        swap_ram,
         device.page_size_bytes
     );
+    let audio_str = match (
+        device.audio_output_sample_rate_hz,
+        device.audio_output_frames_per_buffer,
+    ) {
+        (Some(sr), Some(fb)) => format!("{sr} Hz / {fb} frames"),
+        (Some(sr), None) => format!("{sr} Hz"),
+        _ => "N/A".to_string(),
+    };
     let _ = writeln!(
         md,
-        "| SoC Identity | `ro.soc.model={}` · `soc0/machine={}` · `soc0/soc_id={}` · `ro.soc.manufacturer={}` |",
+        "| Runtime / Audio | `adpf={}` · `thermal={}` · native_audio={} |",
+        device.adpf_hint_api, device.thermal_api, audio_str
+    );
+    let mut extra_soc = String::new();
+    if let Some(p) = soc.ro_board_platform.as_deref() {
+        let _ = write!(extra_soc, " · `platform={}`", md_code_span(p));
+    }
+    if let Some(c) = soc.ro_hardware_chipname.as_deref() {
+        let _ = write!(extra_soc, " · `chipname={}`", md_code_span(c));
+    }
+    if let Some(m) = soc.ro_mediatek_platform.as_deref() {
+        let _ = write!(extra_soc, " · `mtk={}`", md_code_span(m));
+    }
+    let _ = writeln!(
+        md,
+        "| SoC Identity | `ro.soc.model={}` · `soc0/machine={}` · `soc0/soc_id={}` · `ro.soc.manufacturer={}`{} |",
         md_code_span(soc.ro_soc_model.as_deref().unwrap_or("N/A")),
         md_code_span(soc.soc0_machine.as_deref().unwrap_or("N/A")),
         md_code_span(soc.soc0_id.as_deref().unwrap_or("N/A")),
         md_code_span(soc.ro_soc_manufacturer.as_deref().unwrap_or("N/A")),
+        extra_soc,
     );
     let _ = writeln!(
         md,
@@ -876,7 +1245,7 @@ pub fn assemble_staged_report_markdown(
         md_code_span(&cpu.hwcap2_hex),
     );
     let _ = writeln!(md, "| KleidiAI 2s Bench | {} |", md_escape(bench_row));
-    let _ = writeln!(md, "| Qualcomm FastRPC | {} |", md_escape(fastrpc_row));
+    let _ = writeln!(md, "| FastRPC / Accel Libs | {} |", md_escape(fastrpc_row));
     let _ = writeln!(md, "| Vendor Public Libs | `{}` |", md_code_span(libs_row));
     let _ = writeln!(md, "| ANeuralNetworks | {} |", md_escape(nnapi_row));
     let _ = writeln!(md, "| Vulkan Compute | {} |", md_escape(vulkan_row));
@@ -884,13 +1253,32 @@ pub fn assemble_staged_report_markdown(
     if !cpu.clusters.is_empty() {
         md.push_str("\n#### CPU Clusters\n");
         for c in &cpu.clusters {
+            let l2_str = if c.l2_cache_kb > 0 {
+                format!("`{} KB`", c.l2_cache_kb)
+            } else {
+                "`N/A`".to_string()
+            };
+            let first_core = c
+                .core_ids
+                .first()
+                .and_then(|&cid| cpu.cores.iter().find(|x| x.cpu_id == cid));
+            let cap_str = first_core
+                .and_then(|x| x.cpu_capacity)
+                .map(|v| format!(", cap `{v}`"))
+                .unwrap_or_default();
+            let midr_str = first_core
+                .and_then(|x| x.midr_el1)
+                .map(|m| format!(", midr `0x{m:08x}`"))
+                .unwrap_or_default();
             let _ = writeln!(
                 md,
-                "- **{}**: cores `{:?}`, max `{} MHz`, L2 `{} KB`",
+                "- **{}**: cores `{:?}`, max `{} MHz`, L2 {}{}{}",
                 c.kind,
                 c.core_ids,
                 c.max_freq_khz / 1000,
-                c.l2_cache_kb
+                l2_str,
+                cap_str,
+                midr_str
             );
         }
     }
@@ -945,7 +1333,8 @@ pub fn probe_base_info() -> (DeviceOsInfo, SocProbeInfo, CpuProbeInfo) {
 
 fn probe_device_os_info() -> DeviceOsInfo {
     let page_size_bytes = query_page_size_bytes();
-    let total_ram_mb = read_total_ram_mb();
+    let (total_ram_mb, available_ram_mb, swap_total_mb) = read_meminfo_mb();
+    let (adpf_hint_api, thermal_api) = probe_adpf_and_thermal_apis();
     let abi = read_android_sysprop("ro.product.cpu.abi")
         .and_then(|s| sanitize_strict_ident(&s, 24))
         .unwrap_or_else(|| std::env::consts::ARCH.to_string());
@@ -961,7 +1350,13 @@ fn probe_device_os_info() -> DeviceOsInfo {
         sdk_int,
         abi,
         total_ram_mb,
+        available_ram_mb,
+        swap_total_mb,
         page_size_bytes,
+        adpf_hint_api,
+        thermal_api,
+        audio_output_sample_rate_hz: None,
+        audio_output_frames_per_buffer: None,
     }
 }
 
@@ -1016,7 +1411,13 @@ fn probe_soc_info() -> SocProbeInfo {
         ro_soc_manufacturer: owned.soc_manufacturer.map(|s| sanitize_display(&s, 48)),
         ro_soc_model: owned.soc_model.map(|s| sanitize_display(&s, 48)),
         ro_hardware: owned.hardware.map(|s| sanitize_display(&s, 48)),
+        ro_hardware_chipname: read_android_sysprop("ro.hardware.chipname")
+            .map(|s| sanitize_display(&s, 48)),
         ro_board_platform: owned.board_platform.map(|s| sanitize_display(&s, 48)),
+        ro_mediatek_platform: read_android_sysprop("ro.mediatek.platform")
+            .map(|s| sanitize_display(&s, 48)),
+        ro_product_board: read_android_sysprop("ro.product.board")
+            .map(|s| sanitize_display(&s, 48)),
         soc0_machine: owned.soc_machine.map(|s| sanitize_display(&s, 48)),
         soc0_id: owned
             .soc_id
@@ -1183,7 +1584,7 @@ fn run_timed_until<F: FnMut()>(deadline: Instant, max_iters: usize, mut f: F) ->
     avg_ms.is_finite().then_some(avg_ms)
 }
 
-/// Safe read-only FastRPC layers (nodes, `/vendor/lib64/libcdsprpc.so` stat, and public libs).
+/// Safe read-only FastRPC layers (nodes, `/vendor/lib64/libcdsprpc.so` stat, `/vendor/dsp/cdsp`, and public libs).
 /// Never invokes `dlopen`, so these results survive even if `dlopen("libcdsprpc.so")` crashes.
 pub fn probe_qualcomm_fastrpc_safe() -> FastRpcProbeInfo {
     let node_paths = [
@@ -1197,17 +1598,42 @@ pub fn probe_qualcomm_fastrpc_safe() -> FastRpcProbeInfo {
         .map(|&p| (p.to_string(), check_path_access(p)))
         .collect();
     let vendor_libcdsprpc_stat = check_path_access("/vendor/lib64/libcdsprpc.so");
+    let vendor_dsp_cdsp_stat = check_path_access("/vendor/dsp/cdsp");
     let (public_libs_status, vendor_public_libs) = scan_vendor_public_libraries();
 
     FastRpcProbeInfo {
         status: "ok".to_string(),
         nodes,
         vendor_libcdsprpc_stat,
+        vendor_dsp_cdsp_stat,
         dlopen_libcdsprpc_status: "pending".to_string(),
         dlopen_error_code: None,
+        cdsp_hexagon_arch: None,
+        cdsp_arch_ver_hex: None,
+        cdsp_vtcm_mb: None,
+        cdsp_hvx_128b_units: None,
+        cdsp_unsigned_pd: None,
+        opencl_dlopen_status: "pending".to_string(),
+        mtk_neuron_dlopen_status: "pending".to_string(),
         public_libs_status,
         vendor_public_libs,
     }
+}
+
+/// Decode Qualcomm FastRPC `ARCH_VER` capability register low byte (BCD-encoded Hexagon ISA version).
+/// E.g., `0x1008c69` (SM8475) -> `Some(69)`, `0x8c79` (SM8750) -> `Some(79)`.
+pub fn decode_hexagon_arch_ver(raw: u32) -> Option<u16> {
+    if raw == 0 {
+        return None;
+    }
+    let low = (raw & 0xff) as u8;
+    let hi = low >> 4;
+    let lo = low & 0x0f;
+    if hi > 9 || lo > 9 {
+        return None;
+    }
+    let arch = u16::from(hi) * 10 + u16::from(lo);
+    (60..=99).contains(&arch).then_some(arch)
 }
 
 /// Separate risky `dlopen("libcdsprpc.so")` sandbox check (run inside `:probe` in APK).
@@ -1215,11 +1641,130 @@ pub fn probe_qualcomm_fastrpc_dlopen() -> (String, Option<String>) {
     probe_dlopen_sanitized("libcdsprpc.so")
 }
 
-/// Full 4-layer Qualcomm FastRPC probe (safe layers + `dlopen("libcdsprpc.so")`).
+/// Full isolated runtime library & Qualcomm CDSP silicon capability probe (run inside `:probe`).
+///
+/// Queries `libcdsprpc.so` via `dlopen` + `dlsym("remote_handle_control")` (`DSPRPC_GET_DSP_INFO = 2`,
+/// `CDSP_DOMAIN_ID = 3`) to read real Hexagon `ARCH_VER`, `VTCM`, `HVX_128B`, and `UNSIGNED_PD` directly
+/// from silicon with zero vendor SDK static linking, plus checks `libOpenCL.so` & MediaTek Neuron `dlopen`.
+pub fn probe_qualcomm_fastrpc_runtime() -> FastRpcRuntimeProbe {
+    let mut cdsp_hexagon_arch = None;
+    let mut cdsp_arch_ver_hex = None;
+    let mut cdsp_vtcm_mb = None;
+    let mut cdsp_hvx_128b_units = None;
+    let mut cdsp_unsigned_pd = None;
+
+    let (dlopen_status, dlopen_error_code) = {
+        #[cfg(unix)]
+        {
+            let Ok(c_name) = CString::new("libcdsprpc.so") else {
+                return FastRpcRuntimeProbe::failed("invalid_soname");
+            };
+            let raw = unsafe { libc::dlopen(c_name.as_ptr(), probe_dlopen_flags()) };
+            if !raw.is_null() {
+                let guard = ProbeDlHandle(raw);
+                #[repr(C)]
+                struct RemoteDspCapability {
+                    domain: u32,
+                    attribute_id: u32,
+                    capability: u32,
+                }
+                type FnRemoteHandleControl =
+                    unsafe extern "C" fn(u32, *mut c_void, u32) -> c_int;
+                const DSPRPC_GET_DSP_INFO: u32 = 2;
+                const CDSP_DOMAIN_ID: u32 = 3;
+                const ATTR_UNSIGNED_PD_SUPPORT: u32 = 1;
+                const ATTR_HVX_SUPPORT_128B: u32 = 3;
+                const ATTR_VTCM_PAGE: u32 = 4;
+                const ATTR_VTCM_COUNT: u32 = 5;
+                const ATTR_ARCH_VER: u32 = 6;
+
+                if let Some(ctrl) =
+                    unsafe { dlsym_opt::<FnRemoteHandleControl>(guard.0, "remote_handle_control") }
+                {
+                    let query = |attr: u32| -> Option<u32> {
+                        let mut cap = RemoteDspCapability {
+                            domain: CDSP_DOMAIN_ID,
+                            attribute_id: attr,
+                            capability: 0,
+                        };
+                        let rc = unsafe {
+                            ctrl(
+                                DSPRPC_GET_DSP_INFO,
+                                (&mut cap as *mut RemoteDspCapability).cast(),
+                                std::mem::size_of::<RemoteDspCapability>() as u32,
+                            )
+                        };
+                        (rc == 0).then_some(cap.capability)
+                    };
+                    if let Some(v) = query(ATTR_UNSIGNED_PD_SUPPORT) {
+                        cdsp_unsigned_pd = Some(v != 0);
+                    }
+                    if let Some(v) = query(ATTR_HVX_SUPPORT_128B) {
+                        if v > 0 {
+                            cdsp_hvx_128b_units = Some(v);
+                        }
+                    }
+                    if let (Some(page), Some(count)) =
+                        (query(ATTR_VTCM_PAGE), query(ATTR_VTCM_COUNT))
+                    {
+                        let total_bytes = u64::from(page).saturating_mul(u64::from(count));
+                        if total_bytes >= 1024 * 1024 {
+                            cdsp_vtcm_mb = Some((total_bytes / (1024 * 1024)) as u32);
+                        }
+                    }
+                    if let Some(raw_arch) = query(ATTR_ARCH_VER) {
+                        if raw_arch != 0 {
+                            cdsp_arch_ver_hex = Some(format!("0x{raw_arch:x}"));
+                            cdsp_hexagon_arch = decode_hexagon_arch_ver(raw_arch);
+                        }
+                    }
+                }
+                ("ok".to_string(), None)
+            } else {
+                classify_dlerror()
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            ("unsupported".to_string(), Some("non_unix".to_string()))
+        }
+    };
+
+    let (opencl_dlopen_status, _) = probe_dlopen_sanitized("libOpenCL.so");
+    let mtk_neuron_dlopen_status = {
+        let (s1, _) = probe_dlopen_sanitized("libneuronusdk_adapter.mtk.so");
+        if s1 == "ok" {
+            s1
+        } else {
+            let (s2, _) = probe_dlopen_sanitized("libneuron_adapter.so");
+            if s2 == "ok" {
+                s2
+            } else if s1 != "not_found" {
+                s1
+            } else {
+                s2
+            }
+        }
+    };
+
+    FastRpcRuntimeProbe {
+        dlopen_status,
+        dlopen_error_code,
+        cdsp_hexagon_arch,
+        cdsp_arch_ver_hex,
+        cdsp_vtcm_mb,
+        cdsp_hvx_128b_units,
+        cdsp_unsigned_pd,
+        opencl_dlopen_status,
+        mtk_neuron_dlopen_status,
+    }
+}
+
+/// Full Qualcomm FastRPC + CDSP silicon + cross-vendor runtime probe.
 pub fn probe_qualcomm_fastrpc() -> FastRpcProbeInfo {
     let safe = probe_qualcomm_fastrpc_safe();
-    let (dl_status, dl_err) = probe_qualcomm_fastrpc_dlopen();
-    safe.with_dlopen_result(&dl_status, dl_err.as_deref())
+    let rt = probe_qualcomm_fastrpc_runtime();
+    safe.with_runtime_probe(rt)
 }
 
 fn check_path_access(path: &str) -> PathAccessStatus {
@@ -1276,6 +1821,29 @@ impl Drop for ProbeDlHandle {
     }
 }
 
+#[cfg(unix)]
+fn classify_dlerror() -> (String, Option<String>) {
+    let err_ptr = unsafe { libc::dlerror() };
+    let err_msg = if err_ptr.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(err_ptr) }
+            .to_string_lossy()
+            .to_ascii_lowercase()
+    };
+    if err_msg.contains("not accessible for the namespace") {
+        ("denied".to_string(), Some("linker_namespace_denied".to_string()))
+    } else if err_msg.contains("permission denied") || err_msg.contains("eacces") {
+        ("denied".to_string(), Some("permission_denied".to_string()))
+    } else if err_msg.contains("not found") || err_msg.contains("no such file") {
+        ("not_found".to_string(), Some("library_not_found".to_string()))
+    } else if err_msg.contains("cannot locate symbol") || err_msg.contains("undefined symbol") {
+        ("symbol_error".to_string(), Some("unresolved_symbol".to_string()))
+    } else {
+        ("other".to_string(), Some("dlopen_failed".to_string()))
+    }
+}
+
 fn probe_dlopen_sanitized(soname: &str) -> (String, Option<String>) {
     #[cfg(unix)]
     {
@@ -1287,25 +1855,7 @@ fn probe_dlopen_sanitized(soname: &str) -> (String, Option<String>) {
             let _guard = ProbeDlHandle(raw);
             return ("ok".to_string(), None);
         }
-        let err_ptr = unsafe { libc::dlerror() };
-        let err_msg = if err_ptr.is_null() {
-            String::new()
-        } else {
-            unsafe { CStr::from_ptr(err_ptr) }
-                .to_string_lossy()
-                .to_ascii_lowercase()
-        };
-        if err_msg.contains("not accessible for the namespace") {
-            ("denied".to_string(), Some("linker_namespace_denied".to_string()))
-        } else if err_msg.contains("permission denied") || err_msg.contains("eacces") {
-            ("denied".to_string(), Some("permission_denied".to_string()))
-        } else if err_msg.contains("not found") || err_msg.contains("no such file") {
-            ("not_found".to_string(), Some("library_not_found".to_string()))
-        } else if err_msg.contains("cannot locate symbol") || err_msg.contains("undefined symbol") {
-            ("symbol_error".to_string(), Some("unresolved_symbol".to_string()))
-        } else {
-            ("other".to_string(), Some("dlopen_failed".to_string()))
-        }
+        classify_dlerror()
     }
     #[cfg(not(unix))]
     {
@@ -1588,9 +2138,15 @@ fn probe_vulkan_compute_unix() -> VulkanProbeInfo {
     const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2: u32 = 1_000_059_001;
     const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES: u32 = 1_000_094_000;
     const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: u32 = 51;
+    const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: u32 = 53;
     const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES: u32 = 1_000_083_000;
     const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES: u32 = 1_000_177_000;
     const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES: u32 = 1_000_082_000;
+    const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES: u32 =
+        1_000_280_000;
+    const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR: u32 = 1_000_506_000;
+    const VK_SUBGROUP_FEATURE_ARITHMETIC_BIT: u32 = 0x0000_0004;
+    const VK_SUBGROUP_FEATURE_SHUFFLE_BIT: u32 = 0x0000_0010;
     const VK_QUEUE_COMPUTE_BIT: u32 = 0x0000_0002;
     const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: u32 = 0x0000_0001;
     const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: u32 = 0x0000_0002;
@@ -1746,6 +2302,30 @@ fn probe_vulkan_compute_unix() -> VulkanProbeInfo {
     }
 
     #[repr(C)]
+    struct VkPhysicalDeviceVulkan13Features {
+        s_type: u32,
+        p_next: *mut c_void,
+        // 15 VkBool32 fields in VkPhysicalDeviceVulkan13Features (NDK r29 size=80):
+        // index 13 (offset 68) = shaderIntegerDotProduct.
+        bools: [u32; 15],
+    }
+
+    #[repr(C)]
+    struct VkPhysicalDeviceShaderIntegerDotProductFeatures {
+        s_type: u32,
+        p_next: *mut c_void,
+        shader_integer_dot_product: u32,
+    }
+
+    #[repr(C)]
+    struct VkPhysicalDeviceCooperativeMatrixFeaturesKHR {
+        s_type: u32,
+        p_next: *mut c_void,
+        cooperative_matrix: u32,
+        cooperative_matrix_robust_buffer_access: u32,
+    }
+
+    #[repr(C)]
     struct VkPhysicalDeviceFeatures2 {
         s_type: u32,
         p_next: *mut c_void,
@@ -1760,9 +2340,15 @@ fn probe_vulkan_compute_unix() -> VulkanProbeInfo {
         const _: () = assert!(std::mem::size_of::<VkPhysicalDeviceMemoryProperties>() == 520);
         const _: () = assert!(std::mem::offset_of!(VkPhysicalDeviceMemoryProperties, memory_heaps) == 264);
         const _: () = assert!(std::mem::size_of::<VkPhysicalDeviceVulkan12Features>() == 208);
+        const _: () = assert!(std::mem::size_of::<VkPhysicalDeviceVulkan13Features>() == 80);
+        const _: () = assert!(std::mem::size_of::<VkPhysicalDeviceShaderIntegerDotProductFeatures>() == 24);
+        const _: () = assert!(std::mem::offset_of!(VkPhysicalDeviceShaderIntegerDotProductFeatures, shader_integer_dot_product) == 16);
+        const _: () = assert!(std::mem::size_of::<VkPhysicalDeviceCooperativeMatrixFeaturesKHR>() == 24);
+        const _: () = assert!(std::mem::offset_of!(VkPhysicalDeviceCooperativeMatrixFeaturesKHR, cooperative_matrix) == 16);
         const _: () = assert!(std::mem::size_of::<VkPhysicalDeviceProperties2>() == 840);
         const _: () = assert!(std::mem::size_of::<VkPhysicalDeviceFeatures2>() == 240);
         const _: () = assert!(std::mem::size_of::<VkPhysicalDeviceSubgroupProperties>() == 32);
+        const _: () = assert!(std::mem::offset_of!(VkPhysicalDeviceSubgroupProperties, supported_operations) == 24);
     }
 
     type FnGetInstanceProcAddr = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
@@ -1832,10 +2418,11 @@ fn probe_vulkan_compute_unix() -> VulkanProbeInfo {
     }
     let fn_create: FnCreateInstance = unsafe { std::mem::transmute(create_ptr) };
 
-    // Request Vulkan 1.2 -> 1.1 -> 1.0 in descending order; record negotiated instance API level.
+    // Request Vulkan 1.3 -> 1.2 -> 1.1 -> 1.0 in descending order; record negotiated instance API level.
     let mut instance: *mut c_void = std::ptr::null_mut();
     let mut negotiated_minor: u32 = 0;
     for (minor_ver, api_ver) in [
+        (3u32, (1u32 << 22) | (3u32 << 12)),
         (2u32, (1u32 << 22) | (2u32 << 12)),
         (1u32, (1u32 << 22) | (1u32 << 12)),
         (0u32, 1u32 << 22),
@@ -1968,13 +2555,24 @@ fn probe_vulkan_compute_unix() -> VulkanProbeInfo {
         }
         .to_string();
 
-        // maxComputeWorkGroupInvocations sits at byte offset 232 of VkPhysicalDeviceLimits.
-        let max_wg_invocations = u32::from_ne_bytes([
-            props.limits.raw[232],
-            props.limits.raw[233],
-            props.limits.raw[234],
-            props.limits.raw[235],
-        ]);
+        // Exact byte offsets inside VkPhysicalDeviceLimits verified against NDK r29 vulkan_core.h:
+        //   216 = maxComputeSharedMemorySize, 232 = maxComputeWorkGroupInvocations,
+        //   236..248 = maxComputeWorkGroupSize[3].
+        let read_limit_u32 = |off: usize| -> u32 {
+            u32::from_ne_bytes([
+                props.limits.raw[off],
+                props.limits.raw[off + 1],
+                props.limits.raw[off + 2],
+                props.limits.raw[off + 3],
+            ])
+        };
+        let max_shared_mem = read_limit_u32(216);
+        let max_wg_invocations = read_limit_u32(232);
+        let max_wg_size = [
+            read_limit_u32(236),
+            read_limit_u32(240),
+            read_limit_u32(244),
+        ];
 
         // Compute queue families
         let mut q_count: u32 = 0;
@@ -2024,14 +2622,19 @@ fn probe_vulkan_compute_unix() -> VulkanProbeInfo {
         let uma_inferred = total_dev_local > 0
             && (host_vis_dev_local.saturating_mul(100) >= total_dev_local.saturating_mul(75));
 
-        // Vulkan 1.1+ Subgroup properties & 16-bit/FP16/INT8 features
+        // Vulkan 1.1+ Subgroup properties & shader/storage/dot/cooperative-matrix features
         let mut subgroup_size = None;
+        let mut subgroup_arithmetic = None;
+        let mut subgroup_shuffle = None;
         let mut shader_float16 = None;
         let mut shader_int8 = None;
         let mut storage_16bit = None;
         let mut storage_8bit = None;
+        let mut shader_integer_dot_product = None;
+        let mut cooperative_matrix = None;
 
         // Effective API level is min(negotiated instance version, physical device version).
+        let eff_v13 = (major > 1 || (major == 1 && minor >= 3)) && negotiated_minor >= 3;
         let eff_v12 = (major > 1 || (major == 1 && minor >= 2)) && negotiated_minor >= 2;
         let eff_v11 = (major > 1 || (major == 1 && minor >= 1)) && negotiated_minor >= 1;
 
@@ -2053,10 +2656,65 @@ fn probe_vulkan_compute_unix() -> VulkanProbeInfo {
                 unsafe { f2(pdev, &mut p2) };
                 if sg.subgroup_size > 0 {
                     subgroup_size = Some(sg.subgroup_size);
+                    subgroup_arithmetic =
+                        Some((sg.supported_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0);
+                    subgroup_shuffle =
+                        Some((sg.supported_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0);
                 }
             }
 
             if let Some(f2) = fn_feats2 {
+                // Enumerate device extensions so KHR feature structs are ONLY chained when advertised.
+                let mut has_fp16_i8_ext = false;
+                let mut has_8bit_ext = false;
+                let mut has_int8_dot_ext = false;
+                let mut has_coop_matrix_ext = false;
+                if let Some(enum_ext) = fn_dev_exts {
+                    let mut ext_count: u32 = 0;
+                    let erc = unsafe {
+                        enum_ext(pdev, std::ptr::null(), &mut ext_count, std::ptr::null_mut())
+                    };
+                    if erc != VK_SUCCESS {
+                        partial = true;
+                    }
+                    if (erc == VK_SUCCESS || erc == VK_INCOMPLETE) && ext_count > 0 {
+                        if ext_count > 512 {
+                            partial = true;
+                        }
+                        let mut cap_e = ext_count.min(512);
+                        let mut exts: Vec<VkExtensionProperties> = (0..cap_e)
+                            .map(|_| unsafe { std::mem::zeroed() })
+                            .collect();
+                        let erc2 = unsafe {
+                            enum_ext(pdev, std::ptr::null(), &mut cap_e, exts.as_mut_ptr())
+                        };
+                        if erc2 != VK_SUCCESS {
+                            partial = true;
+                        }
+                        if erc2 == VK_SUCCESS || erc2 == VK_INCOMPLETE {
+                            let n = (cap_e as usize).min(exts.len());
+                            for e in &exts[..n] {
+                                let nul = e
+                                    .extension_name
+                                    .iter()
+                                    .position(|&c| c == 0)
+                                    .unwrap_or(e.extension_name.len());
+                                let bytes: Vec<u8> =
+                                    e.extension_name[..nul].iter().map(|&c| c as u8).collect();
+                                match bytes.as_slice() {
+                                    b"VK_KHR_shader_float16_int8" => has_fp16_i8_ext = true,
+                                    b"VK_KHR_8bit_storage" => has_8bit_ext = true,
+                                    b"VK_KHR_shader_integer_dot_product" => has_int8_dot_ext = true,
+                                    b"VK_KHR_cooperative_matrix" => has_coop_matrix_ext = true,
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    partial = true;
+                }
+
                 let mut s16 = VkPhysicalDevice16BitStorageFeatures {
                     s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES,
                     p_next: std::ptr::null_mut(),
@@ -2065,101 +2723,84 @@ fn probe_vulkan_compute_unix() -> VulkanProbeInfo {
                     storage_push_constant_16: 0,
                     storage_input_output_16: 0,
                 };
-                if eff_v12 {
-                    let mut v12 = VkPhysicalDeviceVulkan12Features {
-                        s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
-                        p_next: (&mut s16 as *mut VkPhysicalDevice16BitStorageFeatures).cast(),
-                        bools: [0; 47],
-                    };
-                    let mut feat2 = VkPhysicalDeviceFeatures2 {
-                        s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-                        p_next: (&mut v12 as *mut VkPhysicalDeviceVulkan12Features).cast(),
-                        features: [0; 55],
-                    };
-                    unsafe { f2(pdev, &mut feat2) };
-                    storage_8bit = Some(v12.bools[2] != 0);
-                    shader_float16 = Some(v12.bools[7] != 0);
-                    shader_int8 = Some(v12.bools[8] != 0);
-                    storage_16bit = Some(s16.storage_buffer_16bit_access != 0);
-                } else {
-                    // On Vulkan 1.1, enumerate device extensions BEFORE chaining extension structs!
-                    let mut has_fp16_i8_ext = false;
-                    let mut has_8bit_ext = false;
-                    if let Some(enum_ext) = fn_dev_exts {
-                        let mut ext_count: u32 = 0;
-                        let erc = unsafe {
-                            enum_ext(pdev, std::ptr::null(), &mut ext_count, std::ptr::null_mut())
-                        };
-                        if erc != VK_SUCCESS {
-                            partial = true;
-                        }
-                        if (erc == VK_SUCCESS || erc == VK_INCOMPLETE) && ext_count > 0 {
-                            if ext_count > 512 {
-                                partial = true;
-                            }
-                            let mut cap_e = ext_count.min(512);
-                            let mut exts: Vec<VkExtensionProperties> = (0..cap_e)
-                                .map(|_| unsafe { std::mem::zeroed() })
-                                .collect();
-                            let erc2 = unsafe {
-                                enum_ext(pdev, std::ptr::null(), &mut cap_e, exts.as_mut_ptr())
-                            };
-                            if erc2 != VK_SUCCESS {
-                                partial = true;
-                            }
-                            if erc2 == VK_SUCCESS || erc2 == VK_INCOMPLETE {
-                                let n = (cap_e as usize).min(exts.len());
-                                for e in &exts[..n] {
-                                    let nul = e
-                                        .extension_name
-                                        .iter()
-                                        .position(|&c| c == 0)
-                                        .unwrap_or(e.extension_name.len());
-                                    let bytes: Vec<u8> =
-                                        e.extension_name[..nul].iter().map(|&c| c as u8).collect();
-                                    if bytes.as_slice() == b"VK_KHR_shader_float16_int8" {
-                                        has_fp16_i8_ext = true;
-                                    } else if bytes.as_slice() == b"VK_KHR_8bit_storage" {
-                                        has_8bit_ext = true;
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        partial = true;
-                    }
+                let mut head: *mut c_void =
+                    (&mut s16 as *mut VkPhysicalDevice16BitStorageFeatures).cast();
 
-                    // 16-bit storage is core in Vulkan 1.1; chain KHR structs only if advertised.
-                    let mut head: *mut c_void =
-                        (&mut s16 as *mut VkPhysicalDevice16BitStorageFeatures).cast();
-                    let mut fp16_i8 = VkPhysicalDeviceShaderFloat16Int8Features {
-                        s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,
-                        p_next: head,
-                        shader_float16: 0,
-                        shader_int8: 0,
-                    };
+                let mut v12 = VkPhysicalDeviceVulkan12Features {
+                    s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+                    p_next: std::ptr::null_mut(),
+                    bools: [0; 47],
+                };
+                let mut v13 = VkPhysicalDeviceVulkan13Features {
+                    s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+                    p_next: std::ptr::null_mut(),
+                    bools: [0; 15],
+                };
+                let mut fp16_i8 = VkPhysicalDeviceShaderFloat16Int8Features {
+                    s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,
+                    p_next: std::ptr::null_mut(),
+                    shader_float16: 0,
+                    shader_int8: 0,
+                };
+                let mut s8 = VkPhysicalDevice8BitStorageFeatures {
+                    s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES,
+                    p_next: std::ptr::null_mut(),
+                    storage_buffer_8bit_access: 0,
+                    uniform_and_storage_buffer_8bit_access: 0,
+                    storage_push_constant_8: 0,
+                };
+                let mut dot_khr = VkPhysicalDeviceShaderIntegerDotProductFeatures {
+                    s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES,
+                    p_next: std::ptr::null_mut(),
+                    shader_integer_dot_product: 0,
+                };
+                let mut coop_khr = VkPhysicalDeviceCooperativeMatrixFeaturesKHR {
+                    s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,
+                    p_next: std::ptr::null_mut(),
+                    cooperative_matrix: 0,
+                    cooperative_matrix_robust_buffer_access: 0,
+                };
+
+                if eff_v12 {
+                    v12.p_next = head;
+                    head = (&mut v12 as *mut VkPhysicalDeviceVulkan12Features).cast();
+                } else {
                     if has_fp16_i8_ext {
+                        fp16_i8.p_next = head;
                         head = (&mut fp16_i8 as *mut VkPhysicalDeviceShaderFloat16Int8Features)
                             .cast();
                     }
-                    let mut s8 = VkPhysicalDevice8BitStorageFeatures {
-                        s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES,
-                        p_next: head,
-                        storage_buffer_8bit_access: 0,
-                        uniform_and_storage_buffer_8bit_access: 0,
-                        storage_push_constant_8: 0,
-                    };
                     if has_8bit_ext {
+                        s8.p_next = head;
                         head = (&mut s8 as *mut VkPhysicalDevice8BitStorageFeatures).cast();
                     }
+                }
+                if eff_v13 {
+                    v13.p_next = head;
+                    head = (&mut v13 as *mut VkPhysicalDeviceVulkan13Features).cast();
+                } else if has_int8_dot_ext {
+                    dot_khr.p_next = head;
+                    head = (&mut dot_khr as *mut VkPhysicalDeviceShaderIntegerDotProductFeatures)
+                        .cast();
+                }
+                if has_coop_matrix_ext {
+                    coop_khr.p_next = head;
+                    head = (&mut coop_khr as *mut VkPhysicalDeviceCooperativeMatrixFeaturesKHR)
+                        .cast();
+                }
 
-                    let mut feat2 = VkPhysicalDeviceFeatures2 {
-                        s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-                        p_next: head,
-                        features: [0; 55],
-                    };
-                    unsafe { f2(pdev, &mut feat2) };
-                    storage_16bit = Some(s16.storage_buffer_16bit_access != 0);
+                let mut feat2 = VkPhysicalDeviceFeatures2 {
+                    s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                    p_next: head,
+                    features: [0; 55],
+                };
+                unsafe { f2(pdev, &mut feat2) };
+                storage_16bit = Some(s16.storage_buffer_16bit_access != 0);
+                if eff_v12 {
+                    storage_8bit = Some(v12.bools[2] != 0);
+                    shader_float16 = Some(v12.bools[7] != 0);
+                    shader_int8 = Some(v12.bools[8] != 0);
+                } else {
                     if has_fp16_i8_ext {
                         shader_float16 = Some(fp16_i8.shader_float16 != 0);
                         shader_int8 = Some(fp16_i8.shader_int8 != 0);
@@ -2168,6 +2809,14 @@ fn probe_vulkan_compute_unix() -> VulkanProbeInfo {
                         storage_8bit = Some(s8.storage_buffer_8bit_access != 0);
                     }
                 }
+                if eff_v13 {
+                    shader_integer_dot_product = Some(v13.bools[13] != 0);
+                } else if has_int8_dot_ext {
+                    shader_integer_dot_product = Some(dot_khr.shader_integer_dot_product != 0);
+                } else {
+                    shader_integer_dot_product = Some(false);
+                }
+                cooperative_matrix = Some(has_coop_matrix_ext && coop_khr.cooperative_matrix != 0);
             }
         }
 
@@ -2178,12 +2827,18 @@ fn probe_vulkan_compute_unix() -> VulkanProbeInfo {
             api_version: format!("{major}.{minor}.{patch}"),
             driver_version_hex: format!("0x{:x}", props.driver_version),
             compute_queue_count,
+            max_compute_shared_memory_bytes: max_shared_mem,
             max_compute_workgroup_invocations: max_wg_invocations,
+            max_compute_workgroup_size: max_wg_size,
             subgroup_size,
+            subgroup_arithmetic,
+            subgroup_shuffle,
             shader_float16,
             shader_int8,
             storage_16bit,
             storage_8bit,
+            shader_integer_dot_product,
+            cooperative_matrix,
             device_local_mb: total_dev_local / (1024 * 1024),
             uma_inferred,
         });
@@ -2217,15 +2872,64 @@ fn query_page_size_bytes() -> u64 {
     4096
 }
 
-fn read_total_ram_mb() -> Option<u64> {
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+fn read_meminfo_mb() -> (Option<u64>, Option<u64>, Option<u64>) {
+    let Ok(text) = std::fs::read_to_string("/proc/meminfo") else {
+        return (None, None, None);
+    };
+    let mut total = None;
+    let mut avail = None;
+    let mut swap = None;
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("MemTotal:") {
-            let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
-            return Some(kb / 1024);
+            total = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()).map(|kb| kb / 1024);
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()).map(|kb| kb / 1024);
+        } else if let Some(rest) = line.strip_prefix("SwapTotal:") {
+            swap = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()).map(|kb| kb / 1024);
         }
     }
-    None
+    (total, avail, swap)
+}
+
+fn probe_adpf_and_thermal_apis() -> (bool, bool) {
+    #[cfg(target_os = "android")]
+    {
+        let Ok(c_lib) = CString::new("libandroid.so") else {
+            return (false, false);
+        };
+        let raw = unsafe { libc::dlopen(c_lib.as_ptr(), probe_dlopen_flags()) };
+        if raw.is_null() {
+            return (false, false);
+        }
+        let guard = ProbeDlHandle(raw);
+        type FnGetHintMgr = unsafe extern "C" fn() -> *mut c_void;
+        type FnAcquireThermal = unsafe extern "C" fn() -> *mut c_void;
+        type FnReleaseThermal = unsafe extern "C" fn(*mut c_void);
+
+        let adpf_ok = unsafe { dlsym_opt::<FnGetHintMgr>(guard.0, "APerformanceHint_getManager") }
+            .is_some_and(|f| !unsafe { f() }.is_null());
+
+        let thermal_ok = match (
+            unsafe { dlsym_opt::<FnAcquireThermal>(guard.0, "AThermal_acquireManager") },
+            unsafe { dlsym_opt::<FnReleaseThermal>(guard.0, "AThermal_releaseManager") },
+        ) {
+            (Some(acq), Some(rel)) => {
+                let mgr = unsafe { acq() };
+                if !mgr.is_null() {
+                    unsafe { rel(mgr) };
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        (adpf_ok, thermal_ok)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        (false, false)
+    }
 }
 
 fn looks_like_mac_address(s: &str) -> bool {
@@ -2483,6 +3187,43 @@ mod tests {
         assert!(json.contains("\"dlopen_libcdsprpc_status\":"));
         let md = report.to_markdown();
         assert!(md.contains("Bellbird Device Hardware Report"));
-        assert!(md.contains("Qualcomm FastRPC"));
+        assert!(md.contains("Readiness"));
+        assert!(md.contains("FastRPC / Accel Libs"));
+    }
+
+    #[test]
+    fn hexagon_arch_ver_bcd_and_fastrpc_ipc_roundtrip() {
+        assert_eq!(decode_hexagon_arch_ver(0x1008c69), Some(69));
+        assert_eq!(decode_hexagon_arch_ver(0x8c79), Some(79));
+        assert_eq!(decode_hexagon_arch_ver(0x8c73), Some(73));
+        assert_eq!(decode_hexagon_arch_ver(0x8c81), Some(81));
+        assert_eq!(decode_hexagon_arch_ver(0), None);
+        assert_eq!(decode_hexagon_arch_ver(0x8cff), None);
+
+        let rt = FastRpcRuntimeProbe {
+            dlopen_status: "ok".to_string(),
+            dlopen_error_code: None,
+            cdsp_hexagon_arch: Some(79),
+            cdsp_arch_ver_hex: Some("0x8c79".to_string()),
+            cdsp_vtcm_mb: Some(8),
+            cdsp_hvx_128b_units: Some(6),
+            cdsp_unsigned_pd: Some(true),
+            opencl_dlopen_status: "ok".to_string(),
+            mtk_neuron_dlopen_status: "not_found".to_string(),
+        };
+        let encoded = rt.encode_ipc();
+        let decoded = FastRpcRuntimeProbe::decode_ipc(&encoded, None);
+        assert_eq!(decoded.dlopen_status, "ok");
+        assert_eq!(decoded.cdsp_hexagon_arch, Some(79));
+        assert_eq!(decoded.cdsp_arch_ver_hex.as_deref(), Some("0x8c79"));
+        assert_eq!(decoded.cdsp_vtcm_mb, Some(8));
+        assert_eq!(decoded.cdsp_hvx_128b_units, Some(6));
+        assert_eq!(decoded.cdsp_unsigned_pd, Some(true));
+        assert_eq!(decoded.opencl_dlopen_status, "ok");
+        assert_eq!(decoded.mtk_neuron_dlopen_status, "not_found");
+
+        let crashed = FastRpcRuntimeProbe::decode_ipc("crashed", Some("crashed"));
+        assert_eq!(crashed.dlopen_status, "crashed");
+        assert_eq!(crashed.cdsp_hexagon_arch, None);
     }
 }

@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.content.res.Configuration
 import android.graphics.Typeface
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -32,7 +33,7 @@ import android.widget.Toast
 class MainActivity : Activity() {
     companion object {
         private const val REQ_EXPORT_JSON = 4201
-        private const val APP_VERSION = "0.1.0"
+        private const val APP_VERSION = "0.2.0"
         private const val BENCH_BUDGET_MS = 2000
         // Client watchdog slightly exceeds `:probe` in-process kill timer so `:probe` terminates first.
         private const val WORKER_WATCHDOG_BENCH_MS = 3000L
@@ -223,31 +224,47 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val btnParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-            marginEnd = dp(4)
+        val btnPadH = dp(4)
+        val btnPadV = dp(8)
+        val makeActionParams = { weight: Float, endMargin: Boolean ->
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, weight).apply {
+                if (endMargin) marginEnd = dp(4)
+            }
         }
         copyMdBtn = Button(this).apply {
             text = "Copy MD"
+            textSize = 12f
+            isSingleLine = true
+            setPadding(btnPadH, btnPadV, btnPadH, btnPadV)
             isEnabled = false
-            layoutParams = btnParams
+            layoutParams = makeActionParams(1.0f, true)
             setOnClickListener { copyMarkdown() }
         }
         shareBtn = Button(this).apply {
             text = "Share"
+            textSize = 12f
+            isSingleLine = true
+            setPadding(btnPadH, btnPadV, btnPadH, btnPadV)
             isEnabled = false
-            layoutParams = btnParams
+            layoutParams = makeActionParams(0.85f, true)
             setOnClickListener { shareReport() }
         }
         exportJsonBtn = Button(this).apply {
             text = "Save JSON"
+            textSize = 12f
+            isSingleLine = true
+            setPadding(btnPadH, btnPadV, btnPadH, btnPadV)
             isEnabled = false
-            layoutParams = btnParams
+            layoutParams = makeActionParams(1.1f, true)
             setOnClickListener { exportJsonViaSaf() }
         }
         togglePreviewBtn = Button(this).apply {
             text = "JSON"
+            textSize = 12f
+            isSingleLine = true
+            setPadding(btnPadH, btnPadV, btnPadH, btnPadV)
             isEnabled = false
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.7f)
+            layoutParams = makeActionParams(0.85f, false)
             setOnClickListener {
                 showJsonPreview = !showJsonPreview
                 togglePreviewBtn.text = if (showJsonPreview) "MD" else "JSON"
@@ -408,6 +425,18 @@ class MainActivity : Activity() {
         val vulkan = stageResults[NativeProbe.STAGE_VULKAN]
             ?: NativeProbe.unpackStage(NativeProbe.fallbackStage(NativeProbe.STAGE_VULKAN, "skipped"))
 
+        val audioMgr = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val audioSampleRateHz = audioMgr
+            ?.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)
+            ?.toIntOrNull()
+            ?.takeIf { it in 8000..384000 }
+            ?: 0
+        val audioFramesPerBuffer = audioMgr
+            ?.getProperty(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER)
+            ?.toIntOrNull()
+            ?.takeIf { it in 16..65536 }
+            ?: 0
+
         val assembled = NativeProbe.assembleReport(
             APP_VERSION,
             bench.first,
@@ -418,6 +447,8 @@ class MainActivity : Activity() {
             nnapi.second,
             vulkan.first,
             vulkan.second,
+            audioSampleRateHz,
+            audioFramesPerBuffer,
         )
         val (json, md) = NativeProbe.unpackReport(assembled)
         reportJson = json
@@ -468,19 +499,31 @@ class MainActivity : Activity() {
         serviceMessenger = null
     }
 
+    private fun buildIssueMarkdownWithJson(): String? {
+        val md = reportMarkdown ?: return null
+        val json = reportJson?.trim().orEmpty()
+        if (json.isEmpty()) return md
+        return buildString(md.length + json.length + 128) {
+            append(md.trimEnd())
+            append("\n\n<details>\n<summary>Raw JSON (schema v1, sanitized — for maintainer scripts)</summary>\n\n```json\n")
+            append(json)
+            append("\n```\n\n</details>\n")
+        }
+    }
+
     private fun copyMarkdown() {
-        val md = reportMarkdown ?: return
+        val md = buildIssueMarkdownWithJson() ?: return
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.setPrimaryClip(ClipData.newPlainText("Bellbird Device Report", md))
         Toast.makeText(
             this,
-            "Markdown copied — paste into github.com/keanji-x/bellbird Issues",
+            "Markdown + JSON copied — paste into github.com/keanji-x/bellbird Issues",
             Toast.LENGTH_LONG,
         ).show()
     }
 
     private fun shareReport() {
-        val text = if (showJsonPreview) reportJson else reportMarkdown
+        val text = if (showJsonPreview) reportJson else buildIssueMarkdownWithJson()
         if (text.isNullOrEmpty()) return
         val send = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
