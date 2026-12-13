@@ -7,6 +7,9 @@
 //   2. "voxcpm2.locdit.b4"  (batch_size in 1..=4, zero-padded unused lanes, per-lane CFG-Zero* & Euler)
 //   3. "voxcpm2.locenc.b1"  (batch_size == 1)
 //   4. "voxcpm2.locenc.b4"  (batch_size in 1..=4, zero-padded unused lanes)
+//   5. "voxcpm2.base_lm.p0" (batch_size == 1, 14L W4A16 RoPE static KV-256 shard)
+//   6. "voxcpm2.base_lm.p1" (batch_size == 1, 14L W4A16 RoPE static KV-256 shard + norm)
+//   7. "voxcpm2.res_lm"     (batch_size == 1,  8L W4A16 NoRoPE static KV-256 shard + norm)
 
 #include "voice_accel_plugin.h"
 #include "cache_identity.h"
@@ -52,6 +55,10 @@ constexpr size_t kFeatDim = 64;
 constexpr size_t kPatchElems = kPatchSize * kFeatDim;  // 256
 constexpr size_t kHiddenDim = 1024;
 constexpr size_t kLmHiddenDim = 2048;
+constexpr size_t kLmMaxSeq = 256;
+constexpr size_t kLmKvHeads = 2;
+constexpr size_t kLmHeadDim = 128;
+constexpr float  kLmMaskNeg = -100.0f;
 constexpr size_t kMuElems = 2 * kHiddenDim;            // 2048
 constexpr size_t kVelElems = 2 * kPatchElems;          // 512 (pos[256], neg[256])
 constexpr uint32_t kMaxBatch = 4u;
@@ -80,6 +87,9 @@ enum class SubgraphKind {
     LocDiTB4,
     LocEncB1,
     LocEncB4,
+    LmBaseP0,
+    LmBaseP1,
+    LmRes,
 };
 
 bool parse_subgraph_kind(const std::string& sg, SubgraphKind* out_kind) {
@@ -99,11 +109,43 @@ bool parse_subgraph_kind(const std::string& sg, SubgraphKind* out_kind) {
         *out_kind = SubgraphKind::LocEncB4;
         return true;
     }
+    if (sg == "voxcpm2.base_lm.p0") {
+        *out_kind = SubgraphKind::LmBaseP0;
+        return true;
+    }
+    if (sg == "voxcpm2.base_lm.p1") {
+        *out_kind = SubgraphKind::LmBaseP1;
+        return true;
+    }
+    if (sg == "voxcpm2.res_lm") {
+        *out_kind = SubgraphKind::LmRes;
+        return true;
+    }
     return false;
 }
 
 bool is_locdit_kind(SubgraphKind k) {
     return k == SubgraphKind::LocDiTB1 || k == SubgraphKind::LocDiTB4;
+}
+
+bool is_lm_kind(SubgraphKind k) {
+    return k == SubgraphKind::LmBaseP0 || k == SubgraphKind::LmBaseP1 || k == SubgraphKind::LmRes;
+}
+
+uint32_t lm_shard_layers(SubgraphKind k) {
+    switch (k) {
+        case SubgraphKind::LmBaseP0:
+        case SubgraphKind::LmBaseP1:
+            return 14u;
+        case SubgraphKind::LmRes:
+            return 8u;
+        default:
+            return 0u;
+    }
+}
+
+bool lm_shard_has_rope(SubgraphKind k) {
+    return k == SubgraphKind::LmBaseP0 || k == SubgraphKind::LmBaseP1;
 }
 
 uint32_t kind_max_batch(SubgraphKind k) {
@@ -285,6 +327,25 @@ struct QnnPluginHandle {
     // Pre-allocated LocEnc scratch buffers
     std::vector<float> enc_in_buf;   // B * 256
     std::vector<float> enc_out_buf;  // B * 2048
+
+    // Pre-allocated static-KV LM shard buffers (zero heap allocation & zero KV FFI copy in run!)
+    uint32_t lm_layers = 0u;
+    bool lm_has_rope = false;
+    std::vector<float> lm_x_in_buf;    // 2048
+    std::vector<float> lm_x_out_buf;   // 2048
+    std::vector<float> lm_mask_buf;    // MAX_SEQ + 1 (257)
+    std::vector<float> lm_cos_buf;     // 128
+    std::vector<float> lm_sin_buf;     // 128
+    std::vector<std::vector<float>> lm_k_in_bufs;   // [L][2 * 256 * 128]
+    std::vector<std::vector<float>> lm_v_in_bufs;   // [L][2 * 256 * 128]
+    std::vector<std::vector<float>> lm_k_out_bufs;  // [L][2 * 1 * 128]
+    std::vector<std::vector<float>> lm_v_out_bufs;  // [L][2 * 1 * 128]
+    std::vector<std::string> lm_in_name_strs;
+    std::vector<std::string> lm_out_name_strs;
+    std::vector<const char*> lm_in_names;
+    std::vector<const char*> lm_out_names;
+    std::vector<Ort::Value> lm_in_tensors;
+    std::vector<Ort::Value> lm_out_tensors;
 
     std::array<Ort::Value, 5> dit_in_tensors{
         Ort::Value{nullptr}, Ort::Value{nullptr}, Ort::Value{nullptr},
@@ -577,6 +638,132 @@ int32_t run_locenc(
     }
 }
 
+int32_t run_lm_shard(
+    QnnPluginHandle*           h,
+    const VoiceAccelRunParams* params,
+    const VoiceTensorIn*       inputs,  uint32_t n_in,
+    const VoiceTensorOut*      outputs, uint32_t n_out
+) {
+    if (params->batch_size != 1u) {
+        return set_handle_error(
+            h, VOICE_ACCEL_ERR_UNSUP,
+            "voice_accel_run(" + h->subgraph_id + "): LM shard requires batch_size=1");
+    }
+    const uint32_t pos = params->steps;
+    if (pos >= kLmMaxSeq) {
+        return set_handle_error(
+            h, VOICE_ACCEL_ERR_INVALID,
+            "voice_accel_run(" + h->subgraph_id + "): kv pos=" + std::to_string(pos) +
+                " >= max_seq=" + std::to_string(kLmMaxSeq));
+    }
+
+    const VoiceTensorIn* t_x = nullptr;
+    const VoiceTensorIn* t_cos = nullptr;
+    const VoiceTensorIn* t_sin = nullptr;
+    for (uint32_t i = 0; i < n_in; ++i) {
+        if (inputs[i].name == nullptr || inputs[i].data == nullptr) continue;
+        if (std::strcmp(inputs[i].name, "x_in") == 0) t_x = &inputs[i];
+        else if (std::strcmp(inputs[i].name, "cos_t") == 0) t_cos = &inputs[i];
+        else if (std::strcmp(inputs[i].name, "sin_t") == 0) t_sin = &inputs[i];
+    }
+
+    const VoiceTensorOut* t_out = nullptr;
+    for (uint32_t i = 0; i < n_out; ++i) {
+        if (outputs[i].name == nullptr || outputs[i].data == nullptr) continue;
+        if (std::strcmp(outputs[i].name, "x_out") == 0) t_out = &outputs[i];
+    }
+
+    if (t_x == nullptr || t_out == nullptr) {
+        return set_handle_error(
+            h, VOICE_ACCEL_ERR_INVALID,
+            "voice_accel_run(" + h->subgraph_id + "): missing x_in or x_out");
+    }
+    if (h->lm_has_rope && (t_cos == nullptr || t_sin == nullptr)) {
+        return set_handle_error(
+            h, VOICE_ACCEL_ERR_INVALID,
+            "voice_accel_run(" + h->subgraph_id + "): missing cos_t or sin_t for RoPE LM shard");
+    }
+    if (tensor_numel(t_x->rank, t_x->dims) != kLmHiddenDim ||
+        tensor_numel(t_out->rank, t_out->dims) != kLmHiddenDim) {
+        return set_handle_error(
+            h, VOICE_ACCEL_ERR_INVALID,
+            "voice_accel_run(" + h->subgraph_id + "): x_in/x_out numel mismatch (expected 2048)");
+    }
+    if (h->lm_has_rope &&
+        (tensor_numel(t_cos->rank, t_cos->dims) != kLmHeadDim ||
+         tensor_numel(t_sin->rank, t_sin->dims) != kLmHeadDim)) {
+        return set_handle_error(
+            h, VOICE_ACCEL_ERR_INVALID,
+            "voice_accel_run(" + h->subgraph_id + "): cos_t/sin_t numel mismatch (expected 128)");
+    }
+
+    std::lock_guard<std::mutex> lock(h->run_mu);
+
+    // Reset static KV cache at sequence start (pos == 0) to guarantee zero cross-utterance leakage.
+    if (pos == 0u) {
+        for (uint32_t li = 0; li < h->lm_layers; ++li) {
+            std::memset(h->lm_k_in_bufs[li].data(), 0, h->lm_k_in_bufs[li].size() * sizeof(float));
+            std::memset(h->lm_v_in_bufs[li].data(), 0, h->lm_v_in_bufs[li].size() * sizeof(float));
+        }
+    }
+
+    // Causal static attention mask over [0..MAX_SEQ) past slots + slot MAX_SEQ (current token).
+    for (size_t s = 0; s < pos; ++s) {
+        h->lm_mask_buf[s] = 0.0f;
+    }
+    for (size_t s = pos; s < kLmMaxSeq; ++s) {
+        h->lm_mask_buf[s] = kLmMaskNeg;
+    }
+    h->lm_mask_buf[kLmMaxSeq] = 0.0f;
+
+    std::memcpy(h->lm_x_in_buf.data(), t_x->data, kLmHiddenDim * sizeof(float));
+    if (h->lm_has_rope) {
+        std::memcpy(h->lm_cos_buf.data(), t_cos->data, kLmHeadDim * sizeof(float));
+        std::memcpy(h->lm_sin_buf.data(), t_sin->data, kLmHeadDim * sizeof(float));
+    }
+
+    try {
+        Ort::RunOptions run_opts;
+        std::string perf_env;
+        const char* perf_mode = resolve_perf_mode(params->perf_hint, &perf_env);
+        if (perf_mode != nullptr && perf_mode[0] != '\0') {
+            run_opts.AddConfigEntry(kOrtRunOptionsConfigQnnPerfMode, perf_mode);
+        }
+
+        h->session->Run(
+            run_opts,
+            h->lm_in_names.data(),
+            h->lm_in_tensors.data(),
+            h->lm_in_names.size(),
+            h->lm_out_names.data(),
+            h->lm_out_tensors.data(),
+            h->lm_out_names.size());
+
+        // Scatter [1, KV=2, 1, HD=128] outputs into persistent [1, KV=2, MAX_SEQ=256, HD=128] KV buffers.
+        for (uint32_t li = 0; li < h->lm_layers; ++li) {
+            for (size_t head = 0; head < kLmKvHeads; ++head) {
+                const size_t dst_off = (head * kLmMaxSeq + static_cast<size_t>(pos)) * kLmHeadDim;
+                const size_t src_off = head * kLmHeadDim;
+                std::memcpy(
+                    h->lm_k_in_bufs[li].data() + dst_off,
+                    h->lm_k_out_bufs[li].data() + src_off,
+                    kLmHeadDim * sizeof(float));
+                std::memcpy(
+                    h->lm_v_in_bufs[li].data() + dst_off,
+                    h->lm_v_out_bufs[li].data() + src_off,
+                    kLmHeadDim * sizeof(float));
+            }
+        }
+
+        std::memcpy(t_out->data, h->lm_x_out_buf.data(), kLmHiddenDim * sizeof(float));
+        h->last_error.clear();
+        return VOICE_ACCEL_OK;
+    } catch (const std::exception& e) {
+        return set_handle_error(h, VOICE_ACCEL_ERR_RUNTIME,
+                                std::string("voice_accel_run(") + h->subgraph_id + "): " + e.what());
+    }
+}
+
 }  // namespace
 
 extern "C" {
@@ -690,8 +877,7 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open(
     const std::string sg(subgraph_id);
     SubgraphKind kind = SubgraphKind::LocDiTB1;
     if (!parse_subgraph_kind(sg, &kind)) {
-        set_global_error("voice_accel_open: unsupported subgraph_id '" + sg +
-                         "' (supported: voxcpm2.locdit.b1, voxcpm2.locdit.b4, voxcpm2.locenc.b1, voxcpm2.locenc.b4)");
+        set_global_error("voice_accel_open: unsupported subgraph_id '" + sg + "'");
         return VOICE_ACCEL_ERR_UNSUP;
     }
 
@@ -860,6 +1046,140 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open(
                 h->out_tensor = Ort::Value::CreateTensor<float>(
                     h->mem_info, h->vel_buf.data(), h->vel_buf.size(), shape_vel.data(), shape_vel.size());
             }
+        } else if (is_lm_kind(kind)) {
+            const uint32_t L = lm_shard_layers(kind);
+            const bool has_rope = lm_shard_has_rope(kind);
+            const size_t expected_in_count = (has_rope ? 4u : 2u) + 2u * L;
+            const size_t expected_out_count = 1u + 2u * L;
+            if (h->session->GetInputCount() != expected_in_count ||
+                h->session->GetOutputCount() != expected_out_count) {
+                set_global_error("voice_accel_open(" + sg + "): unexpected LM shard I/O count (got " +
+                                 std::to_string(h->session->GetInputCount()) + "/" +
+                                 std::to_string(h->session->GetOutputCount()) + ", expected " +
+                                 std::to_string(expected_in_count) + "/" +
+                                 std::to_string(expected_out_count) + ")");
+                return VOICE_ACCEL_ERR_INVALID;
+            }
+
+            h->lm_layers = L;
+            h->lm_has_rope = has_rope;
+            h->lm_x_in_buf.assign(kLmHiddenDim, 0.0f);
+            h->lm_x_out_buf.assign(kLmHiddenDim, 0.0f);
+            h->lm_mask_buf.assign(kLmMaxSeq + 1u, kLmMaskNeg);
+            h->lm_mask_buf[kLmMaxSeq] = 0.0f;
+            if (has_rope) {
+                h->lm_cos_buf.assign(kLmHeadDim, 0.0f);
+                h->lm_sin_buf.assign(kLmHeadDim, 0.0f);
+            }
+            const size_t kv_in_elems = kLmKvHeads * kLmMaxSeq * kLmHeadDim;
+            const size_t kv_out_elems = kLmKvHeads * 1u * kLmHeadDim;
+            h->lm_k_in_bufs.resize(L);
+            h->lm_v_in_bufs.resize(L);
+            h->lm_k_out_bufs.resize(L);
+            h->lm_v_out_bufs.resize(L);
+            for (uint32_t li = 0; li < L; ++li) {
+                h->lm_k_in_bufs[li].assign(kv_in_elems, 0.0f);
+                h->lm_v_in_bufs[li].assign(kv_in_elems, 0.0f);
+                h->lm_k_out_bufs[li].assign(kv_out_elems, 0.0f);
+                h->lm_v_out_bufs[li].assign(kv_out_elems, 0.0f);
+            }
+
+            Ort::AllocatorWithDefaultOptions alloc;
+            const std::array<int64_t, 3> shape_x{1, 1, static_cast<int64_t>(kLmHiddenDim)};
+            const std::array<int64_t, 4> shape_mask{1, 1, 1, static_cast<int64_t>(kLmMaxSeq + 1u)};
+            const std::array<int64_t, 4> shape_rope{1, 1, 1, static_cast<int64_t>(kLmHeadDim)};
+            const std::array<int64_t, 4> shape_kv_in{
+                1, static_cast<int64_t>(kLmKvHeads), static_cast<int64_t>(kLmMaxSeq),
+                static_cast<int64_t>(kLmHeadDim)};
+            const std::array<int64_t, 4> shape_kv_out{
+                1, static_cast<int64_t>(kLmKvHeads), 1, static_cast<int64_t>(kLmHeadDim)};
+
+            h->lm_in_name_strs.reserve(expected_in_count);
+            h->lm_in_tensors.reserve(expected_in_count);
+            for (size_t i = 0; i < expected_in_count; ++i) {
+                auto name_alloc = h->session->GetInputNameAllocated(i, alloc);
+                std::string name(name_alloc.get());
+                const auto shape = h->session->GetInputTypeInfo(i).GetTensorTypeAndShapeInfo().GetShape();
+                const int64_t numel = ort_shape_numel(shape);
+                float* ptr = nullptr;
+                const int64_t* dims_ptr = nullptr;
+                size_t rank = 0;
+                size_t len = 0;
+                if (name == "x_in") {
+                    ptr = h->lm_x_in_buf.data(); len = h->lm_x_in_buf.size();
+                    dims_ptr = shape_x.data(); rank = shape_x.size();
+                } else if (name == "attn_mask") {
+                    ptr = h->lm_mask_buf.data(); len = h->lm_mask_buf.size();
+                    dims_ptr = shape_mask.data(); rank = shape_mask.size();
+                } else if (has_rope && name == "cos_t") {
+                    ptr = h->lm_cos_buf.data(); len = h->lm_cos_buf.size();
+                    dims_ptr = shape_rope.data(); rank = shape_rope.size();
+                } else if (has_rope && name == "sin_t") {
+                    ptr = h->lm_sin_buf.data(); len = h->lm_sin_buf.size();
+                    dims_ptr = shape_rope.data(); rank = shape_rope.size();
+                } else if (name.rfind("k_in_", 0) == 0) {
+                    const unsigned long li = std::strtoul(name.c_str() + 5, nullptr, 10);
+                    if (li < L) {
+                        ptr = h->lm_k_in_bufs[li].data(); len = h->lm_k_in_bufs[li].size();
+                        dims_ptr = shape_kv_in.data(); rank = shape_kv_in.size();
+                    }
+                } else if (name.rfind("v_in_", 0) == 0) {
+                    const unsigned long li = std::strtoul(name.c_str() + 5, nullptr, 10);
+                    if (li < L) {
+                        ptr = h->lm_v_in_bufs[li].data(); len = h->lm_v_in_bufs[li].size();
+                        dims_ptr = shape_kv_in.data(); rank = shape_kv_in.size();
+                    }
+                }
+                if (ptr == nullptr || numel != static_cast<int64_t>(len)) {
+                    set_global_error("voice_accel_open(" + sg + "): unexpected LM input '" + name +
+                                     "' numel=" + std::to_string(numel));
+                    return VOICE_ACCEL_ERR_INVALID;
+                }
+                h->lm_in_name_strs.push_back(std::move(name));
+                h->lm_in_tensors.push_back(Ort::Value::CreateTensor<float>(
+                    h->mem_info, ptr, len, dims_ptr, rank));
+            }
+            h->lm_in_names.reserve(expected_in_count);
+            for (const auto& s : h->lm_in_name_strs) h->lm_in_names.push_back(s.c_str());
+
+            h->lm_out_name_strs.reserve(expected_out_count);
+            h->lm_out_tensors.reserve(expected_out_count);
+            for (size_t i = 0; i < expected_out_count; ++i) {
+                auto name_alloc = h->session->GetOutputNameAllocated(i, alloc);
+                std::string name(name_alloc.get());
+                const auto shape = h->session->GetOutputTypeInfo(i).GetTensorTypeAndShapeInfo().GetShape();
+                const int64_t numel = ort_shape_numel(shape);
+                float* ptr = nullptr;
+                const int64_t* dims_ptr = nullptr;
+                size_t rank = 0;
+                size_t len = 0;
+                if (name == "x_out") {
+                    ptr = h->lm_x_out_buf.data(); len = h->lm_x_out_buf.size();
+                    dims_ptr = shape_x.data(); rank = shape_x.size();
+                } else if (name.rfind("k_out_", 0) == 0) {
+                    const unsigned long li = std::strtoul(name.c_str() + 6, nullptr, 10);
+                    if (li < L) {
+                        ptr = h->lm_k_out_bufs[li].data(); len = h->lm_k_out_bufs[li].size();
+                        dims_ptr = shape_kv_out.data(); rank = shape_kv_out.size();
+                    }
+                } else if (name.rfind("v_out_", 0) == 0) {
+                    const unsigned long li = std::strtoul(name.c_str() + 6, nullptr, 10);
+                    if (li < L) {
+                        ptr = h->lm_v_out_bufs[li].data(); len = h->lm_v_out_bufs[li].size();
+                        dims_ptr = shape_kv_out.data(); rank = shape_kv_out.size();
+                    }
+                }
+                if (ptr == nullptr || numel != static_cast<int64_t>(len)) {
+                    set_global_error("voice_accel_open(" + sg + "): unexpected LM output '" + name +
+                                     "' numel=" + std::to_string(numel));
+                    return VOICE_ACCEL_ERR_INVALID;
+                }
+                h->lm_out_name_strs.push_back(std::move(name));
+                h->lm_out_tensors.push_back(Ort::Value::CreateTensor<float>(
+                    h->mem_info, ptr, len, dims_ptr, rank));
+            }
+            h->lm_out_names.reserve(expected_out_count);
+            for (const auto& s : h->lm_out_name_strs) h->lm_out_names.push_back(s.c_str());
         } else {
             if (h->session->GetInputCount() != 1 || h->session->GetOutputCount() != 1) {
                 set_global_error("voice_accel_open(" + sg + "): unexpected graph I/O count (expected 1 input, 1 output)");
@@ -912,6 +1232,9 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_run(
     auto* h = static_cast<QnnPluginHandle*>(handle);
     if (is_locdit_kind(h->kind)) {
         return run_locdit(h, params, inputs, n_in, outputs, n_out);
+    }
+    if (is_lm_kind(h->kind)) {
+        return run_lm_shard(h, params, inputs, n_in, outputs, n_out);
     }
     return run_locenc(h, params, inputs, n_in, outputs, n_out);
 }

@@ -252,10 +252,17 @@ impl VoicePipeline for VoxCpm15Pipeline {
                 };
                 let bind_us = bind_start.elapsed().as_micros();
                 let eng = resident.borrow_dependent();
-                let htp_offloaded = eng.execution_profile().offloads_loc_dit();
+                let exec_profile = eng.execution_profile();
+                let htp_offloaded = exec_profile.offloads_loc_dit();
+                let lm_offloaded = exec_profile.offloads_lm();
                 let level = || ThermalLevel::from(status.load(Ordering::Acquire));
                 let select_ar = |lvl: ThermalLevel| {
-                    if htp_offloaded {
+                    if lm_offloaded {
+                        // Full-NPU mode: base_lm + res_lm + LocDiT + LocEnc all execute on HTP;
+                        // CPU only runs tiny scalar glue (FSQ/fusion/stop_head) -> 1 Perf thread,
+                        // 0 worker threads, 0 spin barriers!
+                        1
+                    } else if htp_offloaded {
                         // With LocDiT/LocEnc offloaded to HTP NPU, CPU only runs memory-bound LM
                         // layers; cap to the HAL bandwidth sweet spot (<=4 Perf cores) for cool
                         // sustained audiobook playback.
@@ -535,9 +542,10 @@ impl VoicePipeline for VoxCpm15Pipeline {
                                 // Lock the speaker timbre on the first cleanly finished sentence
                                 // (6..=80 patches, ~1..12.8s) and pre-encode its `LocEnc` embeddings
                                 // ONCE so ALL subsequent sentences & calls share 100% identical voice!
+                                let max_lock_patches = if lm_offloaded { 36 } else { 80 };
                                 if active_prompt.is_none()
                                     && stopped
-                                    && (6..=80).contains(&captured_patches.len())
+                                    && (6..=max_lock_patches).contains(&captured_patches.len())
                                 {
                                     let cached_embeds = match eng.preencode_prompt_patches(
                                         &ar_pool,

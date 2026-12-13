@@ -55,8 +55,9 @@ use crate::runtime::decoder::{AudioVaeStage, DecoderFactory, DecoderSession};
 use crate::runtime::profile::{Stage, StageTimer};
 use crate::runtime::stream::{StreamItem, StreamSender, WorkerPcmStream, WorkerPermit, STREAM_CHANNEL_CAPACITY};
 use crate::runtime::subgraph::{
-    encode_patches_checked, solve_patches_checked, ExecutionProfile, PatchDiffusionSolver,
-    PatchEncodeInput, PatchEncoder, PatchSolveInput, PerfHint, TensorView, VoxCpmHtpBundle,
+    encode_patches_checked, solve_patches_checked, ExecutionProfile, LmBackboneAccel,
+    PatchDiffusionSolver, PatchEncodeInput, PatchEncoder, PatchSolveInput, PerfHint, TensorView,
+    VoxCpmHtpBundle,
 };
 use crate::runtime::INTER_SENTENCE_PAUSE_MS;
 use crate::text_frontend::split_sentences;
@@ -838,6 +839,21 @@ impl LongRopeTable {
             cos,
             sin,
         }
+    }
+
+    /// Fill full-width `[cos_half, cos_half]` and `[sin_half, sin_half]` (`head_dim` elements)
+    /// at sequence position `pos` for external split-half RoPE accelerators (e.g. QNN HTP LM shards).
+    #[inline]
+    pub fn fill_cos_sin_full(&self, pos: usize, cos_out: &mut [f32], sin_out: &mut [f32]) {
+        let half = self.head_dim / 2;
+        debug_assert!(pos < self.max_seq);
+        debug_assert_eq!(cos_out.len(), self.head_dim);
+        debug_assert_eq!(sin_out.len(), self.head_dim);
+        let base = pos * half;
+        cos_out[..half].copy_from_slice(&self.cos[base..base + half]);
+        cos_out[half..self.head_dim].copy_from_slice(&self.cos[base..base + half]);
+        sin_out[..half].copy_from_slice(&self.sin[base..base + half]);
+        sin_out[half..self.head_dim].copy_from_slice(&self.sin[base..base + half]);
     }
 
     /// Apply split-half LongRoPE in-place to `num_heads` contiguous heads at `pos`.
@@ -3791,13 +3807,17 @@ pub struct VoxCpm15Engine<'a> {
     backend: KleidiCpuBackend,
     rope: LongRopeTable,
     embed_tokens: EmbeddingTable<'a>,
-    base_lm: MiniCpmBackbone<'a>,
-    residual_lm: MiniCpmBackbone<'a>,
+    /// CPU `base_lm` weights: `None` when `external_lm` is active (single-owner residency!).
+    base_lm: Option<MiniCpmBackbone<'a>>,
+    /// CPU `residual_lm` weights: `None` when `external_lm` is active (single-owner residency!).
+    residual_lm: Option<MiniCpmBackbone<'a>>,
     /// CPU `LocEnc` weights (`feat_encoder.*` + `enc_to_lm_proj`): `None` when `external_loc_enc_b1`
     /// is active (single-owner residency, saving ~115 MB RSS!).
     feat_encoder: Option<VoxCpmLocEnc<'a>>,
     /// CPU `LocDiT` weights: `None` when `external_loc_dit` is active (single-owner residency!).
     feat_decoder: Option<VoxCpmLocDiT<'a>>,
+    /// Optional external static-KV Full-NPU LM accelerator (`base_lm` + `residual_lm`).
+    external_lm: Option<Arc<dyn LmBackboneAccel>>,
     /// Optional external B=1 `PatchDiffusionSolver` (e.g. QNN HTP plugin).
     external_loc_dit: Option<Arc<dyn PatchDiffusionSolver>>,
     /// Optional external B=4 `PatchDiffusionSolver` (e.g. QNN HTP plugin).
@@ -3878,32 +3898,41 @@ impl<'a> VoxCpm15Engine<'a> {
         );
 
         let embed_tokens = EmbeddingTable::load(container, "base_lm.embed_tokens.weight")?;
-        let base_lm = MiniCpmBackbone::load(
-            container,
-            repack,
-            "base_lm",
-            dims.base_lm_layers,
-            dims.hidden_size,
-            dims.intermediate_size,
-            dims.num_heads,
-            dims.num_kv_heads,
-            dims.head_dim,
-            true,
-            &dims,
-        )?;
-        let residual_lm = MiniCpmBackbone::load(
-            container,
-            repack,
-            "residual_lm",
-            dims.residual_lm_layers,
-            dims.hidden_size,
-            dims.intermediate_size,
-            dims.num_heads,
-            dims.num_kv_heads,
-            dims.head_dim,
-            !dims.residual_lm_no_rope,
-            &dims,
-        )?;
+        // Single-owner weight residency: skip CPU base_lm & residual_lm whenever Full-NPU LM is active!
+        let base_lm = if bundle.lm_backbone.is_some() {
+            None
+        } else {
+            Some(MiniCpmBackbone::load(
+                container,
+                repack,
+                "base_lm",
+                dims.base_lm_layers,
+                dims.hidden_size,
+                dims.intermediate_size,
+                dims.num_heads,
+                dims.num_kv_heads,
+                dims.head_dim,
+                true,
+                &dims,
+            )?)
+        };
+        let residual_lm = if bundle.lm_backbone.is_some() {
+            None
+        } else {
+            Some(MiniCpmBackbone::load(
+                container,
+                repack,
+                "residual_lm",
+                dims.residual_lm_layers,
+                dims.hidden_size,
+                dims.intermediate_size,
+                dims.num_heads,
+                dims.num_kv_heads,
+                dims.head_dim,
+                !dims.residual_lm_no_rope,
+                &dims,
+            )?)
+        };
         // Single-owner weight residency: skip CPU LocEnc whenever external LocEnc B=1 is active!
         let feat_encoder = if bundle.loc_enc_b1.is_some() {
             None
@@ -3964,6 +3993,7 @@ impl<'a> VoxCpm15Engine<'a> {
             residual_lm,
             feat_encoder,
             feat_decoder,
+            external_lm: bundle.lm_backbone.clone(),
             external_loc_dit: bundle.loc_dit_b1.clone(),
             external_loc_dit_b4: bundle.loc_dit_b4.clone(),
             external_loc_enc_b1: bundle.loc_enc_b1.clone(),
@@ -4246,7 +4276,18 @@ impl<'a> VoxCpm15Engine<'a> {
         let effective_max_len = {
             let cap = ((target_text_len.max(1) as f32) * cfg.retry_badcase_ratio_threshold + 10.0)
                 as usize;
-            cap.min(cfg.max_len).max(cfg.min_len + 1)
+            let base = cap.min(cfg.max_len).max(cfg.min_len + 1);
+            if let Some(ext_lm) = self.external_lm.as_ref() {
+                if prefill_len + 1 >= ext_lm.max_seq() {
+                    return Err(TtsError::InvalidArgument(format!(
+                        "VoxCPM HTP LM prefill_len={prefill_len} exceeds static KV max_seq={}",
+                        ext_lm.max_seq()
+                    )));
+                }
+                base.min(ext_lm.max_seq() - prefill_len)
+            } else {
+                base
+            }
         };
         let total_max_seq = (prefill_len + effective_max_len + 2).min(self.rope.max_seq);
 
@@ -4260,8 +4301,18 @@ impl<'a> VoxCpm15Engine<'a> {
         } else {
             None
         };
-        let mut base_kv = BackboneKvCache::new(self.dims.base_lm_layers, kv_dim, total_max_seq);
-        let mut res_kv = BackboneKvCache::new(self.dims.residual_lm_layers, kv_dim, total_max_seq);
+        let mut base_kv = if self.external_lm.is_some() {
+            BackboneKvCache::new(0, kv_dim, 1)
+        } else {
+            BackboneKvCache::new(self.dims.base_lm_layers, kv_dim, total_max_seq)
+        };
+        let mut res_kv = if self.external_lm.is_some() {
+            BackboneKvCache::new(0, kv_dim, 1)
+        } else {
+            BackboneKvCache::new(self.dims.residual_lm_layers, kv_dim, total_max_seq)
+        };
+        let mut rope_cos_buf = vec![0.0f32; self.dims.head_dim];
+        let mut rope_sin_buf = vec![0.0f32; self.dims.head_dim];
 
         let mut enc_seq = vec![0.0f32; (1 + p) * enc_h];
         let mut fsq_latent = vec![0.0f32; self.dims.fsq_latent_dim];
@@ -4310,17 +4361,38 @@ impl<'a> VoxCpm15Engine<'a> {
             }
         }
 
-        self.base_lm.forward_prefill_causal(
-            &self.backend,
-            pool,
-            &arena,
-            &self.rope,
-            &mut hidden,
-            prefill_len,
-            &mut base_kv,
-            &mut scratch,
-            cancel,
-        )?;
+        if let Some(ext_lm) = self.external_lm.as_ref() {
+            let mut step_out = vec![0.0f32; h];
+            for pos_idx in 0..prefill_len {
+                self.rope
+                    .fill_cos_sin_full(pos_idx, &mut rope_cos_buf, &mut rope_sin_buf);
+                ext_lm.step_base(
+                    &hidden[pos_idx * h..(pos_idx + 1) * h],
+                    pos_idx,
+                    &rope_cos_buf,
+                    &rope_sin_buf,
+                    cfg.perf_hint,
+                    &mut step_out,
+                    cancel,
+                )?;
+                hidden[pos_idx * h..(pos_idx + 1) * h].copy_from_slice(&step_out);
+            }
+        } else {
+            let base_lm = self.base_lm.as_ref().ok_or_else(|| {
+                TtsError::Internal("VoxCPM CPU base_lm missing while external_lm is None".into())
+            })?;
+            base_lm.forward_prefill_causal(
+                &self.backend,
+                pool,
+                &arena,
+                &self.rope,
+                &mut hidden,
+                prefill_len,
+                &mut base_kv,
+                &mut scratch,
+                cancel,
+            )?;
+        }
 
         // Apply FSQ ONLY on audio prompt positions (`text_prefill_len..prefill_len`), matching:
         // `enc_outputs = fsq_layer(enc_outputs) * feat_mask + enc_outputs * text_mask`
@@ -4366,17 +4438,36 @@ impl<'a> VoxCpm15Engine<'a> {
                 }
             }
         }
-        self.residual_lm.forward_prefill_causal(
-            &self.backend,
-            pool,
-            &arena,
-            &self.rope,
-            &mut hidden,
-            prefill_len,
-            &mut res_kv,
-            &mut scratch,
-            cancel,
-        )?;
+        if let Some(ext_lm) = self.external_lm.as_ref() {
+            let mut step_out = vec![0.0f32; h];
+            for pos_idx in 0..prefill_len {
+                ext_lm.step_res(
+                    &hidden[pos_idx * h..(pos_idx + 1) * h],
+                    pos_idx,
+                    cfg.perf_hint,
+                    &mut step_out,
+                    cancel,
+                )?;
+                hidden[pos_idx * h..(pos_idx + 1) * h].copy_from_slice(&step_out);
+            }
+        } else {
+            let residual_lm = self.residual_lm.as_ref().ok_or_else(|| {
+                TtsError::Internal(
+                    "VoxCPM CPU residual_lm missing while external_lm is None".into(),
+                )
+            })?;
+            residual_lm.forward_prefill_causal(
+                &self.backend,
+                pool,
+                &arena,
+                &self.rope,
+                &mut hidden,
+                prefill_len,
+                &mut res_kv,
+                &mut scratch,
+                cancel,
+            )?;
+        }
         let mut res_hidden = hidden[(prefill_len - 1) * h..prefill_len * h].to_vec();
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
 
@@ -4530,18 +4621,35 @@ impl<'a> VoxCpm15Engine<'a> {
 
             // 6. Advance base_lm -> FSQ -> residual_lm
             let t_lm = Instant::now();
-            self.base_lm.forward_step_causal(
-                &self.backend,
-                pool,
-                &arena,
-                &self.rope,
-                &curr_embed,
-                pos,
-                &mut base_kv,
-                &mut scratch,
-                &mut next_lm_raw,
-                cancel,
-            )?;
+            if let Some(ext_lm) = self.external_lm.as_ref() {
+                self.rope
+                    .fill_cos_sin_full(pos, &mut rope_cos_buf, &mut rope_sin_buf);
+                ext_lm.step_base(
+                    &curr_embed,
+                    pos,
+                    &rope_cos_buf,
+                    &rope_sin_buf,
+                    active_perf_hint,
+                    &mut next_lm_raw,
+                    cancel,
+                )?;
+            } else {
+                let base_lm = self.base_lm.as_ref().ok_or_else(|| {
+                    TtsError::Internal("VoxCPM CPU base_lm missing".into())
+                })?;
+                base_lm.forward_step_causal(
+                    &self.backend,
+                    pool,
+                    &arena,
+                    &self.rope,
+                    &curr_embed,
+                    pos,
+                    &mut base_kv,
+                    &mut scratch,
+                    &mut next_lm_raw,
+                    cancel,
+                )?;
+            }
             self.fsq_layer.forward_one(
                 &self.backend,
                 pool,
@@ -4560,18 +4668,25 @@ impl<'a> VoxCpm15Engine<'a> {
                     res_in[i] = lm_hidden[i] + curr_embed[i];
                 }
             }
-            self.residual_lm.forward_step_causal(
-                &self.backend,
-                pool,
-                &arena,
-                &self.rope,
-                &res_in,
-                pos,
-                &mut res_kv,
-                &mut scratch,
-                &mut next_res,
-                cancel,
-            )?;
+            if let Some(ext_lm) = self.external_lm.as_ref() {
+                ext_lm.step_res(&res_in, pos, active_perf_hint, &mut next_res, cancel)?;
+            } else {
+                let residual_lm = self.residual_lm.as_ref().ok_or_else(|| {
+                    TtsError::Internal("VoxCPM CPU residual_lm missing".into())
+                })?;
+                residual_lm.forward_step_causal(
+                    &self.backend,
+                    pool,
+                    &arena,
+                    &self.rope,
+                    &res_in,
+                    pos,
+                    &mut res_kv,
+                    &mut scratch,
+                    &mut next_res,
+                    cancel,
+                )?;
+            }
             res_hidden.copy_from_slice(&next_res);
             lm_ms += t_lm.elapsed().as_secs_f64() * 1000.0;
         }
@@ -5092,7 +5207,12 @@ impl<'a> VoxCpm15Engine<'a> {
                             }
                         }
 
-                        self.base_lm.forward_prefill_causal(
+                        let base_lm = self.base_lm.as_ref().ok_or_else(|| {
+                            TtsError::InvalidArgument(
+                                "batched VoxCPM requires CPU base_lm (disable FullHtpVox2)".into(),
+                            )
+                        })?;
+                        base_lm.forward_prefill_causal(
                             &self.backend,
                             &ar_pool,
                             &arena,
@@ -5155,7 +5275,13 @@ impl<'a> VoxCpm15Engine<'a> {
                             }
                         }
 
-                        self.residual_lm.forward_prefill_causal(
+                        let residual_lm = self.residual_lm.as_ref().ok_or_else(|| {
+                            TtsError::InvalidArgument(
+                                "batched VoxCPM requires CPU residual_lm (disable FullHtpVox2)"
+                                    .into(),
+                            )
+                        })?;
+                        residual_lm.forward_prefill_causal(
                             &self.backend,
                             &ar_pool,
                             &arena,
@@ -5524,7 +5650,12 @@ impl<'a> VoxCpm15Engine<'a> {
 
                         // 5. Batched LM step: base_lm -> FSQ -> fusion -> residual_lm
                         let t_lm = Instant::now();
-                        self.base_lm.decode_step_batch(
+                        let base_lm = self.base_lm.as_ref().ok_or_else(|| {
+                            TtsError::InvalidArgument(
+                                "batched VoxCPM requires CPU base_lm (disable FullHtpVox2)".into(),
+                            )
+                        })?;
+                        base_lm.decode_step_batch(
                             &self.backend,
                             pool,
                             &arena,
@@ -5566,7 +5697,13 @@ impl<'a> VoxCpm15Engine<'a> {
                                 res_in_batch[i] = next_lm_hidden[i] + curr_embeds[i];
                             }
                         }
-                        self.residual_lm.decode_step_batch(
+                        let residual_lm = self.residual_lm.as_ref().ok_or_else(|| {
+                            TtsError::InvalidArgument(
+                                "batched VoxCPM requires CPU residual_lm (disable FullHtpVox2)"
+                                    .into(),
+                            )
+                        })?;
+                        residual_lm.decode_step_batch(
                             &self.backend,
                             pool,
                             &arena,

@@ -27,15 +27,27 @@ pub enum ExecutionProfile {
     /// 100% built-in CPU KleidiAI (+ optional INT8 vocoder) fallback.
     #[default]
     CpuOnly,
-    /// v1 heterogeneous profile: CPU (LM + AudioVAE) + Qualcomm Hexagon HTP (LocDiT).
+    /// v1 heterogeneous profile: CPU (LM + AudioVAE) + Qualcomm Hexagon HTP (LocDiT + optional LocEnc).
     HybridHtpLocDiT { hexagon_arch: u16 },
+    /// v2 Full-NPU profile (Hexagon v73+/v79 native W4A16): HTP runs base_lm + res_lm + LocDiT + LocEnc;
+    /// CPU runs only scalar glue + single-core INT8 AudioVAE.
+    FullHtpVox2 { hexagon_arch: u16 },
 }
 
 impl ExecutionProfile {
     /// Returns true when `LocDiT` (`feat_decoder.*`) is offloaded to an external accelerator,
     /// enabling single-owner weight residency (CPU skips binding `feat_decoder.*`).
     pub const fn offloads_loc_dit(&self) -> bool {
-        matches!(self, Self::HybridHtpLocDiT { .. })
+        matches!(
+            self,
+            Self::HybridHtpLocDiT { .. } | Self::FullHtpVox2 { .. }
+        )
+    }
+
+    /// Returns true when `base_lm` and `residual_lm` are offloaded to an external accelerator,
+    /// enabling single-owner weight residency (CPU skips binding `base_lm.*` & `residual_lm.*`).
+    pub const fn offloads_lm(&self) -> bool {
+        matches!(self, Self::FullHtpVox2 { .. })
     }
 }
 
@@ -45,6 +57,9 @@ impl fmt::Display for ExecutionProfile {
             Self::CpuOnly => f.write_str("CpuOnly"),
             Self::HybridHtpLocDiT { hexagon_arch } => {
                 write!(f, "HybridHtpLocDiT(v{hexagon_arch})")
+            }
+            Self::FullHtpVox2 { hexagon_arch } => {
+                write!(f, "FullHtpVox2(v{hexagon_arch})")
             }
         }
     }
@@ -740,8 +755,190 @@ impl PatchEncoder for PluginPatchEncoder {
     }
 }
 
+/// Coarse-grained static-KV autoregressive LM accelerator (`base_lm` 28L + `residual_lm` 8L).
+///
+/// The accelerator owns persistent KV buffers internally (reset automatically at `pos == 0`),
+/// keeping cross-FFI I/O to 8 KB hidden vectors per step.
+pub trait LmBackboneAccel: Send + Sync {
+    fn backend_name(&self) -> &str;
+    fn max_seq(&self) -> usize;
+
+    fn step_base(
+        &self,
+        x_in: &[f32],
+        pos: usize,
+        cos_t: &[f32],
+        sin_t: &[f32],
+        perf_hint: PerfHint,
+        x_out: &mut [f32],
+        cancel: &CancelToken,
+    ) -> Result<(), TtsError>;
+
+    fn step_res(
+        &self,
+        x_in: &[f32],
+        pos: usize,
+        perf_hint: PerfHint,
+        x_out: &mut [f32],
+        cancel: &CancelToken,
+    ) -> Result<(), TtsError>;
+}
+
+/// Plugin-backed 3-shard W4A16 LM accelerator (`base_lm.p0` + `base_lm.p1` + `res_lm`).
+pub struct PluginLmBackbone {
+    base_p0: AccelSubgraphHandle,
+    base_p1: AccelSubgraphHandle,
+    res_lm: AccelSubgraphHandle,
+    info: AccelInfo,
+    max_seq: usize,
+    health: Arc<AccelBackendHealth>,
+}
+
+impl PluginLmBackbone {
+    pub const STATIC_MAX_SEQ: usize = 256;
+    pub const HIDDEN_DIM: usize = 2048;
+    pub const HEAD_DIM: usize = 128;
+
+    pub fn new(
+        base_p0: AccelSubgraphHandle,
+        base_p1: AccelSubgraphHandle,
+        res_lm: AccelSubgraphHandle,
+        health: Arc<AccelBackendHealth>,
+    ) -> Self {
+        let info = base_p0.info().clone();
+        Self {
+            base_p0,
+            base_p1,
+            res_lm,
+            info,
+            max_seq: Self::STATIC_MAX_SEQ,
+            health,
+        }
+    }
+}
+
+impl LmBackboneAccel for PluginLmBackbone {
+    fn backend_name(&self) -> &str {
+        &self.info.backend_name
+    }
+
+    fn max_seq(&self) -> usize {
+        self.max_seq
+    }
+
+    fn step_base(
+        &self,
+        x_in: &[f32],
+        pos: usize,
+        cos_t: &[f32],
+        sin_t: &[f32],
+        perf_hint: PerfHint,
+        x_out: &mut [f32],
+        cancel: &CancelToken,
+    ) -> Result<(), TtsError> {
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        if pos >= self.max_seq {
+            return Err(TtsError::InvalidArgument(format!(
+                "HTP base_lm pos={pos} exceeds static KV max_seq={}",
+                self.max_seq
+            )));
+        }
+        if x_in.len() != Self::HIDDEN_DIM
+            || x_out.len() != Self::HIDDEN_DIM
+            || cos_t.len() != Self::HEAD_DIM
+            || sin_t.len() != Self::HEAD_DIM
+        {
+            return Err(TtsError::InvalidArgument(
+                "HTP base_lm input/output tensor length mismatch".into(),
+            ));
+        }
+
+        let name_x_in = CStr::from_bytes_with_nul(b"x_in\0").expect("static NUL");
+        let name_cos = CStr::from_bytes_with_nul(b"cos_t\0").expect("static NUL");
+        let name_sin = CStr::from_bytes_with_nul(b"sin_t\0").expect("static NUL");
+        let name_x_out = CStr::from_bytes_with_nul(b"x_out\0").expect("static NUL");
+
+        let params = AccelRunParams::new(1, pos as u32, 1.0, false, perf_hint.to_abi());
+        let h_dim = Self::HIDDEN_DIM as u32;
+        let hd = Self::HEAD_DIM as u32;
+
+        self.health
+            .execute_guarded("BaseLM", &self.info.backend_name, cancel, || {
+                let mut h_mid = [0.0f32; Self::HIDDEN_DIM];
+                {
+                    let in0 = [
+                        TensorIn::new(name_x_in, x_in, 3, [1, 1, h_dim, 0]),
+                        TensorIn::new(name_cos, cos_t, 4, [1, 1, 1, hd]),
+                        TensorIn::new(name_sin, sin_t, 4, [1, 1, 1, hd]),
+                    ];
+                    let mut out0 = [TensorOut::new(name_x_out, &mut h_mid, 3, [1, 1, h_dim, 0])];
+                    self.base_p0
+                        .run(&params, &in0, &mut out0)
+                        .map_err(|e| e.to_string())?;
+                }
+                {
+                    let in1 = [
+                        TensorIn::new(name_x_in, &h_mid, 3, [1, 1, h_dim, 0]),
+                        TensorIn::new(name_cos, cos_t, 4, [1, 1, 1, hd]),
+                        TensorIn::new(name_sin, sin_t, 4, [1, 1, 1, hd]),
+                    ];
+                    let mut out1 = [TensorOut::new(name_x_out, x_out, 3, [1, 1, h_dim, 0])];
+                    self.base_p1
+                        .run(&params, &in1, &mut out1)
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(x_out.iter().all(|v| v.is_finite()))
+            })
+    }
+
+    fn step_res(
+        &self,
+        x_in: &[f32],
+        pos: usize,
+        perf_hint: PerfHint,
+        x_out: &mut [f32],
+        cancel: &CancelToken,
+    ) -> Result<(), TtsError> {
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        if pos >= self.max_seq {
+            return Err(TtsError::InvalidArgument(format!(
+                "HTP res_lm pos={pos} exceeds static KV max_seq={}",
+                self.max_seq
+            )));
+        }
+        if x_in.len() != Self::HIDDEN_DIM || x_out.len() != Self::HIDDEN_DIM {
+            return Err(TtsError::InvalidArgument(
+                "HTP res_lm input/output tensor length mismatch".into(),
+            ));
+        }
+
+        let name_x_in = CStr::from_bytes_with_nul(b"x_in\0").expect("static NUL");
+        let name_x_out = CStr::from_bytes_with_nul(b"x_out\0").expect("static NUL");
+
+        let params = AccelRunParams::new(1, pos as u32, 1.0, false, perf_hint.to_abi());
+        let h_dim = Self::HIDDEN_DIM as u32;
+
+        self.health
+            .execute_guarded("ResLM", &self.info.backend_name, cancel, || {
+                {
+                    let ins = [TensorIn::new(name_x_in, x_in, 3, [1, 1, h_dim, 0])];
+                    let mut outs = [TensorOut::new(name_x_out, x_out, 3, [1, 1, h_dim, 0])];
+                    self.res_lm
+                        .run(&params, &ins, &mut outs)
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(x_out.iter().all(|v| v.is_finite()))
+            })
+    }
+}
+
 /// Resolved bundle of optional HTP subgraph handles for VoxCPM (`LocDiT` + optional `LocEnc`,
-/// `B=1` + optional `B=4`), governed by the strictly closed `ExecutionProfile`.
+/// `B=1` + optional `B=4`, plus optional Full-NPU `base_lm`/`res_lm` on native-W4A16 Hexagon),
+/// governed by the strictly closed `ExecutionProfile`.
 #[derive(Default)]
 pub struct VoxCpmHtpBundle {
     pub profile: ExecutionProfile,
@@ -749,6 +946,7 @@ pub struct VoxCpmHtpBundle {
     pub loc_dit_b4: Option<Arc<dyn PatchDiffusionSolver>>,
     pub loc_enc_b1: Option<Arc<dyn PatchEncoder>>,
     pub loc_enc_b4: Option<Arc<dyn PatchEncoder>>,
+    pub lm_backbone: Option<Arc<dyn LmBackboneAccel>>,
     pub health: Arc<AccelBackendHealth>,
 }
 
@@ -900,12 +1098,58 @@ pub fn resolve_voxcpm_htp_bundle(
         None
     };
 
+    // Declarative Full-NPU LM offload: only on native-W4A16 Hexagon SoCs (v73/v75/v79/v81)
+    // when pure B=1 LocDiT + LocEnc are active and all 3 LM shards open cleanly.
+    let allow_htp_lm = std::env::var("VOICE_HTP_LM")
+        .map(|v| v.trim() != "0")
+        .unwrap_or(true);
+    let native_w4a16 = profile
+        .npu
+        .hexagon_capabilities()
+        .is_some_and(|c| c.native_w4a16);
+    let (ep, lm_backbone) = if is_v2 && !enable_batch4 && loc_enc_b1.is_some() && native_w4a16 && allow_htp_lm {
+        match (
+            AccelSubgraphHandle::open(Arc::clone(&lib), dir, cache_dir, model_fp, "voxcpm2.base_lm.p0"),
+            AccelSubgraphHandle::open(Arc::clone(&lib), dir, cache_dir, model_fp, "voxcpm2.base_lm.p1"),
+            AccelSubgraphHandle::open(Arc::clone(&lib), dir, cache_dir, model_fp, "voxcpm2.res_lm"),
+        ) {
+            (Ok(p0), Ok(p1), Ok(res)) => {
+                eprintln!(
+                    "[voice-hetero] Full-NPU VoxCPM2 active on Hexagon v{hal_arch} (base_lm.p0 + base_lm.p1 + res_lm + locdit.b1 + locenc.b1)"
+                );
+                let lm: Arc<dyn LmBackboneAccel> =
+                    Arc::new(PluginLmBackbone::new(p0, p1, res, Arc::clone(&health)));
+                (
+                    ExecutionProfile::FullHtpVox2 {
+                        hexagon_arch: hal_arch,
+                    },
+                    Some(lm),
+                )
+            }
+            (r0, r1, r2) => {
+                let first_err = r0
+                    .err()
+                    .or_else(|| r1.err())
+                    .or_else(|| r2.err())
+                    .map(|e| e.to_string())
+                    .unwrap_or_default();
+                eprintln!(
+                    "[voice-hetero] optional Full-NPU LM shards unavailable ({first_err}); staying on {ep}"
+                );
+                (ep, None)
+            }
+        }
+    } else {
+        (ep, None)
+    };
+
     VoxCpmHtpBundle {
         profile: ep,
         loc_dit_b1: Some(loc_dit_b1),
         loc_dit_b4,
         loc_enc_b1,
         loc_enc_b4,
+        lm_backbone,
         health,
     }
 }
@@ -950,11 +1194,18 @@ mod tests {
     fn execution_profile_offload_flag_and_display() {
         let cpu = ExecutionProfile::CpuOnly;
         assert!(!cpu.offloads_loc_dit());
+        assert!(!cpu.offloads_lm());
         assert_eq!(cpu.to_string(), "CpuOnly");
 
         let htp = ExecutionProfile::HybridHtpLocDiT { hexagon_arch: 69 };
         assert!(htp.offloads_loc_dit());
+        assert!(!htp.offloads_lm());
         assert_eq!(htp.to_string(), "HybridHtpLocDiT(v69)");
+
+        let full = ExecutionProfile::FullHtpVox2 { hexagon_arch: 79 };
+        assert!(full.offloads_loc_dit());
+        assert!(full.offloads_lm());
+        assert_eq!(full.to_string(), "FullHtpVox2(v79)");
     }
 
     #[test]
