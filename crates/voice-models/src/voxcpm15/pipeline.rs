@@ -35,6 +35,8 @@ pub struct VoxCpm15Pipeline {
     decoder_factory: Option<DecoderFactory<[f32]>>,
     prepared: Arc<std::sync::RwLock<Arc<PreparedVox>>>,
     htp_health: Arc<AccelBackendHealth>,
+    htp_perf_hint: PerfHint,
+    vocoder_precision: VocoderPrecision,
     thermal_status: Option<Arc<AtomicU8>>,
     shared: Arc<VoxCpmSharedCache>,
     profile: DeviceProfile,
@@ -61,10 +63,19 @@ impl VoxCpm15Pipeline {
         cache_dir: &Path,
         profile: DeviceProfile,
     ) -> Result<Self, TtsError> {
+        Self::load_with_config(source, cache_dir, profile, &ModelLoadConfig::default())
+    }
+
+    pub fn load_with_config(
+        source: &ModelSource,
+        cache_dir: &Path,
+        profile: DeviceProfile,
+        config: &ModelLoadConfig,
+    ) -> Result<Self, TtsError> {
         let t_open = Instant::now();
         let container = Arc::new(QttsContainer::open(source)?);
         let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
-        Self::from_container_with_open_ms(container, open_ms, cache_dir, profile)
+        Self::from_container_with_open_ms(container, open_ms, cache_dir, profile, config)
     }
 
     pub fn from_container(
@@ -72,7 +83,16 @@ impl VoxCpm15Pipeline {
         cache_dir: &Path,
         profile: DeviceProfile,
     ) -> Result<Self, TtsError> {
-        Self::from_container_with_open_ms(container, 0.0, cache_dir, profile)
+        Self::from_container_with_config(container, cache_dir, profile, &ModelLoadConfig::default())
+    }
+
+    pub fn from_container_with_config(
+        container: Arc<QttsContainer>,
+        cache_dir: &Path,
+        profile: DeviceProfile,
+        config: &ModelLoadConfig,
+    ) -> Result<Self, TtsError> {
+        Self::from_container_with_open_ms(container, 0.0, cache_dir, profile, config)
     }
 
     fn from_container_with_open_ms(
@@ -80,6 +100,7 @@ impl VoxCpm15Pipeline {
         open_ms: f64,
         cache_dir: &Path,
         profile: DeviceProfile,
+        config: &ModelLoadConfig,
     ) -> Result<Self, TtsError> {
         let t_repack = Instant::now();
         let repack = Arc::new(container.open_or_build_repack_cache(cache_dir, profile.isa_tier)?);
@@ -89,25 +110,22 @@ impl VoxCpm15Pipeline {
         // Eagerly parse 73K-vocab tokenizer ONCE and validate all tensors so broken bundles fail fast.
         let shared = Arc::new(VoxCpmSharedCache::from_qtts(&container)?);
 
-        // Opt-in pure B=1 HTP plugin path: check `VOICE_ACCEL_PLUGIN_DIR` first, then fall back
-        // to sibling `libvoice_plugin_qnn.so` discovery on Android (`dladdr`), strictly
-        // HAL-authoritative and defaulting cleanly to `CpuOnly` when absent or incompatible.
+        // Opt-in pure B=1 HTP plugin path: use explicit `config.htp.plugin_dir` when set, else
+        // auto-discover a sibling `libvoice_plugin_qnn.so` on Android (`dladdr`).
         let dims_preview = VoxCpm15Dims::from_qtts(&container)?;
-        let opt_in_plugin_dir = std::env::var("VOICE_ACCEL_PLUGIN_DIR")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .map(std::path::PathBuf::from)
-            .or_else(voice_hal::plugin_abi::discover_sibling_plugin_dir);
+        let vocoder_precision = config.vocoder_precision.unwrap_or(VocoderPrecision::Auto);
+        let mut htp_cfg = config.htp.clone();
+        if htp_cfg.plugin_dir.is_none() {
+            htp_cfg.plugin_dir = voice_hal::plugin_abi::discover_sibling_plugin_dir();
+        }
+        let htp_perf_hint = htp_cfg.initial_perf_hint;
         let htp_bundle = if dims_preview.is_v2 {
             resolve_voxcpm_htp_bundle(
                 &profile,
-                opt_in_plugin_dir.as_deref(),
                 cache_dir,
                 container.model_fingerprint,
                 true,
-                true,  // B=1 LocEnc offload
-                false, // Pure B=1 (no B=4 overhead)
+                &htp_cfg,
             )
         } else {
             VoxCpmHtpBundle::cpu_only()
@@ -115,7 +133,14 @@ impl VoxCpm15Pipeline {
         let htp_health = Arc::clone(&htp_bundle.health);
         let mut voices = container.voices();
         let prepared = PreparedVox::try_new((container, repack), |(model, cache)| {
-            VoxCpm15Engine::load_with_bundle(model, cache, profile.isa_tier, &shared, &htp_bundle)
+            VoxCpm15Engine::load_with_bundle_and_precision(
+                model,
+                cache,
+                profile.isa_tier,
+                &shared,
+                &htp_bundle,
+                vocoder_precision,
+            )
         })?;
         let dims = prepared.borrow_dependent().dims.clone();
         if voices.is_empty() {
@@ -142,6 +167,8 @@ impl VoxCpm15Pipeline {
             decoder_factory: None,
             prepared: Arc::new(std::sync::RwLock::new(Arc::new(prepared))),
             htp_health,
+            htp_perf_hint,
+            vocoder_precision,
             thermal_status: None,
             shared,
             profile,
@@ -186,6 +213,8 @@ impl VoicePipeline for VoxCpm15Pipeline {
         let decoder_factory = self.decoder_factory.clone();
         let prepared = Arc::clone(&self.prepared);
         let htp_health = Arc::clone(&self.htp_health);
+        let htp_perf_hint = self.htp_perf_hint;
+        let vocoder_precision = self.vocoder_precision;
         let shared = Arc::clone(&self.shared);
         let profile = self.profile.clone();
         let status = self
@@ -226,11 +255,13 @@ impl VoicePipeline for VoxCpm15Pipeline {
                             match PreparedVox::try_new(
                                 (Arc::clone(container), Arc::clone(repack)),
                                 |(model, cache)| {
-                                    VoxCpm15Engine::load_with_shared(
+                                    VoxCpm15Engine::load_with_bundle_and_precision(
                                         model,
                                         cache,
                                         profile.isa_tier,
                                         &shared,
+                                        &VoxCpmHtpBundle::cpu_only(),
+                                        vocoder_precision,
                                     )
                                 },
                             ) {
@@ -509,9 +540,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
                                 .cloned();
                         }
                         let perf_hint = if htp_offloaded && level() < ThermalLevel::Moderate {
-                            // Sustained audiobook playback prefers cool balanced NPU voltage rail;
-                            // still respects explicit VOICE_QNN_PERF overrides in the plugin.
-                            PerfHint::Balanced
+                            htp_perf_hint
                         } else {
                             PerfHint::from_thermal(level())
                         };

@@ -59,7 +59,7 @@ use crate::runtime::subgraph::{
     PatchDiffusionSolver, PatchEncodeInput, PatchEncoder, PatchSolveInput, PerfHint,
     VoxCpmHtpBundle,
 };
-use crate::runtime::INTER_SENTENCE_PAUSE_MS;
+use crate::runtime::{ModelLoadConfig, VocoderPrecision, INTER_SENTENCE_PAUSE_MS};
 use crate::text_frontend::split_sentences;
 use crate::{PcmStream, VoicePipeline};
 
@@ -82,15 +82,6 @@ const VOCODER_JOB_QUEUE_CAPACITY: usize = 32;
 // ============================================================================
 // 1. Configuration parsed from `.qtts` embedded `model_config`
 // ============================================================================
-
-#[inline]
-fn vae_int8_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| match std::env::var("VOICE_VAE_INT8") {
-        Ok(v) => !matches!(v.trim(), "0" | "false" | "FALSE" | "off" | "OFF"),
-        Err(_) => has_arm_i8mm_w8a8(),
-    })
-}
 
 #[derive(Debug, Clone)]
 pub struct VoxCpm15Dims {
@@ -2392,7 +2383,7 @@ struct PointwiseConv1d<'a> {
 }
 
 impl<'a> PointwiseConv1d<'a> {
-    fn load(container: &'a QttsContainer, prefix: &str) -> Result<Self, TtsError> {
+    fn load(container: &'a QttsContainer, prefix: &str, use_int8: bool) -> Result<Self, TtsError> {
         let weight = FloatWeightView::from_qtts(container, &format!("{prefix}.weight"))?;
         let bias = container.tensor_f32_vec(&format!("{prefix}.bias"))?;
         if weight.ndim != 3 || weight.shape[2] != 1 || weight.shape[0] != bias.len() {
@@ -2404,7 +2395,7 @@ impl<'a> PointwiseConv1d<'a> {
         }
         let c_out = weight.shape[0];
         let c_in = weight.shape[1];
-        let packed_i8 = if vae_int8_enabled() && c_out >= 32 && c_out % 8 == 0 && c_in % 16 == 0 {
+        let packed_i8 = if use_int8 && c_out >= 32 && c_out % 8 == 0 && c_in % 16 == 0 {
             weight
                 .as_f16_slice()
                 .map(|w_f16| pack_f16_matrix_to_i8_smmla(w_f16, c_out, c_in))
@@ -2529,8 +2520,9 @@ impl<'a> CausalTransConv1d<'a> {
         kernel: usize,
         c_out: usize,
         c_in: usize,
+        use_int8: bool,
     ) -> Option<(Vec<i8>, Vec<f32>)> {
-        if !vae_int8_enabled() || c_out < 32 || !c_out.is_multiple_of(8) || !c_in.is_multiple_of(16) {
+        if !use_int8 || c_out < 32 || !c_out.is_multiple_of(8) || !c_in.is_multiple_of(16) {
             return None;
         }
         let tap_elems = c_out * c_in;
@@ -2548,7 +2540,12 @@ impl<'a> CausalTransConv1d<'a> {
         Some((all_b, all_sc))
     }
 
-    fn load(container: &'a QttsContainer, prefix: &str, stride: usize) -> Result<Self, TtsError> {
+    fn load(
+        container: &'a QttsContainer,
+        prefix: &str,
+        stride: usize,
+        use_int8: bool,
+    ) -> Result<Self, TtsError> {
         let bias = container.tensor_f32_vec(&format!("{prefix}.bias"))?;
         let taps_name = format!("{prefix}.weight_taps");
         if container.tensor_bytes(&taps_name).is_some() {
@@ -2572,7 +2569,7 @@ impl<'a> CausalTransConv1d<'a> {
                     taps_view.dtype
                 )));
             };
-            let taps_i8 = Self::pack_taps_i8_if_enabled(mmap_f16, kernel, c_out, c_in);
+            let taps_i8 = Self::pack_taps_i8_if_enabled(mmap_f16, kernel, c_out, c_in, use_int8);
             return Ok(Self {
                 weight: None,
                 taps_mmap_f16: Some(mmap_f16),
@@ -2611,7 +2608,7 @@ impl<'a> CausalTransConv1d<'a> {
         });
         let taps_i8 = taps_f16
             .as_deref()
-            .and_then(|t| Self::pack_taps_i8_if_enabled(t, kernel, c_out, c_in));
+            .and_then(|t| Self::pack_taps_i8_if_enabled(t, kernel, c_out, c_in, use_int8));
         Ok(Self {
             c_in,
             c_out,
@@ -3065,9 +3062,18 @@ pub struct AudioVaeDecoder<'a> {
 
 impl<'a> AudioVaeDecoder<'a> {
     pub fn load(container: &'a QttsContainer, dims: &VoxCpm15Dims) -> Result<Self, TtsError> {
+        Self::load_with_precision(container, dims, VocoderPrecision::Auto)
+    }
+
+    pub fn load_with_precision(
+        container: &'a QttsContainer,
+        dims: &VoxCpm15Dims,
+        precision: VocoderPrecision,
+    ) -> Result<Self, TtsError> {
+        let use_int8 = precision.use_int8(has_arm_i8mm_w8a8());
         let root = "audio_vae.decoder.model";
         let init_dw = DepthwiseConv1d::load(container, &format!("{root}.0"), 1)?;
-        let init_pw = PointwiseConv1d::load(container, &format!("{root}.1"))?;
+        let init_pw = PointwiseConv1d::load(container, &format!("{root}.1"), use_int8)?;
 
         if init_dw.channels != dims.feat_dim
             || init_pw.c_in != init_dw.channels
@@ -3114,7 +3120,8 @@ impl<'a> AudioVaeDecoder<'a> {
                 None
             };
             let act = Snake1dParams::load(container, &format!("{bp}.0.alpha"))?;
-            let transconv = CausalTransConv1d::load(container, &format!("{bp}.1"), stride)?;
+            let transconv =
+                CausalTransConv1d::load(container, &format!("{bp}.1"), stride, use_int8)?;
             let mut res_units = Vec::with_capacity(RESUNIT_DILATIONS.len());
             for (r_idx, &dil) in RESUNIT_DILATIONS.iter().enumerate() {
                 let rp = format!("{bp}.{}.block", 2 + r_idx);
@@ -3122,7 +3129,7 @@ impl<'a> AudioVaeDecoder<'a> {
                     act1: Snake1dParams::load(container, &format!("{rp}.0.alpha"))?,
                     dw_conv: DepthwiseConv1d::load(container, &format!("{rp}.1"), dil)?,
                     act2: Snake1dParams::load(container, &format!("{rp}.2.alpha"))?,
-                    pw_conv: PointwiseConv1d::load(container, &format!("{rp}.3"))?,
+                    pw_conv: PointwiseConv1d::load(container, &format!("{rp}.3"), use_int8)?,
                 });
             }
             let out = transconv.c_out;
@@ -3762,6 +3769,24 @@ impl<'a> VoxCpm15Engine<'a> {
         shared: &VoxCpmSharedCache,
         bundle: &VoxCpmHtpBundle,
     ) -> Result<Self, TtsError> {
+        Self::load_with_bundle_and_precision(
+            container,
+            repack,
+            isa,
+            shared,
+            bundle,
+            VocoderPrecision::Auto,
+        )
+    }
+
+    pub fn load_with_bundle_and_precision(
+        container: &'a QttsContainer,
+        repack: &'a RepackCache,
+        isa: IsaTier,
+        shared: &VoxCpmSharedCache,
+        bundle: &VoxCpmHtpBundle,
+        vocoder_precision: VocoderPrecision,
+    ) -> Result<Self, TtsError> {
         let dims = VoxCpm15Dims::from_qtts(container)?;
         let tokenizer = Arc::clone(&shared.tokenizer);
         let backend = KleidiCpuBackend::new(isa);
@@ -3859,7 +3884,7 @@ impl<'a> VoxCpm15Engine<'a> {
                 "inconsistent VoxCPM feature, FSQ or stop projection".into(),
             ));
         }
-        let audio_vae = AudioVaeDecoder::load(container, &dims)?;
+        let audio_vae = AudioVaeDecoder::load_with_precision(container, &dims, vocoder_precision)?;
 
         Ok(Self {
             execution_profile: bundle.profile,

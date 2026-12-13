@@ -241,10 +241,10 @@ impl Qwen3TtsPipeline {
         cache_dir: &Path,
         profile: DeviceProfile,
     ) -> Result<Self, TtsError> {
-        Self::load_with_precision(source, cache_dir, profile, Code2WavPrecision::from_env())
+        Self::load_with_precision(source, cache_dir, profile, Code2WavPrecision::Fp16)
     }
 
-    /// Bind a per-model convolution policy without changing process-wide defaults.
+    /// Bind a per-model convolution policy explicitly without process-global environment variables.
     pub fn load_with_precision(
         source: &ModelSource,
         cache_dir: &Path,
@@ -257,15 +257,29 @@ impl Qwen3TtsPipeline {
         Self::from_container_with_open_ms(container, open_ms, cache_dir, profile, precision)
     }
 
-    /// Initialize `Qwen3TtsPipeline` from an already-opened `QttsContainer` (used by dynamic arch dispatch).
+    /// Initialize `Qwen3TtsPipeline` from an already-opened `QttsContainer` (default FP16 vocoder).
     pub fn from_container(
         container: Arc<QttsContainer>,
         cache_dir: &Path,
         profile: DeviceProfile,
     ) -> Result<Self, TtsError> {
-        Self::from_container_with_open_ms(
-            container, 0.0, cache_dir, profile, Code2WavPrecision::from_env(),
+        Self::from_container_with_config(
+            container,
+            cache_dir,
+            profile,
+            &crate::runtime::ModelLoadConfig::default(),
         )
+    }
+
+    /// Initialize `Qwen3TtsPipeline` from an already-opened `QttsContainer` with explicit config.
+    pub fn from_container_with_config(
+        container: Arc<QttsContainer>,
+        cache_dir: &Path,
+        profile: DeviceProfile,
+        config: &crate::runtime::ModelLoadConfig,
+    ) -> Result<Self, TtsError> {
+        let precision = config.vocoder_precision.unwrap_or(Code2WavPrecision::Fp16);
+        Self::from_container_with_open_ms(container, 0.0, cache_dir, profile, precision)
     }
 
     fn from_container_with_open_ms(

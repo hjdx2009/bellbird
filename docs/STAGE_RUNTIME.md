@@ -67,13 +67,13 @@ let pipeline = Qwen3TtsPipeline::load_with_precision(
 )?;
 ```
 
-直接使用声码器时可调用 `Code2WavTapCache::open_with_precision`。原来的加载接口仍兼容进程环境变量 `VOICE_C2W_INT8`，取值 `auto`、`1`、`true` 或 `on` 选择 Auto，未设置或其他取值选择 FP16。仅在第一次使用环境变量入口时读取，CLI 对照应使用不同进程。显式策略优先于环境变量。
+直接使用声码器时可调用 `Code2WavTapCache::open_with_precision`，或经由统一的 `ModelLoadConfig { vocoder_precision, htp }` 传入 `Qwen3TtsPipeline::from_container_with_config` / `VoxCpm15Pipeline::from_container_with_config`（不依赖进程级环境变量或 `OnceLock`）。
 
 [缓存和精度策略](../crates/voice-models/src/code2wav/cache.rs) 负责张量筛选、文件布局与发布，兼容原有 v1 缓存。[预打包卷积](../crates/voice-models/src/code2wav/packed.rs) 负责整段与流式共用的卷积位置和历史索引。W8A8 按输出通道和卷积位置量化权重，按行量化激活。Talker、Code Predictor 和 PCM 输出格式不变。
 
 ```sh
-VOICE_C2W_INT8=0 ./voice-cli bench-stage --stage code2wav --qtts "$QWEN" --repack-dir ./cache --frames 12 --threads 4 --warmup 2 --rounds 10
-VOICE_C2W_INT8=1 ./voice-cli bench-stage --stage code2wav --qtts "$QWEN" --repack-dir ./cache --frames 12 --threads 4 --warmup 2 --rounds 10
+./voice-cli bench-stage --stage code2wav --qtts "$QWEN" --repack-dir ./cache --vocoder-precision fp16 --frames 12 --threads 4 --warmup 2 --rounds 10
+./voice-cli bench-stage --stage code2wav --qtts "$QWEN" --repack-dir ./cache --vocoder-precision auto --frames 12 --threads 4 --warmup 2 --rounds 10
 ```
 
 检查 JSON 中的 `threads` 和 `int8_tensors`。后者是实际可用的 INT8 卷积权重张量数。未指定缓存目录、设备不支持、开关关闭或可选缓存构建失败时为 0。启用时仍需原 FP16 缓存，另建独立的 `*_c2w_i8p_v1.bin` 文件。关闭开关不会删除已有文件。若可选缓存无法打开或建立，仍可使用原 FP16 路径，开启 `VOICE_PROFILE=1` 可以看到 `i8_cache_error=1` 记录。

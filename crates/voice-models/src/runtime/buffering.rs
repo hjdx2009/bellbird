@@ -81,14 +81,9 @@ impl Buffering {
     }
 
     pub(crate) fn immediate() -> Self {
-        let seconds = std::env::var("VOICE_PCM_BUDGET_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(3)
-            .clamp(3, 60);
         Self {
             startup: Duration::ZERO,
-            capacity: Duration::from_secs(seconds),
+            capacity: Duration::from_secs(3),
             policy: Box::new(FixedBudget),
         }
     }

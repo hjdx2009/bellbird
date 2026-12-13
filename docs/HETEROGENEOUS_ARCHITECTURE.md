@@ -204,19 +204,28 @@ impl ExecutionProfile {
 插件是独立动态库（如 `libvoice_plugin_qnn.so`），与核心引擎之间**不共享 Rust ABI、不共享 Allocator、不跨边界抛异常**，只暴露 6 个稳定 C 符号：
 
 ```c
-// voice_accel_plugin.h (v1, 内部协议，不对 App 暴露)
-#define VOICE_ACCEL_ABI_VERSION 1u
+// voice_accel_plugin.h (v2, 内部协议，不对 App 暴露；详见 crates/voice-hal/include/voice_accel_plugin.h)
+#define VOICE_ACCEL_ABI_VERSION 2u
 
 typedef struct {
     uint32_t abi_version;
     uint32_t max_batch;
-    uint32_t flags;             // bit0: supports_balanced, bit1: supports_zero_copy
-    char     backend_name[32];  // e.g. "qnn-htp-v69"
+    uint32_t flags;             // bit0: supports_balanced, bit1: supports_zero_copy, bit2: prepare
+    uint16_t hexagon_arch;      // 0 if non-Qualcomm; e.g. 69, 73, 75, 79, 81
+    uint16_t reserved;
+    char     backend_name[32];  // e.g. "qnn-htp-v79"
 } VoiceAccelInfo;
 
 typedef struct {
+    uint32_t abi_version;       // must equal VOICE_ACCEL_ABI_VERSION
+    uint16_t target_arch;       // HAL-authoritative Hexagon arch (zero env vars)
+    uint16_t reserved;
+    uint32_t initial_perf_hint; // VOICE_PERF_* used when opening the session
+} VoiceAccelOpenConfig;
+
+typedef struct {
     const char* name;
-    const float* data;          // v1 宿主只读切片
+    const float* data;
     uint32_t rank;
     uint32_t dims[4];
 } VoiceTensorIn;
@@ -228,24 +237,35 @@ typedef struct {
     uint32_t dims[4];
 } VoiceTensorOut;
 
-// 1. 查询协议版本与硬件能力（无副作用、失败返回非 0）
-int32_t voice_accel_probe(const char* runtime_dir, VoiceAccelInfo* out_info);
+typedef struct {
+    uint32_t batch_size;
+    uint32_t steps;             // diffusion steps (LocDiT); 0 for non-diffusion subgraphs
+    float    cfg_scale;
+    uint32_t use_cfg_zero_star; // 0 or 1
+    uint32_t perf_hint;         // 0=Burst, 1=Sustained, 2=Balanced, 3=Eco
+    uint32_t seq_pos;           // autoregressive KV sequence position (LM shards)
+    uint32_t reserved[2];
+} VoiceAccelRunParams;
 
-// 2. 打开已编译/缓存的静态子图会话（绑定模型 16B 指纹 + 子图 ID + cache_dir）
+// 1. 查询协议版本与硬件能力（显式传 HAL target_arch，无副作用、失败返回非 0）
+int32_t voice_accel_probe(const char* runtime_dir, uint16_t target_arch, VoiceAccelInfo* out_info);
+
+// 2. 打开已编译/缓存的静态子图会话（绑定模型 16B 指纹 + 子图 ID + 显式配置）
 int32_t voice_accel_open(
     const char* runtime_dir,
     const char* cache_dir,
     const uint8_t model_fp[16],
-    const char* subgraph_id,    // e.g. "voxcpm2.locdit.b1" | "voxcpm2.locdit.b4"
+    const char* subgraph_id,    // e.g. "voxcpm2.locdit.b1" | "voxcpm2.base_lm.p0"
+    const VoiceAccelOpenConfig* config,
     void** out_handle
 );
 
 // 3. 同步执行一次静态子图（返回前设备计算必须完结）
 int32_t voice_accel_run(
     void* handle,
+    const VoiceAccelRunParams* params,
     const VoiceTensorIn* inputs,   uint32_t n_in,
-    const VoiceTensorOut* outputs, uint32_t n_out,
-    uint32_t perf_hint             // 0=Burst, 1=Sustained, 2=Balanced, 3=Eco
+    const VoiceTensorOut* outputs, uint32_t n_out
 );
 
 // 4. 释放会话与设备内存

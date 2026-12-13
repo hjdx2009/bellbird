@@ -31,7 +31,9 @@ use voice_models::qwen3_tts::{
     resolve_voice_and_language, split_balanced_sentences, synthesize_paragraph_f32,
     ParagraphSynthOptions, Qwen3TtsPipeline, INTER_SENTENCE_PAUSE_MS,
 };
-use voice_models::runtime::subgraph::{resolve_voxcpm_htp_bundle, PerfHint};
+use voice_models::runtime::buffering::{Buffering, FixedBudget};
+use voice_models::runtime::subgraph::{resolve_voxcpm_htp_bundle, HtpOffloadConfig, PerfHint};
+use voice_models::runtime::{ModelLoadConfig, VocoderPrecision};
 use voice_models::voxcpm15::{
     VoxCpm15Dims, VoxCpm15Engine, VoxCpm15Pipeline, VoxCpmGenerateConfig, VoxCpmSharedCache,
 };
@@ -173,6 +175,25 @@ fn parse_usize_flag(args: &[String], flag: &str, default: usize) -> usize {
         }
     }
     default
+}
+
+fn parse_vocoder_precision_flag(args: &[String]) -> Option<VocoderPrecision> {
+    parse_string_flag(args, "--vocoder-precision").map(|raw| {
+        VocoderPrecision::parse(&raw).unwrap_or_else(|err| {
+            eprintln!("Invalid --vocoder-precision: {err}");
+            std::process::exit(2);
+        })
+    })
+}
+
+fn parse_htp_perf_flag(args: &[String], default: PerfHint) -> PerfHint {
+    match parse_string_flag(args, "--htp-perf") {
+        Some(raw) => PerfHint::from_str_name(&raw).unwrap_or_else(|| {
+            eprintln!("Invalid --htp-perf `{raw}` (expected burst|sustained|balanced|eco)");
+            std::process::exit(2);
+        }),
+        None => default,
+    }
 }
 
 fn run_bench_cp(args: &[String]) {
@@ -601,13 +622,9 @@ fn run_synth(args: &[String]) {
     let voc_threads_override = parse_optional_usize_flag(args, "--vocoder-threads");
     let pause_ms = parse_usize_flag(args, "--pause-ms", INTER_SENTENCE_PAUSE_MS);
     let plugin_dir = parse_string_flag(args, "--plugin-dir").map(PathBuf::from);
-    let htp_perf = match parse_string_flag(args, "--htp-perf") {
-        Some(raw) => PerfHint::from_str_name(&raw).unwrap_or_else(|| {
-            eprintln!("Invalid --htp-perf `{raw}` (expected burst|sustained|balanced|eco)");
-            std::process::exit(2);
-        }),
-        None => PerfHint::Sustained,
-    };
+    let htp_perf = parse_htp_perf_flag(args, PerfHint::Sustained);
+    let vocoder_precision = parse_vocoder_precision_flag(args);
+    let enable_lm = !has_flag(args, "--no-htp-lm");
 
     let profile = DeviceProfile::probe();
     print_profile(&profile);
@@ -637,23 +654,29 @@ fn run_synth(args: &[String]) {
 
         let t_bind = Instant::now();
         let dims_preview = VoxCpm15Dims::from_qtts(&container).expect("parse VoxCPM dims");
+        let htp_cfg = HtpOffloadConfig {
+            plugin_dir: plugin_dir.clone(),
+            enable_locenc,
+            enable_batch4: false,
+            enable_lm,
+            initial_perf_hint: htp_perf,
+        };
         let htp_bundle = resolve_voxcpm_htp_bundle(
             &profile,
-            plugin_dir.as_deref(),
             &repack_dir,
             container.model_fingerprint,
             dims_preview.is_v2,
-            enable_locenc,
-            false,
+            &htp_cfg,
         );
         let exec_profile = htp_bundle.profile;
         let shared = VoxCpmSharedCache::from_qtts(&container).expect("load VoxCpmSharedCache");
-        let vox = VoxCpm15Engine::load_with_bundle(
+        let vox = VoxCpm15Engine::load_with_bundle_and_precision(
             &container,
             &repack,
             profile.isa_tier,
             &shared,
             &htp_bundle,
+            vocoder_precision.unwrap_or(VocoderPrecision::Auto),
         )
         .expect("load VoxCpm15Engine");
         let bind_ms = t_bind.elapsed().as_secs_f64() * 1000.0;
@@ -746,8 +769,12 @@ fn run_synth(args: &[String]) {
 
     let ar_engine =
         Qwen3ArEngine::load(&container, &repack, profile.isa_tier).expect("load Qwen3ArEngine");
-    let c2w_taps = Code2WavTapCache::open_or_build(&container, Path::new(&repack_dir))
-        .expect("open/build Code2WavTapCache");
+    let c2w_taps = Code2WavTapCache::open_with_precision(
+        &container,
+        Path::new(&repack_dir),
+        vocoder_precision.unwrap_or(VocoderPrecision::Fp16),
+    )
+    .expect("open/build Code2WavTapCache");
     let c2w = Code2WavDecoder::load_with_tap_cache(&container, Some(&c2w_taps))
         .expect("load Code2WavDecoder");
 
@@ -957,6 +984,7 @@ fn run_bench_paragraph(args: &[String]) {
     let ar_batch_threads_override = parse_optional_usize_flag(args, "--batch-threads");
     let voc_threads_override = parse_optional_usize_flag(args, "--vocoder-threads");
     let pause_ms = parse_usize_flag(args, "--pause-ms", INTER_SENTENCE_PAUSE_MS);
+    let vocoder_precision = parse_vocoder_precision_flag(args);
 
     let profile = DeviceProfile::probe();
     print_profile(&profile);
@@ -980,8 +1008,12 @@ fn run_bench_paragraph(args: &[String]) {
 
     let ar_engine =
         Qwen3ArEngine::load(&container, &repack, profile.isa_tier).expect("load Qwen3ArEngine");
-    let c2w_taps = Code2WavTapCache::open_or_build(&container, Path::new(&repack_dir))
-        .expect("open/build Code2WavTapCache");
+    let c2w_taps = Code2WavTapCache::open_with_precision(
+        &container,
+        Path::new(&repack_dir),
+        vocoder_precision.unwrap_or(VocoderPrecision::Fp16),
+    )
+    .expect("open/build Code2WavTapCache");
     let c2w = Code2WavDecoder::load_with_tap_cache(&container, Some(&c2w_taps))
         .expect("load Code2WavDecoder");
 
@@ -1213,8 +1245,16 @@ fn run_stress(args: &[String]) {
 
     let out_sr: u32 = match container.arch() {
         ModelArch::VoxCpm15 => {
-            let vox = VoxCpm15Engine::load(&container, &repack, profile.isa_tier)
-                .expect("load VoxCpm15Engine");
+            let shared = VoxCpmSharedCache::from_qtts(&container).expect("load VoxCpmSharedCache");
+            let vox = VoxCpm15Engine::load_with_bundle_and_precision(
+                &container,
+                &repack,
+                profile.isa_tier,
+                &shared,
+                &voice_models::runtime::subgraph::VoxCpmHtpBundle::cpu_only(),
+                parse_vocoder_precision_flag(args).unwrap_or(VocoderPrecision::Auto),
+            )
+            .expect("load VoxCpm15Engine");
             let sr = vox.dims.sample_rate;
             for p_idx in 0..total_paras {
                 let text = STRESS_NOVEL_PARAGRAPHS[p_idx % STRESS_NOVEL_PARAGRAPHS.len()];
@@ -1277,10 +1317,15 @@ fn run_stress(args: &[String]) {
             sr
         }
         ModelArch::Qwen3Tts => {
+            let vocoder_precision = parse_vocoder_precision_flag(args);
             let ar_engine =
                 Qwen3ArEngine::load(&container, &repack, profile.isa_tier).expect("load Qwen3ArEngine");
-            let c2w_taps = Code2WavTapCache::open_or_build(&container, Path::new(&repack_dir))
-                .expect("open/build Code2WavTapCache");
+            let c2w_taps = Code2WavTapCache::open_with_precision(
+                &container,
+                Path::new(&repack_dir),
+                vocoder_precision.unwrap_or(VocoderPrecision::Fp16),
+            )
+            .expect("open/build Code2WavTapCache");
             let c2w = Code2WavDecoder::load_with_tap_cache(&container, Some(&c2w_taps))
                 .expect("load Code2WavDecoder");
             let (resolved_spk, auto_lang) =
@@ -1406,6 +1451,17 @@ fn run_stream_sim(args: &[String]) {
         .clamp(0.5, 2.5);
     let rounds = parse_usize_flag(args, "--rounds", 1).max(1);
     let out_wav = parse_string_flag(args, "--out").map(PathBuf::from);
+    let pcm_budget_secs = parse_optional_usize_flag(args, "--pcm-budget-secs");
+    let load_cfg = ModelLoadConfig {
+        vocoder_precision: parse_vocoder_precision_flag(args),
+        htp: HtpOffloadConfig {
+            plugin_dir: parse_string_flag(args, "--plugin-dir").map(PathBuf::from),
+            enable_locenc: !has_flag(args, "--no-locenc-htp"),
+            enable_batch4: false,
+            enable_lm: !has_flag(args, "--no-htp-lm"),
+            initial_perf_hint: parse_htp_perf_flag(args, PerfHint::Balanced),
+        },
+    };
 
     let t_init = Instant::now();
     let profile = DeviceProfile::probe();
@@ -1415,11 +1471,11 @@ fn run_stream_sim(args: &[String]) {
     let cache_path = Path::new(&repack_dir);
     let pipeline: Box<dyn VoicePipeline> = match container.arch() {
         ModelArch::Qwen3Tts => Box::new(
-            Qwen3TtsPipeline::from_container(container, cache_path, profile)
+            Qwen3TtsPipeline::from_container_with_config(container, cache_path, profile, &load_cfg)
                 .expect("init Qwen3TtsPipeline"),
         ),
         ModelArch::VoxCpm15 => Box::new(
-            VoxCpm15Pipeline::from_container(container, cache_path, profile)
+            VoxCpm15Pipeline::from_container_with_config(container, cache_path, profile, &load_cfg)
                 .expect("init VoxCpm15Pipeline"),
         ),
         ModelArch::Unknown(other) => {
@@ -1472,6 +1528,19 @@ fn run_stream_sim(args: &[String]) {
                 ThermalLevel::None,
             )
             .expect("synthesize_stream");
+        if let Some(secs) = pcm_budget_secs {
+            let clamped = (secs as u64).clamp(3, 60);
+            stream
+                .configure_buffering(
+                    Buffering::new(
+                        std::time::Duration::ZERO,
+                        std::time::Duration::from_secs(clamped),
+                        FixedBudget,
+                    )
+                    .expect("valid PCM budget"),
+                )
+                .expect("configure stream buffering");
+        }
 
         let mut buf = vec![0u8; 9600]; // Exact 200ms DirectByteBuffer chunk size from Bellbird!
         let mut ttfa_ms: Option<f64> = None;
@@ -1571,14 +1640,10 @@ fn run_bench_vox2_batch(args: &[String]) {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp/qtts_repack"));
     let plugin_dir = parse_string_flag(args, "--plugin-dir").map(PathBuf::from);
-    let htp_perf = match parse_string_flag(args, "--htp-perf") {
-        Some(raw) => PerfHint::from_str_name(&raw).unwrap_or_else(|| {
-            eprintln!("Invalid --htp-perf `{raw}` (expected burst|sustained|balanced|eco)");
-            std::process::exit(2);
-        }),
-        None => PerfHint::Sustained,
-    };
+    let htp_perf = parse_htp_perf_flag(args, PerfHint::Sustained);
+    let vocoder_precision = parse_vocoder_precision_flag(args);
     let enable_locenc = !has_flag(args, "--no-locenc-htp");
+    let enable_lm = !has_flag(args, "--no-htp-lm");
     let batch_size = parse_usize_flag(args, "--batch-size", 4).clamp(1, 4);
     let timesteps = parse_usize_flag(args, "--timesteps", 6);
     let cfg_value = parse_string_flag(args, "--cfg")
@@ -1625,22 +1690,28 @@ fn run_bench_vox2_batch(args: &[String]) {
 
     let t_bind = Instant::now();
     let dims_preview = VoxCpm15Dims::from_qtts(&container).expect("parse VoxCPM dims");
+    let htp_cfg = HtpOffloadConfig {
+        plugin_dir,
+        enable_locenc,
+        enable_batch4: batch_size > 1,
+        enable_lm,
+        initial_perf_hint: htp_perf,
+    };
     let htp_bundle = resolve_voxcpm_htp_bundle(
         &profile,
-        plugin_dir.as_deref(),
         &repack_dir,
         container.model_fingerprint,
         dims_preview.is_v2,
-        enable_locenc,
-        batch_size > 1,
+        &htp_cfg,
     );
     let shared = VoxCpmSharedCache::from_qtts(&container).expect("load VoxCpmSharedCache");
-    let vox = VoxCpm15Engine::load_with_bundle(
+    let vox = VoxCpm15Engine::load_with_bundle_and_precision(
         &container,
         &repack,
         profile.isa_tier,
         &shared,
         &htp_bundle,
+        vocoder_precision.unwrap_or(VocoderPrecision::Auto),
     )
     .expect("load VoxCpm15Engine");
     let bind_ms = t_bind.elapsed().as_secs_f64() * 1000.0;

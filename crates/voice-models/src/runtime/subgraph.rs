@@ -9,7 +9,7 @@
 //!   is unavailable.
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -768,7 +768,7 @@ impl LmBackboneAccel for PluginLmBackbone {
             ));
         }
 
-        let params = AccelRunParams::new(1, pos as u32, 1.0, false, perf_hint.to_abi());
+        let params = AccelRunParams::for_lm_step(pos as u32, perf_hint.to_abi());
         let h_dim = Self::HIDDEN_DIM as u32;
         let hd = Self::HEAD_DIM as u32;
 
@@ -824,7 +824,7 @@ impl LmBackboneAccel for PluginLmBackbone {
             ));
         }
 
-        let params = AccelRunParams::new(1, pos as u32, 1.0, false, perf_hint.to_abi());
+        let params = AccelRunParams::for_lm_step(pos as u32, perf_hint.to_abi());
         let h_dim = Self::HIDDEN_DIM as u32;
 
         self.health
@@ -861,18 +861,45 @@ impl VoxCpmHtpBundle {
     }
 }
 
+/// Explicit configuration for resolving optional Qualcomm Hexagon HTP subgraphs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HtpOffloadConfig {
+    /// Directory containing `libvoice_plugin_qnn.so` (`None` uses Android sibling auto-discovery
+    /// in pipelines, or stays `CpuOnly` in standalone resolution).
+    pub plugin_dir: Option<PathBuf>,
+    /// Offload 12-layer `LocEnc` (`feat_encoder` + `enc_to_lm_proj`) when available.
+    pub enable_locenc: bool,
+    /// Also open `B=4` batched HTP subgraphs (used by batched CLI benchmarks).
+    pub enable_batch4: bool,
+    /// Offload Full-NPU `base_lm` + `res_lm` shards on native-W4A16 Hexagon SoCs (v73+).
+    pub enable_lm: bool,
+    /// Initial HTP performance hint used when opening QNN sessions.
+    pub initial_perf_hint: PerfHint,
+}
+
+impl Default for HtpOffloadConfig {
+    fn default() -> Self {
+        Self {
+            plugin_dir: None,
+            enable_locenc: true,
+            enable_batch4: false,
+            enable_lm: true,
+            initial_perf_hint: PerfHint::Balanced,
+        }
+    }
+}
+
 /// Resolve optional HTP subgraph handles for VoxCPM (`locdit.b1`, plus optional `locdit.b4`,
-/// `locenc.b1`, and `locenc.b4`), keeping `ExecutionProfile` strictly closed and HAL-authoritative.
+/// `locenc.b1`, `locenc.b4`, and Full-NPU `base_lm`/`res_lm`), keeping `ExecutionProfile`
+/// strictly closed and HAL-authoritative.
 pub fn resolve_voxcpm_htp_bundle(
     profile: &DeviceProfile,
-    plugin_dir: Option<&Path>,
     cache_dir: &Path,
     model_fp: [u8; 16],
     is_v2: bool,
-    enable_locenc: bool,
-    enable_batch4: bool,
+    config: &HtpOffloadConfig,
 ) -> VoxCpmHtpBundle {
-    let Some(dir) = plugin_dir else {
+    let Some(dir) = config.plugin_dir.as_deref() else {
         return VoxCpmHtpBundle::cpu_only();
     };
 
@@ -913,21 +940,28 @@ pub fn resolve_voxcpm_htp_bundle(
         return VoxCpmHtpBundle::cpu_only();
     }
 
+    let init_perf = config.initial_perf_hint.to_abi();
     let health = Arc::new(AccelBackendHealth::new());
     let prefix = if is_v2 { "voxcpm2" } else { "voxcpm15" };
     let locdit_b1_id = format!("{prefix}.locdit.b1");
-    let loc_dit_b1_handle =
-        match AccelSubgraphHandle::open(Arc::clone(&lib), dir, cache_dir, model_fp, &locdit_b1_id) {
-            Ok(h) => h,
-            Err(err) => {
-                crate::diagnostics::log(|| {
-                    format!(
-                        "[voice-hetero] subgraph `{locdit_b1_id}` open failed ({err}); falling back to CpuOnly"
-                    )
-                });
-                return VoxCpmHtpBundle::cpu_only();
-            }
-        };
+    let loc_dit_b1_handle = match AccelSubgraphHandle::open_with_perf(
+        Arc::clone(&lib),
+        dir,
+        cache_dir,
+        model_fp,
+        &locdit_b1_id,
+        init_perf,
+    ) {
+        Ok(h) => h,
+        Err(err) => {
+            crate::diagnostics::log(|| {
+                format!(
+                    "[voice-hetero] subgraph `{locdit_b1_id}` open failed ({err}); falling back to CpuOnly"
+                )
+            });
+            return VoxCpmHtpBundle::cpu_only();
+        }
+    };
     let loc_dit_b1: Arc<dyn PatchDiffusionSolver> = Arc::new(
         PluginLocDiTSolver::with_max_batch_and_health(
             loc_dit_b1_handle,
@@ -937,9 +971,16 @@ pub fn resolve_voxcpm_htp_bundle(
         ),
     );
 
-    let loc_dit_b4 = if enable_batch4 {
+    let loc_dit_b4 = if config.enable_batch4 {
         let locdit_b4_id = format!("{prefix}.locdit.b4");
-        match AccelSubgraphHandle::open(Arc::clone(&lib), dir, cache_dir, model_fp, &locdit_b4_id) {
+        match AccelSubgraphHandle::open_with_perf(
+            Arc::clone(&lib),
+            dir,
+            cache_dir,
+            model_fp,
+            &locdit_b4_id,
+            init_perf,
+        ) {
             Ok(h) => {
                 let solver: Arc<dyn PatchDiffusionSolver> = Arc::new(
                     PluginLocDiTSolver::with_max_batch_and_health(
@@ -964,9 +1005,16 @@ pub fn resolve_voxcpm_htp_bundle(
         None
     };
 
-    let loc_enc_b1 = if enable_locenc {
+    let loc_enc_b1 = if config.enable_locenc {
         let locenc_b1_id = format!("{prefix}.locenc.b1");
-        match AccelSubgraphHandle::open(Arc::clone(&lib), dir, cache_dir, model_fp, &locenc_b1_id) {
+        match AccelSubgraphHandle::open_with_perf(
+            Arc::clone(&lib),
+            dir,
+            cache_dir,
+            model_fp,
+            &locenc_b1_id,
+            init_perf,
+        ) {
             Ok(h) => {
                 let enc: Arc<dyn PatchEncoder> = Arc::new(
                     PluginPatchEncoder::with_max_batch_and_health(
@@ -991,9 +1039,16 @@ pub fn resolve_voxcpm_htp_bundle(
         None
     };
 
-    let loc_enc_b4 = if enable_locenc && enable_batch4 {
+    let loc_enc_b4 = if config.enable_locenc && config.enable_batch4 {
         let locenc_b4_id = format!("{prefix}.locenc.b4");
-        match AccelSubgraphHandle::open(Arc::clone(&lib), dir, cache_dir, model_fp, &locenc_b4_id) {
+        match AccelSubgraphHandle::open_with_perf(
+            Arc::clone(&lib),
+            dir,
+            cache_dir,
+            model_fp,
+            &locenc_b4_id,
+            init_perf,
+        ) {
             Ok(h) => {
                 let enc: Arc<dyn PatchEncoder> = Arc::new(
                     PluginPatchEncoder::with_max_batch_and_health(
@@ -1020,18 +1075,41 @@ pub fn resolve_voxcpm_htp_bundle(
 
     // Declarative Full-NPU LM offload: only on native-W4A16 Hexagon SoCs (v73/v75/v79/v81)
     // when pure B=1 LocDiT + LocEnc are active and all 3 LM shards open cleanly.
-    let allow_htp_lm = std::env::var("VOICE_HTP_LM")
-        .map(|v| v.trim() != "0")
-        .unwrap_or(true);
     let native_w4a16 = profile
         .npu
         .hexagon_capabilities()
         .is_some_and(|c| c.native_w4a16);
-    let (ep, lm_backbone) = if is_v2 && !enable_batch4 && loc_enc_b1.is_some() && native_w4a16 && allow_htp_lm {
+    let (ep, lm_backbone) = if is_v2
+        && !config.enable_batch4
+        && loc_enc_b1.is_some()
+        && native_w4a16
+        && config.enable_lm
+    {
         match (
-            AccelSubgraphHandle::open(Arc::clone(&lib), dir, cache_dir, model_fp, "voxcpm2.base_lm.p0"),
-            AccelSubgraphHandle::open(Arc::clone(&lib), dir, cache_dir, model_fp, "voxcpm2.base_lm.p1"),
-            AccelSubgraphHandle::open(Arc::clone(&lib), dir, cache_dir, model_fp, "voxcpm2.res_lm"),
+            AccelSubgraphHandle::open_with_perf(
+                Arc::clone(&lib),
+                dir,
+                cache_dir,
+                model_fp,
+                "voxcpm2.base_lm.p0",
+                init_perf,
+            ),
+            AccelSubgraphHandle::open_with_perf(
+                Arc::clone(&lib),
+                dir,
+                cache_dir,
+                model_fp,
+                "voxcpm2.base_lm.p1",
+                init_perf,
+            ),
+            AccelSubgraphHandle::open_with_perf(
+                Arc::clone(&lib),
+                dir,
+                cache_dir,
+                model_fp,
+                "voxcpm2.res_lm",
+                init_perf,
+            ),
         ) {
             (Ok(p0), Ok(p1), Ok(res)) => {
                 crate::diagnostics::log(|| format!(
@@ -1305,7 +1383,18 @@ mod tests {
         let host_profile = DeviceProfile::from_classified("x86_64", IsaFeatures::default(), 4, vec![]);
 
         // 1. plugin_dir = None -> silent CpuOnly
-        let b1 = resolve_voxcpm_htp_bundle(&host_profile, None, cache, fp, true, true, true);
+        let b1 = resolve_voxcpm_htp_bundle(
+            &host_profile,
+            cache,
+            fp,
+            true,
+            &HtpOffloadConfig {
+                plugin_dir: None,
+                enable_locenc: true,
+                enable_batch4: true,
+                ..HtpOffloadConfig::default()
+            },
+        );
         assert_eq!(b1.profile, ExecutionProfile::CpuOnly);
         assert!(b1.loc_dit_b1.is_none());
         assert!(b1.loc_dit_b4.is_none());
@@ -1313,8 +1402,19 @@ mod tests {
         assert!(b1.loc_enc_b4.is_none());
 
         // 2. plugin_dir = Some(missing) on non-NPU host -> CpuOnly
-        let missing = Path::new("/tmp/voice-models-missing-plugin-9999");
-        let b2 = resolve_voxcpm_htp_bundle(&host_profile, Some(missing), cache, fp, true, false, false);
+        let missing = PathBuf::from("/tmp/voice-models-missing-plugin-9999");
+        let b2 = resolve_voxcpm_htp_bundle(
+            &host_profile,
+            cache,
+            fp,
+            true,
+            &HtpOffloadConfig {
+                plugin_dir: Some(missing.clone()),
+                enable_locenc: false,
+                enable_batch4: false,
+                ..HtpOffloadConfig::default()
+            },
+        );
         assert_eq!(b2.profile, ExecutionProfile::CpuOnly);
         assert!(b2.loc_dit_b1.is_none());
 
@@ -1323,7 +1423,18 @@ mod tests {
             vendor: NpuVendor::QualcommHexagon { arch: 69 },
             fast_rpc_accessible: true,
         });
-        let b3 = resolve_voxcpm_htp_bundle(&qcom_profile, Some(missing), cache, fp, true, true, true);
+        let b3 = resolve_voxcpm_htp_bundle(
+            &qcom_profile,
+            cache,
+            fp,
+            true,
+            &HtpOffloadConfig {
+                plugin_dir: Some(missing),
+                enable_locenc: true,
+                enable_batch4: true,
+                ..HtpOffloadConfig::default()
+            },
+        );
         assert_eq!(b3.profile, ExecutionProfile::CpuOnly);
         assert!(b3.loc_dit_b1.is_none());
         assert!(b3.loc_enc_b1.is_none());

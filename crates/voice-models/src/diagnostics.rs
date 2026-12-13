@@ -25,16 +25,23 @@ mod android {
     }
 }
 
+fn env_profile_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("VOICE_PROFILE").as_deref() == Some(std::ffi::OsStr::new("1"))
+    })
+}
+
 pub(crate) fn enabled() -> bool {
     #[cfg(target_os = "android")]
     if android::enabled() {
         return true;
     }
-    std::env::var_os("VOICE_PROFILE").as_deref() == Some(std::ffi::OsStr::new("1"))
+    env_profile_enabled()
 }
 
 pub(crate) fn log(make: impl FnOnce() -> String) {
-    if std::env::var_os("VOICE_PROFILE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+    if env_profile_enabled() {
         eprintln!("{}", make());
     } else {
         #[cfg(target_os = "android")]

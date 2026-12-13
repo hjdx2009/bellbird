@@ -15,33 +15,8 @@ use voice_hal::quant::f16_to_f32;
 const HEADER: usize = 64;
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
-/// Precision requested at model load. A decoder never changes precision mid-stream.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Code2WavPrecision {
-    /// Use the original floating-point path on every device.
-    #[default]
-    Fp16,
-    /// Use W8A8 for eligible layers on i8mm devices with a working optional cache.
-    Auto,
-}
-
-impl Code2WavPrecision {
-    fn parse(value: &str) -> Self {
-        match value.trim() {
-            "1" | "true" | "on" | "auto" => Self::Auto,
-            _ => Self::Fp16,
-        }
-    }
-
-    pub(crate) fn from_env() -> Self {
-        static SETTING: std::sync::OnceLock<Code2WavPrecision> = std::sync::OnceLock::new();
-        *SETTING.get_or_init(|| Self::parse(&std::env::var("VOICE_C2W_INT8").unwrap_or_default()))
-    }
-
-    fn use_int8(self, available: bool) -> bool {
-        self == Self::Auto && available
-    }
-}
+/// Precision requested at model load (alias of shared [`crate::runtime::VocoderPrecision`]).
+pub use crate::runtime::VocoderPrecision as Code2WavPrecision;
 
 /// FP16 is always available. Only map the additional file if Auto selected INT8.
 pub struct Code2WavTapCache {
@@ -64,12 +39,12 @@ impl Code2WavTapCache {
         self.int8.as_ref().map_or(0, |f| f.index.len())
     }
 
-    /// Use the process setting when no explicit policy was supplied.
+    /// Open or build using the default FP16 precision policy.
     pub fn open_or_build(c: &QttsContainer, dir: &Path) -> Result<Self, TtsError> {
-        Self::open_with_precision(c, dir, Code2WavPrecision::from_env())
+        Self::open_with_precision(c, dir, Code2WavPrecision::Fp16)
     }
 
-    /// Explicit per-model selection overrides the process environment.
+    /// Open or build using an explicit per-model convolution precision policy.
     pub fn open_with_precision(
         c: &QttsContainer,
         dir: &Path,
@@ -513,13 +488,17 @@ mod tests {
     use super::*;
     #[test]
     fn precision_is_explicit_and_hardware_gated() {
-        for v in ["1", "on", "true", "auto"] {
-            assert!(Code2WavPrecision::parse(v).use_int8(true));
-            assert!(!Code2WavPrecision::parse(v).use_int8(false));
+        for v in ["1", "on", "true", "auto", "int8", "AUTO"] {
+            let parsed = Code2WavPrecision::parse(v).unwrap();
+            assert!(parsed.use_int8(true));
+            assert!(!parsed.use_int8(false));
         }
-        for v in ["", "off", "0", "unknown", "false"] {
-            assert!(!Code2WavPrecision::parse(v).use_int8(true));
+        for v in ["fp16", "FP16", "off", "0", "false"] {
+            let parsed = Code2WavPrecision::parse(v).unwrap();
+            assert!(!parsed.use_int8(true));
         }
+        assert!(Code2WavPrecision::parse("").is_err());
+        assert!(Code2WavPrecision::parse("unknown").is_err());
     }
     #[test]
     fn failed_write_is_not_published_and_next_load_can_recover() {

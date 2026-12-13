@@ -12,14 +12,15 @@ use voice_models::qwen3_ar::{ArGenerateConfig, Qwen3ArEngine};
 use voice_models::qwen3_tts::split_balanced_sentences;
 use voice_models::runtime::decoder::{AudioVaeStage, Code2WavStage, StreamingDecoder};
 use voice_models::runtime::subgraph::{
-    resolve_voxcpm_htp_bundle, PatchSolveInput, PerfHint,
+    resolve_voxcpm_htp_bundle, HtpOffloadConfig, PatchSolveInput, PerfHint,
 };
+use voice_models::runtime::VocoderPrecision;
 use voice_models::voxcpm15::{
     fill_deterministic_gaussian, AudioVaeDecoder, StreamingResampler, VoxCpm15Dims,
     VoxCpm15Engine, VoxCpmGenerateConfig, VoxCpmSharedCache,
 };
 
-pub const USAGE: &str = "voice-cli bench-stage --stage frontend|qwen-ar|vox-ar|locdit|code2wav|audiovae|resample|sonic [--qtts PATH] [--repack-dir DIR (required for AR/locdit)] [--plugin-dir DIR] [--htp-perf burst|sustained|balanced|eco] [--timesteps 1..64] [--warmup 0..100] [--rounds 1..1000] [--frames 1..256] [--threads 1..64]";
+pub const USAGE: &str = "voice-cli bench-stage --stage frontend|qwen-ar|vox-ar|locdit|code2wav|audiovae|resample|sonic [--qtts PATH] [--repack-dir DIR (required for AR/locdit)] [--plugin-dir DIR] [--htp-perf burst|sustained|balanced|eco] [--vocoder-precision fp16|auto] [--timesteps 1..64] [--warmup 0..100] [--rounds 1..1000] [--frames 1..256] [--threads 1..64]";
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 struct Options<'a> {
@@ -28,6 +29,7 @@ struct Options<'a> {
     repack: Option<&'a str>,
     plugin_dir: Option<&'a str>,
     htp_perf: PerfHint,
+    vocoder_precision: Option<VocoderPrecision>,
     timesteps: usize,
     warmup: usize,
     rounds: usize,
@@ -42,6 +44,7 @@ fn parse(args: &[String]) -> Result<Options<'_>> {
         repack: None,
         plugin_dir: None,
         htp_perf: PerfHint::Sustained,
+        vocoder_precision: None,
         timesteps: 6,
         warmup: 1,
         rounds: 5,
@@ -64,6 +67,9 @@ fn parse(args: &[String]) -> Result<Options<'_>> {
             "--htp-perf" => {
                 opts.htp_perf = PerfHint::from_str_name(value)
                     .ok_or("invalid --htp-perf (expected burst|sustained|balanced|eco)")?;
+            }
+            "--vocoder-precision" => {
+                opts.vocoder_precision = Some(VocoderPrecision::parse(value)?);
             }
             "--timesteps" => opts.timesteps = value.parse()?,
             "--warmup" => opts.warmup = value.parse()?,
@@ -297,14 +303,19 @@ pub fn run(args: &[String]) -> Result<Value> {
                     let cache_dir = Path::new(opts.repack.ok_or("missing --repack-dir")?);
                     let cache = container.open_or_build_repack_cache(cache_dir, profile.isa_tier)?;
                     let dims = VoxCpm15Dims::from_qtts(&container)?;
+                    let htp_cfg = HtpOffloadConfig {
+                        plugin_dir: opts.plugin_dir.map(std::path::PathBuf::from),
+                        enable_locenc: false,
+                        enable_batch4: false,
+                        enable_lm: false,
+                        initial_perf_hint: opts.htp_perf,
+                    };
                     let htp_bundle = resolve_voxcpm_htp_bundle(
                         &profile,
-                        opts.plugin_dir.map(Path::new),
                         cache_dir,
                         container.model_fingerprint,
                         dims.is_v2,
-                        false,
-                        false,
+                        &htp_cfg,
                     );
                     let exec_profile = htp_bundle.profile;
                     let shared = VoxCpmSharedCache::from_qtts(&container)?;
@@ -373,10 +384,15 @@ pub fn run(args: &[String]) -> Result<Value> {
                     Ok(report)
                 }
                 ("code2wav", ModelArch::Qwen3Tts) => {
+                    let precision = opts.vocoder_precision.unwrap_or(VocoderPrecision::Fp16);
                     let taps = opts
                         .repack
                         .map(|dir| {
-                            Code2WavTapCache::open_or_build(&container, std::path::Path::new(dir))
+                            Code2WavTapCache::open_with_precision(
+                                &container,
+                                std::path::Path::new(dir),
+                                precision,
+                            )
                         })
                         .transpose()?;
                     let decoder = Code2WavDecoder::load_with_tap_cache(&container, taps.as_ref())?;
@@ -395,7 +411,8 @@ pub fn run(args: &[String]) -> Result<Value> {
                 }
                 ("audiovae", ModelArch::VoxCpm15) => {
                     let dims = VoxCpm15Dims::from_qtts(&container)?;
-                    let decoder = AudioVaeDecoder::load(&container, &dims)?;
+                    let precision = opts.vocoder_precision.unwrap_or(VocoderPrecision::Auto);
+                    let decoder = AudioVaeDecoder::load_with_precision(&container, &dims, precision)?;
                     if !(1..=4096).contains(&decoder.latent_dim) {
                         return Err("unsupported latent width".into());
                     }
@@ -444,6 +461,7 @@ mod tests {
             "--stage locdit --qtts f --repack-dir c --htp-perf turbo",
             "--stage locdit --qtts f --repack-dir c --timesteps 0",
             "--stage locdit --qtts f --repack-dir c --timesteps 65",
+            "--stage code2wav --qtts f --vocoder-precision bf16",
         ] {
             assert!(parse(&args(input)).is_err(), "{input}");
         }
@@ -455,6 +473,18 @@ mod tests {
         assert_eq!(ok.plugin_dir, Some("/tmp/p"));
         assert_eq!(ok.htp_perf, PerfHint::Balanced);
         assert_eq!(ok.timesteps, 8);
+        assert_eq!(ok.vocoder_precision, None);
+
+        let c2w_args = args("--stage code2wav --qtts f.qtts --vocoder-precision auto");
+        assert_eq!(
+            parse(&c2w_args).unwrap().vocoder_precision,
+            Some(VocoderPrecision::Auto)
+        );
+        let vae_args = args("--stage audiovae --qtts f.qtts --vocoder-precision fp16");
+        assert_eq!(
+            parse(&vae_args).unwrap().vocoder_precision,
+            Some(VocoderPrecision::Fp16)
+        );
     }
 
     #[test]
