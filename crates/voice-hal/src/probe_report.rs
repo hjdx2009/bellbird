@@ -1246,6 +1246,22 @@ fn check_path_access(path: &str) -> PathAccessStatus {
 }
 
 #[cfg(unix)]
+fn probe_dlopen_flags() -> c_int {
+    // Pin OEM vendor/driver DSOs (FastRPC, NNAPI, Vulkan/Adreno ICD) in memory until
+    // process teardown (`RTLD_NODELETE`) so `pthread_key_create` TLS destructors registered
+    // by vendor libraries never jump into unmapped `.text` (`SEGV_ACCERR`) when a worker
+    // thread exits after `dlclose()`.
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    {
+        libc::RTLD_NOW | libc::RTLD_LOCAL | libc::RTLD_NODELETE
+    }
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+    {
+        libc::RTLD_NOW | libc::RTLD_LOCAL
+    }
+}
+
+#[cfg(unix)]
 struct ProbeDlHandle(*mut c_void);
 
 #[cfg(unix)]
@@ -1266,7 +1282,7 @@ fn probe_dlopen_sanitized(soname: &str) -> (String, Option<String>) {
         let Ok(c_name) = CString::new(soname) else {
             return ("other".to_string(), Some("invalid_soname".to_string()));
         };
-        let raw = unsafe { libc::dlopen(c_name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        let raw = unsafe { libc::dlopen(c_name.as_ptr(), probe_dlopen_flags()) };
         if !raw.is_null() {
             let _guard = ProbeDlHandle(raw);
             return ("ok".to_string(), None);
@@ -1428,7 +1444,7 @@ pub fn probe_nnapi(sdk_int: Option<u32>) -> NnapiProbeInfo {
         let Ok(c_lib) = CString::new("libneuralnetworks.so") else {
             return NnapiProbeInfo::failed("other");
         };
-        let raw = unsafe { libc::dlopen(c_lib.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        let raw = unsafe { libc::dlopen(c_lib.as_ptr(), probe_dlopen_flags()) };
         if raw.is_null() {
             return NnapiProbeInfo {
                 status: "unavailable".to_string(),
@@ -1787,7 +1803,7 @@ fn probe_vulkan_compute_unix() -> VulkanProbeInfo {
     let mut dl_raw: *mut c_void = std::ptr::null_mut();
     for cand in c_lib_candidates {
         if let Ok(c_name) = CString::new(cand) {
-            dl_raw = unsafe { libc::dlopen(c_name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+            dl_raw = unsafe { libc::dlopen(c_name.as_ptr(), probe_dlopen_flags()) };
             if !dl_raw.is_null() {
                 break;
             }
