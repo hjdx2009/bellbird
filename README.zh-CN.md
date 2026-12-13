@@ -21,30 +21,30 @@
 
 > **让每一本书，都娓娓道来。**
 
-Bellbird 是免费开源的安卓离线 AI 听书引擎，基于 **2.0B [VoxCPM2](https://github.com/OpenBMB/VoxCPM)（48 kHz）** 与可选 **0.6B 情感导演模型**深度打磨手机端侧 NPU 体验。无需联网、零 `INTERNET` 权限，直接接入阅读（Legado）、静读天下、微信读书等支持系统朗读的阅读器。
+Bellbird 是免费开源的安卓离线 AI 听书引擎，聚焦 **2.0B [VoxCPM2](https://github.com/OpenBMB/VoxCPM)（原生 48 kHz）** 手机端侧 NPU 极致优化。无需联网、零 `INTERNET` 权限，直接接入阅读（Legado）、静读天下、微信读书等支持系统朗读的阅读器。
 
-**[先听《夜色青石街》（导演控情）](https://keanji-x.github.io/bellbird/?track=1#listen)** · [English samples](https://keanji-x.github.io/bellbird/en.html) · **[🗺️ 设备与芯片支持地图](#设备与芯片支持地图)** · **[⬇️ 下载 Bellbird-Detect.apk (v0.2.0)](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)**
+**[先听《秋风旧信》（48 kHz 原声）](https://keanji-x.github.io/bellbird/?track=0#listen)** · [English samples](https://keanji-x.github.io/bellbird/en.html) · **[🗺️ 设备与芯片支持地图](#设备与芯片支持地图)** · **[⬇️ 下载 Bellbird-Detect.apk (v0.2.0)](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)**
 
-零权限硬件检测工具 `Bellbird-Detect.apk` 已正式发布；VoxCPM2 2.0B Full-NPU + System 1 Q8 导演版主应用已在骁龙真机进入 beta 实测阶段。
+零权限硬件检测工具 `Bellbird-Detect.apk` 已正式发布；VoxCPM2 2.0B Full-NPU 主应用已在骁龙真机进入 beta 实测阶段。
 
 ---
 
-## 真机试听（小米 15 Full-NPU + Q8 导演直出 · 点击即听）
+## 真机试听（小米 15 原生 48 kHz Full-NPU 直出 · 点击即听）
 
-> 以下全部试听音频均在 **小米 15（VoxCPM2 2.0B 48 kHz Full-NPU + 45K Q8 语气导演）** 离线直出，零云端、零后期修音；每一句的**耳语 / 紧张 / 愤怒 / 温柔 / 悲伤 / 开心**均由端侧 Q8 导演自动判定并实时控情：
+> 以下全部试听音频均在 **小米 15（纯 VoxCPM2 2.0B · 原生 48 kHz Full-NPU · 无外置导演干预）** 离线直出，零云端、零降采样、零动态压缩，展现 2.0B 语音大模型原生音色锁定与自然叙事张力：
 
-| 试听片段 | 音色与风格 | 端侧 Q8 导演自动情绪弧线 | 点击即听 |
+| 试听片段 | 音色与场景 | 风格与听感特点 | 点击即听 |
 | :--- | :--- | :--- | :--- |
-| **《秋风旧信》**（32s） | 温润女播音 · 情感散文 | `平静 → 温柔 → 悲伤（哽咽） → 开心（带笑）` | [▶ 浏览器直听](https://keanji-x.github.io/bellbird/audio/autumn_letter.mp3) · [🎬 同步字幕](https://keanji-x.github.io/bellbird/?track=0#listen) |
-| **《夜色青石街》**（23s） | 沉稳男旁白 · 悬疑剧场 | `平静 → 耳语 → 急迫 → 紧张 → 愤怒 → 低沉` | [▶ 浏览器直听](https://keanji-x.github.io/bellbird/audio/rainy_alley.mp3) · [🎬 同步字幕](https://keanji-x.github.io/bellbird/?track=1#listen) |
-| **《云海剑鸣》**（25s） | 清朗青年音 · 仙侠热血 | `平静 → 愤怒 → 紧张 → 温柔 → 开心（大笑）` | [▶ 浏览器直听](https://keanji-x.github.io/bellbird/audio/cloud_sword.mp3) · [🎬 同步字幕](https://keanji-x.github.io/bellbird/?track=2#listen) |
-| **Autumn Letters / Midnight Call** | 英文原声 · 零样本音色 | `Warm → Melancholic Whisper → Suspense` | [▶ Autumn](https://keanji-x.github.io/bellbird/audio/en-autumn.mp3) · [▶ Midnight](https://keanji-x.github.io/bellbird/audio/en-midnight.mp3) · [🎬 EN](https://keanji-x.github.io/bellbird/?lang=en&track=1#listen) |
+| **《秋风旧信》**（38s） | 温润女播音 · 深夜有声书 | 贴耳自然、呼吸松弛、情感细腻连贯 | [▶ 浏览器直听](https://keanji-x.github.io/bellbird/audio/autumn_letter.mp3) · [🎬 同步字幕](https://keanji-x.github.io/bellbird/?track=0#listen) |
+| **《夜色青石街》**（37s） | 磁性男旁白 · 悬疑有声剧 | 低沉克制、句间音色零飘移、沉浸感强 | [▶ 浏览器直听](https://keanji-x.github.io/bellbird/audio/rainy_alley.mp3) · [🎬 同步字幕](https://keanji-x.github.io/bellbird/?track=1#listen) |
+| **《云海剑鸣》**（45s） | 清朗男播音 · 东方武侠 | 咬字利落、气口明快、画面感十足 | [▶ 浏览器直听](https://keanji-x.github.io/bellbird/audio/cloud_sword.mp3) · [🎬 同步字幕](https://keanji-x.github.io/bellbird/?track=2#listen) |
+| **Harbor Dawn / Autumn Letters / Midnight Call** | 英文原声 · 48 kHz Studio | 48 kHz 高频空气感清晰、长句自然 | [▶ Harbor](https://keanji-x.github.io/bellbird/audio/en-harbor.mp3) · [▶ Autumn](https://keanji-x.github.io/bellbird/audio/en-autumn.mp3) · [▶ Midnight](https://keanji-x.github.io/bellbird/audio/en-midnight.mp3) · [🎬 EN](https://keanji-x.github.io/bellbird/?lang=en&track=0#listen) |
 
 ---
 
 ## 核心亮点
 
-- **极致自然的声音（2.0B 朗读 + 0.6B 情感导演）。** 告别机械电子音——`2.0B` 语音大模型端侧直出 48 kHz 广播级人声，搭配可选的 `0.6B` 轻量情感导演实时读懂剧情上下文，自动拿捏旁白与对话的语气、气口和停顿，听长篇小说久听不累。
+- **极致自然的 48 kHz 广播级人声。** 告别机械电子音——`2.0B` 语音大模型原生理解语境，端侧直出 48 kHz 高解析度人声，音色稳如磐石、气口停顿自然，听长篇小说久听不累（引擎层亦保留可选情感导演开关，默认关闭零开销）。
 - **随心克隆与创建角色。** 导入几秒钟参考音频即可在手机本地克隆任意声音，也可以直接用文字描述“捏”出新声线并保存到专属角色库，给不同的书配上最贴合的播讲声音。
 - **低功耗、长时间后台稳播。** 专为手机 NPU 深度优化续航与温控——实测整机功耗低至 `2.50 W`、边播边降温；后台静默接管安卓系统朗读，息屏揣兜里也能安心连听数小时，且全程 **100% 离线、零网络权限**。
 

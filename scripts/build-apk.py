@@ -1558,13 +1558,19 @@ def _verify_apk_release_gates(
         raise RuntimeError(
             "Refusing debug-signed APK (CN=Android Debug). Configure key.properties or pass --allow-debug-sign."
         )
-    m_sha = re.search(r"Signer #1 certificate SHA-256 digest:\s*([0-9a-fA-F]{64})", cert_out)
-    actual_cert_sha = m_sha.group(1).lower() if m_sha else ""
+    m_sha = re.search(
+        r"^(?:V\d+(?:\.\d+)?\s+)?Signer(?:\s+(?:#1|\([^)\n]*\))|:)\s+certificate SHA-256 digest:\s*([0-9a-fA-F:]{64,95})\s*$",
+        cert_out,
+        flags=re.MULTILINE,
+    )
+    raw_sha = m_sha.group(1).replace(":", "").lower() if m_sha else ""
+    actual_cert_sha = raw_sha if len(raw_sha) == 64 else ""
     if key_props and key_props.is_file() and not allow_debug_sign:
         expected_sha = _expected_keystore_sha256(key_props, java_home)
         if expected_sha and actual_cert_sha != expected_sha:
             raise RuntimeError(
-                f"APK signer SHA-256 mismatch: expected={expected_sha}, actual={actual_cert_sha}"
+                f"APK signer SHA-256 mismatch: expected={expected_sha}, actual={actual_cert_sha} "
+                f"(apksigner stdout={cert_out.strip()!r})"
             )
 
     perm_dump = subprocess.run(
