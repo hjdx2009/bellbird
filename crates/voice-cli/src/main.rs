@@ -662,6 +662,7 @@ fn run_synth(args: &[String]) {
         let dims_preview = VoxCpm15Dims::from_qtts(&container).expect("parse VoxCPM dims");
         let htp_cfg = HtpOffloadConfig {
             plugin_dir: plugin_dir.clone(),
+            graph_dir: parse_string_flag(args, "--graph-dir").map(PathBuf::from),
             enable_locenc,
             enable_batch4: false,
             enable_lm,
@@ -1463,6 +1464,7 @@ fn run_stream_sim(args: &[String]) {
         vocoder_precision: parse_vocoder_precision_flag(args),
         htp: HtpOffloadConfig {
             plugin_dir: parse_string_flag(args, "--plugin-dir").map(PathBuf::from),
+            graph_dir: parse_string_flag(args, "--graph-dir").map(PathBuf::from),
             enable_locenc: !has_flag(args, "--no-locenc-htp"),
             enable_batch4: false,
             enable_lm: !has_flag(args, "--no-htp-lm"),
@@ -1698,6 +1700,7 @@ fn run_bench_vox2_batch(args: &[String]) {
     let dims_preview = VoxCpm15Dims::from_qtts(&container).expect("parse VoxCPM dims");
     let htp_cfg = HtpOffloadConfig {
         plugin_dir,
+        graph_dir: parse_string_flag(args, "--graph-dir").map(PathBuf::from),
         enable_locenc,
         enable_batch4: batch_size > 1,
         enable_lm: false, // `synthesize_sentences_batch` requires per-lane CPU LM KV caches

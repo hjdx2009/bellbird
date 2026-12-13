@@ -1173,10 +1173,14 @@ pub fn resolve_voxcpm_accel_bundle(
             continue;
         }
 
+        // Android staged discovery passes the per-backend immutable generation directory (`gen_dir`);
+        // explicit CLI (`--plugin-dir`) passes the unique bundle directory (`config.graph_dir` or
+        // `plugin_dir` by default, NEVER CPU `repack_dir`), preserving QNN's isolated-cache rule.
         let backend_cache_dir = if let Some(gdir) = staged_gen_dir {
             gdir.clone()
         } else {
-            cache_dir.to_path_buf()
+            let _ = cache_dir;
+            config.graph_dir.as_deref().unwrap_or(dir).to_path_buf()
         };
 
         match AccelSubgraphHandle::open_with_perf(

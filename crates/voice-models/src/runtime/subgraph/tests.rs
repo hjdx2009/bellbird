@@ -1346,6 +1346,7 @@ fn multi_plugin_discovery_falls_through_enforces_auth_and_four_iron_laws() {
     let fp = [0x11u8; 16];
     let cfg = HtpOffloadConfig {
         plugin_dir: Some(dir.clone()),
+        graph_dir: None,
         enable_locenc: true,
         enable_batch4: true,
         enable_lm: true,
@@ -1439,6 +1440,7 @@ const char* voice_accel_last_error_v3(void* a) {{ (void)a; return ""; }}
 
     let cfg = HtpOffloadConfig {
         plugin_dir: Some(dir.clone()),
+        graph_dir: None,
         enable_locenc: false,
         enable_batch4: false,
         enable_lm: false,
@@ -1631,4 +1633,132 @@ const char* voice_accel_last_error_v3(void* a) { (void)a; return ""; }
     assert!(health_p.is_poisoned(), "partial output write must be caught by NaN sentinel and poison health");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
+#[test]
+fn cli_dual_dir_plugin_and_repack_routes_graphs_to_plugin_dir_while_android_uses_gen_dir() {
+    use std::process::Command;
+
+    let root = std::env::temp_dir().join(format!(
+        "voice_models_dual_dir_qnn_reg_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let plugin_dir = root.join("plugin");
+    let repack_dir = root.join("repack");
+    let android_gen_dir = root.join("android_cache/accel/qnn/gen_0123456789abcdef");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::create_dir_all(&repack_dir).unwrap();
+    std::fs::create_dir_all(&android_gen_dir).unwrap();
+
+    // Put graph marker ONLY in plugin_dir (matching `scripts/contrib-npu-verify.sh` layout)
+    // and ONLY in android_gen_dir (matching Android staged layout) — NEVER in repack_dir!
+    std::fs::write(plugin_dir.join("voxcpm2.locdit.b1.ctx.onnx"), b"cli-graph").unwrap();
+    std::fs::write(android_gen_dir.join("voxcpm2.locdit.b1.ctx.onnx"), b"android-graph").unwrap();
+
+    let include_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("voice-hal")
+        .join("include");
+    let src = root.join("mock_qnn_iso.c");
+    let so = plugin_dir.join("libvoice_plugin_qnn.so");
+    // Mirrors `voice_plugin_qnn.cpp`: when `cache_dir != runtime_dir`, ONLY inspect `cache_dir`!
+    std::fs::write(
+        &src,
+        r#"
+#include "voice_accel_plugin.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+int32_t voice_accel_probe_v3(const char* d, const char* req, VoiceAccelInfo* out) {
+    (void)d; (void)req;
+    memset(out, 0, sizeof(*out));
+    out->abi_version = VOICE_ACCEL_ABI_VERSION;
+    out->max_batch = 1;
+    strcpy(out->backend_id, "qnn");
+    strcpy(out->target_tag, "qnn:v79");
+    strcpy(out->backend_name, "mock-qnn-iso");
+    return VOICE_ACCEL_OK;
+}
+int32_t voice_accel_open_v3(
+    const char* rdir, const char* cdir, const uint8_t fp[16], const char* sg,
+    const VoiceAccelOpenConfig* cfg, void** out) {
+    (void)fp; (void)cfg;
+    *out = NULL;
+    if (!rdir || !cdir || !sg) return VOICE_ACCEL_ERR_INVALID;
+    if (strcmp(sg, "voxcpm2.locdit.b1") != 0) return VOICE_ACCEL_ERR_UNSUP;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/voxcpm2.locdit.b1.ctx.onnx", cdir);
+    FILE* f = fopen(path, "rb");
+    if (!f) return VOICE_ACCEL_ERR_RUNTIME;
+    fclose(f);
+    *out = malloc(8);
+    return *out ? VOICE_ACCEL_OK : VOICE_ACCEL_ERR_RUNTIME;
+}
+int32_t voice_accel_run_v3(void* a, const VoiceAccelRunParams* b, const VoiceTensorIn* c, uint32_t d, const VoiceTensorOut* e, uint32_t f) {
+    (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; return VOICE_ACCEL_OK;
+}
+void voice_accel_close_v3(void* a) { free(a); }
+const char* voice_accel_last_error_v3(void* a) { (void)a; return "graph not found in cdir"; }
+"#,
+    )
+    .unwrap();
+    let st = Command::new("cc")
+        .args(["-shared", "-fPIC", "-I"])
+        .arg(&include_dir)
+        .arg(&src)
+        .arg("-o")
+        .arg(&so)
+        .status()
+        .expect("compile mock_qnn_iso");
+    assert!(st.success());
+
+    let profile = DeviceProfile::probe().with_npu(NpuCapability::qualcomm(79, true));
+    let fp = [0x33u8; 16];
+    let cfg = HtpOffloadConfig {
+        plugin_dir: Some(plugin_dir.clone()),
+        graph_dir: None,
+        enable_locenc: false,
+        enable_batch4: false,
+        enable_lm: false,
+        initial_perf_hint: PerfHint::Balanced,
+    };
+
+    // 1. Explicit CLI dual-dir (`--plugin-dir plugin/`, `--repack-dir repack/`):
+    //    MUST pass `plugin/` as cache_dir so QNN finds `plugin/voxcpm2.locdit.b1.ctx.onnx`!
+    let b_cli = resolve_voxcpm_htp_bundle(&profile, &repack_dir, fp, true, false, &cfg);
+    assert_eq!(
+        b_cli.profile,
+        ExecutionProfile::HybridAccel(AccelTarget::from_tag("qnn:v79").unwrap()),
+        "CLI dual-dir layout (plugin/ + repack/) must find graphs in plugin/"
+    );
+
+    // 2. Android staged discovery: MUST pass `android_gen_dir` (NOT plugin_dir or repack_dir)!
+    std::fs::remove_file(plugin_dir.join("voxcpm2.locdit.b1.ctx.onnx")).unwrap();
+    let staged = vec![("qnn".to_string(), android_gen_dir.clone())];
+    let b_android = resolve_voxcpm_accel_bundle(
+        &profile,
+        &repack_dir,
+        fp,
+        true,
+        false,
+        &cfg,
+        Some(&staged),
+    );
+    assert_eq!(
+        b_android.profile,
+        ExecutionProfile::HybridAccel(AccelTarget::from_tag("qnn:v79").unwrap()),
+        "Android staged discovery must resolve graphs strictly from gen_dir"
+    );
+
+    // 3. Explicit CLI `--graph-dir` pointing to an empty dir must stay isolated (fail-closed to CpuOnly).
+    let cfg_empty_graph = HtpOffloadConfig {
+        graph_dir: Some(repack_dir.clone()),
+        ..cfg
+    };
+    let b_empty = resolve_voxcpm_htp_bundle(&profile, &repack_dir, fp, true, false, &cfg_empty_graph);
+    assert_eq!(b_empty.profile, ExecutionProfile::CpuOnly);
+
+    let _ = std::fs::remove_dir_all(&root);
 }

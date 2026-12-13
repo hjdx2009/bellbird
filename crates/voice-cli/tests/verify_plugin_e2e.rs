@@ -11,8 +11,8 @@ use voice_hal::plugin_abi::{
 };
 use voice_hal::{ClusterRole, ClusterThreadPool, NpuCapability};
 use voice_models::runtime::subgraph::{
-    select_execution_profile, AccelBackendHealth, ExecutionProfile, PatchDiffusionSolver,
-    PatchSolveInput, PerfHint, PluginLocDiTSolver,
+    recover_resident_if_poisoned, select_execution_profile, AccelBackendHealth, ExecutionProfile,
+    PatchDiffusionSolver, PatchSolveInput, PerfHint, PluginLocDiTSolver,
 };
 use voice_models::voxcpm15::solve_cfm_euler_cfg;
 
@@ -480,8 +480,9 @@ EXPORT int32_t voice_accel_run_v3(
     }}
     return VOICE_ACCEL_OK;
   }}
-  if (h->mode == 2 && step == 2) {{
-    return VOICE_ACCEL_ERR_RUNTIME;
+  if (h->mode == 2) {{
+    record_calls(step);
+    if (step == 2) return VOICE_ACCEL_ERR_RUNTIME;
   }}
   for (size_t i = 0; i < 512; ++i) outs[0].data[i] = 0.1f;
   return VOICE_ACCEL_OK;
@@ -569,7 +570,8 @@ EXPORT void voice_accel_close_v3(void* raw) {{ delete static_cast<H*>(raw); }}
         "mid-step cancellation must stop immediately after step 2 of 6"
     );
 
-    // 1b. Real runtime fault on step 2 -> auto-poison -> CpuOnly -> real subsequent CPU diffusion succeeds!
+    // 1b. Real runtime fault on step 2 -> auto-poison -> production `recover_resident_if_poisoned`
+    //     swaps resident onto CPU for Request #2, runs CPU solve cleanly, and NEVER invokes plugin again!
     let fault_fp = [0xF2u8; 16];
     let h_fault = AccelSubgraphHandle::open(
         Arc::clone(&mock_lib),
@@ -586,27 +588,113 @@ EXPORT void voice_accel_close_v3(void* raw) {{ delete static_cast<H*>(raw); }}
         1,
         Arc::clone(&health_fault),
     );
+    enum TestResident {
+        Plugin(Box<PluginLocDiTSolver>),
+        CpuFallback,
+    }
+    let resident = std::sync::RwLock::new(Arc::new(TestResident::Plugin(Box::new(solver_fault))));
     let noise = vec![0.15f32; 256];
-    let mut out_fault = vec![0.0f32; 256];
-    let res_fault = solver_fault.solve_patches(
-        &PatchSolveInput {
-            batch_size: 1,
-            patch_size: 4,
-            feat_dim: 64,
-            mu: &vec![0.1f32; 2048],
-            prefix_cond: &vec![0.1f32; 256],
-            init_noise: &noise,
-            steps: 6,
-            cfg_scale: 2.0,
-            use_cfg_zero_star: false,
-            perf_hint: PerfHint::Sustained,
-        },
-        &mut out_fault,
-        &pool,
-        &CancelToken::new(),
-    );
-    assert!(matches!(res_fault, Err(TtsError::Internal(_))));
+    let mu_vec = vec![0.1f32; 2048];
+    let cond_vec = vec![0.1f32; 256];
+    let cpu_rebuilds = std::sync::atomic::AtomicUsize::new(0);
+    let cpu_runs = std::sync::atomic::AtomicUsize::new(0);
+
+    let dispatch_request = |out: &mut [f32]| -> Result<(), TtsError> {
+        let (slot, _reused) = recover_resident_if_poisoned(
+            &resident,
+            &health_fault,
+            |r| matches!(r, TestResident::Plugin(_)),
+            |_| {
+                cpu_rebuilds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(TestResident::CpuFallback)
+            },
+        )?;
+        match slot.as_ref() {
+            TestResident::Plugin(plugin_solver) => plugin_solver.solve_patches(
+                &PatchSolveInput {
+                    batch_size: 1,
+                    patch_size: 4,
+                    feat_dim: 64,
+                    mu: &mu_vec,
+                    prefix_cond: &cond_vec,
+                    init_noise: &noise,
+                    steps: 6,
+                    cfg_scale: 2.0,
+                    use_cfg_zero_star: false,
+                    perf_hint: PerfHint::Sustained,
+                },
+                out,
+                &pool,
+                &CancelToken::new(),
+            ),
+            TestResident::CpuFallback => {
+                cpu_runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut cpu_vel = vec![0.0f32; 512];
+                solve_cfm_euler_cfg(
+                    1,
+                    256,
+                    &noise,
+                    6,
+                    2.0,
+                    true,
+                    &mut cpu_vel,
+                    out,
+                    &CancelToken::new(),
+                    |t, _dt, x_curr, vel_out| {
+                        for i in 0..256 {
+                            vel_out[i] = 0.2 * x_curr[i] + 0.05 * t;
+                            vel_out[256 + i] = 0.1 * x_curr[i];
+                        }
+                        Ok(())
+                    },
+                )
+            }
+        }
+    };
+
+    // Request #1: enters plugin -> faults on step 2 -> poisons health!
+    let mut out_req1 = vec![0.0f32; 256];
+    let res_req1 = dispatch_request(&mut out_req1);
+    assert!(matches!(res_req1, Err(TtsError::Internal(_))));
     assert!(health_fault.is_poisoned());
+    let calls_after_req1: usize = std::fs::read_to_string(&step_log)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(calls_after_req1, 2, "plugin should fault cleanly on step 2");
+    assert_eq!(cpu_rebuilds.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // Request #2 through the EXACT SAME production recovery entry point: rebuilds resident onto CPU
+    // ONCE, executes CPU solver to completion, and NEVER invokes the plugin again!
+    let mut out_req2 = vec![f32::NAN; 256];
+    dispatch_request(&mut out_req2).expect("Request #2 must recover onto CPU cleanly");
+    assert!(out_req2.iter().all(|v| v.is_finite()));
+    assert_eq!(cpu_rebuilds.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(cpu_runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let calls_after_req2: usize = std::fs::read_to_string(&step_log)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        calls_after_req2, 2,
+        "poisoned plugin call count MUST stay unchanged on Request #2!"
+    );
+
+    // Request #3: reuses CPU resident with zero additional rebuilds and zero plugin calls.
+    let mut out_req3 = vec![f32::NAN; 256];
+    dispatch_request(&mut out_req3).expect("Request #3 must reuse CPU resident");
+    assert!(out_req3.iter().all(|v| v.is_finite()));
+    assert_eq!(cpu_rebuilds.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(cpu_runs.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let calls_after_req3: usize = std::fs::read_to_string(&step_log)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(calls_after_req3, 2);
+
     let (ep, reason) = select_execution_profile(
         NpuCapability::allow_self_probe("test"),
         Ok(("mockstep", "mockstep:v1")),
@@ -615,30 +703,6 @@ EXPORT void voice_accel_close_v3(void* raw) {{ delete static_cast<H*>(raw); }}
     );
     assert_eq!(ep, ExecutionProfile::CpuOnly);
     assert_eq!(reason, "backend_poisoned");
-
-    // Execute a real subsequent CPU diffusion solve after poisoning.
-    let mut cpu_vel = vec![0.0f32; 512];
-    let mut cpu_out = vec![f32::NAN; 256];
-    solve_cfm_euler_cfg(
-        1,
-        256,
-        &noise,
-        6,
-        2.0,
-        true,
-        &mut cpu_vel,
-        &mut cpu_out,
-        &CancelToken::new(),
-        |t, _dt, x_curr, vel_out| {
-            for i in 0..256 {
-                vel_out[i] = 0.2 * x_curr[i] + 0.05 * t;
-                vel_out[256 + i] = 0.1 * x_curr[i];
-            }
-            Ok(())
-        },
-    )
-    .expect("real post-poison CPU fallback diffusion solve must succeed");
-    assert!(cpu_out.iter().all(|v| v.is_finite()));
 
     // 2. Full 3-shard LM + LocDiT mock plugin verified through `verify-plugin --execute`:
     //    exercises KV reset, pf16 [240..256), non-16 partial tail [245..256), len=5 step match & OOB!
@@ -812,6 +876,189 @@ EXPORT void voice_accel_close_v3(void*) {}
         elapsed.as_secs() < 12,
         "hanging grandchild plugin took too long ({elapsed:?}), parent pipe drain likely stalled!"
     );
+
+    // 4. Continuous dual-pipe spammer (infinite writes to BOTH stdout and stderr):
+    //    parent bounded per-turn drain + deadline check MUST terminate promptly!
+    let spam_src = dir.join("dual_pipe_spam.cpp");
+    std::fs::write(
+        &spam_src,
+        r#"
+#include "voice_accel_plugin.h"
+#include <cstring>
+#include <unistd.h>
+#define EXPORT __attribute__((visibility("default")))
+extern "C" {
+EXPORT int32_t voice_accel_probe_v3(const char* d, const char*, VoiceAccelInfo* out) {
+  if (!d || !out) return VOICE_ACCEL_ERR_INVALID;
+  char buf[4096];
+  std::memset(buf, 'S', sizeof(buf));
+  for (;;) {
+    ssize_t a = write(1, buf, sizeof(buf));
+    ssize_t b = write(2, buf, sizeof(buf));
+    if (a < 0 && b < 0) break;
+  }
+  return VOICE_ACCEL_ERR_RUNTIME;
+}
+EXPORT int32_t voice_accel_open_v3(const char*, const char*, const uint8_t*, const char*, const VoiceAccelOpenConfig*, void** o) { if (o) *o = nullptr; return VOICE_ACCEL_ERR_UNSUP; }
+EXPORT int32_t voice_accel_run_v3(void*, const VoiceAccelRunParams*, const VoiceTensorIn*, uint32_t, const VoiceTensorOut*, uint32_t) { return VOICE_ACCEL_ERR_UNSUP; }
+EXPORT const char* voice_accel_last_error_v3(void*) { return ""; }
+EXPORT void voice_accel_close_v3(void*) {}
+}
+"#,
+    )
+    .unwrap();
+    let spam_so = dir.join("libvoice_plugin_spam.so");
+    compile_cpp_plugin(&spam_src, &spam_so, 16384);
+
+    let t_spam = Instant::now();
+    let (code_spam, rep_spam) = run_verify_cli(&[
+        spam_so.to_str().unwrap(),
+        "--execute",
+        "--case-timeout-ms",
+        "500",
+    ]);
+    let spam_elapsed = t_spam.elapsed();
+    assert_eq!(code_spam, 1);
+    assert_eq!(rep_spam["overall"], "FAIL");
+    assert!(
+        spam_elapsed.as_secs() < 12,
+        "continuous dual-pipe spammer delayed timeout ({spam_elapsed:?})!"
+    );
+
+    // 5. Plugin with `RUNPATH=$ORIGIN` depending on a local sibling `libmock_origin_dep.so`
+    //    (mirroring QNN's `RUNPATH=$ORIGIN` + `NEEDED=libonnxruntime.so`) MUST PASS `--execute`!
+    let origin_dir = dir.join("origin_bundle");
+    std::fs::create_dir_all(&origin_dir).unwrap();
+    let dep_src = origin_dir.join("mock_origin_dep.cpp");
+    let dep_so = origin_dir.join("libmock_origin_dep.so");
+    std::fs::write(
+        &dep_src,
+        r#"
+extern "C" __attribute__((visibility("default"))) float mock_origin_scale(float x) {
+  return x * 0.5f;
+}
+"#,
+    )
+    .unwrap();
+    let st_dep = Command::new("g++")
+        .args([
+            "-std=c++17",
+            "-O2",
+            "-fPIC",
+            "-shared",
+            "-Wl,-soname,libmock_origin_dep.so",
+            "-Wl,-z,max-page-size=16384",
+            "-Wl,-z,common-page-size=16384",
+        ])
+        .arg(&dep_src)
+        .args(["-o"])
+        .arg(&dep_so)
+        .status()
+        .expect("compile libmock_origin_dep.so");
+    assert!(st_dep.success());
+
+    let origin_plugin_src = origin_dir.join("origin_plugin.cpp");
+    let origin_plugin_so = origin_dir.join("libvoice_plugin_origin.so");
+    std::fs::write(
+        &origin_plugin_src,
+        r#"
+#include "voice_accel_plugin.h"
+#include <cmath>
+#include <cstring>
+#include <new>
+#define EXPORT __attribute__((visibility("default")))
+extern "C" float mock_origin_scale(float x);
+struct H { int dummy; };
+static bool valid_cstr(const char* s, size_t n) {
+  if (!s) return false;
+  for (size_t i = 0; i < n; ++i) if (s[i] == '\0') return true;
+  return false;
+}
+extern "C" {
+EXPORT int32_t voice_accel_probe_v3(const char* d, const char* req, VoiceAccelInfo* out) {
+  if (!d || d[0] == '\0' || !out) return VOICE_ACCEL_ERR_INVALID;
+  if (req && req[0] != '\0' && std::strcmp(req, "origin:v1") != 0) return VOICE_ACCEL_ERR_UNSUP;
+  std::memset(out, 0, sizeof(*out));
+  out->abi_version = VOICE_ACCEL_ABI_VERSION;
+  std::strncpy(out->backend_id, "origin", sizeof(out->backend_id) - 1);
+  std::strncpy(out->target_tag, "origin:v1", sizeof(out->target_tag) - 1);
+  std::strncpy(out->backend_name, "origin-dep-plugin", sizeof(out->backend_name) - 1);
+  out->max_batch = 1;
+  return VOICE_ACCEL_OK;
+}
+EXPORT int32_t voice_accel_open_v3(
+    const char* r, const char* c, const uint8_t* fp, const char* sg,
+    const VoiceAccelOpenConfig* cfg, void** out) {
+  if (!out) return VOICE_ACCEL_ERR_INVALID;
+  *out = nullptr;
+  if (!r || !c || !fp || !sg || !cfg) return VOICE_ACCEL_ERR_INVALID;
+  if (cfg->abi_version != VOICE_ACCEL_ABI_VERSION || cfg->flags != 0 || cfg->reserved != 0) return VOICE_ACCEL_ERR_INVALID;
+  if (cfg->initial_perf_hint > 2 || !valid_cstr(cfg->target_tag, sizeof(cfg->target_tag))) return VOICE_ACCEL_ERR_INVALID;
+  if (std::strcmp(sg, "voxcpm2.locdit.b1") != 0) return VOICE_ACCEL_ERR_UNSUP;
+  *out = new (std::nothrow) H{1};
+  return *out ? VOICE_ACCEL_OK : VOICE_ACCEL_ERR_RUNTIME;
+}
+EXPORT int32_t voice_accel_run_v3(
+    void* raw, const VoiceAccelRunParams* p,
+    const VoiceTensorIn* ins, uint32_t n_in, const VoiceTensorOut* outs, uint32_t n_out) {
+  if (!raw || !p || !ins || !outs || n_in != 5 || n_out != 1) return VOICE_ACCEL_ERR_INVALID;
+  if (p->flags != 0 || p->seq_pos != 0 || p->batch_size != 1 || p->reserved[0] || p->reserved[1] || p->reserved[2] || p->reserved[3])
+    return VOICE_ACCEL_ERR_INVALID;
+  const uint32_t exp_d0[5] = {4, 2, 4, 1, 1};
+  const uint32_t exp_d1[5] = {64, 1024, 64, 1024, 1024};
+  for (uint32_t i = 0; i < 5; ++i) {
+    if (!ins[i].name || !ins[i].data || ins[i].rank != 2 || ins[i].dims[0] != exp_d0[i] || ins[i].dims[1] != exp_d1[i])
+      return VOICE_ACCEL_ERR_INVALID;
+    size_t n = static_cast<size_t>(exp_d0[i]) * exp_d1[i];
+    for (size_t j = 0; j < n; ++j) if (!std::isfinite(ins[i].data[j])) return VOICE_ACCEL_ERR_INVALID;
+  }
+  if (!outs[0].name || !outs[0].data || outs[0].rank != 2 || outs[0].dims[0] != 8 || outs[0].dims[1] != 64)
+    return VOICE_ACCEL_ERR_INVALID;
+  for (size_t i = 0; i < 256; ++i) {
+    float v = mock_origin_scale(std::tanh(ins[0].data[i] + ins[2].data[i]));
+    outs[0].data[i] = v;
+    outs[0].data[256 + i] = -0.5f * v;
+  }
+  return VOICE_ACCEL_OK;
+}
+EXPORT const char* voice_accel_last_error_v3(void*) { return ""; }
+EXPORT void voice_accel_close_v3(void* raw) { delete static_cast<H*>(raw); }
+}
+"#,
+    )
+    .unwrap();
+    let include_dir = repo_root().join("crates").join("voice-hal").join("include");
+    let st_orig = Command::new("g++")
+        .args([
+            "-std=c++17",
+            "-O2",
+            "-fPIC",
+            "-fvisibility=hidden",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-shared",
+            "-Wl,-z,max-page-size=16384",
+            "-Wl,-z,common-page-size=16384",
+            "-Wl,-rpath,$ORIGIN",
+            "-Wl,--enable-new-dtags",
+            "-I",
+        ])
+        .arg(&include_dir)
+        .arg(&origin_plugin_src)
+        .arg(format!("-L{}", origin_dir.display()))
+        .args(["-lmock_origin_dep", "-lm", "-o"])
+        .arg(&origin_plugin_so)
+        .status()
+        .expect("compile origin plugin");
+    assert!(st_orig.success());
+
+    let (code_orig, rep_orig) = run_verify_cli(&[origin_plugin_so.to_str().unwrap(), "--execute"]);
+    assert_eq!(
+        code_orig, 0,
+        "$ORIGIN sibling dep plugin MUST pass verify-plugin --execute: {rep_orig}"
+    );
+    assert_eq!(rep_orig["overall"], "PASS");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

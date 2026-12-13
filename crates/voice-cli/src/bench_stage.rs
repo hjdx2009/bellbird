@@ -305,6 +305,7 @@ pub fn run(args: &[String]) -> Result<Value> {
                     let dims = VoxCpm15Dims::from_qtts(&container)?;
                     let htp_cfg = HtpOffloadConfig {
                         plugin_dir: opts.plugin_dir.map(std::path::PathBuf::from),
+                        graph_dir: None,
                         enable_locenc: false,
                         enable_batch4: false,
                         enable_lm: false,

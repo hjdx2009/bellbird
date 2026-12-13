@@ -228,12 +228,20 @@ def _pb_int(field: int, val: int) -> bytes:
     return _pb_varint((field << 3) | 0) + _pb_varint(val)
 
 
-def _make_epctx_onnx(embed_mode: int, ctx_val: str) -> bytes:
+def _make_epctx_onnx(
+    embed_mode: int,
+    ctx_val: str,
+    ir_version: int = 10,
+    ep_sdk_version: str | None = "v2.48.40.260702151143",
+) -> bytes:
     attr_embed = _pb_bytes(1, b"embed_mode") + _pb_int(3, embed_mode)
     attr_ctx = _pb_bytes(1, b"ep_cache_context") + _pb_bytes(4, ctx_val.encode("utf-8"))
     node = _pb_bytes(4, b"EPContext") + _pb_bytes(5, attr_embed) + _pb_bytes(5, attr_ctx)
+    if ep_sdk_version is not None:
+        attr_sdk = _pb_bytes(1, b"ep_sdk_version") + _pb_bytes(4, ep_sdk_version.encode("utf-8"))
+        node += _pb_bytes(5, attr_sdk)
     graph = _pb_bytes(1, node)
-    return _pb_bytes(7, graph)
+    return _pb_int(1, ir_version) + _pb_bytes(7, graph)
 
 
 def test_build_accel_bundle_manifest_binds_external_weights_and_migrates_legacy(tmp_path: Path) -> None:
@@ -266,7 +274,9 @@ def test_build_accel_bundle_manifest_binds_external_weights_and_migrates_legacy(
         "fp16_precision": True,
         "onnx_ir_version": 10,
     }
-    assert bundle["runtime_compat"] == {"qnn_sdk_version": "2.48.0"}
+    assert bundle["runtime_compat"] == {"qnn_sdk_version": "2.48.40"}
+    assert bundle["subgraphs"]["voxcpm2.locdit.b1"]["onnx_ir_version"] == 10
+    assert bundle["subgraphs"]["voxcpm2.locdit.b1"]["qnn_sdk_version"] == "2.48.40"
     files = bundle["subgraphs"]["voxcpm2.locdit.b1"]["files"]
     assert files["voxcpm2.locdit.b1.ctx.onnx"] == cho.sha256_file(ctx_path)
     assert files["voxcpm2.locdit.b1.ctx_qnn.bin"] == cho.sha256_file(bin_path)
@@ -323,3 +333,41 @@ def test_build_accel_bundle_manifest_binds_external_weights_and_migrates_legacy(
                 "--emit-bundle-manifest-only",
             ]
         )
+
+    # Actual graph with ir_version=13 (> 10 ceiling) MUST be explicitly rejected instead of mislabeling IR=10!
+    ir13_dir = tmp_path / "mig_ir13"
+    ir13_dir.mkdir()
+    (ir13_dir / "voxcpm2.locdit.b1.ctx.onnx").write_bytes(
+        _make_epctx_onnx(1, "embedded", ir_version=13, ep_sdk_version="v2.42.0.251225135753_193295")
+    )
+    ir13_jobs = cho.plan_migration_jobs(ir13_dir, target, ["voxcpm2.locdit.b1"])
+    with pytest.raises(ValueError, match="ir_version=13"):
+        cho.build_accel_bundle_manifest(ir13_dir, target, ir13_jobs, fp)
+
+    # Missing EPContext.ep_sdk_version MUST fail instead of fabricating a fake "2.48.0"!
+    nosdk_dir = tmp_path / "mig_nosdk"
+    nosdk_dir.mkdir()
+    (nosdk_dir / "voxcpm2.locdit.b1.ctx.onnx").write_bytes(
+        _make_epctx_onnx(1, "embedded", ir_version=10, ep_sdk_version=None)
+    )
+    nosdk_jobs = cho.plan_migration_jobs(nosdk_dir, target, ["voxcpm2.locdit.b1"])
+    with pytest.raises(ValueError, match="ep_sdk_version"):
+        cho.build_accel_bundle_manifest(nosdk_dir, target, nosdk_jobs, fp)
+
+    # Known-broken v2.53.x LM graph (with leading `v`) MUST be rejected!
+    bad253_dir = tmp_path / "mig_253"
+    bad253_dir.mkdir()
+    (bad253_dir / "voxcpm2.base_lm.p0.ctx.onnx").write_bytes(
+        _make_epctx_onnx(1, "embedded", ir_version=10, ep_sdk_version="v2.53.0.260801")
+    )
+    bad253_jobs = cho.plan_migration_jobs(bad253_dir, target, ["voxcpm2.base_lm.p0"])
+    with pytest.raises(ValueError, match="2.53"):
+        cho.build_accel_bundle_manifest(bad253_dir, target, bad253_jobs, fp)
+
+    # Truncated nested protobuf field exceeding parent bounds MUST raise ValueError (never BufferError!).
+    trunc_path = tmp_path / "truncated_nested.ctx.onnx"
+    # ModelProto field 7 (GraphProto len=4) containing NodeProto field 1 claiming len=99 (overflows parent end!)
+    bad_graph = _pb_varint((1 << 3) | 2) + _pb_varint(99) + b"\x00\x00"
+    trunc_path.write_bytes(_pb_int(1, 10) + _pb_bytes(7, bad_graph) + b"\x00" * 128)
+    with pytest.raises(ValueError, match="truncated"):
+        cho.inspect_onnx_ctx_file(trunc_path)

@@ -295,4 +295,80 @@ class AccelAssetStagingTest {
             cache.deleteRecursively()
         }
     }
+
+    @Test
+    fun sameNameRootUserFileAndUnownedGenDirSurviveRevocationAndFailedStaging() {
+        val cache = newTempDir("bellbird_accel_owner_sep_")
+        try {
+            val qnnDir = File(cache, "accel/qnn").apply { mkdirs() }
+            // User places a file in `accel/qnn/` with the EXACT SAME filename as a managed asset,
+            // AND an unowned directory matching `gen_<16hex>`!
+            val userSameName = File(qnnDir, "voxcpm2.locdit.b1.ctx.onnx").apply {
+                writeText("USER_ROOT_DO_NOT_DELETE")
+            }
+            val unownedGen = File(qnnDir, "gen_deadbeef01234567").apply { mkdirs() }
+            val unownedNote = File(unownedGen, "user_note.txt").apply { writeText("KEEP_ME") }
+
+            // 1. Normal generation sync stages managed asset under owned `gen_<hash>/` without touching root!
+            val ok = syncAccelAssets(
+                cacheDir = cache,
+                currentStamp = "50:1000",
+                backendAssets = mapOf(
+                    "qnn" to listOf("voxcpm2.locdit.b1.ctx.onnx", "accel_bundle_manifest.json"),
+                ),
+                expectedLength = { _, n -> if (n.endsWith(".onnx")) 7L else 2L },
+                copyAsset = { _, n, tmp -> tmp.writeText(if (n.endsWith(".onnx")) "MGD_V50" else "{}") },
+            )
+            assertTrue(ok)
+            val gen50 = generationDirName("50:1000")
+            assertEquals("MGD_V50", File(qnnDir, "$gen50/voxcpm2.locdit.b1.ctx.onnx").readText())
+            assertEquals("USER_ROOT_DO_NOT_DELETE", userSameName.readText())
+            assertEquals("KEEP_ME", unownedNote.readText())
+
+            // 2. Failed staging cleanup MUST prune owned `gen50`/`gen51` without touching same-name root file or unowned gen dir!
+            val failRes = syncAccelAssets(
+                cacheDir = cache,
+                currentStamp = "51:1050",
+                backendAssets = mapOf(
+                    "qnn" to listOf("voxcpm2.locdit.b1.ctx.onnx", "accel_bundle_manifest.json"),
+                ),
+                expectedLength = { _, _ -> -1L },
+                copyAsset = { _, _, _ -> throw IOException("simulated disk full") },
+            )
+            assertFalse(failRes)
+            assertEquals("USER_ROOT_DO_NOT_DELETE", userSameName.readText())
+            assertEquals("KEEP_ME", unownedNote.readText())
+            assertFalse(File(qnnDir, gen50).exists())
+
+            // 3. Re-stage cleanly, then revoke backend completely (empty map): owned gen removed, user files preserved!
+            assertTrue(
+                syncAccelAssets(
+                    cacheDir = cache,
+                    currentStamp = "52:1100",
+                    backendAssets = mapOf(
+                        "qnn" to listOf("voxcpm2.locdit.b1.ctx.onnx", "accel_bundle_manifest.json"),
+                    ),
+                    expectedLength = { _, n -> if (n.endsWith(".onnx")) 7L else 2L },
+                    copyAsset = { _, n, tmp -> tmp.writeText(if (n.endsWith(".onnx")) "MGD_V52" else "{}") },
+                ),
+            )
+            val gen52 = generationDirName("52:1100")
+            assertTrue(File(qnnDir, "$gen52/voxcpm2.locdit.b1.ctx.onnx").exists())
+
+            assertTrue(
+                syncAccelAssets(
+                    cacheDir = cache,
+                    currentStamp = "53:1200",
+                    backendAssets = emptyMap(),
+                    expectedLength = { _, _ -> -1L },
+                    copyAsset = { _, _, _ -> },
+                ),
+            )
+            assertFalse(File(qnnDir, gen52).exists())
+            assertEquals("USER_ROOT_DO_NOT_DELETE", userSameName.readText())
+            assertEquals("KEEP_ME", unownedNote.readText())
+        } finally {
+            cache.deleteRecursively()
+        }
+    }
 }

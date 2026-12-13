@@ -267,52 +267,35 @@ impl VoicePipeline for VoxCpm15Pipeline {
                     return;
                 }
                 let bind_start = Instant::now();
-                let mut reused = true;
-                let resident = {
-                    let current = Arc::clone(&prepared.read().unwrap_or_else(|e| e.into_inner()));
-                    if htp_health.is_poisoned()
-                        && current
-                            .borrow_dependent()
-                            .execution_profile()
-                            .offloads_loc_dit()
-                    {
-                        let mut slot = prepared.write().unwrap_or_else(|e| e.into_inner());
-                        if slot.borrow_dependent().execution_profile().offloads_loc_dit() {
-                            crate::diagnostics::log(|| {
-                                "[voice-hetero] HTP backend poisoned on prior request; recovering resident engine onto CpuOnly"
-                                    .into()
-                            });
-                            let (container, repack) = slot.borrow_owner();
-                            match PreparedVox::try_new(
-                                (Arc::clone(container), Arc::clone(repack)),
-                                |(model, cache)| {
-                                    VoxCpm15Engine::load_with_bundle_and_precision(
-                                        model,
-                                        cache,
-                                        profile.isa_tier,
-                                        &shared,
-                                        &VoxCpmHtpBundle::cpu_only(),
-                                        vocoder_precision,
-                                    )
-                                },
-                            ) {
-                                Ok(cpu_resident) => {
-                                    *slot = Arc::new(cpu_resident);
-                                    reused = false;
-                                }
-                                Err(e) => {
-                                    let _ = send_item_cancellable(
-                                        &tx,
-                                        StreamItem::Error(e),
-                                        &cancel_worker,
-                                    );
-                                    return;
-                                }
-                            }
-                        }
-                        Arc::clone(&slot)
-                    } else {
-                        current
+                let (resident, reused) = match crate::runtime::subgraph::recover_resident_if_poisoned(
+                    &prepared,
+                    &htp_health,
+                    |cur| cur.borrow_dependent().execution_profile().offloads_loc_dit(),
+                    |cur| {
+                        let (container, repack) = cur.borrow_owner();
+                        PreparedVox::try_new(
+                            (Arc::clone(container), Arc::clone(repack)),
+                            |(model, cache)| {
+                                VoxCpm15Engine::load_with_bundle_and_precision(
+                                    model,
+                                    cache,
+                                    profile.isa_tier,
+                                    &shared,
+                                    &VoxCpmHtpBundle::cpu_only(),
+                                    vocoder_precision,
+                                )
+                            },
+                        )
+                    },
+                ) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        let _ = send_item_cancellable(
+                            &tx,
+                            StreamItem::Error(e),
+                            &cancel_worker,
+                        );
+                        return;
                     }
                 };
                 let bind_us = bind_start.elapsed().as_micros();

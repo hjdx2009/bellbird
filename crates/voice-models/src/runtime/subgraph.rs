@@ -431,6 +431,40 @@ pub fn select_execution_profile(
     (ExecutionProfile::HybridAccel(target), "ok")
 }
 
+/// Production resident recovery entry point used on each request when an accelerator backend has
+/// been poisoned by a prior runtime fault.
+///
+/// Fast-path: returns `(current, true)` under a read lock when healthy or already `CpuOnly`.
+/// Recovery path: acquires the write lock, double-checks `is_offloaded`, invokes `rebuild_cpu`
+/// exactly once to swap the resident onto `CpuOnly`, and returns `(cpu_resident, false)`.
+pub fn recover_resident_if_poisoned<T, IsOffloaded, Rebuild>(
+    prepared: &std::sync::RwLock<Arc<T>>,
+    health: &AccelBackendHealth,
+    is_offloaded: IsOffloaded,
+    rebuild_cpu: Rebuild,
+) -> Result<(Arc<T>, bool), TtsError>
+where
+    IsOffloaded: Fn(&T) -> bool,
+    Rebuild: FnOnce(&T) -> Result<T, TtsError>,
+{
+    let current = Arc::clone(&prepared.read().unwrap_or_else(|e| e.into_inner()));
+    if !health.is_poisoned() || !is_offloaded(&current) {
+        return Ok((current, true));
+    }
+    let mut slot = prepared.write().unwrap_or_else(|e| e.into_inner());
+    let mut reused = true;
+    if is_offloaded(&slot) {
+        crate::diagnostics::log(|| {
+            "[voice-hetero] accelerator backend poisoned on prior request; recovering resident engine onto CpuOnly"
+                .into()
+        });
+        let cpu_resident = rebuild_cpu(&slot)?;
+        *slot = Arc::new(cpu_resident);
+        reused = false;
+    }
+    Ok((Arc::clone(&slot), reused))
+}
+
 /// Complete intent-level input for encoding `batch_size` acoustic patches `[B, P, D]`
 /// into LM-space conditioning embeddings `[B, H_lm]` (`feat_encoder` + `enc_to_lm_proj`).
 pub struct PatchEncodeInput<'a> {
@@ -696,6 +730,11 @@ pub struct HtpOffloadConfig {
     /// Directory containing `libvoice_plugin_<backend>.so` (`None` uses Android manifest-gated
     /// sibling auto-discovery in pipelines, or stays `CpuOnly` in standalone resolution).
     pub plugin_dir: Option<PathBuf>,
+    /// Optional explicit graph/cache bundle directory for CLI runs.
+    /// When `None`, explicit CLI defaults to `plugin_dir` (matching `scripts/contrib-npu-verify.sh`
+    /// and `docs/CONTRIBUTING_NPU.md`), while Android staged discovery always uses each backend's
+    /// isolated `gen_<16hex>` directory.
+    pub graph_dir: Option<PathBuf>,
     /// Offload 12-layer `LocEnc` (`feat_encoder` + `enc_to_lm_proj`) when available.
     pub enable_locenc: bool,
     /// Also open `B=4` batched subgraphs (used by batched CLI benchmarks).
@@ -713,6 +752,7 @@ impl Default for HtpOffloadConfig {
     fn default() -> Self {
         Self {
             plugin_dir: None,
+            graph_dir: None,
             enable_locenc: true,
             enable_batch4: false,
             enable_lm: true,

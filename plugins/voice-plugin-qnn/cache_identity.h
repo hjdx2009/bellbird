@@ -539,6 +539,62 @@ inline bool read_regular_file_bounded(
 //   2. `TensorProto` (initializers, sparse_initializer values/indices, and node attribute `t`/`tensors`)
 //      with `data_location == 1` (EXTERNAL) -> `external_data["location"]`
 //   3. Nested `GraphProto` subgraphs in node attributes `g`/`graphs` (bounded recursion depth <= 8).
+// Normalize a QNN SDK version string (e.g. `v2.48.40.260702151143` -> `2.48.40`, major=2, minor=48).
+// Returns false on empty, `unknown`, or malformed inputs rather than fabricating defaults.
+inline bool normalize_qnn_sdk_version(
+    const std::string& raw,
+    std::string* out_norm,
+    int* out_major = nullptr,
+    int* out_minor = nullptr
+) {
+    size_t i = 0;
+    while (i < raw.size() && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' || raw[i] == '\n')) ++i;
+    if (i < raw.size() && (raw[i] == 'v' || raw[i] == 'V')) ++i;
+    auto parse_num = [&](int* dst) -> bool {
+        if (i >= raw.size() || raw[i] < '0' || raw[i] > '9') return false;
+        int v = 0;
+        size_t digits = 0;
+        while (i < raw.size() && raw[i] >= '0' && raw[i] <= '9') {
+            if (++digits > 4) return false;
+            v = v * 10 + (raw[i] - '0');
+            ++i;
+        }
+        *dst = v;
+        return true;
+    };
+    int maj = 0, min = 0, pat = 0;
+    if (!parse_num(&maj)) return false;
+    if (i >= raw.size() || raw[i] != '.') return false;
+    ++i;
+    if (!parse_num(&min)) return false;
+    if (i < raw.size() && raw[i] == '.') {
+        const size_t dot_pos = i;
+        ++i;
+        int parsed_pat = 0;
+        if (parse_num(&parsed_pat)) {
+            pat = parsed_pat;
+        } else {
+            i = dot_pos;
+        }
+    }
+    if (i < raw.size() && raw[i] != '.' && raw[i] != '_' && raw[i] != '+' && raw[i] != '-' && raw[i] != ' ') {
+        return false;
+    }
+    if (out_norm) {
+        *out_norm = std::to_string(maj) + "." + std::to_string(min) + "." + std::to_string(pat);
+    }
+    if (out_major) *out_major = maj;
+    if (out_minor) *out_minor = min;
+    return true;
+}
+
+struct OnnxCtxMetadata {
+    int64_t ir_version = 0;
+    bool has_ep_context = false;
+    std::set<std::string> ep_sdk_versions;
+    std::set<std::string> external_refs;
+};
+
 namespace pb_detail {
 
 constexpr int kMaxProtoDepth = 8;
@@ -588,7 +644,7 @@ inline bool read_bytes(const uint8_t* data, size_t len, size_t* pos, const uint8
     return true;
 }
 
-inline bool scan_graph_proto(const uint8_t* data, size_t len, std::set<std::string>* out_refs, int depth);
+inline bool scan_graph_proto(const uint8_t* data, size_t len, OnnxCtxMetadata* meta, int depth);
 
 inline bool scan_tensor_proto(const uint8_t* data, size_t len, std::set<std::string>* out_refs) {
     size_t pos = 0;
@@ -654,7 +710,7 @@ inline bool scan_sparse_tensor_proto(const uint8_t* data, size_t len, std::set<s
     return true;
 }
 
-inline bool scan_node_proto(const uint8_t* data, size_t len, std::set<std::string>* out_refs, int depth) {
+inline bool scan_node_proto(const uint8_t* data, size_t len, OnnxCtxMetadata* meta, int depth) {
     size_t pos = 0;
     std::string op_type;
     bool has_embed_mode = false;
@@ -662,6 +718,9 @@ inline bool scan_node_proto(const uint8_t* data, size_t len, std::set<std::strin
     bool has_ctx_str = false;
     const uint8_t* ctx_ptr = nullptr;
     size_t ctx_len = 0;
+    bool has_sdk_str = false;
+    const uint8_t* sdk_ptr = nullptr;
+    size_t sdk_len = 0;
     while (pos < len) {
         uint64_t tag = 0;
         if (!read_varint(data, len, &pos, &tag)) return false;
@@ -703,23 +762,20 @@ inline bool scan_node_proto(const uint8_t* data, size_t len, std::set<std::strin
                     if (!read_bytes(attr, alen, &apos, &as_ptr, &as_len)) return false;
                     has_s = true;
                 } else if ((af == 5 || af == 10) && awt == 2) {
-                    // AttributeProto `t` (5) or `tensors` (10)
                     const uint8_t* tp = nullptr;
                     size_t tl = 0;
                     if (!read_bytes(attr, alen, &apos, &tp, &tl)) return false;
-                    if (!scan_tensor_proto(tp, tl, out_refs)) return false;
+                    if (!scan_tensor_proto(tp, tl, &meta->external_refs)) return false;
                 } else if ((af == 6 || af == 11) && awt == 2) {
-                    // AttributeProto `g` (6) or `graphs` (11)
                     const uint8_t* gp = nullptr;
                     size_t gl = 0;
                     if (!read_bytes(attr, alen, &apos, &gp, &gl)) return false;
-                    if (!scan_graph_proto(gp, gl, out_refs, depth + 1)) return false;
+                    if (!scan_graph_proto(gp, gl, meta, depth + 1)) return false;
                 } else if ((af == 22 || af == 23) && awt == 2) {
-                    // AttributeProto `sparse_tensor` (22) or `sparse_tensors` (23)
                     const uint8_t* stp = nullptr;
                     size_t stl = 0;
                     if (!read_bytes(attr, alen, &apos, &stp, &stl)) return false;
-                    if (!scan_sparse_tensor_proto(stp, stl, out_refs)) return false;
+                    if (!scan_sparse_tensor_proto(stp, stl, &meta->external_refs)) return false;
                 } else {
                     if (!skip_field(attr, alen, &apos, awt)) return false;
                 }
@@ -731,19 +787,35 @@ inline bool scan_node_proto(const uint8_t* data, size_t len, std::set<std::strin
                 has_ctx_str = true;
                 ctx_ptr = as_ptr;
                 ctx_len = as_len;
+            } else if (aname == "ep_sdk_version" && has_s) {
+                has_sdk_str = true;
+                sdk_ptr = as_ptr;
+                sdk_len = as_len;
             }
         } else {
             if (!skip_field(data, len, &pos, wt)) return false;
         }
     }
-    if (op_type == "EPContext" && (!has_embed_mode || embed_mode == 0)) {
-        if (!has_ctx_str || ctx_len == 0 || ctx_len > 256) return false;
-        out_refs->insert(std::string(reinterpret_cast<const char*>(ctx_ptr), ctx_len));
+    if (op_type == "EPContext") {
+        meta->has_ep_context = true;
+        if (!has_embed_mode || embed_mode == 0) {
+            if (!has_ctx_str || ctx_len == 0 || ctx_len > 256) return false;
+            meta->external_refs.insert(std::string(reinterpret_cast<const char*>(ctx_ptr), ctx_len));
+        }
+        if (has_sdk_str) {
+            if (sdk_len == 0 || sdk_len > 128) return false;
+            std::string norm_sdk;
+            if (!normalize_qnn_sdk_version(
+                    std::string(reinterpret_cast<const char*>(sdk_ptr), sdk_len), &norm_sdk)) {
+                return false;
+            }
+            meta->ep_sdk_versions.insert(norm_sdk);
+        }
     }
     return true;
 }
 
-inline bool scan_graph_proto(const uint8_t* data, size_t len, std::set<std::string>* out_refs, int depth) {
+inline bool scan_graph_proto(const uint8_t* data, size_t len, OnnxCtxMetadata* meta, int depth) {
     if (depth > kMaxProtoDepth) return false;
     size_t pos = 0;
     while (pos < len) {
@@ -755,17 +827,17 @@ inline bool scan_graph_proto(const uint8_t* data, size_t len, std::set<std::stri
             const uint8_t* np = nullptr;
             size_t nl = 0;
             if (!read_bytes(data, len, &pos, &np, &nl)) return false;
-            if (!scan_node_proto(np, nl, out_refs, depth)) return false;
+            if (!scan_node_proto(np, nl, meta, depth)) return false;
         } else if (field == 5 && wt == 2) {
             const uint8_t* tp = nullptr;
             size_t tl = 0;
             if (!read_bytes(data, len, &pos, &tp, &tl)) return false;
-            if (!scan_tensor_proto(tp, tl, out_refs)) return false;
+            if (!scan_tensor_proto(tp, tl, &meta->external_refs)) return false;
         } else if (field == 15 && wt == 2) {
             const uint8_t* stp = nullptr;
             size_t stl = 0;
             if (!read_bytes(data, len, &pos, &stp, &stl)) return false;
-            if (!scan_sparse_tensor_proto(stp, stl, out_refs)) return false;
+            if (!scan_sparse_tensor_proto(stp, stl, &meta->external_refs)) return false;
         } else {
             if (!skip_field(data, len, &pos, wt)) return false;
         }
@@ -785,9 +857,9 @@ struct MmapGuard {
 
 }  // namespace pb_detail
 
-inline bool extract_onnx_external_refs(
+inline bool inspect_onnx_ctx_file(
     const std::string& onnx_path,
-    std::set<std::string>* out_refs,
+    OnnxCtxMetadata* out_meta,
     std::string* err_out
 ) {
     struct stat st {};
@@ -796,8 +868,6 @@ inline bool extract_onnx_external_refs(
         if (err_out) *err_out = "unreadable or symlink ONNX file: " + onnx_path;
         return false;
     }
-    // Zero-copy read-only mmap supports large embedded QNN contexts (e.g. 222 MiB v79 LocDiT B1)
-    // without allocating or copying embedded payloads!
     if (st.st_size <= 0 || static_cast<uint64_t>(st.st_size) > (2ULL * 1024ULL * 1024ULL * 1024ULL)) {
         ::close(fd);
         if (err_out) *err_out = "invalid ONNX file size: " + onnx_path;
@@ -824,11 +894,18 @@ inline bool extract_onnx_external_refs(
         }
         const uint32_t field = static_cast<uint32_t>(tag >> 3);
         const uint32_t wt = static_cast<uint32_t>(tag & 7u);
-        if (field == 7 && wt == 2) {
+        if (field == 1 && wt == 0) {
+            uint64_t ir_val = 0;
+            if (!pb_detail::read_varint(data, len, &pos, &ir_val)) {
+                if (err_out) *err_out = "malformed ONNX ir_version in " + onnx_path;
+                return false;
+            }
+            out_meta->ir_version = static_cast<int64_t>(ir_val);
+        } else if (field == 7 && wt == 2) {
             const uint8_t* gp = nullptr;
             size_t gl = 0;
             if (!pb_detail::read_bytes(data, len, &pos, &gp, &gl) ||
-                !pb_detail::scan_graph_proto(gp, gl, out_refs, 0)) {
+                !pb_detail::scan_graph_proto(gp, gl, out_meta, 0)) {
                 if (err_out) *err_out = "malformed ONNX GraphProto in " + onnx_path;
                 return false;
             }
@@ -844,6 +921,21 @@ inline bool extract_onnx_external_refs(
         if (err_out) *err_out = "ONNX file missing GraphProto: " + onnx_path;
         return false;
     }
+    if (out_meta->ir_version <= 0) {
+        if (err_out) *err_out = "ONNX file missing valid ir_version: " + onnx_path;
+        return false;
+    }
+    return true;
+}
+
+inline bool extract_onnx_external_refs(
+    const std::string& onnx_path,
+    std::set<std::string>* out_refs,
+    std::string* err_out
+) {
+    OnnxCtxMetadata meta;
+    if (!inspect_onnx_ctx_file(onnx_path, &meta, err_out)) return false;
+    out_refs->insert(meta.external_refs.begin(), meta.external_refs.end());
     return true;
 }
 
@@ -944,16 +1036,15 @@ inline bool verify_precompiled_bundle_manifest(
         return false;
     }
     const MiniJson* qnn_ver = rcompat->get("qnn_sdk_version");
-    if (!qnn_ver || qnn_ver->kind != MiniJson::Kind::String || qnn_ver->str_val.empty()) {
-        if (err_out) *err_out = "accel_bundle_manifest.json: missing runtime_compat.qnn_sdk_version";
+    std::string bundle_norm_sdk;
+    int bundle_sdk_maj = 0, bundle_sdk_min = 0;
+    if (!qnn_ver || qnn_ver->kind != MiniJson::Kind::String ||
+        !normalize_qnn_sdk_version(qnn_ver->str_val, &bundle_norm_sdk, &bundle_sdk_maj, &bundle_sdk_min)) {
+        if (err_out) *err_out = "accel_bundle_manifest.json: missing or unrecognized runtime_compat.qnn_sdk_version";
         return false;
     }
     const bool is_lm_sg = (subgraph_id.find(".base_lm.") != std::string::npos ||
                            subgraph_id.find(".res_lm") != std::string::npos);
-    if (is_lm_sg && qnn_ver->str_val.rfind("2.53", 0) == 0) {
-        if (err_out) *err_out = "accel_bundle_manifest.json: refusing known-broken QNN 2.53.x LM bundle";
-        return false;
-    }
 
     const std::string expected_fp = hex_fingerprint16(model_fp);
     if (!mfp || mfp->kind != MiniJson::Kind::String || mfp->str_val != expected_fp) {
@@ -967,6 +1058,29 @@ inline bool verify_precompiled_bundle_manifest(
     const MiniJson* sg_entry = sgs->get(subgraph_id);
     if (!sg_entry || sg_entry->kind != MiniJson::Kind::Object) {
         if (err_out) *err_out = "accel_bundle_manifest.json: subgraph '" + subgraph_id + "' not registered";
+        return false;
+    }
+    int64_t expected_sg_ir = opt_ir->int_val;
+    if (const MiniJson* sg_ir = sg_entry->get("onnx_ir_version")) {
+        if (sg_ir->kind != MiniJson::Kind::Int || sg_ir->int_val < 1 || sg_ir->int_val > 10) {
+            if (err_out) *err_out = "accel_bundle_manifest.json: invalid per-subgraph onnx_ir_version";
+            return false;
+        }
+        expected_sg_ir = sg_ir->int_val;
+    }
+    std::string expected_sg_sdk = bundle_norm_sdk;
+    int expected_sg_maj = bundle_sdk_maj;
+    int expected_sg_min = bundle_sdk_min;
+    if (const MiniJson* sg_sdk = sg_entry->get("qnn_sdk_version")) {
+        if (sg_sdk->kind != MiniJson::Kind::String ||
+            !normalize_qnn_sdk_version(sg_sdk->str_val, &expected_sg_sdk, &expected_sg_maj, &expected_sg_min)) {
+            if (err_out) *err_out = "accel_bundle_manifest.json: invalid per-subgraph qnn_sdk_version";
+            return false;
+        }
+    }
+    if (is_lm_sg && ((expected_sg_maj == 2 && expected_sg_min == 53) ||
+                     (bundle_sdk_maj == 2 && bundle_sdk_min == 53))) {
+        if (err_out) *err_out = "accel_bundle_manifest.json: refusing known-broken QNN 2.53.x LM bundle";
         return false;
     }
     const MiniJson* files = sg_entry->get("files");
@@ -984,17 +1098,56 @@ inline bool verify_precompiled_bundle_manifest(
         return false;
     }
 
-    // 1. Inspect the actual ONNX protobuf(s) via zero-copy mmap to discover EVERY external weight/context
-    //    reference (including EPContext embed_mode=0, TensorProto EXTERNAL, sparse_initializer, attribute
-    //    tensors, and nested subgraphs). Every single ref MUST be safe AND listed in `files`!
+    // 1. Inspect the actual ONNX protobuf(s) via zero-copy mmap to verify REAL ir_version,
+    //    REAL normalized EPContext.ep_sdk_version, AND EVERY external weight/context reference!
     std::set<std::string> required_external_refs;
-    if (!extract_onnx_external_refs(join_path_simple(bundle_dir, primary_ctx_filename), &required_external_refs, err_out)) {
-        return false;
-    }
-    if (!optional_pf16_filename.empty()) {
-        if (!extract_onnx_external_refs(join_path_simple(bundle_dir, optional_pf16_filename), &required_external_refs, err_out)) {
+    auto inspect_and_bind = [&](const std::string& ctx_fname) -> bool {
+        OnnxCtxMetadata meta;
+        if (!inspect_onnx_ctx_file(join_path_simple(bundle_dir, ctx_fname), &meta, err_out)) {
             return false;
         }
+        if (meta.ir_version < 1 || meta.ir_version > 10 || meta.ir_version != expected_sg_ir) {
+            if (err_out) {
+                *err_out = "accel_bundle_manifest.json: graph '" + ctx_fname + "' actual ir_version=" +
+                           std::to_string(meta.ir_version) + " conflicts with manifest/compat expected=" +
+                           std::to_string(expected_sg_ir);
+            }
+            return false;
+        }
+        if (meta.has_ep_context) {
+            if (meta.ep_sdk_versions.size() != 1) {
+                if (err_out) {
+                    *err_out = "accel_bundle_manifest.json: graph '" + ctx_fname +
+                               "' missing or ambiguous EPContext.ep_sdk_version";
+                }
+                return false;
+            }
+            const std::string& actual_sdk = *meta.ep_sdk_versions.begin();
+            int amaj = 0, amin = 0;
+            if (!normalize_qnn_sdk_version(actual_sdk, nullptr, &amaj, &amin)) {
+                if (err_out) *err_out = "accel_bundle_manifest.json: unrecognized actual ep_sdk_version";
+                return false;
+            }
+            if (is_lm_sg && amaj == 2 && amin == 53) {
+                if (err_out) *err_out = "accel_bundle_manifest.json: graph '" + ctx_fname + "' uses known-broken QNN 2.53.x SDK";
+                return false;
+            }
+            if (actual_sdk != expected_sg_sdk) {
+                if (err_out) {
+                    *err_out = "accel_bundle_manifest.json: graph '" + ctx_fname + "' actual ep_sdk_version=" +
+                               actual_sdk + " conflicts with manifest=" + expected_sg_sdk;
+                }
+                return false;
+            }
+        }
+        required_external_refs.insert(meta.external_refs.begin(), meta.external_refs.end());
+        return true;
+    };
+    if (!inspect_and_bind(primary_ctx_filename)) {
+        return false;
+    }
+    if (!optional_pf16_filename.empty() && !inspect_and_bind(optional_pf16_filename)) {
+        return false;
     }
     for (const auto& ext_ref : required_external_refs) {
         if (!is_safe_manifest_filename(ext_ref)) {

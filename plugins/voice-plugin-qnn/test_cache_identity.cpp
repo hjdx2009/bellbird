@@ -116,12 +116,17 @@ int main() {
     auto pb_int = [&](uint32_t field, uint64_t val) -> std::string {
         return pb_varint((static_cast<uint64_t>(field) << 3) | 0u) + pb_varint(val);
     };
-    auto make_epctx_onnx = [&](int embed_mode, const std::string& ctx_val) -> std::string {
+    auto make_epctx_onnx = [&](int embed_mode, const std::string& ctx_val, int ir_ver = 10,
+                               const std::string& sdk_ver = "v2.48.40.260702151143") -> std::string {
         std::string attr_embed = pb_bytes(1, "embed_mode") + pb_int(3, static_cast<uint64_t>(embed_mode));
         std::string attr_ctx = pb_bytes(1, "ep_cache_context") + pb_bytes(4, ctx_val);
         std::string node = pb_bytes(4, "EPContext") + pb_bytes(5, attr_embed) + pb_bytes(5, attr_ctx);
+        if (!sdk_ver.empty()) {
+            std::string attr_sdk = pb_bytes(1, "ep_sdk_version") + pb_bytes(4, sdk_ver);
+            node += pb_bytes(5, attr_sdk);
+        }
         std::string graph = pb_bytes(1, node);
-        return pb_bytes(7, graph);
+        return pb_int(1, static_cast<uint64_t>(ir_ver)) + pb_bytes(7, graph);
     };
 
     const std::string ctx_name = sg + ".ctx.onnx";
@@ -141,7 +146,7 @@ int main() {
     const std::string fp_hex = voice_qnn::hex_fingerprint16(fp);
     const std::string copts_ok =
         "\"compile_options\":{\"htp_arch\":\"v79\",\"opt_mode\":\"3\",\"fp16_precision\":true,\"onnx_ir_version\":10},"
-        "\"runtime_compat\":{\"qnn_sdk_version\":\"2.48.0\"}";
+        "\"runtime_compat\":{\"qnn_sdk_version\":\"2.48.40\"}";
     const std::string missing_bin_manifest =
         "{\"schema_version\":1,\"runtime_abi\":3,\"backend_id\":\"qnn\",\"target_tag\":\"qnn:v79\","
         "\"model_fp\":\"" + fp_hex + "\"," + copts_ok + ","
@@ -160,17 +165,55 @@ int main() {
     assert(voice_qnn::verify_precompiled_bundle_manifest(
         bdir, fp, "qnn", "qnn:v79", sg, ctx_name, "", &merr));
 
-    // 3c2. fp16_precision=false and known-broken QNN 2.53.x on LM MUST fail!
+    // 3c2. fp16_precision=false, mismatched actual graph SDK/IR, IR>10, and v2.53.x LM MUST fail!
     const std::string bad_fp16 =
         "{\"schema_version\":1,\"runtime_abi\":3,\"backend_id\":\"qnn\",\"target_tag\":\"qnn:v79\","
         "\"model_fp\":\"" + fp_hex + "\","
         "\"compile_options\":{\"htp_arch\":\"v79\",\"opt_mode\":\"3\",\"fp16_precision\":false,\"onnx_ir_version\":10},"
-        "\"runtime_compat\":{\"qnn_sdk_version\":\"2.48.0\"},"
+        "\"runtime_compat\":{\"qnn_sdk_version\":\"2.48.40\"},"
         "\"subgraphs\":{\"" + sg + "\":{\"files\":{\"" + ctx_name + "\":\"" + ctx_sha + "\",\"" +
         bin_name + "\":\"" + bin_sha + "\"}}}}";
     write_file(bdir + "/accel_bundle_manifest.json", bad_fp16);
     assert(!voice_qnn::verify_precompiled_bundle_manifest(
         bdir, fp, "qnn", "qnn:v79", sg, ctx_name, "", &merr));
+    // Manifest claims 2.42.0 while actual graph has v2.48.40 -> MUST FAIL!
+    const std::string bad_sdk_mismatch =
+        "{\"schema_version\":1,\"runtime_abi\":3,\"backend_id\":\"qnn\",\"target_tag\":\"qnn:v79\","
+        "\"model_fp\":\"" + fp_hex + "\","
+        "\"compile_options\":{\"htp_arch\":\"v79\",\"opt_mode\":\"3\",\"fp16_precision\":true,\"onnx_ir_version\":10},"
+        "\"runtime_compat\":{\"qnn_sdk_version\":\"2.42.0\"},"
+        "\"subgraphs\":{\"" + sg + "\":{\"files\":{\"" + ctx_name + "\":\"" + ctx_sha + "\",\"" +
+        bin_name + "\":\"" + bin_sha + "\"}}}}";
+    write_file(bdir + "/accel_bundle_manifest.json", bad_sdk_mismatch);
+    assert(!voice_qnn::verify_precompiled_bundle_manifest(
+        bdir, fp, "qnn", "qnn:v79", sg, ctx_name, "", &merr));
+    // LM graph with v2.53.0.xxx (leading `v`) MUST FAIL!
+    const std::string lm_sg = "voxcpm2.base_lm.p0";
+    const std::string lm_ctx = lm_sg + ".ctx.onnx";
+    write_file(bdir + "/" + lm_ctx, make_epctx_onnx(1, "embedded", 10, "v2.53.0.260801"));
+    const std::string lm_sha = voice_qnn::sha256_file_hex(bdir + "/" + lm_ctx);
+    const std::string bad_lm_253 =
+        "{\"schema_version\":1,\"runtime_abi\":3,\"backend_id\":\"qnn\",\"target_tag\":\"qnn:v79\","
+        "\"model_fp\":\"" + fp_hex + "\","
+        "\"compile_options\":{\"htp_arch\":\"v79\",\"opt_mode\":\"3\",\"fp16_precision\":true,\"onnx_ir_version\":10},"
+        "\"runtime_compat\":{\"qnn_sdk_version\":\"v2.53.0.260801\"},"
+        "\"subgraphs\":{\"" + lm_sg + "\":{\"files\":{\"" + lm_ctx + "\":\"" + lm_sha + "\"}}}}";
+    write_file(bdir + "/accel_bundle_manifest.json", bad_lm_253);
+    assert(!voice_qnn::verify_precompiled_bundle_manifest(
+        bdir, fp, "qnn", "qnn:v79", lm_sg, lm_ctx, "", &merr));
+    // Actual graph with ir_version=13 (> 10 compat ceiling) MUST FAIL!
+    const std::string ir13_ctx = "ir13.ctx.onnx";
+    write_file(bdir + "/" + ir13_ctx, make_epctx_onnx(1, "embedded", 13, "v2.42.0.251225135753"));
+    const std::string ir13_sha = voice_qnn::sha256_file_hex(bdir + "/" + ir13_ctx);
+    const std::string bad_ir13 =
+        "{\"schema_version\":1,\"runtime_abi\":3,\"backend_id\":\"qnn\",\"target_tag\":\"qnn:v79\","
+        "\"model_fp\":\"" + fp_hex + "\","
+        "\"compile_options\":{\"htp_arch\":\"v79\",\"opt_mode\":\"3\",\"fp16_precision\":true,\"onnx_ir_version\":10},"
+        "\"runtime_compat\":{\"qnn_sdk_version\":\"2.42.0\"},"
+        "\"subgraphs\":{\"" + sg + "\":{\"files\":{\"" + ir13_ctx + "\":\"" + ir13_sha + "\"}}}}";
+    write_file(bdir + "/accel_bundle_manifest.json", bad_ir13);
+    assert(!voice_qnn::verify_precompiled_bundle_manifest(
+        bdir, fp, "qnn", "qnn:v79", sg, ir13_ctx, "", &merr));
     write_file(bdir + "/accel_bundle_manifest.json", good_manifest);
 
     // 3d. Cross-model fingerprint mismatch, target mismatch, and tampered external `.bin` MUST fail.
@@ -202,7 +245,7 @@ int main() {
     std::string inner_graph = pb_bytes(5, inner_tensor);
     std::string attr_g = pb_bytes(1, "body") + pb_bytes(6, inner_graph);
     std::string outer_node = pb_bytes(4, "If") + pb_bytes(5, attr_g);
-    std::string outer_model = pb_bytes(7, pb_bytes(1, outer_node));
+    std::string outer_model = pb_int(1, 10) + pb_bytes(7, pb_bytes(1, outer_node));
     write_file(bdir + "/" + ctx_name, outer_model);
     write_file(bdir + "/" + ext_data, "NESTED_EXTERNAL_DATA");
     const std::string ext_ctx_sha = voice_qnn::sha256_file_hex(bdir + "/" + ctx_name);
@@ -239,7 +282,7 @@ int main() {
         const size_t node_total = node_prefix.size() + payload_sz;
         std::string graph_prefix = pb_varint((1u << 3) | 2u) + pb_varint(node_total) + node_prefix;
         const size_t graph_total = graph_prefix.size() + payload_sz;
-        std::string model_prefix = pb_varint((7u << 3) | 2u) + pb_varint(graph_total) + graph_prefix;
+        std::string model_prefix = pb_int(1, 10) + pb_varint((7u << 3) | 2u) + pb_varint(graph_total) + graph_prefix;
         // Write sparse/zero-filled 72 MiB embedded payload cleanly without holding 72 MiB in RAM.
         std::ofstream bf(big_path, std::ios::binary | std::ios::trunc);
         bf.write(model_prefix.data(), static_cast<std::streamsize>(model_prefix.size()));

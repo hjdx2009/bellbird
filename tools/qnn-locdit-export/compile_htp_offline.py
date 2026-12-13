@@ -25,6 +25,7 @@ import mmap
 import os
 import re
 import resource
+import stat
 import sys
 import tempfile
 import time
@@ -269,34 +270,72 @@ def _is_safe_bundle_filename(name: str) -> bool:
     return all(0x20 <= ord(c) < 0x7F for c in name)
 
 
-def _pb_read_varint(buf: bytes, pos: int) -> tuple[int, int]:
+def normalize_qnn_sdk_version(raw: Optional[str]) -> str:
+    """Normalize a QNN SDK version string (e.g. `v2.48.40.260702151143` -> `2.48.40`).
+
+    Rejects empty, `unknown`, or malformed version strings rather than fabricating defaults.
+    """
+    if raw is None:
+        raise ValueError("missing QNN SDK version")
+    s = raw.strip()
+    if s.startswith(("v", "V")):
+        s = s[1:]
+    m = re.match(r"^(\d+)\.(\d+)(?:\.(\d+))?(?:$|[._+-])", s)
+    if not m:
+        raise ValueError(f"unrecognized QNN SDK version string: {raw!r}")
+    major, minor, patch = m.group(1), m.group(2), m.group(3)
+    return f"{major}.{minor}.{patch}" if patch is not None else f"{major}.{minor}.0"
+
+
+def _is_blocked_qnn_lm_sdk(normalized_sdk: str) -> bool:
+    mm = _parse_major_minor(normalized_sdk)
+    return mm == (2, 53)
+
+
+@dataclass(frozen=True)
+class OnnxCtxMetadata:
+    """Verified metadata extracted directly from an ONNX `.ctx.onnx` protobuf via zero-copy mmap."""
+
+    ir_version: int
+    ep_sdk_versions: Tuple[str, ...]
+    has_ep_context: bool
+    external_refs: Tuple[str, ...]
+
+
+def _pb_read_varint(buf: memoryview, pos: int, end: int) -> tuple[int, int]:
     val = 0
     shift = 0
-    while pos < len(buf) and shift < 64:
+    while pos < end and shift < 64:
         b = buf[pos]
         pos += 1
         val |= (b & 0x7F) << shift
         if (b & 0x80) == 0:
             return val, pos
         shift += 7
-    raise ValueError("malformed protobuf varint")
+    raise ValueError("malformed or truncated protobuf varint")
 
 
-def _pb_skip(buf: bytes, pos: int, wt: int) -> int:
+def _pb_read_len_bounds(buf: memoryview, pos: int, end: int) -> tuple[int, int]:
+    n, pos = _pb_read_varint(buf, pos, end)
+    sub_end = pos + n
+    if n < 0 or sub_end > end:
+        raise ValueError("truncated protobuf length-delimited field")
+    return pos, sub_end
+
+
+def _pb_skip(buf: memoryview, pos: int, end: int, wt: int) -> int:
     if wt == 0:
-        _, pos = _pb_read_varint(buf, pos)
+        _, pos = _pb_read_varint(buf, pos, end)
         return pos
     if wt == 1:
-        if pos + 8 > len(buf):
+        if pos + 8 > end:
             raise ValueError("truncated fixed64")
         return pos + 8
     if wt == 2:
-        n, pos = _pb_read_varint(buf, pos)
-        if pos + n > len(buf):
-            raise ValueError("truncated length-delimited field")
-        return pos + n
+        _, sub_end = _pb_read_len_bounds(buf, pos, end)
+        return sub_end
     if wt == 5:
-        if pos + 4 > len(buf):
+        if pos + 4 > end:
             raise ValueError("truncated fixed32")
         return pos + 4
     raise ValueError(f"unsupported protobuf wire type {wt}")
@@ -307,36 +346,34 @@ def _pb_scan_tensor(buf: memoryview, start: int, end: int, refs: set[str]) -> No
     data_loc = 0
     locs: List[str] = []
     while pos < end:
-        tag, pos = _pb_read_varint(buf, pos)
+        tag, pos = _pb_read_varint(buf, pos, end)
         tf, twt = tag >> 3, tag & 7
         if tf == 14 and twt == 0:
-            data_loc, pos = _pb_read_varint(buf, pos)
+            data_loc, pos = _pb_read_varint(buf, pos, end)
         elif tf == 13 and twt == 2:
-            el, pos = _pb_read_varint(buf, pos)
-            eend = pos + el
-            epos = pos
+            epos, eend = _pb_read_len_bounds(buf, pos, end)
             pos = eend
             ek = ""
             ev = ""
             while epos < eend:
-                etag, epos = _pb_read_varint(buf, epos)
+                etag, epos = _pb_read_varint(buf, epos, eend)
                 ef, ewt = etag >> 3, etag & 7
                 if ef in (1, 2) and ewt == 2:
-                    sl, epos = _pb_read_varint(buf, epos)
-                    if sl > 512:
+                    s_start, s_end = _pb_read_len_bounds(buf, epos, eend)
+                    epos = s_end
+                    if (s_end - s_start) > 512:
                         raise ValueError("external_data entry string too long")
-                    sv = bytes(buf[epos : epos + sl]).decode("utf-8", errors="replace")
-                    epos += sl
+                    sv = bytes(buf[s_start:s_end]).decode("utf-8", errors="replace")
                     if ef == 1:
                         ek = sv
                     else:
                         ev = sv
                 else:
-                    epos = _pb_skip(buf, epos, ewt)
+                    epos = _pb_skip(buf, epos, eend, ewt)
             if ek == "location":
                 locs.append(ev)
         else:
-            pos = _pb_skip(buf, pos, twt)
+            pos = _pb_skip(buf, pos, end, twt)
     if data_loc == 1:
         if not locs:
             raise ValueError("EXTERNAL TensorProto missing location")
@@ -346,127 +383,175 @@ def _pb_scan_tensor(buf: memoryview, start: int, end: int, refs: set[str]) -> No
 def _pb_scan_sparse_tensor(buf: memoryview, start: int, end: int, refs: set[str]) -> None:
     pos = start
     while pos < end:
-        tag, pos = _pb_read_varint(buf, pos)
+        tag, pos = _pb_read_varint(buf, pos, end)
         sf, swt = tag >> 3, tag & 7
         if sf in (1, 2) and swt == 2:
-            tl, pos = _pb_read_varint(buf, pos)
-            _pb_scan_tensor(buf, pos, pos + tl, refs)
-            pos += tl
+            t_start, t_end = _pb_read_len_bounds(buf, pos, end)
+            _pb_scan_tensor(buf, t_start, t_end, refs)
+            pos = t_end
         else:
-            pos = _pb_skip(buf, pos, swt)
+            pos = _pb_skip(buf, pos, end, swt)
 
 
-def _pb_scan_graph(buf: memoryview, start: int, end: int, refs: set[str], depth: int) -> None:
+def _pb_scan_graph(
+    buf: memoryview,
+    start: int,
+    end: int,
+    refs: set[str],
+    ep_sdks: List[str],
+    ep_seen: List[bool],
+    depth: int,
+) -> None:
     if depth > 8:
         raise ValueError("ONNX subgraph recursion depth exceeded")
     pos = start
     while pos < end:
-        tag, pos = _pb_read_varint(buf, pos)
+        tag, pos = _pb_read_varint(buf, pos, end)
         gf, gwt = tag >> 3, tag & 7
         if gf == 1 and gwt == 2:
-            nl, pos = _pb_read_varint(buf, pos)
-            nend = pos + nl
-            npos = pos
+            npos, nend = _pb_read_len_bounds(buf, pos, end)
             pos = nend
             op_type = ""
             has_embed = False
             embed_mode = 0
             ctx_slice: Optional[tuple[int, int]] = None
+            ep_sdk_slice: Optional[tuple[int, int]] = None
             while npos < nend:
-                ntag, npos = _pb_read_varint(buf, npos)
+                ntag, npos = _pb_read_varint(buf, npos, nend)
                 nf, nwt = ntag >> 3, ntag & 7
                 if nf == 4 and nwt == 2:
-                    sl, npos = _pb_read_varint(buf, npos)
-                    if sl <= 256:
-                        op_type = bytes(buf[npos : npos + sl]).decode("utf-8", errors="replace")
-                    npos += sl
+                    s_start, s_end = _pb_read_len_bounds(buf, npos, nend)
+                    npos = s_end
+                    if (s_end - s_start) <= 256:
+                        op_type = bytes(buf[s_start:s_end]).decode("utf-8", errors="replace")
                 elif nf == 5 and nwt == 2:
-                    al, npos = _pb_read_varint(buf, npos)
-                    aend = npos + al
-                    apos = npos
+                    apos, aend = _pb_read_len_bounds(buf, npos, nend)
                     npos = aend
                     aname = ""
                     ai: Optional[int] = None
                     aslice: Optional[tuple[int, int]] = None
                     while apos < aend:
-                        atag, apos = _pb_read_varint(buf, apos)
+                        atag, apos = _pb_read_varint(buf, apos, aend)
                         af, awt = atag >> 3, atag & 7
                         if af == 1 and awt == 2:
-                            sl, apos = _pb_read_varint(buf, apos)
-                            if sl <= 256:
-                                aname = bytes(buf[apos : apos + sl]).decode("utf-8", errors="replace")
-                            apos += sl
+                            s_start, s_end = _pb_read_len_bounds(buf, apos, aend)
+                            apos = s_end
+                            if (s_end - s_start) <= 256:
+                                aname = bytes(buf[s_start:s_end]).decode("utf-8", errors="replace")
                         elif af == 3 and awt == 0:
-                            ai, apos = _pb_read_varint(buf, apos)
+                            ai, apos = _pb_read_varint(buf, apos, aend)
                         elif af == 4 and awt == 2:
                             # Zero-copy slice: skip decoding 222 MiB embedded payloads!
-                            sl, apos = _pb_read_varint(buf, apos)
-                            aslice = (apos, apos + sl)
-                            apos += sl
+                            s_start, s_end = _pb_read_len_bounds(buf, apos, aend)
+                            aslice = (s_start, s_end)
+                            apos = s_end
                         elif af in (5, 10) and awt == 2:
-                            tl, apos = _pb_read_varint(buf, apos)
-                            _pb_scan_tensor(buf, apos, apos + tl, refs)
-                            apos += tl
+                            t_start, t_end = _pb_read_len_bounds(buf, apos, aend)
+                            _pb_scan_tensor(buf, t_start, t_end, refs)
+                            apos = t_end
                         elif af in (6, 11) and awt == 2:
-                            gl, apos = _pb_read_varint(buf, apos)
-                            _pb_scan_graph(buf, apos, apos + gl, refs, depth + 1)
-                            apos += gl
+                            g_start, g_end = _pb_read_len_bounds(buf, apos, aend)
+                            _pb_scan_graph(buf, g_start, g_end, refs, ep_sdks, ep_seen, depth + 1)
+                            apos = g_end
                         elif af in (22, 23) and awt == 2:
-                            stl, apos = _pb_read_varint(buf, apos)
-                            _pb_scan_sparse_tensor(buf, apos, apos + stl, refs)
-                            apos += stl
+                            st_start, st_end = _pb_read_len_bounds(buf, apos, aend)
+                            _pb_scan_sparse_tensor(buf, st_start, st_end, refs)
+                            apos = st_end
                         else:
-                            apos = _pb_skip(buf, apos, awt)
+                            apos = _pb_skip(buf, apos, aend, awt)
                     if aname == "embed_mode" and ai is not None:
                         has_embed = True
                         embed_mode = ai
                     elif aname == "ep_cache_context" and aslice is not None:
                         ctx_slice = aslice
+                    elif aname == "ep_sdk_version" and aslice is not None:
+                        ep_sdk_slice = aslice
                 else:
-                    npos = _pb_skip(buf, npos, nwt)
-            if op_type == "EPContext" and (not has_embed or embed_mode == 0):
-                if ctx_slice is None or ctx_slice[1] <= ctx_slice[0] or (ctx_slice[1] - ctx_slice[0]) > 256:
-                    raise ValueError("EPContext(embed_mode=0) missing or invalid ep_cache_context")
-                refs.add(bytes(buf[ctx_slice[0] : ctx_slice[1]]).decode("utf-8", errors="replace"))
+                    npos = _pb_skip(buf, npos, nend, nwt)
+            if op_type == "EPContext":
+                ep_seen[0] = True
+                if not has_embed or embed_mode == 0:
+                    if (
+                        ctx_slice is None
+                        or ctx_slice[1] <= ctx_slice[0]
+                        or (ctx_slice[1] - ctx_slice[0]) > 256
+                    ):
+                        raise ValueError("EPContext(embed_mode=0) missing or invalid ep_cache_context")
+                    refs.add(bytes(buf[ctx_slice[0] : ctx_slice[1]]).decode("utf-8", errors="replace"))
+                if ep_sdk_slice is not None and 0 < (ep_sdk_slice[1] - ep_sdk_slice[0]) <= 128:
+                    raw_sdk = bytes(buf[ep_sdk_slice[0] : ep_sdk_slice[1]]).decode(
+                        "utf-8", errors="replace"
+                    )
+                    ep_sdks.append(normalize_qnn_sdk_version(raw_sdk))
         elif gf == 5 and gwt == 2:
-            tl, pos = _pb_read_varint(buf, pos)
-            _pb_scan_tensor(buf, pos, pos + tl, refs)
-            pos += tl
+            t_start, t_end = _pb_read_len_bounds(buf, pos, end)
+            _pb_scan_tensor(buf, t_start, t_end, refs)
+            pos = t_end
         elif gf == 15 and gwt == 2:
-            stl, pos = _pb_read_varint(buf, pos)
-            _pb_scan_sparse_tensor(buf, pos, pos + stl, refs)
-            pos += stl
+            st_start, st_end = _pb_read_len_bounds(buf, pos, end)
+            _pb_scan_sparse_tensor(buf, st_start, st_end, refs)
+            pos = st_end
         else:
-            pos = _pb_skip(buf, pos, gwt)
+            pos = _pb_skip(buf, pos, end, gwt)
+
+
+def inspect_onnx_ctx_file(onnx_path: Path) -> OnnxCtxMetadata:
+    """Single-fd O_NOFOLLOW + fstat + zero-copy mmap scan for ONNX IR, EPContext SDK version, and external refs."""
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(onnx_path), open_flags)
+    except OSError as exc:
+        raise ValueError(f"Refusing unreadable or symlink ONNX file {onnx_path}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing non-regular ONNX file: {onnx_path}")
+        size = st.st_size
+        if size <= 0 or size > 2 * 1024 * 1024 * 1024:
+            raise ValueError(f"Invalid ONNX file size ({size} bytes): {onnx_path}")
+        mm = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)
+        try:
+            view = memoryview(mm)
+            try:
+                refs: set[str] = set()
+                ep_sdks: List[str] = []
+                ep_seen = [False]
+                ir_version: Optional[int] = None
+                pos = 0
+                saw_graph = False
+                while pos < size:
+                    tag, pos = _pb_read_varint(view, pos, size)
+                    field, wt = tag >> 3, tag & 7
+                    if field == 1 and wt == 0:
+                        ir_version, pos = _pb_read_varint(view, pos, size)
+                    elif field == 7 and wt == 2:
+                        g_start, g_end = _pb_read_len_bounds(view, pos, size)
+                        _pb_scan_graph(view, g_start, g_end, refs, ep_sdks, ep_seen, 0)
+                        pos = g_end
+                        saw_graph = True
+                    else:
+                        pos = _pb_skip(view, pos, size, wt)
+            finally:
+                view.release()
+        finally:
+            mm.close()
+    finally:
+        os.close(fd)
+    if not saw_graph:
+        raise ValueError(f"ONNX file missing GraphProto: {onnx_path}")
+    if ir_version is None or ir_version <= 0:
+        raise ValueError(f"ONNX file missing valid ir_version: {onnx_path}")
+    return OnnxCtxMetadata(
+        ir_version=ir_version,
+        ep_sdk_versions=tuple(sorted(set(ep_sdks))),
+        has_ep_context=ep_seen[0],
+        external_refs=tuple(sorted(refs)),
+    )
 
 
 def extract_onnx_external_refs(onnx_path: Path) -> List[str]:
     """Zero-copy mmap scan for all ONNX external file references (supports 200+ MiB embedded contexts)."""
-    if onnx_path.is_symlink() or not onnx_path.is_file():
-        raise ValueError(f"Refusing non-regular or symlink ONNX file: {onnx_path}")
-    size = onnx_path.stat().st_size
-    if size <= 0:
-        raise ValueError(f"Empty ONNX file: {onnx_path}")
-    refs: set[str] = set()
-    with onnx_path.open("rb") as f:
-        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-            view = memoryview(mm)
-            pos = 0
-            saw_graph = False
-            while pos < size:
-                tag, pos = _pb_read_varint(view, pos)
-                field, wt = tag >> 3, tag & 7
-                if field == 7 and wt == 2:
-                    glen, pos = _pb_read_varint(view, pos)
-                    _pb_scan_graph(view, pos, pos + glen, refs, 0)
-                    pos += glen
-                    saw_graph = True
-                else:
-                    pos = _pb_skip(view, pos, wt)
-            view.release()
-    if not saw_graph:
-        raise ValueError(f"ONNX file missing GraphProto: {onnx_path}")
-    return sorted(refs)
+    return list(inspect_onnx_ctx_file(onnx_path).external_refs)
 
 
 def plan_migration_jobs(
@@ -522,11 +607,25 @@ def build_accel_bundle_manifest(
     jobs: Sequence[CompileJob],
     model_fp: str,
     opt_mode: str = "3",
-    ir_version: int = ANDROID_COMPAT_IR_VERSION,
-    qnn_sdk_version: str = "2.48.0",
+    max_ir_version: int = ANDROID_COMPAT_IR_VERSION,
+    qnn_sdk_version: Optional[str] = None,
+    allow_untested_qnn: bool = False,
 ) -> Dict[str, Any]:
-    """Build runtime-verified `accel_bundle_manifest.json` binding model_fp + target_tag + compile_options + runtime_compat + SHA-256 of graphs and ALL referenced external weights."""
+    """Build runtime-verified `accel_bundle_manifest.json` from REAL graph metadata.
+
+    Reads actual `ir_version` and `EPContext.ep_sdk_version` from every `.ctx.onnx` / `.pf16.ctx.onnx`,
+    cross-checks them against deployment compatibility policy (IR ceiling & known-broken QNN 2.53.x LM),
+    and refuses unknown/unparseable SDK versions rather than fabricating defaults.
+    """
+    explicit_sdk: Optional[str] = (
+        normalize_qnn_sdk_version(qnn_sdk_version)
+        if qnn_sdk_version is not None and qnn_sdk_version.strip() != ""
+        else None
+    )
+    bundle_ir_versions: set[int] = set()
+    bundle_sdk_versions: set[str] = set()
     subgraphs: Dict[str, Any] = {}
+
     for job in jobs:
         files: Dict[str, str] = {}
         job_paths = _job_artifact_paths(out_dir, job)
@@ -537,10 +636,45 @@ def build_accel_bundle_manifest(
                 raise ValueError(f"Unsafe artifact filename: {p.name}")
             files[p.name] = sha256_file(p)
 
+        sg_ir_versions: set[int] = set()
+        sg_sdk_versions: set[str] = set()
         for out_ctx in job.outputs:
             if not out_ctx.exists():
                 raise FileNotFoundError(f"Expected compiled context missing: {out_ctx}")
-            for ext_name in extract_onnx_external_refs(out_ctx):
+            meta = inspect_onnx_ctx_file(out_ctx)
+            if meta.ir_version > max_ir_version:
+                raise ValueError(
+                    f"Graph {out_ctx.name} has actual ONNX ir_version={meta.ir_version} > "
+                    f"deployment ceiling {max_ir_version} (Android ORT 1.29 compat). "
+                    f"Re-export with capped ir_version <= {max_ir_version} before migrating."
+                )
+            sg_ir_versions.add(meta.ir_version)
+            if meta.has_ep_context:
+                if not meta.ep_sdk_versions:
+                    raise ValueError(
+                        f"Graph {out_ctx.name} has EPContext node without ep_sdk_version; "
+                        f"refusing to fabricate QNN SDK version."
+                    )
+                if len(meta.ep_sdk_versions) != 1:
+                    raise ValueError(
+                        f"Graph {out_ctx.name} mixes multiple EPContext SDK versions: {meta.ep_sdk_versions}"
+                    )
+                actual_sdk = meta.ep_sdk_versions[0]
+                if explicit_sdk is not None and actual_sdk != explicit_sdk:
+                    raise ValueError(
+                        f"Graph {out_ctx.name} actual ep_sdk_version={actual_sdk} conflicts with "
+                        f"explicit --qnn-sdk-version={explicit_sdk}"
+                    )
+                sg_sdk_versions.add(actual_sdk)
+            elif explicit_sdk is not None:
+                sg_sdk_versions.add(explicit_sdk)
+            else:
+                raise ValueError(
+                    f"Graph {out_ctx.name} contains no EPContext.ep_sdk_version and no explicit "
+                    f"--qnn-sdk-version was supplied; refusing to fabricate a default SDK version."
+                )
+
+            for ext_name in meta.external_refs:
                 if not _is_safe_bundle_filename(ext_name):
                     raise ValueError(f"Unsafe external weight reference {ext_name!r} in {out_ctx.name}")
                 ext_path = out_dir / ext_name
@@ -550,7 +684,36 @@ def build_accel_bundle_manifest(
                     )
                 files[ext_name] = sha256_file(ext_path)
 
-        subgraphs[job.subgraph] = {"files": dict(sorted(files.items()))}
+        if len(sg_ir_versions) != 1:
+            raise ValueError(
+                f"Subgraph {job.subgraph} siblings disagree on ONNX ir_version: {sorted(sg_ir_versions)}"
+            )
+        if len(sg_sdk_versions) != 1:
+            raise ValueError(
+                f"Subgraph {job.subgraph} siblings disagree on QNN SDK version: {sorted(sg_sdk_versions)}"
+            )
+        sg_ir = next(iter(sg_ir_versions))
+        sg_sdk = next(iter(sg_sdk_versions))
+        if job.is_lm and _is_blocked_qnn_lm_sdk(sg_sdk) and not allow_untested_qnn:
+            raise ValueError(
+                f"Subgraph {job.subgraph} was compiled with known-broken QNN SDK {sg_sdk} (2.53.x LM guard)"
+            )
+        bundle_ir_versions.add(sg_ir)
+        bundle_sdk_versions.add(sg_sdk)
+        subgraphs[job.subgraph] = {
+            "onnx_ir_version": sg_ir,
+            "qnn_sdk_version": sg_sdk,
+            "files": dict(sorted(files.items())),
+        }
+
+    if not bundle_ir_versions or not bundle_sdk_versions:
+        raise ValueError("Cannot build accel_bundle_manifest.json for empty job set")
+    bundle_ir = max(bundle_ir_versions)
+    bundle_sdk = (
+        next(iter(bundle_sdk_versions))
+        if len(bundle_sdk_versions) == 1
+        else sorted(bundle_sdk_versions)[-1]
+    )
     return {
         "schema_version": 1,
         "runtime_abi": 3,
@@ -561,10 +724,10 @@ def build_accel_bundle_manifest(
             "htp_arch": target.name,
             "opt_mode": str(opt_mode),
             "fp16_precision": True,
-            "onnx_ir_version": int(ir_version),
+            "onnx_ir_version": int(bundle_ir),
         },
         "runtime_compat": {
-            "qnn_sdk_version": str(qnn_sdk_version or "unknown"),
+            "qnn_sdk_version": bundle_sdk,
         },
         "subgraphs": subgraphs,
     }
@@ -772,8 +935,9 @@ def execute_jobs(
             jobs=jobs,
             model_fp=model_fp,
             opt_mode=opt_mode,
-            ir_version=ir_version,
-            qnn_sdk_version=qnn_sdk_ver or "2.48.0",
+            max_ir_version=ir_version,
+            qnn_sdk_version=qnn_sdk_ver,
+            allow_untested_qnn=allow_untested_qnn,
         )
         bundle_path = out_dir / "accel_bundle_manifest.json"
         bfd, tmp_bundle = tempfile.mkstemp(
@@ -810,8 +974,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--out-dir", required=True, type=Path, help="Output directory for .ctx.onnx/.bin.")
     p.add_argument(
         "--qnn-sdk-version",
-        default="2.48.0",
-        help="QNN SDK version recorded in accel_bundle_manifest.json during --emit-bundle-manifest-only (default: 2.48.0).",
+        default=None,
+        help="Optional explicit QNN SDK version override; by default extracted directly from each graph's EPContext.ep_sdk_version.",
     )
     p.add_argument(
         "--subgraphs",
@@ -895,8 +1059,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             jobs=jobs,
             model_fp=model_fp,
             opt_mode=args.opt_mode,
-            ir_version=args.ir_version,
+            max_ir_version=args.ir_version,
             qnn_sdk_version=args.qnn_sdk_version,
+            allow_untested_qnn=args.allow_untested_qnn,
         )
         bundle_path = args.out_dir / "accel_bundle_manifest.json"
         bfd, tmp_bundle = tempfile.mkstemp(

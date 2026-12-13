@@ -105,7 +105,15 @@ androidComponents {
             }
         }.distinct()
         val backendRegex = Regex("^libvoice_plugin_([a-z0-9_]{1,23})\\.so$")
-        val variantBackends = jniDirs
+        val idRegex = Regex("^[a-z0-9_]{1,23}$")
+        // Allow explicit variant declaration for AAR-contributed or task-generated plugin `.so`s
+        // (e.g. `-Pbellbird.accelBackends=qnn,litert`) so `useLegacyPackaging` is enabled before packaging.
+        val declaredBackends = (project.findProperty("bellbird.accelBackends") as? String)
+            ?.split(',')
+            ?.map { it.trim() }
+            ?.filter { idRegex.matches(it) }
+            .orEmpty()
+        val staticBackends = jniDirs
             .map { File(it, "arm64-v8a") }
             .filter { it.isDirectory }
             .flatMap { dir ->
@@ -114,10 +122,10 @@ androidComponents {
             .mapNotNull { f ->
                 if (!f.isFile) null else backendRegex.matchEntire(f.name)?.groupValues?.get(1)
             }
-            .distinct()
-            .sorted()
+        val variantBackends = (staticBackends + declaredBackends).distinct().sorted()
+        val legacyExtractEnabled = variantBackends.isNotEmpty()
 
-        variant.packaging.jniLibs.useLegacyPackaging.set(variantBackends.isNotEmpty())
+        variant.packaging.jniLibs.useLegacyPackaging.set(legacyExtractEnabled)
         variant.buildConfigFields?.put(
             "PACKAGED_ACCEL_BACKENDS",
             com.android.build.api.variant.BuildConfigField(
@@ -126,6 +134,34 @@ androidComponents {
                 "Variant-resolved packaged accelerator plugin backend IDs",
             ),
         )
+
+        // Post-merge verification: inspect final merged native libs (covering static jniLibs,
+        // generated tasks, AND AAR dependencies) so an AAR/generated plugin can NEVER be silently
+        // packaged with `useLegacyPackaging = false` or omitted from `PACKAGED_ACCEL_BACKENDS`.
+        val capName = variant.name.replaceFirstChar { it.uppercaseChar() }
+        val expectedSet = variantBackends.toSet()
+        afterEvaluate {
+            tasks.matching { it.name == "merge${capName}NativeLibs" }.configureEach {
+                doLast {
+                    val discovered = mutableSetOf<String>()
+                    outputs.files.asFileTree.matching {
+                        include("**/arm64-v8a/libvoice_plugin_*.so")
+                    }.files.forEach { f ->
+                        backendRegex.matchEntire(f.name)?.groupValues?.get(1)?.let(discovered::add)
+                    }
+                    val missing = discovered - expectedSet
+                    if (missing.isNotEmpty() || (discovered.isNotEmpty() && !legacyExtractEnabled)) {
+                        throw GradleException(
+                            "Merged native libs for variant '${variant.name}' contain accelerator " +
+                                "plugin(s) $discovered (from AAR or generated task) not declared in " +
+                                "PACKAGED_ACCEL_BACKENDS=$expectedSet (useLegacyPackaging=$legacyExtractEnabled). " +
+                                "Pass -Pbellbird.accelBackends=${discovered.sorted().joinToString(",")} " +
+                                "or place plugins under jniLibs/arm64-v8a/ so they are extracted cleanly.",
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 
