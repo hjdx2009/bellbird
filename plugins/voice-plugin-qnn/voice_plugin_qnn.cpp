@@ -313,39 +313,6 @@ int64_t ort_shape_numel(const std::vector<int64_t>& shape) {
     return n;
 }
 
-bool parse_layer_index(
-    const std::string& name,
-    const char*        prefix,
-    uint32_t           max_layers,
-    uint32_t*          out_idx
-) {
-    if (prefix == nullptr || out_idx == nullptr) {
-        return false;
-    }
-    const size_t prefix_len = std::strlen(prefix);
-    if (name.size() <= prefix_len || name.compare(0, prefix_len, prefix) != 0) {
-        return false;
-    }
-    constexpr uint32_t kMaxU32 = std::numeric_limits<uint32_t>::max();
-    uint32_t val = 0u;
-    for (size_t i = prefix_len; i < name.size(); ++i) {
-        const char ch = name[i];
-        if (ch < '0' || ch > '9') {
-            return false;
-        }
-        const uint32_t digit = static_cast<uint32_t>(ch - '0');
-        if (val > (kMaxU32 - digit) / 10u) {
-            return false;
-        }
-        val = val * 10u + digit;
-    }
-    if (val >= max_layers) {
-        return false;
-    }
-    *out_idx = val;
-    return true;
-}
-
 struct LmIoBindingTarget {
     std::vector<float>*              x_in_buf = nullptr;
     std::vector<float>*              x_out_buf = nullptr;
@@ -422,8 +389,15 @@ bool bind_lm_session_io(
     for (size_t i = 0; i < expected_in_count; ++i) {
         auto name_alloc = session.GetInputNameAllocated(i, alloc);
         std::string name(name_alloc.get());
-        const auto shape = session.GetInputTypeInfo(i).GetTensorTypeAndShapeInfo().GetShape();
-        const int64_t numel = ort_shape_numel(shape);
+        const auto type_info = session.GetInputTypeInfo(i);
+        const bool is_tensor = (type_info.GetONNXType() == ONNX_TYPE_TENSOR);
+        bool is_float32 = false;
+        std::vector<int64_t> shape;
+        if (is_tensor) {
+            const auto tensor_info = type_info.GetTensorTypeAndShapeInfo();
+            is_float32 = (tensor_info.GetElementType() == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
+            shape = tensor_info.GetShape();
+        }
         float* ptr = nullptr;
         const int64_t* dims_ptr = nullptr;
         size_t rank = 0;
@@ -459,14 +433,14 @@ bool bind_lm_session_io(
             len = target.sin_buf->size();
             dims_ptr = shape_rope.data();
             rank = shape_rope.size();
-        } else if (parse_layer_index(name, "k_in_", layers, &li)) {
+        } else if (voice_qnn::parse_layer_index(name, "k_in_", layers, &li)) {
             duplicate = seen_k_in[li];
             seen_k_in[li] = true;
             ptr = (*target.k_in_bufs)[li].data();
             len = (*target.k_in_bufs)[li].size();
             dims_ptr = shape_kv_in.data();
             rank = shape_kv_in.size();
-        } else if (parse_layer_index(name, "v_in_", layers, &li)) {
+        } else if (voice_qnn::parse_layer_index(name, "v_in_", layers, &li)) {
             duplicate = seen_v_in[li];
             seen_v_in[li] = true;
             ptr = (*target.v_in_bufs)[li].data();
@@ -475,10 +449,14 @@ bool bind_lm_session_io(
             rank = shape_kv_in.size();
         }
 
-        if (duplicate || ptr == nullptr || numel != static_cast<int64_t>(len)) {
+        if (duplicate || ptr == nullptr ||
+            !voice_qnn::validate_tensor_spec(is_tensor, is_float32, shape, dims_ptr, rank, len)) {
             if (err_out != nullptr) {
                 *err_out = "voice_accel_open_v3(" + sg + "): unexpected " + label + " input '" +
-                           name + "' numel=" + std::to_string(numel);
+                           name + "' (tensor=" + std::to_string(is_tensor ? 1 : 0) +
+                           ", f32=" + std::to_string(is_float32 ? 1 : 0) +
+                           ", rank=" + std::to_string(shape.size()) +
+                           ", numel=" + std::to_string(ort_shape_numel(shape)) + ")";
             }
             return false;
         }
@@ -500,8 +478,15 @@ bool bind_lm_session_io(
     for (size_t i = 0; i < expected_out_count; ++i) {
         auto name_alloc = session.GetOutputNameAllocated(i, alloc);
         std::string name(name_alloc.get());
-        const auto shape = session.GetOutputTypeInfo(i).GetTensorTypeAndShapeInfo().GetShape();
-        const int64_t numel = ort_shape_numel(shape);
+        const auto type_info = session.GetOutputTypeInfo(i);
+        const bool is_tensor = (type_info.GetONNXType() == ONNX_TYPE_TENSOR);
+        bool is_float32 = false;
+        std::vector<int64_t> shape;
+        if (is_tensor) {
+            const auto tensor_info = type_info.GetTensorTypeAndShapeInfo();
+            is_float32 = (tensor_info.GetElementType() == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT);
+            shape = tensor_info.GetShape();
+        }
         float* ptr = nullptr;
         const int64_t* dims_ptr = nullptr;
         size_t rank = 0;
@@ -516,14 +501,14 @@ bool bind_lm_session_io(
             len = target.x_out_buf->size();
             dims_ptr = shape_x.data();
             rank = shape_x.size();
-        } else if (parse_layer_index(name, "k_out_", layers, &li)) {
+        } else if (voice_qnn::parse_layer_index(name, "k_out_", layers, &li)) {
             duplicate = seen_k_out[li];
             seen_k_out[li] = true;
             ptr = (*target.k_out_bufs)[li].data();
             len = (*target.k_out_bufs)[li].size();
             dims_ptr = shape_kv_out.data();
             rank = shape_kv_out.size();
-        } else if (parse_layer_index(name, "v_out_", layers, &li)) {
+        } else if (voice_qnn::parse_layer_index(name, "v_out_", layers, &li)) {
             duplicate = seen_v_out[li];
             seen_v_out[li] = true;
             ptr = (*target.v_out_bufs)[li].data();
@@ -532,10 +517,14 @@ bool bind_lm_session_io(
             rank = shape_kv_out.size();
         }
 
-        if (duplicate || ptr == nullptr || numel != static_cast<int64_t>(len)) {
+        if (duplicate || ptr == nullptr ||
+            !voice_qnn::validate_tensor_spec(is_tensor, is_float32, shape, dims_ptr, rank, len)) {
             if (err_out != nullptr) {
                 *err_out = "voice_accel_open_v3(" + sg + "): unexpected " + label + " output '" +
-                           name + "' numel=" + std::to_string(numel);
+                           name + "' (tensor=" + std::to_string(is_tensor ? 1 : 0) +
+                           ", f32=" + std::to_string(is_float32 ? 1 : 0) +
+                           ", rank=" + std::to_string(shape.size()) +
+                           ", numel=" + std::to_string(ort_shape_numel(shape)) + ")";
             }
             return false;
         }
@@ -1537,6 +1526,10 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
                 pf16_open_failed = true;
             }
             if (pf16_open_failed) {
+                // `opts_m1` opened ORT's shared EP context slot with `share_ep_contexts=1` and
+                // `stop_share_ep_contexts=0`, and the failed `opts_pf16` open may not have
+                // closed it. Reopening standalone with `make_qnn_opts(true, true)` explicitly
+                // releases ORT's shared EP context slot opened by `opts_m1` before continuing m=1-only.
                 h->lm_pf16_session.reset();
                 h->session.reset();
                 auto opts_standalone = make_qnn_opts(/*share_ctx=*/true, /*stop_share=*/true);
@@ -1661,42 +1654,42 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
             }
 
             // Bind optional weight-shared m=16 chunked prefill session directly to the SAME KV-256 buffers.
-            // Any pf16 binding error gracefully degrades to m=1-only Full-NPU.
+            // Any pf16 scratch allocation or binding error gracefully degrades to m=1-only Full-NPU.
             if (h->lm_pf16_session != nullptr) {
-                const size_t S = kLmPrefillChunk;
-                h->lm_pf16_x_in_buf.assign(S * kLmHiddenDim, 0.0f);
-                h->lm_pf16_x_out_buf.assign(S * kLmHiddenDim, 0.0f);
-                h->lm_pf16_mask_buf.assign(S * (kLmMaxSeq + S), kLmMaskNeg);
-                if (has_rope) {
-                    h->lm_pf16_cos_buf.assign(S * kLmHeadDim, 1.0f);
-                    h->lm_pf16_sin_buf.assign(S * kLmHeadDim, 0.0f);
-                }
-                const size_t pf16_kv_out_elems = kLmKvHeads * S * kLmHeadDim;
-                h->lm_pf16_k_out_bufs.resize(L);
-                h->lm_pf16_v_out_bufs.resize(L);
-                for (uint32_t li = 0; li < L; ++li) {
-                    h->lm_pf16_k_out_bufs[li].assign(pf16_kv_out_elems, 0.0f);
-                    h->lm_pf16_v_out_bufs[li].assign(pf16_kv_out_elems, 0.0f);
-                }
-
-                LmIoBindingTarget pf16_target{};
-                pf16_target.x_in_buf = &h->lm_pf16_x_in_buf;
-                pf16_target.x_out_buf = &h->lm_pf16_x_out_buf;
-                pf16_target.mask_buf = &h->lm_pf16_mask_buf;
-                pf16_target.cos_buf = &h->lm_pf16_cos_buf;
-                pf16_target.sin_buf = &h->lm_pf16_sin_buf;
-                pf16_target.k_in_bufs = &h->lm_k_in_bufs;
-                pf16_target.v_in_bufs = &h->lm_v_in_bufs;
-                pf16_target.k_out_bufs = &h->lm_pf16_k_out_bufs;
-                pf16_target.v_out_bufs = &h->lm_pf16_v_out_bufs;
-                pf16_target.in_name_strs = &h->lm_pf16_in_name_strs;
-                pf16_target.in_names = &h->lm_pf16_in_names;
-                pf16_target.in_tensors = &h->lm_pf16_in_tensors;
-                pf16_target.out_name_strs = &h->lm_pf16_out_name_strs;
-                pf16_target.out_names = &h->lm_pf16_out_names;
-                pf16_target.out_tensors = &h->lm_pf16_out_tensors;
-
                 try {
+                    const size_t S = kLmPrefillChunk;
+                    h->lm_pf16_x_in_buf.assign(S * kLmHiddenDim, 0.0f);
+                    h->lm_pf16_x_out_buf.assign(S * kLmHiddenDim, 0.0f);
+                    h->lm_pf16_mask_buf.assign(S * (kLmMaxSeq + S), kLmMaskNeg);
+                    if (has_rope) {
+                        h->lm_pf16_cos_buf.assign(S * kLmHeadDim, 1.0f);
+                        h->lm_pf16_sin_buf.assign(S * kLmHeadDim, 0.0f);
+                    }
+                    const size_t pf16_kv_out_elems = kLmKvHeads * S * kLmHeadDim;
+                    h->lm_pf16_k_out_bufs.resize(L);
+                    h->lm_pf16_v_out_bufs.resize(L);
+                    for (uint32_t li = 0; li < L; ++li) {
+                        h->lm_pf16_k_out_bufs[li].assign(pf16_kv_out_elems, 0.0f);
+                        h->lm_pf16_v_out_bufs[li].assign(pf16_kv_out_elems, 0.0f);
+                    }
+
+                    LmIoBindingTarget pf16_target{};
+                    pf16_target.x_in_buf = &h->lm_pf16_x_in_buf;
+                    pf16_target.x_out_buf = &h->lm_pf16_x_out_buf;
+                    pf16_target.mask_buf = &h->lm_pf16_mask_buf;
+                    pf16_target.cos_buf = &h->lm_pf16_cos_buf;
+                    pf16_target.sin_buf = &h->lm_pf16_sin_buf;
+                    pf16_target.k_in_bufs = &h->lm_k_in_bufs;
+                    pf16_target.v_in_bufs = &h->lm_v_in_bufs;
+                    pf16_target.k_out_bufs = &h->lm_pf16_k_out_bufs;
+                    pf16_target.v_out_bufs = &h->lm_pf16_v_out_bufs;
+                    pf16_target.in_name_strs = &h->lm_pf16_in_name_strs;
+                    pf16_target.in_names = &h->lm_pf16_in_names;
+                    pf16_target.in_tensors = &h->lm_pf16_in_tensors;
+                    pf16_target.out_name_strs = &h->lm_pf16_out_name_strs;
+                    pf16_target.out_names = &h->lm_pf16_out_names;
+                    pf16_target.out_tensors = &h->lm_pf16_out_tensors;
+
                     std::string pf16_err;
                     if (!bind_lm_session_io(
                             *h->lm_pf16_session, h->mem_info, sg, "pf16 LM", L, has_rope, S,
@@ -1709,13 +1702,13 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
                     }
                 } catch (const std::exception& e) {
                     VOICE_QNN_LOGW(
-                        "voice_accel_open_v3(%s): pf16 I/O binding threw (%s); continuing with m=1-only",
+                        "voice_accel_open_v3(%s): pf16 scratch/I/O setup threw (%s); continuing with m=1-only",
                         sg.c_str(), e.what());
                     (void)e;
                     clear_lm_pf16_state(h.get());
                 } catch (...) {
                     VOICE_QNN_LOGW(
-                        "voice_accel_open_v3(%s): pf16 I/O binding threw unknown exception; continuing with m=1-only",
+                        "voice_accel_open_v3(%s): pf16 scratch/I/O setup threw unknown exception; continuing with m=1-only",
                         sg.c_str());
                     clear_lm_pf16_state(h.get());
                 }

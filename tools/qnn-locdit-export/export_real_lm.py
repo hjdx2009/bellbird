@@ -752,11 +752,11 @@ def main():
         default=default_voxcpm2_hf_dir(),
         help="Path to openbmb/VoxCPM2 HF weights (default: $VOXCPM2_HF_DIR or ./voxcpm2-hf)",
     )
-    ap.add_argument("--out-dir", default="./out/voxcpm2-lm-onnx")
+    ap.add_argument("--out-dir", default="./out/htp-onnx")
     ap.add_argument(
         "--calib-npz",
-        default="",
-        help="Calibration patches cache (.npz); defaults to <out-dir>/_calib_v2_cache.npz",
+        default="./out/htp-onnx/_calib_v2_cache.npz",
+        help="Calibration patches cache (.npz) produced by export_real_locdit.py (default: ./out/htp-onnx/_calib_v2_cache.npz)",
     )
     ap.add_argument("--cache-path", default="")
     ap.add_argument("--down-bits", type=int, choices=[4, 8], default=8)
@@ -767,7 +767,7 @@ def main():
 
     hf_dir = args.hf_dir
     out_dir = args.out_dir
-    calib_npz = args.calib_npz or os.path.join(out_dir, "_calib_v2_cache.npz")
+    calib_npz = args.calib_npz or "./out/htp-onnx/_calib_v2_cache.npz"
     sf_path = os.path.join(hf_dir, "model.safetensors")
     w8_base = {int(x) for x in args.w8_base_down.split(",") if x.strip()}
     w8_res = {int(x) for x in args.w8_res_down.split(",") if x.strip()}
@@ -791,10 +791,17 @@ def main():
     eval_prompt = "清晨的阳光穿过树叶洒在湖面上，远处的山峦被薄雾轻轻笼罩。"
 
     cache_path = args.cache_path or os.path.join(out_dir, "_lm_calib_cache.npz")
-    os.makedirs(os.path.dirname(cache_path) or ".", exist_ok=True)
     if os.path.exists(cache_path):
         base_trace, res_trace, eval_steps = load_lm_calib_cache(cache_path)
     else:
+        if not os.path.exists(calib_npz):
+            raise FileNotFoundError(
+                f"Calibration patches cache not found at '{calib_npz}' "
+                f"(and no cached LM stats at '{cache_path}'). "
+                "Producer-first workflow: run export_real_locdit.py first to generate "
+                "'./out/htp-onnx/_calib_v2_cache.npz', or pass --calib-npz <path>."
+            )
+        os.makedirs(os.path.dirname(cache_path) or ".", exist_ok=True)
         import torch
         from safetensors import safe_open
         torch.set_num_threads(4)

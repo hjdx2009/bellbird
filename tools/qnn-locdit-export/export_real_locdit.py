@@ -1460,7 +1460,7 @@ def main():
         default=default_voxcpm2_hf_dir(),
         help="Path to openbmb/VoxCPM2 HF weights (default: $VOXCPM2_HF_DIR or ./voxcpm2-hf)",
     )
-    parser.add_argument("--out-dir", default="./out/voxcpm2-locdit", help="Output directory for ONNX artifacts")
+    parser.add_argument("--out-dir", default="./out/htp-onnx", help="Output directory for ONNX artifacts")
     parser.add_argument("--patches-per-prompt", type=int, default=6)
     parser.add_argument("--batch-sizes", default="1,4", help="Comma-separated batch sizes, e.g. 1,4")
     parser.add_argument(

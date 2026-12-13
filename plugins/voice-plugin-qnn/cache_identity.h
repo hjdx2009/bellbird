@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <set>
 #include <string>
@@ -1181,6 +1182,89 @@ inline bool verify_precompiled_bundle_manifest(
         }
     }
     return true;
+}
+
+// Strict decimal layer-index parser for LM shard I/O names (`k_in_<idx>`, `v_out_<idx>`, ...).
+// Rejects empty suffixes, signs, whitespace, non-digits, uint32 overflow, and indices >= max_layers.
+inline bool parse_layer_index(
+    const std::string& name,
+    const char*        prefix,
+    uint32_t           max_layers,
+    uint32_t*          out_idx
+) {
+    if (prefix == nullptr || out_idx == nullptr) {
+        return false;
+    }
+    const size_t prefix_len = std::strlen(prefix);
+    if (name.size() <= prefix_len || name.compare(0, prefix_len, prefix) != 0) {
+        return false;
+    }
+    constexpr uint32_t kMaxU32 = std::numeric_limits<uint32_t>::max();
+    uint32_t val = 0u;
+    for (size_t i = prefix_len; i < name.size(); ++i) {
+        const char ch = name[i];
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+        const uint32_t digit = static_cast<uint32_t>(ch - '0');
+        if (val > (kMaxU32 - digit) / 10u) {
+            return false;
+        }
+        val = val * 10u + digit;
+    }
+    if (val >= max_layers) {
+        return false;
+    }
+    *out_idx = val;
+    return true;
+}
+
+// Validate ONNX tensor metadata against expected float32 type, exact rank, exact per-dimension
+// shape, and host buffer element count (rejecting non-tensors, non-float32, and transposed
+// equal-numel shapes such as `[1, 2048, 16]` vs `[1, 16, 2048]`).
+inline bool validate_tensor_spec(
+    bool                        is_tensor,
+    bool                        is_float32,
+    const std::vector<int64_t>& actual_dims,
+    const int64_t*              expected_dims,
+    size_t                      expected_rank,
+    size_t                      expected_numel
+) {
+    if (!is_tensor || !is_float32) {
+        return false;
+    }
+    if (expected_dims == nullptr || expected_rank == 0 || actual_dims.size() != expected_rank) {
+        return false;
+    }
+    size_t numel = 1u;
+    for (size_t i = 0; i < expected_rank; ++i) {
+        const int64_t expected_d = expected_dims[i];
+        if (expected_d <= 0 || actual_dims[i] != expected_d) {
+            return false;
+        }
+        const size_t dim_u = static_cast<size_t>(expected_d);
+        if (numel > std::numeric_limits<size_t>::max() / dim_u) {
+            return false;
+        }
+        numel *= dim_u;
+    }
+    return numel == expected_numel;
+}
+
+inline bool validate_tensor_spec(
+    bool                        is_tensor,
+    bool                        is_float32,
+    const std::vector<int64_t>& actual_dims,
+    const std::vector<int64_t>& expected_dims,
+    size_t                      expected_numel
+) {
+    return validate_tensor_spec(
+        is_tensor,
+        is_float32,
+        actual_dims,
+        expected_dims.data(),
+        expected_dims.size(),
+        expected_numel);
 }
 
 }  // namespace voice_qnn

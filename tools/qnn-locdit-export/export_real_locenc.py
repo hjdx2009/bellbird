@@ -644,7 +644,7 @@ def main():
         default=default_voxcpm2_hf_dir(),
         help="Path to openbmb/VoxCPM2 HF weights (default: $VOXCPM2_HF_DIR or ./voxcpm2-hf)",
     )
-    parser.add_argument("--out-dir", default="./out/voxcpm2-locenc")
+    parser.add_argument("--out-dir", default="./out/htp-onnx")
     parser.add_argument(
         "--calib-cache",
         default="",

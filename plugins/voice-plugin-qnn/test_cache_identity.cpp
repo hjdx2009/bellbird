@@ -338,6 +338,50 @@ int main() {
     assert(!voice_qnn::MiniJsonParser("{\v\"schema_version\": 1}").parse(&j_out));
     assert(voice_qnn::MiniJsonParser("{\"schema_version\": 0}").parse(&j_out));
 
+    // 4. Strict LM I/O metadata helpers: parse_layer_index & validate_tensor_spec
+    {
+        uint32_t li = 99u;
+        assert(voice_qnn::parse_layer_index("k_in_0", "k_in_", 14u, &li) && li == 0u);
+        assert(voice_qnn::parse_layer_index("k_in_13", "k_in_", 14u, &li) && li == 13u);
+        assert(!voice_qnn::parse_layer_index("k_in_14", "k_in_", 14u, &li));
+        assert(!voice_qnn::parse_layer_index("k_in_", "k_in_", 14u, &li));
+        assert(!voice_qnn::parse_layer_index("k_in_foo", "k_in_", 14u, &li));
+        assert(!voice_qnn::parse_layer_index("k_in_-1", "k_in_", 14u, &li));
+        assert(!voice_qnn::parse_layer_index("k_in_+1", "k_in_", 14u, &li));
+        assert(!voice_qnn::parse_layer_index("k_in_ 1", "k_in_", 14u, &li));
+        assert(!voice_qnn::parse_layer_index("k_in_1 ", "k_in_", 14u, &li));
+        assert(!voice_qnn::parse_layer_index("k_in_1x", "k_in_", 14u, &li));
+        assert(!voice_qnn::parse_layer_index("k_in_4294967296", "k_in_", 14u, &li));
+        assert(!voice_qnn::parse_layer_index("k_in_99999999999999999999", "k_in_", 14u, &li));
+        assert(!voice_qnn::parse_layer_index("v_in_0", "k_in_", 14u, &li));
+        assert(!voice_qnn::parse_layer_index("k_in_0", nullptr, 14u, &li));
+        assert(!voice_qnn::parse_layer_index("k_in_0", "k_in_", 14u, nullptr));
+
+        // Valid LM shapes: x_in [1, 16, 2048] and k_in [1, 2, 256, 128]
+        assert(voice_qnn::validate_tensor_spec(
+            true, true, {1, 16, 2048}, std::vector<int64_t>{1, 16, 2048}, 16u * 2048u));
+        assert(voice_qnn::validate_tensor_spec(
+            true, true, {1, 2, 256, 128}, std::vector<int64_t>{1, 2, 256, 128}, 2u * 256u * 128u));
+        // Transposed equal-numel shape MUST be rejected!
+        assert(!voice_qnn::validate_tensor_spec(
+            true, true, {1, 2048, 16}, std::vector<int64_t>{1, 16, 2048}, 16u * 2048u));
+        // Flattened rank mismatch with equal numel MUST be rejected!
+        assert(!voice_qnn::validate_tensor_spec(
+            true, true, {16, 2048}, std::vector<int64_t>{1, 16, 2048}, 16u * 2048u));
+        // Dynamic (-1) dim MUST be rejected!
+        assert(!voice_qnn::validate_tensor_spec(
+            true, true, {1, -1, 2048}, std::vector<int64_t>{1, 16, 2048}, 16u * 2048u));
+        // Non-FLOAT32 (e.g. FLOAT16) MUST be rejected!
+        assert(!voice_qnn::validate_tensor_spec(
+            true, false, {1, 16, 2048}, std::vector<int64_t>{1, 16, 2048}, 16u * 2048u));
+        // Non-tensor (e.g. sequence/map) MUST be rejected!
+        assert(!voice_qnn::validate_tensor_spec(
+            false, true, {1, 16, 2048}, std::vector<int64_t>{1, 16, 2048}, 16u * 2048u));
+        // Host buffer length mismatch MUST be rejected!
+        assert(!voice_qnn::validate_tensor_spec(
+            true, true, {1, 16, 2048}, std::vector<int64_t>{1, 16, 2048}, 2048u));
+    }
+
     // Cleanup temp files
     std::string rm_cmd = "rm -rf " + tmp;
     (void)std::system(rm_cmd.c_str());
