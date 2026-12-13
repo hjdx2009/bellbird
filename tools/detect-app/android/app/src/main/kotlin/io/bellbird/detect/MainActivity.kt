@@ -472,7 +472,11 @@ class MainActivity : Activity() {
         val md = reportMarkdown ?: return
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.setPrimaryClip(ClipData.newPlainText("Bellbird Device Report", md))
-        Toast.makeText(this, "Markdown report copied", Toast.LENGTH_SHORT).show()
+        Toast.makeText(
+            this,
+            "Markdown copied — paste into github.com/keanji-x/bellbird Issues",
+            Toast.LENGTH_LONG,
+        ).show()
     }
 
     private fun shareReport() {

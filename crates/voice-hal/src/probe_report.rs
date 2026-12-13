@@ -821,9 +821,9 @@ pub fn assemble_staged_report_markdown(
     let _ = writeln!(
         md,
         "> Collector: `{}` v{} (`{}`) · Schema v{} · Sanitized (zero PII / zero network)",
-        md_escape(&collector.source),
+        md_code_span(&collector.source),
         md_escape(&collector.app_version),
-        md_escape(&collector.sandbox_context),
+        md_code_span(&collector.sandbox_context),
         PROBE_REPORT_SCHEMA_VERSION
     );
     md.push('\n');
@@ -849,35 +849,35 @@ pub fn assemble_staged_report_markdown(
     let _ = writeln!(
         md,
         "| SoC Identity | `ro.soc.model={}` · `soc0/machine={}` · `soc0/soc_id={}` · `ro.soc.manufacturer={}` |",
-        md_escape(soc.ro_soc_model.as_deref().unwrap_or("N/A")),
-        md_escape(soc.soc0_machine.as_deref().unwrap_or("N/A")),
-        md_escape(soc.soc0_id.as_deref().unwrap_or("N/A")),
-        md_escape(soc.ro_soc_manufacturer.as_deref().unwrap_or("N/A")),
+        md_code_span(soc.ro_soc_model.as_deref().unwrap_or("N/A")),
+        md_code_span(soc.soc0_machine.as_deref().unwrap_or("N/A")),
+        md_code_span(soc.soc0_id.as_deref().unwrap_or("N/A")),
+        md_code_span(soc.ro_soc_manufacturer.as_deref().unwrap_or("N/A")),
     );
     let _ = writeln!(
         md,
         "| Registry Match | `matched_id={}` · `target_tag={}` · `status={}` · `auth={}` |",
-        md_escape(soc.matched_id.as_deref().unwrap_or("none")),
-        md_escape(soc.target_tag.as_deref().unwrap_or("none")),
-        md_escape(&soc.status),
-        md_escape(&soc.auth_policy),
+        md_code_span(soc.matched_id.as_deref().unwrap_or("none")),
+        md_code_span(soc.target_tag.as_deref().unwrap_or("none")),
+        md_code_span(&soc.status),
+        md_code_span(&soc.auth_policy),
     );
     let _ = writeln!(
         md,
         "| CPU / ISA | {} cores · `{}` (`fp16={} dotprod={} i8mm={} bf16={} sme2={}`) · `HWCAP={}` / `HWCAP2={}` |",
         cpu.logical_cores,
-        md_escape(&cpu.isa_tier),
+        md_code_span(&cpu.isa_tier),
         cpu.arm_fp16,
         cpu.arm_dotprod,
         cpu.arm_i8mm,
         cpu.arm_bf16,
         cpu.arm_sme2,
-        md_escape(&cpu.hwcap_hex),
-        md_escape(&cpu.hwcap2_hex),
+        md_code_span(&cpu.hwcap_hex),
+        md_code_span(&cpu.hwcap2_hex),
     );
     let _ = writeln!(md, "| KleidiAI 2s Bench | {} |", md_escape(bench_row));
     let _ = writeln!(md, "| Qualcomm FastRPC | {} |", md_escape(fastrpc_row));
-    let _ = writeln!(md, "| Vendor Public Libs | `{}` |", md_escape(libs_row));
+    let _ = writeln!(md, "| Vendor Public Libs | `{}` |", md_code_span(libs_row));
     let _ = writeln!(md, "| ANeuralNetworks | {} |", md_escape(nnapi_row));
     let _ = writeln!(md, "| Vulkan Compute | {} |", md_escape(vulkan_row));
 
@@ -2379,14 +2379,33 @@ fn json_usize_array(items: &[usize]) -> String {
     out
 }
 
+/// Escape plain text inside a GitHub-Flavored Markdown table cell or heading.
+/// Preserves parentheses for readability while neutralizing links/images (`[ ] !`),
+/// raw HTML (`< >`), emphasis (`* _`), headings (`#`), code spans (`` ` ``), and table pipes (`|`).
 pub fn md_escape(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         match ch {
-            '\\' | '|' | '[' | ']' | '(' | ')' | '<' | '>' | '*' | '_' | '#' | '!' => {
+            '\\' | '|' | '[' | ']' | '<' | '>' | '*' | '_' | '#' | '!' => {
                 out.push('\\');
                 out.push(ch);
             }
+            '`' => out.push('\''),
+            '\n' | '\r' => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Sanitize text placed inside an inline Markdown code span (`` `...` ``) within a GFM table cell.
+/// Inside backticks, GitHub does not interpret backslash escapes for `_` or `(`, so only backticks,
+/// table-splitting `|`, and newlines are neutralized.
+pub fn md_code_span(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '|' => out.push_str("\\|"),
             '`' => out.push('\''),
             '\n' | '\r' => out.push(' '),
             c => out.push(c),
@@ -2438,7 +2457,11 @@ mod tests {
         assert_eq!(json_opt_f64(Some(12.3456)), "12.346");
         assert_eq!(
             md_escape("![img](https://x) <b>Adreno|830`test\nline</b>"),
-            "\\!\\[img\\]\\(https://x\\) \\<b\\>Adreno\\|830'test line\\</b\\>"
+            "\\!\\[img\\](https://x) \\<b\\>Adreno\\|830'test line\\</b\\>"
+        );
+        assert_eq!(
+            md_code_span("untrusted_app|arm_i8mm`x\ny"),
+            "untrusted_app\\|arm_i8mm'x y"
         );
         // Redacts paths, MACs, IMEI/serials BEFORE truncating.
         assert_eq!(sanitize_display("/data/user/0/secret", 64), "[redacted]");

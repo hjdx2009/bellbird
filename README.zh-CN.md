@@ -66,6 +66,8 @@ libvoice_engine.so  （1.3 MB arm64-v8a · Android 15+ 16KB 页对齐）
 | 目录 | 职责 |
 | :--- | :--- |
 | `crates/` | Rust 核心工作空间（`voice-contract`、`voice-hal`、`voice-models`、`voice-service`、`voice-cli`） |
+| `plugins/` | 可选独立 ABI v3 NPU 加速插件（`voice-plugin-qnn/`、`voice-plugin-template/`） |
+| `tools/detect-app/` | 零权限独立设备探测应用 `Bellbird-Detect.apk`（`io.bellbird.detect`，无需电脑贡献硬件档案） |
 | `tools/qtts-packer/` | 将官方 HuggingFace 权重打包为紧凑设备无关的 `.qtts` 文件 |
 | `tools/eval-bench/` | 五层 SenseVoice 盲测吞字与真机播放稳定性评测链 |
 | `app/` | 极简单页 Flutter UI、纯原生 Android 系统 TTS 壳（`io.bellbird.tts`）与 C-JNI 零拷贝桥 |
@@ -92,6 +94,16 @@ PYTHONPATH=tools/qtts-packer python3 -m qtts_packer.cli pack \
 ```
 
 安装 APK 后，点击底部 **「设为手机朗读引擎」** 将 **Bellbird** 设为系统首选文字转语音引擎，再到支持系统朗读的阅读器中启用该功能。
+
+---
+
+## 为你的手机适配 NPU（3 步零门槛参与）
+
+想确认自己的手机是否支持 Bellbird NPU 加速，或为未收录芯片补充配置？
+
+1. **1 分钟零电脑上报设备档案（0 权限 / 零隐私）：** 安装 [Releases](https://github.com/keanji-x/bellbird/releases) 中的 **`Bellbird-Detect.apk`**（或运行 `./tools/detect-app/build.sh` 自编译），点击 **Run Hardware Detect** → **Copy MD**，直接粘贴到 **[设备硬件报告 Issue](https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml)**。
+2. **3 分钟提 PR 新增未收录 SoC（仅改 1 个文件约 12 行）：** 在 [`crates/voice-hal/soc_registry.toml`](crates/voice-hal/soc_registry.toml) 添加 `detect_only` 条目并运行 `python3 scripts/gen_soc_arches_header.py --check`。
+3. **真机 NPU 升格或开发独立 ABI v3 加速插件：** 查看完整抄作业示例与门禁指南 [`docs/CONTRIBUTING_NPU.zh-CN.md`](docs/CONTRIBUTING_NPU.zh-CN.md)（[English](docs/CONTRIBUTING_NPU.md)）。
 
 ---
 

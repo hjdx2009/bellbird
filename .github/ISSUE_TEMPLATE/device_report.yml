@@ -1,0 +1,46 @@
+name: Device Hardware Report (Bellbird-Detect)
+description: Submit a sanitized Android hardware & NPU sandbox profile from Bellbird-Detect.apk (no PC / no code needed)
+title: "[Device]: <Phone Model> (<SoC>, Android <Ver>)"
+labels: ["device-report", "npu"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### Before you submit — quick 3-line guide
+        Bellbird matches devices by **SoC chipset** (`crates/voice-hal/soc_registry.toml`), not by individual phone model:
+        1. **`matched_id` already hit & `dlopen(libcdsprpc.so)=ok`?** Your chip is already known — submitting this Issue still helps us confirm your OEM ROM did not block FastRPC!
+        2. **`matched_id=none` or `soc0/soc_id` missing from registry?** Paste your report below (or open a 12-line PR to `crates/voice-hal/soc_registry.toml` following [`docs/CONTRIBUTING_NPU.md`](../blob/main/docs/CONTRIBUTING_NPU.md) / [`中文指南`](../blob/main/docs/CONTRIBUTING_NPU.zh-CN.md)).
+        3. **Zero PII:** `Bellbird-Detect.apk` requests **0 permissions** (no `INTERNET`) and never collects IMEI, Android ID, serial numbers, or MAC addresses.
+
+  - type: input
+    id: phone_model
+    attributes:
+      label: Phone Marketing Name & ROM / 手机型号与系统版本
+      description: e.g. OnePlus 13 / ColorOS 15 (Android 15), Redmi Turbo 4 Pro / HyperOS 2
+      placeholder: "Redmi K60 / HyperOS 3 (Android 15)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: detect_markdown
+    attributes:
+      label: Bellbird-Detect Markdown Report / 检测报告（点击 App 内「Copy MD」直接粘贴）
+      description: |
+        Install `Bellbird-Detect.apk` from Releases (or build via `./tools/detect-app/build.sh`), tap **Run Hardware Detect**, then tap **Copy MD** and paste the full report below.
+      placeholder: |
+        ### Bellbird Device Hardware Report — ...
+        | Field | Value |
+        | :--- | :--- |
+        ...
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: follow_up
+    attributes:
+      label: Optional / 可选勾选
+      options:
+        - label: "I verified the pasted report contains no personal or sensitive information (已确认报告不含个人隐私)"
+          required: true
+        - label: "I have a PC + ADB and am willing to help run Level 1 NPU verification (`scripts/contrib-npu-verify.sh`)"
+          required: false

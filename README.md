@@ -66,6 +66,8 @@ libvoice_engine.so  (1.3 MB arm64-v8a · Android 15+ 16KB Aligned)
 | Directory | Role |
 | :--- | :--- |
 | `crates/` | Rust workspace (`voice-contract`, `voice-hal`, `voice-models`, `voice-service`, `voice-cli`) |
+| `plugins/` | Optional standalone ABI v3 NPU plugins (`voice-plugin-qnn/`, `voice-plugin-template/`) |
+| `tools/detect-app/` | Zero-permission `Bellbird-Detect.apk` (`io.bellbird.detect`) for zero-PC device hardware profiling |
 | `tools/qtts-packer/` | Packs official HuggingFace checkpoints into compact, device-independent `.qtts` files |
 | `tools/eval-bench/` | Five-layer blind SenseVoice deletion & live Android playback benchmark |
 | `app/` | Single-page Flutter UI, native Android `BellbirdTtsService` (`io.bellbird.tts`), and C-JNI bridge |
@@ -92,6 +94,16 @@ PYTHONPATH=tools/qtts-packer python3 -m qtts_packer.cli pack \
 ```
 
 Install the APK, tap **Set as phone speech engine** to select **Bellbird** in Android's TTS settings, and listen offline in a reader that supports Android system TTS.
+
+---
+
+## Help Adapt Your Phone (Zero-PC NPU & Device Support)
+
+Want to check whether your phone's NPU works with Bellbird or add support for a new chipset?
+
+1. **Report your device in 1 minute (phone only, 0 permissions):** Install **`Bellbird-Detect.apk`** from [Releases](https://github.com/keanji-x/bellbird/releases) (or build via `./tools/detect-app/build.sh`), tap **Run Hardware Detect**, tap **Copy MD**, and paste into a **[Device Hardware Report Issue](https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml)**.
+2. **Add an unlisted SoC (~12 lines, 1 file):** Add a `detect_only` entry in [`crates/voice-hal/soc_registry.toml`](crates/voice-hal/soc_registry.toml) and run `python3 scripts/gen_soc_arches_header.py --check`.
+3. **Verify NPU or build a standalone ABI v3 backend plugin:** See the full step-by-step guide in [`docs/CONTRIBUTING_NPU.md`](docs/CONTRIBUTING_NPU.md) ([简体中文](docs/CONTRIBUTING_NPU.zh-CN.md)).
 
 ---
 
