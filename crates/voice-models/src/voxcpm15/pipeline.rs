@@ -222,6 +222,48 @@ impl VoxCpm15Pipeline {
     }
 }
 
+/// Compute the effective speed multiplier used to tighten inter-sentence pauses.
+///
+/// - When `speech_rate > 1.01`, always honor `speech_rate`.
+/// - When VoxCPM2 runs natively at `1.0x` with a fast-pace semantic control prompt, gently
+///   tighten inter-sentence pauses (`1.30` for fast cues, `1.15` for brisk cues) so fast speech
+///   never hits sluggish 180–350 ms gaps.
+pub(crate) fn effective_pause_scale_rate(
+    speech_rate: f32,
+    is_v2: bool,
+    control_prompt: Option<&str>,
+) -> f32 {
+    if speech_rate > 1.01 || !is_v2 {
+        return speech_rate;
+    }
+    let Some(ctrl) = control_prompt.map(str::trim).filter(|s| !s.is_empty()) else {
+        return speech_rate;
+    };
+    let lower = ctrl.to_ascii_lowercase();
+    if ctrl.contains("语速很快")
+        || ctrl.contains("语速极快")
+        || ctrl.contains("紧凑")
+        || ctrl.contains("飞快")
+        || lower.contains("fast_crisp")
+        || lower.contains("very fast")
+        || lower.contains("fast")
+    {
+        return 1.30;
+    }
+    if ctrl.contains("语速偏快")
+        || ctrl.contains("略快")
+        || ctrl.contains("轻快")
+        || ctrl.contains("稍快")
+        || ctrl.contains("加快")
+        || lower.contains("brisk")
+        || lower.contains("faster")
+        || lower.contains("quick")
+    {
+        return 1.15;
+    }
+    speech_rate
+}
+
 fn send_item_cancellable(tx: &StreamSender, item: StreamItem, cancel: &CancelToken) -> bool {
     tx.send(item, cancel).is_ok()
 }
@@ -800,7 +842,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
                 enum VocMsg {
                     SentenceStart { gain_db: f32 },
                     Patch(Vec<f32>),
-                    SentenceBreak { pause_ms: u32 },
+                    SentenceBreak { pause_ms: u32, scale_rate: f32 },
                 }
 
                 let (patch_tx, patch_rx) =
@@ -832,6 +874,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
                         let mut send = StageTimer::new(Stage::PcmSend, "cpu");
                         let mut resampler =
                             StreamingResampler::new(native_sr, AUDIO_SAMPLE_RATE);
+                        let mut trimmer = StreamingSilenceTrimmer::new(AUDIO_SAMPLE_RATE as usize);
                         let mut scaler = SonicStreamScaler::new(AUDIO_SAMPLE_RATE as usize);
                         let use_rate = (speech_rate - 1.0).abs() >= 1e-3;
                         let mut active_gain_db = 0.0f32;
@@ -859,18 +902,21 @@ impl VoicePipeline for VoxCpm15Pipeline {
                         let flush_tail =
                             |resampler: &mut StreamingResampler,
                              resample: &mut StageTimer,
+                             trimmer: &mut StreamingSilenceTrimmer,
                              scaler: &mut SonicStreamScaler,
                              sonic: &mut StageTimer,
                              gain_db: f32,
                              emit_24k: &mut dyn FnMut(&[f32], f32) -> bool|
                              -> bool {
                                 let tail_24k = resample.measure(|| resampler.push(&[], true));
+                                let mut trimmed_tail = trimmer.push(&tail_24k);
+                                trimmed_tail.extend_from_slice(&trimmer.flush());
                                 let out_tail = if use_rate {
-                                    let mut s = sonic.measure(|| scaler.push(&tail_24k, speech_rate));
+                                    let mut s = sonic.measure(|| scaler.push(&trimmed_tail, speech_rate));
                                     s.extend_from_slice(&sonic.measure(|| scaler.flush(speech_rate)));
                                     s
                                 } else {
-                                    tail_24k
+                                    trimmed_tail
                                 };
                                 emit_24k(&out_tail, gain_db)
                             };
@@ -879,15 +925,18 @@ impl VoicePipeline for VoxCpm15Pipeline {
                             if cancel_voc.is_cancelled() || failed_voc.load(Ordering::Acquire) {
                                 return Err(TtsError::Cancelled);
                             }
-                            let mut break_pause_ms: Option<u32> = None;
+                            let mut break_pause: Option<(u32, f32)> = None;
                             let mut next_gain_db: Option<f32> = None;
                             match msg {
                                 VocMsg::SentenceStart { gain_db } => {
                                     active_gain_db = gain_db;
                                     continue;
                                 }
-                                VocMsg::SentenceBreak { pause_ms } => {
-                                    break_pause_ms = Some(pause_ms);
+                                VocMsg::SentenceBreak {
+                                    pause_ms,
+                                    scale_rate,
+                                } => {
+                                    break_pause = Some((pause_ms, scale_rate));
                                 }
                                 VocMsg::Patch(patch) => {
                                     batch_buf.clear();
@@ -900,8 +949,11 @@ impl VoicePipeline for VoxCpm15Pipeline {
                                                     batch_buf.extend_from_slice(&next_p);
                                                     batched_patches += 1;
                                                 }
-                                                Ok(VocMsg::SentenceBreak { pause_ms }) => {
-                                                    break_pause_ms = Some(pause_ms);
+                                                Ok(VocMsg::SentenceBreak {
+                                                    pause_ms,
+                                                    scale_rate,
+                                                }) => {
+                                                    break_pause = Some((pause_ms, scale_rate));
                                                     break;
                                                 }
                                                 Ok(VocMsg::SentenceStart { gain_db }) => {
@@ -929,10 +981,11 @@ impl VoicePipeline for VoxCpm15Pipeline {
                                         &cancel_voc,
                                     )?;
                                     let pcm_24k = resample.measure(|| resampler.push(&pcm_44k, false));
+                                    let trimmed_24k = trimmer.push(&pcm_24k);
                                     let out_24k = if use_rate {
-                                        sonic.measure(|| scaler.push(&pcm_24k, speech_rate))
+                                        sonic.measure(|| scaler.push(&trimmed_24k, speech_rate))
                                     } else {
-                                        pcm_24k
+                                        trimmed_24k
                                     };
                                     if !emit_24k(&out_24k, active_gain_db) {
                                         return Err(TtsError::Cancelled);
@@ -940,13 +993,15 @@ impl VoicePipeline for VoxCpm15Pipeline {
                                     emitted_first = true;
                                 }
                             }
-                            if let Some(pause_ms) = break_pause_ms {
+                            if let Some((pause_ms, scale_rate)) = break_pause {
                                 let clamped_ms = (pause_ms as usize).min(1500);
-                                let pause_samples = (AUDIO_SAMPLE_RATE as usize * clamped_ms) / 1000;
+                                let scaled_ms = scale_pause_ms(clamped_ms, scale_rate);
+                                let pause_samples = (AUDIO_SAMPLE_RATE as usize * scaled_ms) / 1000;
                                 let silence = vec![0u8; pause_samples * AUDIO_BYTES_PER_SAMPLE];
                                 if !flush_tail(
                                     &mut resampler,
                                     &mut resample,
+                                    &mut trimmer,
                                     &mut scaler,
                                     &mut sonic,
                                     active_gain_db,
@@ -962,6 +1017,8 @@ impl VoicePipeline for VoxCpm15Pipeline {
                                 }
                                 decoder.reset();
                                 resampler = StreamingResampler::new(native_sr, AUDIO_SAMPLE_RATE);
+                                trimmer.reset();
+                                scaler.reset();
                                 active_gain_db = 0.0;
                             }
                             if let Some(g) = next_gain_db {
@@ -972,6 +1029,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
                         let _ = flush_tail(
                             &mut resampler,
                             &mut resample,
+                            &mut trimmer,
                             &mut scaler,
                             &mut sonic,
                             active_gain_db,
@@ -984,6 +1042,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
                     let mut ar_res: Result<(), TtsError> = Ok(());
                     let mut active_prompt = initial_prompt;
                     let mut prev_pause_ms = INTER_SENTENCE_PAUSE_MS as u32;
+                    let mut prev_pause_scale_rate = speech_rate;
 
                     for (s_idx, sentence_obj) in sentences.iter().enumerate() {
                         if cancel_worker.is_cancelled() {
@@ -994,6 +1053,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
                             && patch_tx
                                 .send(VocMsg::SentenceBreak {
                                     pause_ms: prev_pause_ms,
+                                    scale_rate: prev_pause_scale_rate,
                                 })
                                 .is_err()
                         {
@@ -1116,6 +1176,11 @@ impl VoicePipeline for VoxCpm15Pipeline {
                             }
                         }
                         prev_pause_ms = sent_pause_ms;
+                        prev_pause_scale_rate = effective_pause_scale_rate(
+                            speech_rate,
+                            eng.dims.is_v2,
+                            sent_control.as_deref(),
+                        );
 
                         // Intra-paragraph 1-sentence async lookahead while Full-NPU HTP synthesizes
                         // sentence `i`. Only prefetch when BOTH LocDiT and LM run on HTP so
@@ -1486,6 +1551,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
                         )?;
                         let mut resampler =
                             StreamingResampler::new(native_sr, AUDIO_SAMPLE_RATE);
+                        let mut trimmer = StreamingSilenceTrimmer::new(AUDIO_SAMPLE_RATE as usize);
                         let mut scaler = SonicStreamScaler::new(AUDIO_SAMPLE_RATE as usize);
                         let use_rate = (speech_rate - 1.0).abs() >= 1e-3;
                         let mut batch_buf: Vec<f32> = Vec::new();
@@ -1519,27 +1585,31 @@ impl VoicePipeline for VoxCpm15Pipeline {
                                              sentence_done: bool,
                                              decoder: &mut DecoderSession<'_, [f32]>,
                                              resampler: &mut StreamingResampler,
+                                             trimmer: &mut StreamingSilenceTrimmer,
                                              scaler: &mut SonicStreamScaler|
                          -> Result<(), TtsError> {
                             let tail_24k = resampler.push(&[], true);
+                            let mut trimmed_tail = trimmer.push(&tail_24k);
+                            trimmed_tail.extend_from_slice(&trimmer.flush());
                             let out_tail = if use_rate {
-                                let mut s = scaler.push(&tail_24k, speech_rate);
+                                let mut s = scaler.push(&trimmed_tail, speech_rate);
                                 s.extend_from_slice(&scaler.flush(speech_rate));
                                 s
                             } else {
-                                tail_24k
+                                trimmed_tail
                             };
                             if !emit_bytes(sentence_idx, &out_tail, sentence_done) {
                                 return Err(TtsError::Cancelled);
                             }
                             decoder.reset();
                             *resampler = StreamingResampler::new(native_sr, AUDIO_SAMPLE_RATE);
-                            *scaler = SonicStreamScaler::new(AUDIO_SAMPLE_RATE as usize);
+                            trimmer.reset();
+                            scaler.reset();
                             Ok(())
                         };
 
-                        // Clean 1-slot peek loop guarantees decoder/resampler/scaler are ALWAYS
-                        // reset across every segment/sentence boundary.
+                        // Clean 1-slot peek loop guarantees decoder/resampler/trimmer/scaler are
+                        // ALWAYS reset across every segment/sentence boundary.
                         let mut peeked: Option<super::BatchPatchEvent> = None;
                         loop {
                             let ev = match peeked.take() {
@@ -1559,6 +1629,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
                                         false,
                                         &mut decoder,
                                         &mut resampler,
+                                        &mut trimmer,
                                         &mut scaler,
                                     )?;
                                 }
@@ -1568,6 +1639,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
                                         true,
                                         &mut decoder,
                                         &mut resampler,
+                                        &mut trimmer,
                                         &mut scaler,
                                     )?;
                                 }
@@ -1605,10 +1677,11 @@ impl VoicePipeline for VoxCpm15Pipeline {
                                         &cancel_voc,
                                     )?;
                                     let pcm_24k = resampler.push(&pcm_native, false);
+                                    let trimmed_24k = trimmer.push(&pcm_24k);
                                     let out_24k = if use_rate {
-                                        scaler.push(&pcm_24k, speech_rate)
+                                        scaler.push(&trimmed_24k, speech_rate)
                                     } else {
-                                        pcm_24k
+                                        trimmed_24k
                                     };
                                     if !emit_bytes(sentence_idx, &out_24k, false) {
                                         return Err(TtsError::Cancelled);
@@ -2426,5 +2499,40 @@ mod tests {
         let cpu_err = super::super::compute_prefill_effective_max_len(127, 4, &cfg, 128, None)
             .expect_err("prefill_len=127 must fail when rope_max_seq=128");
         assert!(matches!(cpu_err, TtsError::InvalidArgument(_)));
+    }
+
+    #[test]
+    fn effective_pause_scale_rate_detects_fast_and_brisk_controls_and_honors_speech_rate() {
+        // Explicit speech_rate > 1.01 always wins.
+        assert!((effective_pause_scale_rate(2.0, true, None) - 2.0).abs() < 1e-6);
+        assert!((effective_pause_scale_rate(1.5, true, Some("温柔舒缓")) - 1.5).abs() < 1e-6);
+        assert!((effective_pause_scale_rate(1.5, false, Some("语速很快")) - 1.5).abs() < 1e-6);
+
+        // VoxCPM2 native 1.0x fast-pace control cues tighten inter-sentence pauses.
+        assert!(
+            (effective_pause_scale_rate(1.0, true, Some("语速很快，紧凑利落")) - 1.30).abs()
+                < 1e-6
+        );
+        assert!((effective_pause_scale_rate(1.0, true, Some("fast_crisp")) - 1.30).abs() < 1e-6);
+        assert!(
+            (effective_pause_scale_rate(1.0, true, Some("语速偏快，自然流畅")) - 1.15).abs()
+                < 1e-6
+        );
+        assert!((effective_pause_scale_rate(1.0, true, Some("brisk pace")) - 1.15).abs() < 1e-6);
+
+        // Neutral / slow prompts and VoxCPM 1.5 keep 1.0x unscaled pauses.
+        assert!((effective_pause_scale_rate(1.0, true, None) - 1.0).abs() < 1e-6);
+        assert!(
+            (effective_pause_scale_rate(1.0, true, Some("温柔舒缓，娓娓道来")) - 1.0).abs() < 1e-6
+        );
+        assert!(
+            (effective_pause_scale_rate(1.0, false, Some("语速很快，紧凑利落")) - 1.0).abs()
+                < 1e-6
+        );
+
+        // End-to-end pause scaling with fast-pace control tightens 180 ms below 150 ms.
+        let fast_rate = effective_pause_scale_rate(1.0, true, Some("语速很快，紧凑利落"));
+        let fast_pause = scale_pause_ms(180, fast_rate);
+        assert!((100..140).contains(&fast_pause), "fast_pause={fast_pause}");
     }
 }

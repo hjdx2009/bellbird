@@ -32,7 +32,9 @@ use voice_contract::{
     SynthesisRequest, ThermalLevel, TtsError, VoiceInfo, AUDIO_BYTES_PER_SAMPLE,
     AUDIO_SAMPLE_RATE,
 };
-use voice_hal::dsp::{f32_to_pcm16_le_with_gain_limit, SonicStreamScaler};
+use voice_hal::dsp::{
+    f32_to_pcm16_le_with_gain_limit, scale_pause_ms, SonicStreamScaler, StreamingSilenceTrimmer,
+};
 use voice_hal::{
     ClusterRole, ClusterThreadPool, DeviceProfile, IsaTier, KleidiCpuBackend, RepackCache,
     StaticArena,

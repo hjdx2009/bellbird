@@ -13,7 +13,9 @@ struct EmitCtx<'a, E> {
     apply_sonic: bool,
     silence_buf: &'a [f32],
     t_wall: Instant,
+    silence_trimmer: StreamingSilenceTrimmer,
     stream_scaler: SonicStreamScaler,
+    has_active_sentence: bool,
     sonic: StageTimer,
     controller: WatermarkController,
     code2wav_ms: f64,
@@ -25,6 +27,31 @@ struct EmitCtx<'a, E> {
 }
 
 impl<E: FnMut(&[f32]) -> Result<(), TtsError>> EmitCtx<'_, E> {
+    fn flush_sentence_tail(&mut self) -> Result<(), TtsError> {
+        let trimmed_tail = self.silence_trimmer.flush();
+        let tail = if self.apply_sonic {
+            let mut s = self
+                .sonic
+                .measure(|| self.stream_scaler.push(&trimmed_tail, self.rate));
+            s.extend_from_slice(&self.sonic.measure(|| self.stream_scaler.flush(self.rate)));
+            s
+        } else {
+            trimmed_tail
+        };
+        self.silence_trimmer.reset();
+        self.stream_scaler.reset();
+        if !tail.is_empty() {
+            (self.on_pcm_chunk)(&tail)?;
+            self.total_samples += tail.len() as u64;
+            if self.ttfa_ms.is_none() {
+                let ms = self.t_wall.elapsed().as_secs_f64() * 1000.0;
+                self.ttfa_ms = Some(ms);
+                self.first_pcm_ms_plus_one = (ms as u64) + 1;
+            }
+        }
+        Ok(())
+    }
+
     fn decode_and_emit(
         &mut self,
         frames: &[[u16; NUM_CODEBOOKS]],
@@ -84,13 +111,13 @@ impl<E: FnMut(&[f32]) -> Result<(), TtsError>> EmitCtx<'_, E> {
             self.pool.set_spin_iters(0);
             let emit_res: Result<(), TtsError> = (|| {
                 let prep = if first_sub { prepend_silence } else { 0 };
+                let starting_new_sentence = start == 0 && self.has_active_sentence;
+                if starting_new_sentence {
+                    self.flush_sentence_tail()?;
+                }
                 if prep > 0 {
-                    if self.apply_sonic {
-                        let tail = self.sonic.measure(|| self.stream_scaler.flush(self.rate));
-                        if !tail.is_empty() {
-                            (self.on_pcm_chunk)(&tail)?;
-                            self.total_samples += tail.len() as u64;
-                        }
+                    if !starting_new_sentence {
+                        self.flush_sentence_tail()?;
                     }
                     let s_len = prep.min(self.silence_buf.len());
                     if s_len > 0 {
@@ -98,19 +125,18 @@ impl<E: FnMut(&[f32]) -> Result<(), TtsError>> EmitCtx<'_, E> {
                         self.total_samples += s_len as u64;
                     }
                 }
+                self.has_active_sentence = true;
 
-                let scaled_owned;
-                let final_pcm: &[f32] = if self.apply_sonic {
-                    scaled_owned = self
-                        .sonic
-                        .measure(|| self.stream_scaler.push(&raw_pcm, self.rate));
-                    &scaled_owned
+                let trimmed_pcm = self.silence_trimmer.push(&raw_pcm);
+                let final_pcm = if self.apply_sonic {
+                    self.sonic
+                        .measure(|| self.stream_scaler.push(&trimmed_pcm, self.rate))
                 } else {
-                    &raw_pcm
+                    trimmed_pcm
                 };
 
                 if !final_pcm.is_empty() {
-                    (self.on_pcm_chunk)(final_pcm)?;
+                    (self.on_pcm_chunk)(&final_pcm)?;
                     self.total_samples += final_pcm.len() as u64;
                     if self.ttfa_ms.is_none() {
                         let ms = self.t_wall.elapsed().as_secs_f64() * 1000.0;
@@ -238,7 +264,8 @@ where
 
     let rate = opts.speech_rate.clamp(0.5, 2.5);
     let apply_sonic = (rate - 1.0).abs() >= 1e-3;
-    let pause_samples = (AUDIO_SAMPLE_RATE as usize * opts.inter_sentence_pause_ms) / 1000;
+    let scaled_pause_ms = scale_pause_ms(opts.inter_sentence_pause_ms, rate);
+    let pause_samples = (AUDIO_SAMPLE_RATE as usize * scaled_pause_ms) / 1000;
     let silence_buf = if pause_samples > 0 {
         vec![0.0f32; pause_samples]
     } else {
@@ -285,7 +312,9 @@ where
         apply_sonic,
         silence_buf: &silence_buf,
         t_wall,
+        silence_trimmer: StreamingSilenceTrimmer::new(AUDIO_SAMPLE_RATE as usize),
         stream_scaler: SonicStreamScaler::new(AUDIO_SAMPLE_RATE as usize),
+        has_active_sentence: false,
         sonic: StageTimer::new(Stage::Sonic, "cpu"),
         controller: WatermarkController::default(),
         code2wav_ms: 0.0,
@@ -579,17 +608,10 @@ where
             .max(0.0);
     }
 
-    // Flush final Sonic WSOLA tail so zero final syllables are clipped
-    if apply_sonic && !cancel.is_cancelled() {
-        let tail = ctx.sonic.measure(|| ctx.stream_scaler.flush(rate));
-        if !tail.is_empty() {
-            unified_pool.set_spin_iters(0);
-            (ctx.on_pcm_chunk)(&tail)?;
-            ctx.total_samples += tail.len() as u64;
-            if ctx.ttfa_ms.is_none() {
-                ctx.ttfa_ms = Some(t_wall.elapsed().as_secs_f64() * 1000.0);
-            }
-        }
+    // Flush final silence trimmer + Sonic WSOLA tail so zero final syllables are clipped
+    if !cancel.is_cancelled() && ctx.has_active_sentence {
+        unified_pool.set_spin_iters(0);
+        ctx.flush_sentence_tail()?;
     }
 
     let code2wav_ms = ctx.code2wav_ms;

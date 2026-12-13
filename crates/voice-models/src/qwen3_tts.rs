@@ -19,7 +19,9 @@ use voice_contract::{
     CancelToken, ModelSource, SynthesisRequest, ThermalLevel, TtsError, VoiceInfo,
     AUDIO_BYTES_PER_SAMPLE, AUDIO_SAMPLE_RATE,
 };
-use voice_hal::dsp::{f32_to_pcm16_le, SonicStreamScaler};
+use voice_hal::dsp::{
+    f32_to_pcm16_le, scale_pause_ms, SonicStreamScaler, StreamingSilenceTrimmer,
+};
 use voice_hal::{
     pin_current_thread_to_mask, query_thermal_headroom, AdpfHintSession, ClusterRole,
     ClusterThreadPool, DeviceProfile, RepackCache,
