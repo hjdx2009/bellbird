@@ -813,3 +813,218 @@ fn tokenizer_after_control_omits_leading_sp_and_prefix_hash_tracks_control_token
     assert_ne!(h_fast, h_other);
     assert_eq!(h_fast, hash_ref_audio_prefix(&ref_patches, &ctrl_fast));
 }
+
+#[test]
+fn normal_synthesis_preserves_builtin_anchor_and_voice_design_preview_avoids_double_application() {
+    use pipeline::{
+        is_valid_preview_capture_latents, select_sentence_control_for_mode, snapshot_voice_prompt,
+        VoiceAnchorMode,
+    };
+
+    let tok = VoxCpmTokenizer::from_json_bytes(
+        br#"{"model":{"type":"BPE","vocab":{"<unk>":0},"merges":[]}}"#,
+    )
+    .unwrap();
+    let shared = VoxCpmSharedCache::with_tokenizer(tok);
+    let builtin = vec![VoiceInfo {
+        voice_id: "voxcpm_default".into(),
+        display_name: "VoxCPM2 默认音色".into(),
+        language_tag: "zh-CN".into(),
+        preview_text: "夜色如墨，风穿过青石长街。".into(),
+    }];
+    let custom_id = "custom_0123456789abcdef";
+    let custom_voices = std::sync::RwLock::new(vec![crate::voice_store::StoredVoiceMeta {
+        voice_id: custom_id.into(),
+        display_name: "设计角色".into(),
+        language_tag: "zh-CN".into(),
+        preview_text: "测试".into(),
+        created_at_ms: 1,
+    }]);
+
+    let make_prompt = |val: f32| VoxCpmVoicePrompt {
+        prompt_text: String::new(),
+        prompt_patches: vec![vec![val; 8]; 12],
+        cached_feat_embeds: None,
+    };
+    shared
+        .publish_prompt("voxcpm_default", make_prompt(0.25))
+        .expect("publish base anchor");
+    shared.set_prompt(custom_id, make_prompt(0.75));
+
+    // 1. Normal synthesis (`LockedVoice`) with ANY built-in style preset MUST keep `"voxcpm_default"`
+    //    and reuse the locked base anchor (never bypassing into an isolated cold-start key).
+    for preset in [
+        "语速偏快，自然流畅",
+        "语速很快，紧凑利落",
+        "沉稳克制，语调低沉舒缓",
+        "温柔舒缓，娓娓道来",
+    ] {
+        let (key, snap) = snapshot_voice_prompt(
+            &builtin,
+            &custom_voices,
+            &shared,
+            "voxcpm_default",
+            VoiceAnchorMode::LockedVoice,
+            Some(preset),
+        )
+        .expect("normal built-in preset must resolve");
+        assert_eq!(key, "voxcpm_default");
+        assert_eq!(snap.expect("base anchor hit").1.prompt_patches[0][0], 0.25);
+        // Delivery modulation still passes through under LockedVoice.
+        assert_eq!(
+            select_sentence_control_for_mode(
+                VoiceAnchorMode::LockedVoice,
+                false,
+                true,
+                Some(preset),
+            ),
+            Some(preset.to_owned())
+        );
+    }
+
+    // 2. Explicit `VoiceDesignPreview` uses isolated style-scoped key, applies control ONLY on
+    //    cold start (`has_active_prompt == false`), and suppresses control (`None`) once locked
+    //    (Sentence 2..N after capture OR warm preview cache hit) -> ZERO double-application!
+    let design_desc = "年轻甜美少女，嗓音清脆软萌";
+    let (design_key, cold_snap) = snapshot_voice_prompt(
+        &builtin,
+        &custom_voices,
+        &shared,
+        "voxcpm_default",
+        VoiceAnchorMode::VoiceDesignPreview,
+        Some(design_desc),
+    )
+    .expect("voice design preview must resolve");
+    assert!(is_style_prompt_cache_key(&design_key));
+    assert!(cold_snap.is_none());
+    assert_eq!(
+        select_sentence_control_for_mode(
+            VoiceAnchorMode::VoiceDesignPreview,
+            false,
+            false,
+            Some(design_desc),
+        ),
+        Some(design_desc.to_owned())
+    );
+    assert_eq!(
+        select_sentence_control_for_mode(
+            VoiceAnchorMode::VoiceDesignPreview,
+            false,
+            true,
+            Some(design_desc),
+        ),
+        None
+    );
+
+    // Warm VoiceDesignPreview cache hit still suppresses double-application and leaves base intact.
+    shared
+        .publish_prompt(&design_key, make_prompt(0.55))
+        .expect("publish design preview anchor");
+    let (warm_key, warm_snap) = snapshot_voice_prompt(
+        &builtin,
+        &custom_voices,
+        &shared,
+        "voxcpm_default",
+        VoiceAnchorMode::VoiceDesignPreview,
+        Some(design_desc),
+    )
+    .expect("warm preview resolves");
+    assert_eq!(warm_key, design_key);
+    assert_eq!(warm_snap.expect("warm hit").1.prompt_patches[0][0], 0.55);
+    assert_eq!(
+        shared.get_prompt("voxcpm_default").unwrap().prompt_patches[0][0],
+        0.25
+    );
+
+    // Custom voices under VoiceDesignPreview still key safely by custom_id.
+    let (custom_key, custom_snap) = snapshot_voice_prompt(
+        &builtin,
+        &custom_voices,
+        &shared,
+        custom_id,
+        VoiceAnchorMode::VoiceDesignPreview,
+        Some(design_desc),
+    )
+    .expect("custom voice resolves safely");
+    assert_eq!(custom_key, custom_id);
+    assert!(custom_snap.is_some());
+
+    // 3. Streaming preview capture validation rejects short/near-zero/non-finite latents and
+    //    accepts healthy >= 10-patch latents.
+    assert!(!is_valid_preview_capture_latents(&vec![vec![0.4f32; 8]; 9], 30));
+    assert!(!is_valid_preview_capture_latents(&vec![vec![0.4f32; 8]; 31], 30));
+    assert!(!is_valid_preview_capture_latents(&vec![vec![0.01f32; 8]; 12], 30));
+    let mut nan_patches = vec![vec![0.4f32; 8]; 12];
+    nan_patches[3][2] = f32::NAN;
+    assert!(!is_valid_preview_capture_latents(&nan_patches, 30));
+    assert!(is_valid_preview_capture_latents(&vec![vec![0.35f32; 8]; 12], 30));
+}
+
+#[test]
+fn assess_anchor_waveform_health_detects_whisper_clipping_buzz_nonfinite_and_healthy() {
+    use pipeline::assess_anchor_waveform_health;
+
+    // 1. Empty slice -> unhealthy
+    let empty = assess_anchor_waveform_health(&[]);
+    assert!(!empty.is_healthy);
+    assert_eq!(empty.sample_count, 0);
+
+    // 2. Healthy -20 dBFS (~0.10 RMS) smooth 220 Hz sine at 48 kHz -> healthy
+    let sr = 48_000.0f32;
+    let amp = 0.10f32 * std::f32::consts::SQRT_2;
+    let healthy_wave: Vec<f32> = (0..4800)
+        .map(|i| amp * (2.0 * PI * 220.0 * (i as f32) / sr).sin())
+        .collect();
+    let h_ok = assess_anchor_waveform_health(&healthy_wave);
+    assert!(h_ok.all_finite);
+    assert!(h_ok.is_healthy, "expected healthy sine: {h_ok:?}");
+    assert!((h_ok.rms - 0.10).abs() < 0.005);
+    assert_eq!(h_ok.clip_count, 0);
+    assert!(h_ok.high_jump_ratio < 1e-6);
+
+    // 3. -40 dBFS whisper dud (amp=0.01 -> RMS ~0.007 < 0.025) -> unhealthy
+    let whisper_wave: Vec<f32> = (0..4800)
+        .map(|i| 0.01 * (2.0 * PI * 220.0 * (i as f32) / sr).sin())
+        .collect();
+    let h_whisper = assess_anchor_waveform_health(&whisper_wave);
+    assert!(h_whisper.all_finite);
+    assert!(!h_whisper.is_healthy, "whisper dud must fail health gate: {h_whisper:?}");
+    assert!(h_whisper.rms < 0.025);
+
+    // 4. Clipped waveform (peak >= 0.995 on > 0.1% samples) -> unhealthy
+    let mut clipped_wave = healthy_wave.clone();
+    for s in clipped_wave.iter_mut().take(20) {
+        *s = 0.999;
+    }
+    let h_clip = assess_anchor_waveform_health(&clipped_wave);
+    assert!(h_clip.all_finite);
+    assert!(!h_clip.is_healthy, "clipped waveform must fail health gate: {h_clip:?}");
+    assert_eq!(h_clip.clip_count, 20);
+    assert!(h_clip.clip_ratio > 0.001);
+
+    // 5. High-jump metallic crackle / buzz (alternating +/-0.45 -> |dx| = 0.90 > 0.35) -> unhealthy
+    let buzz_wave: Vec<f32> = (0..4800)
+        .map(|i| if i % 2 == 0 { 0.45 } else { -0.45 })
+        .collect();
+    let h_buzz = assess_anchor_waveform_health(&buzz_wave);
+    assert!(h_buzz.all_finite);
+    assert!(!h_buzz.is_healthy, "buzz waveform must fail health gate: {h_buzz:?}");
+    assert!(h_buzz.high_jump_ratio > 0.99);
+
+    // 6. NaN / Inf -> unhealthy and infinite penalty
+    let mut nan_wave = healthy_wave.clone();
+    nan_wave[100] = f32::NAN;
+    let h_nan = assess_anchor_waveform_health(&nan_wave);
+    assert!(!h_nan.all_finite);
+    assert!(!h_nan.is_healthy);
+    assert!(!h_nan.penalty_score().is_finite());
+
+    let mut inf_wave = healthy_wave;
+    inf_wave[200] = f32::NEG_INFINITY;
+    let h_inf = assess_anchor_waveform_health(&inf_wave);
+    assert!(!h_inf.all_finite);
+    assert!(!h_inf.is_healthy);
+
+    // Penalty ranking prefers mild whisper over heavy buzz/clipping for fail-open selection.
+    assert!(h_whisper.penalty_score() < h_buzz.penalty_score());
+}

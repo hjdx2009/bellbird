@@ -398,6 +398,21 @@ pub fn synthesize_stream_with_intent(
     Ok(StreamHandle { inner: stream })
 }
 
+/// Open a non-blocking Pull-mode explicit Voice Design preview stream for an unsaved text-only
+/// persona description (used by the Role Editor audition flow).
+pub fn synthesize_voice_design_preview(
+    req: SynthesisRequest,
+    control_prompt: String,
+    cancel: CancelToken,
+) -> Result<StreamHandle, TtsError> {
+    let eng = current_engine()?;
+    let thermal = ThermalLevel::from(eng.thermal.load(Ordering::Acquire));
+    let stream = eng
+        .pipeline
+        .synthesize_voice_design_preview(req, control_prompt, cancel, thermal)?;
+    Ok(StreamHandle { inner: stream })
+}
+
 /// API #4: Zero-copy Pull into caller-owned buffer (e.g. Android DirectByteBuffer).
 pub fn read_pcm_into(
     handle: &mut StreamHandle,

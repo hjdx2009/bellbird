@@ -520,14 +520,16 @@ pub(crate) const STYLE_PROMPT_KEY_SEP: &str = "\u{1f}style\u{1f}";
 /// voice keys or enrolled custom voice prompts.
 pub(crate) const MAX_STYLE_PROMPT_CACHE_ENTRIES: usize = 16;
 
-/// Derive a deterministic prompt cache key for a synthesis request.
+/// Derive a deterministic prompt cache key for a synthesis or Voice Design request.
 ///
-/// - Enrolled `.bbvoice` custom voices (`is_custom_voice == true`) ALWAYS key by `voice_id`
-///   because the reference audio defines the speaker and `style_control` only modulates delivery.
-/// - Built-in voices with no explicit style control key by `voice_id`.
-/// - Built-in voices with an explicit style control (text-only Voice Design roles) derive an
-///   isolated style-scoped key so distinct Voice Design personas never collide or pollute the
-///   neutral base voice anchor.
+/// - Normal synthesis (`synthesize_stream_with_intent`, `synthesize_batch_stream`) ALWAYS keys by
+///   `voice_id` directly (`explicit_style_control = None`) so built-in voices keep their locked
+///   base anchor when modulated by delivery presets (`brisk`, `calm_low`, etc.).
+/// - Enrolled `.bbvoice` custom voices (`is_custom_voice == true`) ALWAYS key by `voice_id`.
+/// - Style-scoped keys (`<voice_id>\x1fstyle\x1f<ctrl>`) are reserved EXCLUSIVELY for explicit
+///   unsaved Voice Design preview (`synthesize_voice_design_preview`) and
+///   `create_voice_from_style`, keeping temporary design anchors isolated from the neutral base
+///   voice anchor.
 pub(crate) fn prompt_cache_key(
     voice_id: &str,
     is_custom_voice: bool,

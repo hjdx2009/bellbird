@@ -18,8 +18,8 @@ use crate::{
     delete_custom_voice, init_engine, is_htp_active, list_custom_voices, list_style_presets,
     list_voices, notify_thermal_status, read_pcm_into, rename_custom_voice, set_voices_dir,
     supports_batch4, supports_style_control, supports_voice_cloning, synthesize_batch_stream,
-    synthesize_stream_with_intent, BatchStreamHandle, StreamHandle, MAX_BATCH_SENTENCES,
-    MAX_BATCH_TOTAL_BYTES,
+    synthesize_stream_with_intent, synthesize_voice_design_preview, BatchStreamHandle,
+    StreamHandle, MAX_BATCH_SENTENCES, MAX_BATCH_TOTAL_BYTES,
 };
 
 #[repr(C)]
@@ -233,26 +233,41 @@ unsafe fn synthesize_stream_intent_ffi(
             Err(st) => return st,
         }
     };
-    let intent = if intent_mode == 1 {
-        ProsodyControlIntent::FollowSettings {
-            fallback_control: control_prompt,
-        }
-    } else {
-        ProsodyControlIntent::ManualOverride(control_prompt)
-    };
     let tok = match cancel_token.as_ref() {
         Some(t) => t.clone(),
         None => CancelToken::new(),
     };
-    match synthesize_stream_with_intent(
-        SynthesisRequest {
-            text,
-            voice_id,
-            speech_rate,
-        },
-        intent,
-        tok,
-    ) {
+    let req = SynthesisRequest {
+        text,
+        voice_id,
+        speech_rate,
+    };
+    let res = match intent_mode {
+        0 => synthesize_stream_with_intent(
+            req,
+            ProsodyControlIntent::ManualOverride(control_prompt),
+            tok,
+        ),
+        1 => synthesize_stream_with_intent(
+            req,
+            ProsodyControlIntent::FollowSettings {
+                fallback_control: control_prompt,
+            },
+            tok,
+        ),
+        2 => {
+            if let Some(clean_ctrl) = control_prompt
+                .as_deref()
+                .and_then(voice_models::style::sanitize_control_prompt)
+            {
+                synthesize_voice_design_preview(req, clean_ctrl, tok)
+            } else {
+                synthesize_stream_with_intent(req, ProsodyControlIntent::ManualOverride(None), tok)
+            }
+        }
+        _ => return VoiceStatus::ErrInvalidArg,
+    };
+    match res {
         Ok(handle) => {
             *out_handle = Box::into_raw(Box::new(handle));
             VoiceStatus::Ok
@@ -829,8 +844,9 @@ fn format_prosody_summary_json(m: &ProsodyModelSummary, fp_hex: Option<&str>) ->
     )
 }
 
-/// Private adapter: synthesize stream with explicit manual-vs-auto intent (`0=ManualOverride`,
-/// `1=FollowSettings`). Preserves the frozen 6-API `voice_*` contract.
+/// Private adapter: synthesize stream with explicit intent (`0=ManualOverride`,
+/// `1=FollowSettings`, `2=VoiceDesignPreview`). Any other `intent_mode` returns
+/// [`VoiceStatus::ErrInvalidArg`]. Preserves the frozen 6-API `voice_*` contract.
 ///
 /// # Safety
 /// Pointer invariants match [`bellbird_synthesize_stream_with_control`].
@@ -1203,6 +1219,47 @@ mod tests {
                 assert!(!h2.is_null());
                 voice_stream_free(h2);
                 h2 = ptr::null_mut();
+            }
+
+            // Explicit intent modes: 0=ManualOverride, 1=FollowSettings, 2=VoiceDesignPreview
+            // (with both non-empty prompt and null/empty fallback) succeed; >=3 rejected.
+            for (mode, ctrl) in [
+                (0u8, c"沉稳克制".as_ptr()),
+                (1u8, c"温柔舒缓".as_ptr()),
+                (2u8, c"年轻甜美少女，嗓音清脆软萌".as_ptr()),
+                (2u8, ptr::null()),
+                (2u8, c"   ".as_ptr()),
+            ] {
+                assert_eq!(
+                    bellbird_synthesize_stream_with_intent(
+                        c"text".as_ptr(),
+                        c"zh_story_warm".as_ptr(),
+                        1.0,
+                        mode,
+                        ctrl,
+                        ptr::null(),
+                        &mut h2
+                    ),
+                    VoiceStatus::Ok
+                );
+                assert!(!h2.is_null());
+                voice_stream_free(h2);
+                h2 = ptr::null_mut();
+            }
+            for invalid_mode in [3u8, 4u8, 255u8] {
+                assert_eq!(
+                    bellbird_synthesize_stream_with_intent(
+                        c"text".as_ptr(),
+                        c"zh_story_warm".as_ptr(),
+                        1.0,
+                        invalid_mode,
+                        c"温柔舒缓".as_ptr(),
+                        ptr::null(),
+                        &mut h2
+                    ),
+                    VoiceStatus::ErrInvalidArg
+                );
+                assert!(h2.is_null());
             }
 
             // Private voice-cloning C adapters (null / bounds / unsupported checks on mock)

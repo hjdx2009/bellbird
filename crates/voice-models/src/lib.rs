@@ -177,6 +177,21 @@ pub trait VoicePipeline: Send + Sync {
         self.synthesize_stream_with_control(req, fallback, cancel, thermal)
     }
 
+    /// Open an explicit unsaved Voice Design preview stream for a text-only description.
+    ///
+    /// Separated from normal [`Self::synthesize_stream_with_intent`] so built-in style presets
+    /// never discard the locked base voice anchor, while Voice Design previews isolate their
+    /// temporary style-keyed anchor and never double-apply `control_prompt` once captured.
+    fn synthesize_voice_design_preview(
+        &self,
+        req: SynthesisRequest,
+        control_prompt: String,
+        cancel: CancelToken,
+        thermal: ThermalLevel,
+    ) -> Result<Box<dyn PcmStream>, TtsError> {
+        self.synthesize_stream_with_control(req, Some(control_prompt), cancel, thermal)
+    }
+
     /// Open a pull-based multi-sentence batched synthesis stream (`batch_size = 4` waves).
     /// Yields exact per-sentence PCM boundaries in strict input order.
     fn synthesize_batch_stream(
