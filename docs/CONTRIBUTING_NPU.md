@@ -5,7 +5,7 @@
 Bellbird keeps its core engine `libvoice_engine.so` (`~1.7 MB`) strictly free of vendor NPU SDKs.
 Community hardware support is organized into **three progressive contribution levels** so anyone can help—even without a PC or ADB.
 
-> **🤖 AI Copilot Mode (Zero Guesswork):** Prefer to let an AI walk you through downloading tools, enabling ADB, running `Bellbird-Detect.apk`, or drafting the Issue/PR? Hand [`docs/AI_ONBOARDING.md`](AI_ONBOARDING.md) (raw URL: `https://raw.githubusercontent.com/keanji-x/bellbird/main/docs/AI_ONBOARDING.md`) to any AI (ChatGPT, Claude, Cursor, Claude Code, Codex, Antigravity, etc.).
+> **🤖 AI Copilot Mode (Zero Guesswork):** Prefer to let an AI walk you through downloading tools, enabling ADB, running `Bellbird-Detect.apk`, or drafting the Issue/PR? Hand [`docs/AI_ONBOARDING.md`](AI_ONBOARDING.md) (raw URL: `https://raw.githubusercontent.com/keanji-x/bellbird/main/docs/AI_ONBOARDING.md`) to any AI (ChatGPT, Claude, Cursor, Claude Code, Codex, Antigravity, etc.). If your AI cannot fetch the URL, click **Copy raw file** and paste it directly.
 
 ---
 
@@ -27,7 +27,7 @@ Bellbird matches devices by **SoC chipset** (`crates/voice-hal/soc_registry.toml
 **Requirements:** Phone only (no PC, no ADB, no model weights, **0 network permissions**).
 
 1. Install **`Bellbird-Detect.apk`** from [GitHub Releases](https://github.com/keanji-x/bellbird/releases) (or build locally below). Its package ID is `io.bellbird.detect` — completely separate from the main `io.bellbird.tts` app, so it will never overwrite your Bellbird installation.
-2. Tap **Run Hardware Detect** (~2 seconds). Risky native driver probes (`dlopen(libcdsprpc.so)`, `ANeuralNetworks`, `Vulkan`, and the 2-second KleidiAI microbenchmark) run inside a same-UID, non-exported `:probe` worker process with an in-process hang kill watchdog so buggy OEM drivers cannot crash or wedge the UI.
+2. Tap **Run Hardware Detect** (~2 seconds). Risky native driver probes (`dlopen(libcdsprpc.so)`, `ANeuralNetworks`, `Vulkan`, and the 2-second KleidiAI microbenchmark) run inside a same-UID, non-exported `:probe` worker process with an in-process hang kill watchdog so buggy OEM drivers cannot crash or wedge the UI. Seeing `denied` or `not_found` in the output is completely normal (not an error) — copy it as-is.
 3. Review the sanitized preview (zero IMEI, Android ID, serial number, MAC, or private paths).
 4. Tap **Copy MD** (or **Save JSON** for `bellbird-device-report.json`) and submit it via the **[Device Hardware Report](https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml)** form.
 

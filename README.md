@@ -22,7 +22,7 @@
 
 Bellbird is an open-source text-to-speech engine for Android. It works offline with reading apps that support system TTS. Speech is generated on the phone. The app does not request the Android `INTERNET` permission.
 
-**[Listen to three English samples](https://keanji-x.github.io/bellbird/en.html)** · [中文试听](https://keanji-x.github.io/bellbird/)
+**[Listen to three English samples](https://keanji-x.github.io/bellbird/en.html)** · [中文试听](https://keanji-x.github.io/bellbird/) · **[📱 Adapt Your Phone (1 min / Let Any AI Do It)](#adapt-your-phone)**
 
 The web player uses prerecorded Bellbird output. The Android app is in development. The first public APK is pending, and work on uninterrupted screen-off playback is ongoing.
 
@@ -97,19 +97,35 @@ Install the APK, tap **Set as phone speech engine** to select **Bellbird** in An
 
 ---
 
-## Help Adapt Your Phone (Zero-PC or Hand It to Any AI)
+## Adapt Your Phone
 
-Want to check whether your phone's NPU works with Bellbird or add support for a new chipset?
+No coding and no PC required! Help us check your phone's chipset with a **0-permission, offline, zero-PII** hardware report:
 
-- **🤖 Let any AI do it for you (ChatGPT / Claude / Cursor / Claude Code / Codex / Antigravity):** Paste this single prompt into your AI and it will guide you step-by-step (installing tools, enabling ADB, running detection, and drafting the Issue or PR):
-  ```text
-  Please read this Bellbird AI Onboarding Playbook and help me detect and onboard my Android phone step by step:
-  https://raw.githubusercontent.com/keanji-x/bellbird/main/docs/AI_ONBOARDING.md
-  ```
-  (Playbook: [`docs/AI_ONBOARDING.md`](docs/AI_ONBOARDING.md) · Coding agents also auto-load [`AGENTS.md`](AGENTS.md))
-1. **Report your device in 1 minute (phone only, 0 permissions):** Install **`Bellbird-Detect.apk`** from [Releases](https://github.com/keanji-x/bellbird/releases) (or build via `./tools/detect-app/build.sh`), tap **Run Hardware Detect**, tap **Copy MD**, and paste into a **[Device Hardware Report Issue](https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml)**.
-2. **Add an unlisted SoC (~12 lines, 1 file):** Add a `detect_only` entry in [`crates/voice-hal/soc_registry.toml`](crates/voice-hal/soc_registry.toml) and run `python3 scripts/gen_soc_arches_header.py --check`.
-3. **Verify NPU or build a standalone ABI v3 backend plugin:** See the full step-by-step guide in [`docs/CONTRIBUTING_NPU.md`](docs/CONTRIBUTING_NPU.md) ([简体中文](docs/CONTRIBUTING_NPU.zh-CN.md)).
+### Option 1: Easiest — Let Any AI Walk You Through It
+
+Paste this prompt into any AI (**ChatGPT, Claude, Gemini, DeepSeek, Cursor, Claude Code, Codex, Antigravity**, etc.):
+
+```text
+Please read this Bellbird AI Onboarding Playbook and help me detect and onboard my Android phone step by step:
+https://raw.githubusercontent.com/keanji-x/bellbird/main/docs/AI_ONBOARDING.md
+```
+
+> If your AI can't open the link, open [`docs/AI_ONBOARDING.md`](docs/AI_ONBOARDING.md), click **Copy raw file**, and paste/attach it to your AI.
+
+### Option 2: Phone-Only in 1 Minute (No PC, No ADB)
+
+1. Install **`Bellbird-Detect.apk`** from [Releases](https://github.com/keanji-x/bellbird/releases) (~2.5 MB, standalone app, never overwrites Bellbird).
+2. Tap **Run Hardware Detect** (~2 seconds; seeing `denied` or `not_found` in the output is completely normal, not an error).
+3. Tap **Copy MD** and paste it into a **[Device Hardware Report](https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml)**.
+
+<details>
+<summary><strong>For Developers</strong>: Add a new SoC (12-line PR), verify NPU on silicon, or build an ABI v3 plugin</summary>
+
+- Full contributor & plugin guide: [`docs/CONTRIBUTING_NPU.md`](docs/CONTRIBUTING_NPU.md) ([简体中文](docs/CONTRIBUTING_NPU.zh-CN.md))
+- Single source of truth SoC registry: [`crates/voice-hal/soc_registry.toml`](crates/voice-hal/soc_registry.toml)
+- Repository AI agent instructions: [`AGENTS.md`](AGENTS.md)
+
+</details>
 
 ---
 

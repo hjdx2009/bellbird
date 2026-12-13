@@ -22,7 +22,7 @@
 
 Bellbird 是免费开源的 Android 离线 AI 朗读引擎。它能在手机上把书里的文字读出来，适用于支持系统朗读的阅读器。应用无需申请 `INTERNET` 权限。
 
-**[先听《秋风旧信》](https://keanji-x.github.io/bellbird/)** · [English samples](https://keanji-x.github.io/bellbird/en.html)
+**[先听《秋风旧信》](https://keanji-x.github.io/bellbird/)** · [English samples](https://keanji-x.github.io/bellbird/en.html) · **[📱 让你的手机也支持 NPU 加速（1 分钟 / 扔给 AI 自动搞定）](#帮我们适配你的手机)**
 
 网页播放的是 Bellbird 预先合成的片段。安卓应用仍在开发中，首个公开安装包待发布，息屏连续播放还在优化。
 
@@ -97,19 +97,35 @@ PYTHONPATH=tools/qtts-packer python3 -m qtts_packer.cli pack \
 
 ---
 
-## 为你的手机适配 NPU（3 步零门槛 / 扔给 AI 自动搞定）
+## 帮我们适配你的手机
 
-想确认自己的手机是否支持 Bellbird NPU 加速，或为未收录芯片补充配置？
+不懂代码、没有电脑也能参与！只需要帮我们收集一份**不含任何隐私**的手机芯片报告（0 权限、不连网）：
 
-- **🤖 懒人 / AI 全自动模式（有手就行）：** 直接把下面这句话发给任意 AI（ChatGPT、Claude、豆包、DeepSeek、Cursor、Claude Code、Codex、Antigravity 等），AI 会一步步带你下载工具、开 ADB、跑检测，甚至直接帮你写好提交内容或 PR：
-  ```text
-  请阅读这份 Bellbird AI 领航手册并一步步帮我完成我手机的硬件检测与适配：
-  https://raw.githubusercontent.com/keanji-x/bellbird/main/docs/AI_ONBOARDING.zh-CN.md
-  ```
-  （手动查阅手册：[`docs/AI_ONBOARDING.zh-CN.md`](docs/AI_ONBOARDING.zh-CN.md) · 仓库内 AI 自动加载 [`AGENTS.md`](AGENTS.md)）
-1. **1 分钟零电脑上报设备档案（0 权限 / 零隐私）：** 安装 [Releases](https://github.com/keanji-x/bellbird/releases) 中的 **`Bellbird-Detect.apk`**（或运行 `./tools/detect-app/build.sh` 自编译），点击 **Run Hardware Detect** → **Copy MD**，直接粘贴到 **[设备硬件报告 Issue](https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml)**。
-2. **3 分钟提 PR 新增未收录 SoC（仅改 1 个文件约 12 行）：** 在 [`crates/voice-hal/soc_registry.toml`](crates/voice-hal/soc_registry.toml) 添加 `detect_only` 条目并运行 `python3 scripts/gen_soc_arches_header.py --check`。
-3. **真机 NPU 升格或开发独立 ABI v3 加速插件：** 查看完整抄作业示例与门禁指南 [`docs/CONTRIBUTING_NPU.zh-CN.md`](docs/CONTRIBUTING_NPU.zh-CN.md)（[English](docs/CONTRIBUTING_NPU.md)）。
+### 方式一：最省心 — 直接扔给 AI 帮你搞定（有手就行）
+
+把下面这段话复制发给任意 AI（**豆包、DeepSeek、ChatGPT、Claude、Cursor、Claude Code、Codex、Antigravity** 等），AI 会像朋友一样一步步带你操作，有电脑还能直接帮你连手机和提交：
+
+```text
+请阅读这份 Bellbird AI 领航手册并一步步帮我完成我手机的硬件检测与适配：
+https://raw.githubusercontent.com/keanji-x/bellbird/main/docs/AI_ONBOARDING.zh-CN.md
+```
+
+> 如果你的 AI 回复“打不开链接”，点进 [`docs/AI_ONBOARDING.zh-CN.md`](docs/AI_ONBOARDING.zh-CN.md) 复制全文（或下载文件）直接发给它就行。
+
+### 方式二：纯手机 1 分钟手动完成（不用电脑、不用开 ADB）
+
+1. 在手机上下载安装 [Releases](https://github.com/keanji-x/bellbird/releases) 中的 **`Bellbird-Detect.apk`**（约 2.5 MB，独立小工具，不会覆盖主应用）。
+2. 打开后点 **开始检测 / Run Hardware Detect**（约 2 秒完成；结果里看到 `denied` 或 `not_found` 完全正常，不是报错）。
+3. 点 **复制报告 / Copy MD**，粘贴提交到 **[设备硬件报告表单](https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml)** 即可！
+
+<details>
+<summary><strong>开发者通道</strong>：新增芯片配置（12 行 PR）、真机 NPU 验收或编写独立加速插件</summary>
+
+- 3 分钟新增芯片配置 / 完整验收与插件开发指南：[`docs/CONTRIBUTING_NPU.zh-CN.md`](docs/CONTRIBUTING_NPU.zh-CN.md)（[English](docs/CONTRIBUTING_NPU.md)）
+- 单一芯片注册表：[`crates/voice-hal/soc_registry.toml`](crates/voice-hal/soc_registry.toml)
+- 仓库级 AI Agent 规范：[`AGENTS.md`](AGENTS.md)
+
+</details>
 
 ---
 

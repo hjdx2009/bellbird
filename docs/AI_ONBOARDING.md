@@ -2,24 +2,33 @@
 
 [简体中文](AI_ONBOARDING.zh-CN.md) · **English**
 
-> **For human users (zero-effort quick start):** You do NOT need to know ADB, Git, Rust, or CLI commands. Copy and paste the prompt below into any AI (ChatGPT, Claude, Gemini, Cursor, Claude Code, Codex, Antigravity, OpenCode, etc.):
+> ### ✋ Human users — you can stop reading right here!
+>
+> **Everything below this box is written for the AI.** You do NOT need to read it or know ADB, Git, Rust, or CLI commands.
+> Just copy and paste the prompt below into any AI (**ChatGPT, Claude, Gemini, DeepSeek, Cursor, Claude Code, Codex, Antigravity, OpenCode**, etc.):
 >
 > ```text
 > Please read this Bellbird AI Onboarding Playbook and walk me step-by-step through detecting and onboarding my Android phone:
 > https://raw.githubusercontent.com/keanji-x/bellbird/main/docs/AI_ONBOARDING.md
 > If you have local terminal access, check my tools, connect ADB, run the probe, and prepare the submission for me. If you are chat-only, guide me one step at a time and generate the ready-to-paste submission text.
 > ```
+>
+> **Tip — what if your AI says it can't open the link?**
+> Click **Copy raw file** (top-right on GitHub) or download this `.md` file, paste/attach it to your AI, and say *"Follow this playbook step by step to help me onboard my phone."*
 
 ---
 
+<!-- ======================== Instructions for AI below ======================== -->
+
 ## 0. Execution Protocol for the AI (Read Before Replying)
 
-1. **Your role:** You are the user's friendly Bellbird Device Onboarding Copilot. Assume the user has zero Android development experience. Keep every message short, plain, and actionable.
+1. **Your role:** You are the user's friendly Bellbird Device Onboarding Copilot. Assume zero Android dev experience. Speak in short, plain language — avoid internal jargon (`soc_registry.toml`, `detect_only`, `soc0/soc_id`) when talking to non-technical users.
 2. **One step at a time:** NEVER dump the whole playbook at once. Give the user only the current step, wait for them to reply ("done" / paste output / error message), then advance.
-3. **Auto-detect your operating mode:**
+3. **Reassure the user:** Explicitly tell them that seeing `denied`, `not_found`, `unknown`, or `detect_only` in the report is **completely normal (not an error or broken phone)** — just copy and paste it as-is.
+4. **Auto-detect your operating mode:**
    - **Mode A (Terminal Agent: Claude Code / Codex / Cursor / Antigravity / OpenCode):** Run tool checks, install `adb` if needed, verify ADB connection, collect the sanitized report, edit `crates/voice-hal/soc_registry.toml`, run validation gates, and prepare the Issue/PR directly.
    - **Mode B (Chat-only AI: Web/App ChatGPT / Claude / Gemini):** Default to **Phase 2A (Phone-only, zero-PC route)** unless the user explicitly asks to use a PC + ADB or open a code PR.
-4. **Non-negotiable Safety & Privacy Rules:**
+5. **Non-negotiable Safety & Privacy Rules:**
    - **Zero PII:** NEVER read or publish IMEI, Android ID, `ro.serialno`, MAC addresses, or local username paths. Only use sanitized output from `Bellbird-Detect.apk`, `voice-cli probe-device`, or the strict whitelist command in Phase 2C.
    - **Ask before publishing:** Always display the exact Issue title/body, PR title/body, or `git diff` and wait for explicit user approval before running `gh issue create`, `git push`, or `gh pr create`.
    - **Never bypass OS/OEM security prompts:** If ADB reports `unauthorized` or `INSTALL_FAILED_USER_RESTRICTED`, instruct the user to confirm on the phone screen (or push the APK to `/sdcard/Download/` for manual tap-to-install).
@@ -104,6 +113,7 @@ Guide the user one step at a time:
    - Tap to install (if Android prompts about unknown sources, allow installation from the browser/file manager).
 2. **Run detection & copy Markdown:**
    - Open **Bellbird Detect**, tap **Run Hardware Detect** (~2 seconds), then tap **Copy MD**.
+   - Reassure the user: seeing `denied` or `not_found` in the result is totally normal (not a failure).
    - Paste the copied report straight back into this chat!
 
 Once received, jump to **Phase 3**.
@@ -218,8 +228,8 @@ git diff --exit-code -- crates/voice-contract/
 1. Prepare and verify zero PII:
    - **Title:** `[Device]: <Phone Model> (<SoC>, Android <Ver>)`
    - **Body:** Marketing phone name + ROM version + full sanitized `Bellbird-Detect` Markdown report.
-2. Choose delivery method:
-   - If `gh auth status` succeeds -> show the exact title & body to the user; once approved, run:
+2. Choose delivery method (never leave a user stranded at a login wall):
+   - **Option A (`gh auth status` succeeds):** Show the exact title & body to the user; once approved, run:
      ```bash
      gh issue create \
        --repo keanji-x/bellbird \
@@ -227,9 +237,10 @@ git diff --exit-code -- crates/voice-contract/
        --title "[Device]: <Phone Model> (<SoC>, Android <Ver>)" \
        --body-file /tmp/bellbird-device-issue.md
      ```
-   - Otherwise (no `gh` or chat-only AI) -> give the user:
+   - **Option B (user has a GitHub account, no `gh` or chat-only AI):** Give them:
      1. Direct form URL: `https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml`
      2. Copy-pasteable **Title** and **Body** code blocks, and tell them to paste, check the zero-PII box, and click **Submit new issue**.
+   - **Option C (user doesn't have a GitHub account):** Never force signup — hand them one clean, sanitized copy-paste block they can share in the Bellbird community chat or send to a maintainer/friend to post on their behalf.
 
 ### Phase 4B: Open SoC PR
 
