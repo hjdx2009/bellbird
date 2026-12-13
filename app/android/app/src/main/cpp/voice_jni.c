@@ -1,9 +1,24 @@
 #include <jni.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include "voice_engine.h"
+
+#define BELLBIRD_MAX_BATCH_SENTENCES 256
+
+static void write_status(JNIEnv* env, jintArray j_out_status, VoiceStatus st) {
+    if (!j_out_status || (*env)->ExceptionCheck(env)) {
+        return;
+    }
+    jsize len = (*env)->GetArrayLength(env, j_out_status);
+    if ((*env)->ExceptionCheck(env) || len < 1) {
+        return;
+    }
+    jint v = (jint)st;
+    (*env)->SetIntArrayRegion(env, j_out_status, 0, 1, &v);
+}
 
 // Convert standard RFC 3629 UTF-8 (such as Rust JSON strings containing emoji or CJK Extension B)
 // to a Java UTF-16 jstring via NewString, avoiding Android CheckJNI crashes on 4-byte sequences
@@ -157,9 +172,19 @@ static char* jstring_to_utf8(JNIEnv* env, jstring jstr) {
 }
 
 // Private companions to voice_engine.h, linked with the matching engine build.
+typedef struct VoiceBatchStreamHandle VoiceBatchStreamHandle;
+typedef struct BellbirdBatchChunkMeta {
+    uint32_t bytes_written;
+    uint32_t sentence_index;
+    uint8_t sentence_done;
+    uint8_t is_final;
+} BellbirdBatchChunkMeta;
+
 extern VoiceStatus bellbird_stream_enable_audiobook(VoiceStreamHandle* handle);
 extern char* bellbird_list_style_presets_json(void);
 extern uint8_t bellbird_supports_style_control(void);
+extern uint8_t bellbird_is_htp_active(void);
+extern uint8_t bellbird_supports_batch4(void);
 extern VoiceStatus bellbird_synthesize_stream_with_control(
     const char* text,
     const char* voice_id,
@@ -202,13 +227,25 @@ extern VoiceStatus bellbird_prosody_unload(void);
 extern char* bellbird_prosody_status_json(void);
 extern char* bellbird_prosody_inspect_json(const char* model_path);
 extern char* bellbird_prosody_validate_file_json(const char* model_path);
+extern VoiceStatus bellbird_synthesize_batch_stream(
+    const char* const* sentences,
+    size_t sentence_count,
+    const char* voice_id,
+    float speech_rate,
+    const char* control_prompt,
+    const VoiceCancelToken* cancel_token,
+    VoiceBatchStreamHandle** out_handle
+);
+extern VoiceStatus bellbird_batch_read_pcm_into(
+    VoiceBatchStreamHandle* handle,
+    uint8_t* out_buf,
+    size_t out_buf_len,
+    BellbirdBatchChunkMeta* out_meta
+);
+extern void bellbird_batch_stream_free(VoiceBatchStreamHandle* handle);
 
 static void write_out_status(JNIEnv* env, jintArray j_out_status, VoiceStatus status) {
-    if (!(*env)->ExceptionCheck(env) && j_out_status &&
-        (*env)->GetArrayLength(env, j_out_status) >= 1) {
-        jint st = (jint)status;
-        (*env)->SetIntArrayRegion(env, j_out_status, 0, 1, &st);
-    }
+    write_status(env, j_out_status, status);
 }
 
 JNIEXPORT jint JNICALL
@@ -251,6 +288,177 @@ Java_io_bellbird_tts_EngineBridge_nativeSupportsStyleControl(
     (void)env;
     (void)clazz;
     return bellbird_supports_style_control() != 0 ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeIsHtpActive(
+    JNIEnv* env,
+    jclass clazz
+) {
+    (void)env;
+    (void)clazz;
+    return bellbird_is_htp_active() != 0 ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeSupportsBatch4(
+    JNIEnv* env,
+    jclass clazz
+) {
+    (void)env;
+    (void)clazz;
+    return bellbird_supports_batch4() != 0 ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jlong JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeSynthesizeBatchStream(
+    JNIEnv* env,
+    jclass clazz,
+    jobjectArray j_sentences,
+    jstring j_voice_id,
+    jfloat speech_rate,
+    jstring j_control_prompt,
+    jlong cancel_token_ptr,
+    jintArray j_out_status
+) {
+    (void)clazz;
+    if (!j_sentences || !j_voice_id) {
+        write_status(env, j_out_status, VOICE_ERR_INVALID_ARG);
+        return 0;
+    }
+
+    jsize count = (*env)->GetArrayLength(env, j_sentences);
+    if ((*env)->ExceptionCheck(env)) {
+        return 0;
+    }
+    if (count <= 0 || count > BELLBIRD_MAX_BATCH_SENTENCES) {
+        write_status(env, j_out_status, VOICE_ERR_INVALID_ARG);
+        return 0;
+    }
+
+    char** utf8_sentences = (char**)calloc((size_t)count, sizeof(char*));
+    if (!utf8_sentences) {
+        write_status(env, j_out_status, VOICE_ERR_INTERNAL);
+        return 0;
+    }
+
+    for (jsize i = 0; i < count; ++i) {
+        jstring j_item = (jstring)(*env)->GetObjectArrayElement(env, j_sentences, i);
+        if (!j_item || (*env)->ExceptionCheck(env)) {
+            if (j_item) (*env)->DeleteLocalRef(env, j_item);
+            for (jsize k = 0; k < i; ++k) free(utf8_sentences[k]);
+            free(utf8_sentences);
+            write_status(env, j_out_status, VOICE_ERR_INVALID_ARG);
+            return 0;
+        }
+        utf8_sentences[i] = jstring_to_utf8(env, j_item);
+        (*env)->DeleteLocalRef(env, j_item);
+        if (!utf8_sentences[i] || (*env)->ExceptionCheck(env)) {
+            for (jsize k = 0; k <= i; ++k) free(utf8_sentences[k]);
+            free(utf8_sentences);
+            write_status(env, j_out_status, VOICE_ERR_INTERNAL);
+            return 0;
+        }
+    }
+
+    char* control_prompt = NULL;
+    if (j_control_prompt != NULL) {
+        control_prompt = jstring_to_utf8(env, j_control_prompt);
+        if (!control_prompt || (*env)->ExceptionCheck(env)) {
+            free(control_prompt);
+            for (jsize k = 0; k < count; ++k) free(utf8_sentences[k]);
+            free(utf8_sentences);
+            write_status(env, j_out_status, VOICE_ERR_INTERNAL);
+            return 0;
+        }
+    }
+
+    const char* voice_id = (*env)->GetStringUTFChars(env, j_voice_id, NULL);
+    if (!voice_id || (*env)->ExceptionCheck(env)) {
+        if (voice_id) {
+            (*env)->ReleaseStringUTFChars(env, j_voice_id, voice_id);
+        }
+        free(control_prompt);
+        for (jsize k = 0; k < count; ++k) free(utf8_sentences[k]);
+        free(utf8_sentences);
+        write_status(env, j_out_status, VOICE_ERR_INTERNAL);
+        return 0;
+    }
+
+    VoiceBatchStreamHandle* handle = NULL;
+    VoiceStatus status = bellbird_synthesize_batch_stream(
+        (const char* const*)utf8_sentences,
+        (size_t)count,
+        voice_id,
+        (float)speech_rate,
+        control_prompt,
+        (const VoiceCancelToken*)(uintptr_t)cancel_token_ptr,
+        &handle
+    );
+    (*env)->ReleaseStringUTFChars(env, j_voice_id, voice_id);
+
+    free(control_prompt);
+    for (jsize k = 0; k < count; ++k) free(utf8_sentences[k]);
+    free(utf8_sentences);
+
+    write_status(env, j_out_status, status);
+    return (status == VOICE_OK) ? (jlong)(uintptr_t)handle : 0;
+}
+
+JNIEXPORT jint JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeBatchReadPcmInto(
+    JNIEnv* env,
+    jclass clazz,
+    jlong batch_stream_ptr,
+    jobject direct_buffer,
+    jintArray j_out_meta
+) {
+    (void)clazz;
+    if (batch_stream_ptr == 0 || !direct_buffer || !j_out_meta) {
+        return (jint)VOICE_ERR_INVALID_ARG;
+    }
+    jsize meta_len = (*env)->GetArrayLength(env, j_out_meta);
+    if ((*env)->ExceptionCheck(env) || meta_len < 4) {
+        return (jint)VOICE_ERR_INVALID_ARG;
+    }
+
+    uint8_t* buf_ptr = (uint8_t*)(*env)->GetDirectBufferAddress(env, direct_buffer);
+    jlong buf_cap = (*env)->GetDirectBufferCapacity(env, direct_buffer);
+    if ((*env)->ExceptionCheck(env) || !buf_ptr || buf_cap <= 0 || buf_cap > INT32_MAX) {
+        return (jint)VOICE_ERR_INVALID_ARG;
+    }
+
+    BellbirdBatchChunkMeta meta = {0, 0, 0, 0};
+    VoiceStatus status = bellbird_batch_read_pcm_into(
+        (VoiceBatchStreamHandle*)(uintptr_t)batch_stream_ptr,
+        buf_ptr,
+        (size_t)buf_cap,
+        &meta
+    );
+
+    jint meta_arr[4] = {
+        (jint)meta.bytes_written,
+        (jint)meta.sentence_index,
+        (jint)meta.sentence_done,
+        (jint)meta.is_final
+    };
+    if (!(*env)->ExceptionCheck(env)) {
+        (*env)->SetIntArrayRegion(env, j_out_meta, 0, 4, meta_arr);
+    }
+    return (jint)status;
+}
+
+JNIEXPORT void JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeBatchStreamFree(
+    JNIEnv* env,
+    jclass clazz,
+    jlong batch_stream_ptr
+) {
+    (void)env;
+    (void)clazz;
+    if (batch_stream_ptr != 0) {
+        bellbird_batch_stream_free((VoiceBatchStreamHandle*)(uintptr_t)batch_stream_ptr);
+    }
 }
 
 JNIEXPORT jint JNICALL
@@ -696,13 +904,14 @@ Java_io_bellbird_tts_EngineBridge_nativeReadPcmInto(
     if (stream_ptr == 0 || !direct_buffer || !j_out_meta) {
         return (jint)VOICE_ERR_INVALID_ARG;
     }
-    if ((*env)->GetArrayLength(env, j_out_meta) < 2) {
+    jsize meta_len = (*env)->GetArrayLength(env, j_out_meta);
+    if ((*env)->ExceptionCheck(env) || meta_len < 2) {
         return (jint)VOICE_ERR_INVALID_ARG;
     }
 
     uint8_t* buf_ptr = (uint8_t*)(*env)->GetDirectBufferAddress(env, direct_buffer);
     jlong buf_cap = (*env)->GetDirectBufferCapacity(env, direct_buffer);
-    if (!buf_ptr || buf_cap <= 0) {
+    if ((*env)->ExceptionCheck(env) || !buf_ptr || buf_cap <= 0 || buf_cap > INT32_MAX) {
         return (jint)VOICE_ERR_INVALID_ARG;
     }
 
@@ -715,7 +924,9 @@ Java_io_bellbird_tts_EngineBridge_nativeReadPcmInto(
     );
 
     jint meta_arr[2] = { (jint)meta.bytes_written, (jint)meta.is_final };
-    (*env)->SetIntArrayRegion(env, j_out_meta, 0, 2, meta_arr);
+    if (!(*env)->ExceptionCheck(env)) {
+        (*env)->SetIntArrayRegion(env, j_out_meta, 0, 2, meta_arr);
+    }
     return (jint)status;
 }
 

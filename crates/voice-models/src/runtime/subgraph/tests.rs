@@ -244,7 +244,7 @@ fn resolve_htp_bundle_falls_back_gracefully_to_cpu_only() {
         &HtpOffloadConfig {
             plugin_dir: None,
             enable_locenc: true,
-            enable_batch4: true,
+            enable_batch4: Some(true),
             ..HtpOffloadConfig::default()
         },
     );
@@ -265,7 +265,7 @@ fn resolve_htp_bundle_falls_back_gracefully_to_cpu_only() {
         &HtpOffloadConfig {
             plugin_dir: Some(missing.clone()),
             enable_locenc: false,
-            enable_batch4: false,
+            enable_batch4: Some(false),
             ..HtpOffloadConfig::default()
         },
     );
@@ -283,13 +283,47 @@ fn resolve_htp_bundle_falls_back_gracefully_to_cpu_only() {
         &HtpOffloadConfig {
             plugin_dir: Some(missing),
             enable_locenc: true,
-            enable_batch4: true,
+            enable_batch4: Some(true),
             ..HtpOffloadConfig::default()
         },
     );
     assert_eq!(b3.profile, ExecutionProfile::CpuOnly);
     assert!(b3.loc_dit_b1.is_none());
     assert!(b3.loc_enc_b1.is_none());
+}
+
+#[test]
+fn batch4_policy_respects_explicit_false_and_preserves_full_htp_lm_fallback() {
+    let dir = std::env::temp_dir().join(format!(
+        "bellbird_b4_policy_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let staged_b4 = dir.join("voxcpm2.locdit.b4.ctx.onnx");
+    std::fs::write(&staged_b4, b"stub").unwrap();
+
+    // Explicit Some(false) must NEVER be overridden even when locdit.b4 exists on disk.
+    assert!(!resolve_batch4_intent(Some(false), &dir, true));
+    // Auto (None) detects staged locdit.b4 for VoxCPM2, but not for v1.5.
+    assert!(resolve_batch4_intent(None, &dir, true));
+    assert!(!resolve_batch4_intent(None, &dir, false));
+    // Explicit Some(true) enables attempt even when file is absent.
+    let empty_dir = dir.join("empty");
+    std::fs::create_dir_all(&empty_dir).unwrap();
+    assert!(!resolve_batch4_intent(None, &empty_dir, true));
+    assert!(resolve_batch4_intent(Some(true), &empty_dir, true));
+
+    // Full-NPU LM fallback: if B=4 graph failed to open (has_loc_dit_b4 == false),
+    // FullHtpVox2 MUST remain eligible! Only suppress when B=4 actually opened.
+    assert!(should_enable_full_htp_lm(true, false, true, true, true));
+    assert!(!should_enable_full_htp_lm(true, true, true, true, true));
+    assert!(!should_enable_full_htp_lm(true, false, true, true, false));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1348,7 +1382,7 @@ fn multi_plugin_discovery_falls_through_enforces_auth_and_four_iron_laws() {
         plugin_dir: Some(dir.clone()),
         graph_dir: None,
         enable_locenc: true,
-        enable_batch4: true,
+        enable_batch4: Some(true),
         enable_lm: true,
         initial_perf_hint: PerfHint::Balanced,
     };
@@ -1442,7 +1476,7 @@ const char* voice_accel_last_error_v3(void* a) {{ (void)a; return ""; }}
         plugin_dir: Some(dir.clone()),
         graph_dir: None,
         enable_locenc: false,
-        enable_batch4: false,
+        enable_batch4: Some(false),
         enable_lm: false,
         initial_perf_hint: PerfHint::Balanced,
     };
@@ -1720,7 +1754,7 @@ const char* voice_accel_last_error_v3(void* a) { (void)a; return "graph not foun
         plugin_dir: Some(plugin_dir.clone()),
         graph_dir: None,
         enable_locenc: false,
-        enable_batch4: false,
+        enable_batch4: Some(false),
         enable_lm: false,
         initial_perf_hint: PerfHint::Balanced,
     };

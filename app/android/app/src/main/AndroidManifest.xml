@@ -53,6 +53,15 @@
                 android:resource="@xml/tts_engine" />
         </service>
 
+        <!-- Pure-native Cross-Process AIDL Local Voice Engine API (zero INTERNET permission) -->
+        <service
+            android:name=".BellbirdEngineService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="io.bellbird.tts.action.ENGINE_SERVICE" />
+            </intent-filter>
+        </service>
+
         <!-- Android System TTS Settings voice-data & sample-text protocol helpers -->
         <activity
             android:name=".CheckVoiceDataActivity"

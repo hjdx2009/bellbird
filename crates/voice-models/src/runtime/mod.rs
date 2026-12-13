@@ -55,7 +55,7 @@ mod tests {
         assert_eq!(cfg.vocoder_precision, None);
         assert!(cfg.htp.plugin_dir.is_none());
         assert!(cfg.htp.enable_locenc);
-        assert!(!cfg.htp.enable_batch4);
+        assert_eq!(cfg.htp.enable_batch4, None);
         assert!(cfg.htp.enable_lm);
         assert_eq!(cfg.htp.initial_perf_hint, subgraph::PerfHint::Balanced);
     }

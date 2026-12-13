@@ -22,11 +22,21 @@ use voice_models::qwen3_tts::Qwen3TtsPipeline;
 use voice_models::voxcpm15::VoxCpm15Pipeline;
 use voice_models::style::{builtin_style_presets, StylePreset};
 use voice_models::voice_store::StoredVoiceMeta;
-use voice_models::{PcmStream, VoicePipeline};
+use voice_models::{BatchChunkMeta, BatchPcmStream, PcmStream, VoicePipeline};
 
 /// Opaque Pull-mode stream handle exposed across the contract boundary.
 pub struct StreamHandle {
     inner: Box<dyn PcmStream>,
+}
+
+/// Maximum number of sentences accepted in a single batched synthesis request.
+pub const MAX_BATCH_SENTENCES: usize = 256;
+/// Maximum total UTF-8 byte length across all sentences in a single batched synthesis request.
+pub const MAX_BATCH_TOTAL_BYTES: usize = 256 * 1024;
+
+/// Opaque Pull-mode multi-sentence batched stream handle (`Hybrid B=4` batch streaming).
+pub struct BatchStreamHandle {
+    inner: Box<dyn BatchPcmStream>,
 }
 
 struct EngineState {
@@ -276,6 +286,62 @@ pub fn rename_custom_voice(
 ) -> Result<StoredVoiceMeta, TtsError> {
     let eng = current_engine()?;
     eng.pipeline.rename_custom_voice(voice_id, display_name)
+}
+
+/// Whether the currently initialized pipeline has an active, non-poisoned HTP accelerator backend.
+pub fn is_htp_active() -> bool {
+    current_engine().is_ok_and(|eng| eng.pipeline.is_htp_active())
+}
+
+/// Whether the currently initialized pipeline has an active `Batch=4` multi-sentence execution path.
+pub fn supports_batch4() -> bool {
+    current_engine().is_ok_and(|eng| eng.pipeline.supports_batch4())
+}
+
+/// Open a pull-based multi-sentence batched synthesis stream (`batch_size = 4` waves).
+pub fn synthesize_batch_stream(
+    sentences: Vec<String>,
+    voice_id: String,
+    speech_rate: f32,
+    control_prompt: Option<String>,
+    cancel: CancelToken,
+) -> Result<BatchStreamHandle, TtsError> {
+    if sentences.is_empty() || sentences.len() > MAX_BATCH_SENTENCES {
+        return Err(TtsError::InvalidArgument(format!(
+            "sentence_count {} out of bounds (1..={MAX_BATCH_SENTENCES})",
+            sentences.len()
+        )));
+    }
+    if !speech_rate.is_finite() {
+        return Err(TtsError::InvalidArgument(
+            "speech_rate must be finite".into(),
+        ));
+    }
+    let total_bytes: usize = sentences.iter().map(String::len).sum();
+    if total_bytes > MAX_BATCH_TOTAL_BYTES {
+        return Err(TtsError::InvalidArgument(format!(
+            "batch payload {total_bytes} bytes exceeds limit {MAX_BATCH_TOTAL_BYTES}"
+        )));
+    }
+    let eng = current_engine()?;
+    let thermal = ThermalLevel::from(eng.thermal.load(Ordering::Acquire));
+    let stream = eng.pipeline.synthesize_batch_stream(
+        sentences,
+        voice_id,
+        speech_rate,
+        control_prompt,
+        cancel,
+        thermal,
+    )?;
+    Ok(BatchStreamHandle { inner: stream })
+}
+
+/// Pull the next sentence-scoped PCM16 chunk from a batched synthesis stream.
+pub fn batch_read_pcm_into(
+    handle: &mut BatchStreamHandle,
+    out_buf: &mut [u8],
+) -> Result<Option<BatchChunkMeta>, TtsError> {
+    handle.inner.read_pcm_into(out_buf)
 }
 
 /// API #3: Open a non-blocking Pull-mode synthesis stream.

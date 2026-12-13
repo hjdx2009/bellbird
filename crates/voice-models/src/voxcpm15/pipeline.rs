@@ -140,6 +140,20 @@ impl VoxCpm15Pipeline {
                 staged_backends = Some(backends);
             }
         }
+        // Declarative asset-driven Batch=4 activation (only when `enable_batch4` is `None`/Auto;
+        // explicit `Some(false)` is never overridden).
+        if htp_cfg.enable_batch4.is_none()
+            && crate::runtime::subgraph::resolve_batch4_intent(
+                htp_cfg.enable_batch4,
+                cache_dir,
+                dims_preview.is_v2,
+            )
+        {
+            crate::diagnostics::log(|| {
+                "[voice-hetero] Detected staged voxcpm2.locdit.b4 -> attempting Hybrid B=4 profile"
+                    .into()
+            });
+        }
         let htp_perf_hint = htp_cfg.initial_perf_hint;
         let htp_bundle = if dims_preview.is_v2 {
             resolve_voxcpm_accel_bundle(
@@ -515,6 +529,26 @@ impl VoicePipeline for VoxCpm15Pipeline {
         }
         *entry = updated_meta.clone();
         Ok(updated_meta)
+    }
+
+    fn is_htp_active(&self) -> bool {
+        if self.htp_health.is_poisoned() {
+            return false;
+        }
+        let guard = self.prepared.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .borrow_dependent()
+            .execution_profile()
+            .offloads_loc_dit()
+    }
+
+    fn supports_batch4(&self) -> bool {
+        if !self.load_stats.dims.is_v2 || self.htp_health.is_poisoned() {
+            return false;
+        }
+        let guard = self.prepared.read().unwrap_or_else(|e| e.into_inner());
+        let eng = guard.borrow_dependent();
+        eng.has_loc_dit_b4() && !eng.execution_profile().offloads_lm()
     }
 
     fn synthesize_stream(
@@ -1196,5 +1230,805 @@ impl VoicePipeline for VoxCpm15Pipeline {
         Ok(Box::new(
             WorkerPcmStream::new(rx, cancel, worker).with_budget(budget),
         ))
+    }
+
+    fn synthesize_batch_stream(
+        &self,
+        sentences: Vec<String>,
+        voice_id: String,
+        speech_rate: f32,
+        control_prompt: Option<String>,
+        cancel: CancelToken,
+        thermal: ThermalLevel,
+    ) -> Result<Box<dyn crate::BatchPcmStream>, TtsError> {
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        if !self.supports_batch4() {
+            return Err(TtsError::InvalidArgument(
+                "Hybrid B=4 not active on current VoxCPM2 profile".into(),
+            ));
+        }
+        if !speech_rate.is_finite() {
+            return Err(TtsError::InvalidArgument(
+                "speech_rate must be finite".into(),
+            ));
+        }
+        let Some(voice_info) = self.voices.iter().find(|voice| voice.voice_id == voice_id) else {
+            return Err(TtsError::UnknownVoice(voice_id));
+        };
+        let voice_preview_text = voice_info.preview_text.clone();
+        let speech_rate = speech_rate.clamp(0.5, 2.5);
+        let style_control = control_prompt
+            .as_deref()
+            .and_then(crate::style::sanitize_control_prompt);
+        let prepared = Arc::clone(&self.prepared);
+        let shared = Arc::clone(&self.shared);
+        let profile = self.profile.clone();
+        let decoder_factory = self.decoder_factory.clone();
+        let htp_perf_hint = self.htp_perf_hint;
+        let status = self
+            .thermal_status
+            .clone()
+            .unwrap_or_else(|| Arc::new(AtomicU8::new(thermal as u8)));
+        let permit = WorkerPermit::acquire_with_cap(&status, 1)?;
+        let (tx, rx) = mpsc::sync_channel::<BatchStreamItem>(16);
+        let cancel_worker = cancel.clone();
+
+        let worker = std::thread::Builder::new()
+            .name("voxcpm15-batch4".into())
+            .spawn(move || {
+                let _permit = permit;
+                if cancel_worker.is_cancelled() {
+                    let _ = send_batch_cancellable(
+                        &tx,
+                        BatchStreamItem::Error(TtsError::Cancelled),
+                        &cancel_worker,
+                    );
+                    return;
+                }
+                if sentences.is_empty() {
+                    let _ = send_batch_cancellable(&tx, BatchStreamItem::Done, &cancel_worker);
+                    return;
+                }
+
+                // Preprocess & bound every input item through the shared text frontend so:
+                // 1) empty/punctuation-only items emit 0 patches (never gibberish);
+                // 2) oversized items are split into KV-safe segments mapped back to their caller index.
+                let batch_plan = plan_batch_segments(&sentences);
+                if batch_plan.segments.is_empty() {
+                    for sentence_idx in 0..sentences.len() {
+                        if !send_batch_cancellable(
+                            &tx,
+                            BatchStreamItem::Pcm {
+                                sentence_idx: sentence_idx as u32,
+                                bytes: Vec::new(),
+                                sentence_done: true,
+                            },
+                            &cancel_worker,
+                        ) {
+                            return;
+                        }
+                    }
+                    let _ = send_batch_cancellable(&tx, BatchStreamItem::Done, &cancel_worker);
+                    return;
+                }
+
+                let resident = Arc::clone(&prepared.read().unwrap_or_else(|e| e.into_inner()));
+                let eng = resident.borrow_dependent();
+                let level = || ThermalLevel::from(status.load(Ordering::Acquire));
+
+                let ar_threads =
+                    crate::runtime::thermal::select_ar_threads_for_batch(&profile, level(), 4);
+                let ar_pool =
+                    ClusterThreadPool::for_role(&profile, ClusterRole::PerfSteady, Some(ar_threads));
+                let _ = ar_pool.pin_caller_slot();
+
+                let perf_mask = profile.cooperative_mask(true);
+                let voc_cores = if perf_mask.len() > ar_pool.core_ids().len() {
+                    vec![perf_mask[ar_pool.core_ids().len()]]
+                } else {
+                    perf_mask.into_iter().take(1).collect()
+                };
+                let voc_pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, voc_cores);
+
+                let mut active_prompt = shared
+                    .prompts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&voice_id)
+                    .cloned();
+                if active_prompt.is_none() {
+                    // Cold start: deterministically lock and publish a canonical voice prompt
+                    // before multi-lane B=4 so all lanes share identical speaker timbre and
+                    // honor `style_control`.
+                    let ref_text = if voice_preview_text.chars().count() >= 12 {
+                        voice_preview_text.clone()
+                    } else {
+                        batch_plan.segments[0].text.clone()
+                    };
+                    let lock_perf_hint = if level() < ThermalLevel::Moderate {
+                        htp_perf_hint
+                    } else {
+                        PerfHint::from_thermal(level())
+                    };
+                    let lock_cfg = VoxCpmGenerateConfig {
+                        text: ref_text,
+                        retry_badcase: false,
+                        seed: 42,
+                        prompt: None,
+                        perf_hint: lock_perf_hint,
+                        style_control: None,
+                        ..Default::default()
+                    };
+                    let mut captured_patches: Vec<Vec<f32>> = Vec::new();
+                    match eng.generate_latents_with_thermal(
+                        &ar_pool,
+                        &lock_cfg,
+                        &cancel_worker,
+                        Some(&status),
+                        |_idx, patch| {
+                            if captured_patches.len() < super::VOXCPM2_REF_PREFIX_MAX_PATCHES {
+                                captured_patches.push(patch.to_vec());
+                            }
+                            Ok(())
+                        },
+                    ) {
+                        Ok(_) if !captured_patches.is_empty() => {
+                            match eng.preencode_prompt_patches(
+                                &ar_pool,
+                                &captured_patches,
+                                lock_perf_hint,
+                                &cancel_worker,
+                            ) {
+                                Ok(embeds) => {
+                                    let vp = VoxCpmVoicePrompt {
+                                        prompt_text: String::new(),
+                                        prompt_patches: captured_patches,
+                                        cached_feat_embeds: Some(embeds),
+                                    };
+                                    active_prompt = Some(shared.publish_prompt(&voice_id, vp));
+                                }
+                                Err(e) => {
+                                    let _ = send_batch_cancellable(
+                                        &tx,
+                                        BatchStreamItem::Error(e),
+                                        &cancel_worker,
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            let _ = send_batch_cancellable(
+                                &tx,
+                                BatchStreamItem::Error(e),
+                                &cancel_worker,
+                            );
+                            return;
+                        }
+                    }
+                }
+
+                let perf_hint = if level() < ThermalLevel::Moderate {
+                    htp_perf_hint
+                } else {
+                    PerfHint::from_thermal(level())
+                };
+                let cfg = VoxCpmGenerateConfig {
+                    retry_badcase: false,
+                    seed: 42,
+                    prompt: active_prompt.clone(),
+                    perf_hint,
+                    style_control: if active_prompt.is_some() {
+                        style_control
+                    } else {
+                        None
+                    },
+                    ..Default::default()
+                };
+
+                let (patch_tx, patch_rx) =
+                    mpsc::sync_channel::<super::BatchPatchEvent>(VOCODER_JOB_QUEUE_CAPACITY * 2);
+                let p_frames = eng.dims.patch_size;
+                let native_sr = eng.dims.sample_rate;
+                let failed = Arc::new(AtomicBool::new(false));
+                let failed_voc = Arc::clone(&failed);
+
+                let res = std::thread::scope(|s| {
+                    let tx_voc = tx.clone();
+                    let cancel_voc = cancel_worker.clone();
+                    let audio_vae = &eng.audio_vae;
+                    let factory = decoder_factory.as_ref();
+
+                    let voc_handle = s.spawn(move || -> Result<(), TtsError> {
+                        let _ = voc_pool.pin_caller_slot();
+                        let mut decoder = DecoderSession::new(
+                            factory,
+                            || Box::new(AudioVaeStage::new(audio_vae)),
+                            audio_vae.hop_length,
+                            Stage::AudioVae,
+                        )?;
+                        let mut resampler =
+                            StreamingResampler::new(native_sr, AUDIO_SAMPLE_RATE);
+                        let mut scaler = SonicStreamScaler::new(AUDIO_SAMPLE_RATE as usize);
+                        let use_rate = (speech_rate - 1.0).abs() >= 1e-3;
+                        let mut batch_buf: Vec<f32> = Vec::new();
+                        let mut emitted_any = false;
+
+                        let emit_bytes = |sentence_idx: usize,
+                                          samples_24k: &[f32],
+                                          sentence_done: bool|
+                         -> bool {
+                            if samples_24k.is_empty() && !sentence_done {
+                                return true;
+                            }
+                            let mut bytes =
+                                vec![0u8; samples_24k.len() * AUDIO_BYTES_PER_SAMPLE];
+                            if !samples_24k.is_empty() {
+                                let n = f32_to_pcm16_le_with_gain_limit(samples_24k, 0.0, &mut bytes);
+                                bytes.truncate(n);
+                            }
+                            send_batch_cancellable(
+                                &tx_voc,
+                                BatchStreamItem::Pcm {
+                                    sentence_idx: sentence_idx as u32,
+                                    bytes,
+                                    sentence_done,
+                                },
+                                &cancel_voc,
+                            )
+                        };
+
+                        let flush_segment = |sentence_idx: usize,
+                                             sentence_done: bool,
+                                             decoder: &mut DecoderSession<'_, [f32]>,
+                                             resampler: &mut StreamingResampler,
+                                             scaler: &mut SonicStreamScaler|
+                         -> Result<(), TtsError> {
+                            let tail_24k = resampler.push(&[], true);
+                            let out_tail = if use_rate {
+                                let mut s = scaler.push(&tail_24k, speech_rate);
+                                s.extend_from_slice(&scaler.flush(speech_rate));
+                                s
+                            } else {
+                                tail_24k
+                            };
+                            if !emit_bytes(sentence_idx, &out_tail, sentence_done) {
+                                return Err(TtsError::Cancelled);
+                            }
+                            decoder.reset();
+                            *resampler = StreamingResampler::new(native_sr, AUDIO_SAMPLE_RATE);
+                            *scaler = SonicStreamScaler::new(AUDIO_SAMPLE_RATE as usize);
+                            Ok(())
+                        };
+
+                        // Clean 1-slot peek loop guarantees decoder/resampler/scaler are ALWAYS
+                        // reset across every segment/sentence boundary.
+                        let mut peeked: Option<super::BatchPatchEvent> = None;
+                        loop {
+                            let ev = match peeked.take() {
+                                Some(ev) => ev,
+                                None => match patch_rx.recv() {
+                                    Ok(ev) => ev,
+                                    Err(_) => break,
+                                },
+                            };
+                            if cancel_voc.is_cancelled() || failed_voc.load(Ordering::Acquire) {
+                                return Err(TtsError::Cancelled);
+                            }
+                            match ev {
+                                super::BatchPatchEvent::SegmentBreak { sentence_idx } => {
+                                    flush_segment(
+                                        sentence_idx,
+                                        false,
+                                        &mut decoder,
+                                        &mut resampler,
+                                        &mut scaler,
+                                    )?;
+                                }
+                                super::BatchPatchEvent::SentenceEnd { sentence_idx } => {
+                                    flush_segment(
+                                        sentence_idx,
+                                        true,
+                                        &mut decoder,
+                                        &mut resampler,
+                                        &mut scaler,
+                                    )?;
+                                }
+                                super::BatchPatchEvent::Patch {
+                                    sentence_idx,
+                                    patch,
+                                } => {
+                                    batch_buf.clear();
+                                    batch_buf.extend_from_slice(&patch);
+                                    let mut batched_patches = 1usize;
+
+                                    if emitted_any {
+                                        while batched_patches < 4 {
+                                            match patch_rx.try_recv() {
+                                                Ok(super::BatchPatchEvent::Patch {
+                                                    sentence_idx: next_idx,
+                                                    patch: next_p,
+                                                }) if next_idx == sentence_idx => {
+                                                    batch_buf.extend_from_slice(&next_p);
+                                                    batched_patches += 1;
+                                                }
+                                                Ok(other) => {
+                                                    peeked = Some(other);
+                                                    break;
+                                                }
+                                                Err(_) => break,
+                                            }
+                                        }
+                                    }
+
+                                    let pcm_native = decoder.decode(
+                                        &batch_buf,
+                                        batched_patches * p_frames,
+                                        &voc_pool,
+                                        &cancel_voc,
+                                    )?;
+                                    let pcm_24k = resampler.push(&pcm_native, false);
+                                    let out_24k = if use_rate {
+                                        scaler.push(&pcm_24k, speech_rate)
+                                    } else {
+                                        pcm_24k
+                                    };
+                                    if !emit_bytes(sentence_idx, &out_24k, false) {
+                                        return Err(TtsError::Cancelled);
+                                    }
+                                    emitted_any = true;
+                                }
+                            }
+                        }
+                        Ok(())
+                    });
+
+                    let seg_texts: Vec<String> =
+                        batch_plan.segments.iter().map(|seg| seg.text.clone()).collect();
+                    let mut next_owner_to_emit = 0usize;
+                    let total_owners = sentences.len();
+
+                    let ar_res = eng
+                        .generate_latents_sentences_batch_with_thermal(
+                            &ar_pool,
+                            &seg_texts,
+                            4,
+                            &cfg,
+                            &cancel_worker,
+                            Some(&status),
+                            |ev| match ev {
+                                super::BatchPatchEvent::Patch {
+                                    sentence_idx: seg_idx,
+                                    patch,
+                                } => {
+                                    let owner = batch_plan.segments[seg_idx].owner_idx;
+                                    while next_owner_to_emit < owner {
+                                        patch_tx
+                                            .send(super::BatchPatchEvent::SentenceEnd {
+                                                sentence_idx: next_owner_to_emit,
+                                            })
+                                            .map_err(|_| TtsError::Cancelled)?;
+                                        next_owner_to_emit += 1;
+                                    }
+                                    patch_tx
+                                        .send(super::BatchPatchEvent::Patch {
+                                            sentence_idx: owner,
+                                            patch,
+                                        })
+                                        .map_err(|_| TtsError::Cancelled)
+                                }
+                                super::BatchPatchEvent::SentenceEnd {
+                                    sentence_idx: seg_idx,
+                                } => {
+                                    let seg = &batch_plan.segments[seg_idx];
+                                    let owner = seg.owner_idx;
+                                    while next_owner_to_emit < owner {
+                                        patch_tx
+                                            .send(super::BatchPatchEvent::SentenceEnd {
+                                                sentence_idx: next_owner_to_emit,
+                                            })
+                                            .map_err(|_| TtsError::Cancelled)?;
+                                        next_owner_to_emit += 1;
+                                    }
+                                    if seg.is_last_for_owner {
+                                        next_owner_to_emit = owner + 1;
+                                        patch_tx
+                                            .send(super::BatchPatchEvent::SentenceEnd {
+                                                sentence_idx: owner,
+                                            })
+                                            .map_err(|_| TtsError::Cancelled)
+                                    } else {
+                                        patch_tx
+                                            .send(super::BatchPatchEvent::SegmentBreak {
+                                                sentence_idx: owner,
+                                            })
+                                            .map_err(|_| TtsError::Cancelled)
+                                    }
+                                }
+                                super::BatchPatchEvent::SegmentBreak { .. } => Ok(()),
+                            },
+                        )
+                        .and_then(|_| {
+                            while next_owner_to_emit < total_owners {
+                                patch_tx
+                                    .send(super::BatchPatchEvent::SentenceEnd {
+                                        sentence_idx: next_owner_to_emit,
+                                    })
+                                    .map_err(|_| TtsError::Cancelled)?;
+                                next_owner_to_emit += 1;
+                            }
+                            Ok(())
+                        });
+                    if ar_res.is_err() {
+                        failed.store(true, Ordering::Release);
+                    }
+                    drop(ar_pool);
+                    drop(patch_tx);
+
+                    let voc_res = voc_handle.join().unwrap_or_else(|_| {
+                        Err(TtsError::Internal("AudioVAE B=4 thread panicked".into()))
+                    });
+                    match (ar_res, voc_res) {
+                        (Err(TtsError::Cancelled), Err(err)) => Err(err),
+                        (ar, voc) => ar.and(voc),
+                    }
+                });
+
+                match res {
+                    Ok(()) => {
+                        let _ = send_batch_cancellable(&tx, BatchStreamItem::Done, &cancel_worker);
+                    }
+                    Err(e) => {
+                        let _ =
+                            send_batch_cancellable(&tx, BatchStreamItem::Error(e), &cancel_worker);
+                    }
+                }
+            })
+            .map_err(|e| TtsError::Internal(format!("spawn voxcpm15-batch4 failed: {e}")))?;
+
+        Ok(Box::new(BatchChannelStream::new(rx, cancel, worker)))
+    }
+}
+
+const MAX_BATCH_SEGMENT_CHARS: usize = 96;
+
+struct PlannedBatchSegment {
+    owner_idx: usize,
+    text: String,
+    is_last_for_owner: bool,
+}
+
+struct PlannedBatch {
+    segments: Vec<PlannedBatchSegment>,
+}
+
+/// Preprocess caller batch sentences through `split_sentences` and cap each segment to
+/// `MAX_BATCH_SEGMENT_CHARS` so empty/punctuation-only items emit 0 patches and oversized items
+/// never overflow the B=4 KV cache.
+fn plan_batch_segments(sentences: &[String]) -> PlannedBatch {
+    let mut segments = Vec::new();
+    for (owner_idx, raw) in sentences.iter().enumerate() {
+        let mut owner_parts: Vec<String> = Vec::new();
+        for piece in crate::text_frontend::split_sentences(raw) {
+            let trimmed = piece.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.chars().count() <= MAX_BATCH_SEGMENT_CHARS {
+                owner_parts.push(trimmed.to_owned());
+            } else {
+                // Hard char-boundary split for abnormally long unpunctuated runs.
+                let mut start_byte = 0usize;
+                let mut count = 0usize;
+                for (byte_idx, _) in trimmed.char_indices() {
+                    if count == MAX_BATCH_SEGMENT_CHARS {
+                        let chunk = trimmed[start_byte..byte_idx].trim();
+                        if !chunk.is_empty() {
+                            owner_parts.push(chunk.to_owned());
+                        }
+                        start_byte = byte_idx;
+                        count = 0;
+                    }
+                    count += 1;
+                }
+                let tail = trimmed[start_byte..].trim();
+                if !tail.is_empty() {
+                    owner_parts.push(tail.to_owned());
+                }
+            }
+        }
+        let n = owner_parts.len();
+        for (i, text) in owner_parts.into_iter().enumerate() {
+            segments.push(PlannedBatchSegment {
+                owner_idx,
+                text,
+                is_last_for_owner: i + 1 == n,
+            });
+        }
+    }
+    PlannedBatch { segments }
+}
+
+pub(crate) enum BatchStreamItem {
+    Pcm {
+        sentence_idx: u32,
+        bytes: Vec<u8>,
+        sentence_done: bool,
+    },
+    Done,
+    Error(TtsError),
+}
+
+fn send_batch_cancellable(
+    tx: &mpsc::SyncSender<BatchStreamItem>,
+    mut item: BatchStreamItem,
+    cancel: &CancelToken,
+) -> bool {
+    loop {
+        if cancel.is_cancelled() && !matches!(item, BatchStreamItem::Error(_)) {
+            return false;
+        }
+        match tx.try_send(item) {
+            Ok(()) => return true,
+            Err(mpsc::TrySendError::Full(back)) => {
+                if cancel.is_cancelled() {
+                    return false;
+                }
+                item = back;
+                std::thread::sleep(std::time::Duration::from_millis(8));
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => return false,
+        }
+    }
+}
+
+pub(crate) struct BatchChannelStream {
+    rx: Option<mpsc::Receiver<BatchStreamItem>>,
+    cancel: CancelToken,
+    worker: Option<std::thread::JoinHandle<()>>,
+    pending: Option<(u32, Vec<u8>, usize, bool)>,
+    finished: bool,
+}
+
+impl BatchChannelStream {
+    pub(crate) fn new(
+        rx: mpsc::Receiver<BatchStreamItem>,
+        cancel: CancelToken,
+        worker: std::thread::JoinHandle<()>,
+    ) -> Self {
+        Self {
+            rx: Some(rx),
+            cancel,
+            worker: Some(worker),
+            pending: None,
+            finished: false,
+        }
+    }
+}
+
+impl Drop for BatchChannelStream {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        // Drop receiver first so a worker blocked on channel send wakes immediately on disconnect.
+        drop(self.rx.take());
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl crate::BatchPcmStream for BatchChannelStream {
+    fn read_pcm_into(
+        &mut self,
+        out_buf: &mut [u8],
+    ) -> Result<Option<crate::BatchChunkMeta>, TtsError> {
+        if self.finished {
+            return Ok(None);
+        }
+        if out_buf.len() < AUDIO_BYTES_PER_SAMPLE {
+            return Err(TtsError::InvalidArgument(
+                "output buffer smaller than one PCM16 sample".into(),
+            ));
+        }
+
+        loop {
+            if self.cancel.is_cancelled() {
+                self.finished = true;
+                self.pending = None;
+                return Err(TtsError::Cancelled);
+            }
+
+            if let Some((sentence_idx, bytes, offset, item_done)) = self.pending.take() {
+                let remaining = bytes.len().saturating_sub(offset);
+                let max_even = out_buf.len() & !1;
+                let take = remaining.min(max_even) & !1;
+                if take > 0 {
+                    out_buf[..take].copy_from_slice(&bytes[offset..offset + take]);
+                }
+                let next_offset = offset + take;
+                let fully_drained = next_offset >= bytes.len();
+                if !fully_drained {
+                    self.pending = Some((sentence_idx, bytes, next_offset, item_done));
+                }
+                return Ok(Some(crate::BatchChunkMeta {
+                    bytes_written: take as u32,
+                    sentence_index: sentence_idx,
+                    sentence_done: item_done && fully_drained,
+                    is_final: false,
+                }));
+            }
+
+            let Some(rx) = self.rx.as_ref() else {
+                self.finished = true;
+                return Err(TtsError::Internal(
+                    "batch stream receiver already closed".into(),
+                ));
+            };
+
+            match rx.recv_timeout(std::time::Duration::from_millis(20)) {
+                Ok(BatchStreamItem::Pcm {
+                    sentence_idx,
+                    bytes,
+                    sentence_done,
+                }) => {
+                    self.pending = Some((sentence_idx, bytes, 0, sentence_done));
+                }
+                Ok(BatchStreamItem::Done) => {
+                    self.finished = true;
+                    return Ok(Some(crate::BatchChunkMeta {
+                        bytes_written: 0,
+                        sentence_index: 0,
+                        sentence_done: false,
+                        is_final: true,
+                    }));
+                }
+                Ok(BatchStreamItem::Error(e)) => {
+                    self.finished = true;
+                    return Err(e);
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.finished = true;
+                    if self.cancel.is_cancelled() {
+                        return Err(TtsError::Cancelled);
+                    }
+                    return Err(TtsError::Internal(
+                        "batch worker exited unexpectedly".into(),
+                    ));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::BatchPcmStream;
+
+    #[test]
+    fn batch_channel_stream_propagates_cancel_error_and_panic() {
+        // 1. External CancelToken -> MUST return Err(TtsError::Cancelled), never Ok(is_final=true).
+        {
+            let cancel = CancelToken::new();
+            let (_tx, rx) = mpsc::sync_channel::<BatchStreamItem>(4);
+            let worker = std::thread::spawn(|| {});
+            let mut stream = BatchChannelStream::new(rx, cancel.clone(), worker);
+            cancel.cancel();
+            let mut buf = [0u8; 64];
+            assert_eq!(stream.read_pcm_into(&mut buf), Err(TtsError::Cancelled));
+        }
+
+        // 2. Worker sending BatchStreamItem::Error(Cancelled) -> MUST return Err(Cancelled).
+        {
+            let cancel = CancelToken::new();
+            let (tx, rx) = mpsc::sync_channel::<BatchStreamItem>(4);
+            let worker = std::thread::spawn(move || {
+                let _ = tx.send(BatchStreamItem::Error(TtsError::Cancelled));
+            });
+            let mut stream = BatchChannelStream::new(rx, cancel, worker);
+            let mut buf = [0u8; 64];
+            assert_eq!(stream.read_pcm_into(&mut buf), Err(TtsError::Cancelled));
+        }
+
+        // 3. Worker error -> propagates Err(Internal).
+        {
+            let cancel = CancelToken::new();
+            let (tx, rx) = mpsc::sync_channel::<BatchStreamItem>(4);
+            let worker = std::thread::spawn(move || {
+                let _ = tx.send(BatchStreamItem::Error(TtsError::Internal(
+                    "decoder failed".into(),
+                )));
+            });
+            let mut stream = BatchChannelStream::new(rx, cancel, worker);
+            let mut buf = [0u8; 64];
+            assert!(matches!(
+                stream.read_pcm_into(&mut buf),
+                Err(TtsError::Internal(msg)) if msg.contains("decoder failed")
+            ));
+        }
+
+        // 4. Unexpected worker panic/disconnect without Done -> MUST return Err(Internal), never Ok(is_final=true).
+        {
+            let cancel = CancelToken::new();
+            let (tx, rx) = mpsc::sync_channel::<BatchStreamItem>(4);
+            let worker = std::thread::spawn(move || {
+                let _tx = tx;
+                panic!("simulated batch worker panic");
+            });
+            let mut stream = BatchChannelStream::new(rx, cancel, worker);
+            let mut buf = [0u8; 64];
+            assert!(matches!(
+                stream.read_pcm_into(&mut buf),
+                Err(TtsError::Internal(msg)) if msg.contains("exited unexpectedly")
+            ));
+        }
+
+        // 5. Drop unblocks a worker stuck on a full SyncSender without deadlocking.
+        {
+            let cancel = CancelToken::new();
+            let (tx, rx) = mpsc::sync_channel::<BatchStreamItem>(1);
+            tx.send(BatchStreamItem::Pcm {
+                sentence_idx: 0,
+                bytes: vec![1, 2, 3, 4],
+                sentence_done: false,
+            })
+            .unwrap();
+            let worker = std::thread::spawn(move || {
+                // Blocks until receiver is dropped in BatchChannelStream::drop!
+                let _ = tx.send(BatchStreamItem::Pcm {
+                    sentence_idx: 0,
+                    bytes: vec![5, 6, 7, 8],
+                    sentence_done: true,
+                });
+            });
+            let stream = BatchChannelStream::new(rx, cancel, worker);
+            drop(stream);
+        }
+    }
+
+    #[test]
+    fn empty_prompt_tokens_guard_catches_audio_start_only_tokens() {
+        // encode_tts_prompt("") still appends VOXCPM15_AUDIO_START_TOKEN (101) with text_len=0.
+        assert!(super::super::is_empty_prompt_tokens(&[101], 0));
+        assert!(super::super::is_empty_prompt_tokens(&[], 0));
+        assert!(!super::super::is_empty_prompt_tokens(&[42, 101], 1));
+    }
+
+    #[test]
+    fn plan_batch_segments_skips_empty_punctuation_and_splits_oversized() {
+        let oversized = "甲".repeat(250);
+        let inputs = vec![
+            "你好世界。".to_string(),
+            "...".to_string(),
+            "！？   ".to_string(),
+            "".to_string(),
+            oversized,
+            "再见。".to_string(),
+        ];
+        let plan = plan_batch_segments(&inputs);
+
+        // Indices 1, 2, 3 (punctuation/empty) must produce ZERO segments (no gibberish).
+        assert!(plan.segments.iter().all(|s| !matches!(s.owner_idx, 1..=3)));
+        assert_eq!(plan.segments[0].owner_idx, 0);
+        assert!(plan.segments[0].is_last_for_owner);
+
+        // Oversized index 4 must be split into multiple bounded segments, with only the last marked final.
+        let owner4: Vec<&PlannedBatchSegment> =
+            plan.segments.iter().filter(|s| s.owner_idx == 4).collect();
+        assert!(owner4.len() >= 3);
+        assert!(owner4
+            .iter()
+            .all(|s| s.text.chars().count() <= MAX_BATCH_SEGMENT_CHARS));
+        for (i, seg) in owner4.iter().enumerate() {
+            assert_eq!(seg.is_last_for_owner, i + 1 == owner4.len());
+        }
+
+        let last = plan.segments.last().unwrap();
+        assert_eq!(last.owner_idx, 5);
+        assert!(last.is_last_for_owner);
     }
 }

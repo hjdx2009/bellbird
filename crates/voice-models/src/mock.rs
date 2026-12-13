@@ -9,7 +9,7 @@ use voice_contract::{
     AUDIO_BYTES_PER_SAMPLE, AUDIO_SAMPLE_RATE,
 };
 
-use crate::{PcmStream, VoicePipeline};
+use crate::{BatchChunkMeta, BatchPcmStream, PcmStream, VoicePipeline};
 
 pub struct MockPipeline {
     voices: Vec<VoiceInfo>,
@@ -93,6 +93,112 @@ impl VoicePipeline for MockPipeline {
             total_samples,
             emitted_samples: 0,
             cancel,
+        }))
+    }
+
+    fn synthesize_batch_stream(
+        &self,
+        sentences: Vec<String>,
+        voice_id: String,
+        speech_rate: f32,
+        _control_prompt: Option<String>,
+        cancel: CancelToken,
+        _thermal: ThermalLevel,
+    ) -> Result<Box<dyn BatchPcmStream>, TtsError> {
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        if !speech_rate.is_finite() {
+            return Err(TtsError::InvalidArgument(
+                "speech_rate must be finite".into(),
+            ));
+        }
+        if !self.voices.iter().any(|v| v.voice_id == voice_id) {
+            return Err(TtsError::UnknownVoice(voice_id));
+        }
+        let rate = speech_rate.clamp(0.5, 2.5);
+        let sample_counts: Vec<usize> = sentences
+            .iter()
+            .map(|s| {
+                let spoken: usize = s.chars().filter(|c| c.is_alphanumeric()).count();
+                if spoken == 0 {
+                    0
+                } else {
+                    (((spoken as f32) * 0.08 / rate).clamp(0.05, 5.0) * AUDIO_SAMPLE_RATE as f32)
+                        as usize
+                }
+            })
+            .collect();
+        Ok(Box::new(MockBatchPcmStream {
+            base_freq: Self::base_freq_for_voice(&voice_id),
+            sample_counts,
+            current_sentence: 0,
+            emitted_in_sentence: 0,
+            finished: false,
+            cancel,
+        }))
+    }
+}
+
+struct MockBatchPcmStream {
+    base_freq: f32,
+    sample_counts: Vec<usize>,
+    current_sentence: usize,
+    emitted_in_sentence: usize,
+    finished: bool,
+    cancel: CancelToken,
+}
+
+impl BatchPcmStream for MockBatchPcmStream {
+    fn read_pcm_into(&mut self, out_buf: &mut [u8]) -> Result<Option<BatchChunkMeta>, TtsError> {
+        if self.finished {
+            return Ok(None);
+        }
+        if self.cancel.is_cancelled() {
+            self.finished = true;
+            return Err(TtsError::Cancelled);
+        }
+        let max_samples = out_buf.len() / AUDIO_BYTES_PER_SAMPLE;
+        if max_samples == 0 {
+            return Err(TtsError::InvalidArgument(
+                "output buffer must hold at least 1 PCM16 sample (2 bytes)".into(),
+            ));
+        }
+        if self.current_sentence >= self.sample_counts.len() {
+            self.finished = true;
+            return Ok(Some(BatchChunkMeta {
+                bytes_written: 0,
+                sentence_index: 0,
+                sentence_done: false,
+                is_final: true,
+            }));
+        }
+
+        let sentence_idx = self.current_sentence;
+        let total = self.sample_counts[sentence_idx];
+        let remaining = total.saturating_sub(self.emitted_in_sentence);
+        let to_write = remaining.min(max_samples);
+        let sr = AUDIO_SAMPLE_RATE as f32;
+        for i in 0..to_write {
+            let idx = self.emitted_in_sentence + i;
+            let t = idx as f32 / sr;
+            let wave = (TAU * self.base_freq * t).sin() * 0.25;
+            let sample_i16 = (wave.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+            let bytes = sample_i16.to_le_bytes();
+            out_buf[i * 2] = bytes[0];
+            out_buf[i * 2 + 1] = bytes[1];
+        }
+        self.emitted_in_sentence += to_write;
+        let sentence_done = self.emitted_in_sentence >= total;
+        if sentence_done {
+            self.current_sentence += 1;
+            self.emitted_in_sentence = 0;
+        }
+        Ok(Some(BatchChunkMeta {
+            bytes_written: (to_write * AUDIO_BYTES_PER_SAMPLE) as u32,
+            sentence_index: sentence_idx as u32,
+            sentence_done,
+            is_final: false,
         }))
     }
 }
