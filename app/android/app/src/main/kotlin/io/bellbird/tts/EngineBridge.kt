@@ -1,6 +1,7 @@
 package io.bellbird.tts
 
 import android.content.Context
+import android.content.res.AssetManager
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
@@ -549,15 +550,22 @@ object EngineBridge {
     }
 
     /**
-     * Synchronize optional bundled accelerator assets under `assets/accel/<backend>/` (with 100%
-     * backward compatibility for legacy `assets/htp/` mapped to `qnn`) into `cacheDir/accel/<backend>/`,
-     * bound to the current APK `(longVersionCode, lastUpdateTime)` stamp.
+     * Synchronize optional accelerator assets under `assets/accel/<backend>/` (with 100%
+     * backward compatibility for legacy `assets/htp/` mapped to `qnn`) into `cacheDir/accel/<backend>/`.
+     *
+     * Searches local APK assets first and falls back per backend to trusted same-signature
+     * Companion Model Pack APKs (`io.bellbird.pack.*`). Uses content-addressed staging stamps
+     * (`content:<sha256>`) when valid `accel_bundle_manifest.json` manifests are present so
+     * code-only App upgrades trigger ZERO recopying of unchanged NPU graphs.
      *
      * Returns the effective cache directory to pass to native init (`cacheDir` on success, or an
      * isolated empty `cpu_fallback` directory with no `.accel_staged_manifest` on failure so
      * native init executes zero `dlopen`/`probe`).
      */
-    private fun configureOptionalAccelPlugins(appCtx: Context): File? {
+    private fun configureOptionalAccelPlugins(
+        appCtx: Context,
+        trustedPacks: List<TrustedModelPack>,
+    ): File? {
         val variantDeclaredBackends = BuildConfig.PACKAGED_ACCEL_BACKENDS
             .split(',')
             .map { it.trim() }
@@ -586,7 +594,8 @@ object EngineBridge {
         // AAR-contributed or generated JNI plugin libraries are never silently dropped.
         val bundledBackends: List<String> = (diskBackends + variantDeclaredBackends).distinct().sorted()
 
-        val assetPrefixByBackend = mutableMapOf<String, String>()
+        val assetSourceByBackend = mutableMapOf<String, Pair<AssetManager, String>>()
+        val usedCompanionStamps = linkedSetOf<String>()
         val backendAssets: Map<String, List<String>>? = if (bundledBackends.isEmpty()) {
             emptyMap()
         } else {
@@ -599,17 +608,58 @@ object EngineBridge {
                         ?.sorted()
                         .orEmpty()
                     if (accelList.isNotEmpty()) {
-                        assetPrefixByBackend[backend] = accelPrefix
+                        assetSourceByBackend[backend] = appCtx.assets to accelPrefix
                         map[backend] = accelList
-                    } else if (backend == "qnn") {
+                        continue
+                    }
+                    if (backend == "qnn") {
                         // 100% backward compatibility with legacy `assets/htp/` layout.
                         val legacyList = appCtx.assets.list("htp")
                             ?.filter(::isSafeManagedAssetName)
                             ?.sorted()
                             .orEmpty()
                         if (legacyList.isNotEmpty()) {
-                            assetPrefixByBackend[backend] = "htp"
+                            assetSourceByBackend[backend] = appCtx.assets to "htp"
                             map[backend] = legacyList
+                            continue
+                        }
+                    }
+
+                    // Tier 2 fallback: trusted same-signature Companion Model Pack APKs.
+                    for (pack in trustedPacks) {
+                        val packAccelList = try {
+                            pack.assets.list(accelPrefix)
+                                ?.filter(::isSafeManagedAssetName)
+                                ?.sorted()
+                                .orEmpty()
+                        } catch (e: IOException) {
+                            Log.w(TAG, "Failed to enumerate $accelPrefix in companion pack ${pack.packageName}: ${e.message}")
+                            emptyList()
+                        }
+                        if (packAccelList.isNotEmpty()) {
+                            assetSourceByBackend[backend] = pack.assets to accelPrefix
+                            map[backend] = packAccelList
+                            usedCompanionStamps.add("${pack.packageName}@${pack.versionCode}:${pack.lastUpdateTime}")
+                            Log.i(TAG, "Resolved accelerator '$backend' assets from companion pack ${pack.packageName}")
+                            break
+                        }
+                        if (backend == "qnn") {
+                            val packLegacyList = try {
+                                pack.assets.list("htp")
+                                    ?.filter(::isSafeManagedAssetName)
+                                    ?.sorted()
+                                    .orEmpty()
+                            } catch (e: IOException) {
+                                Log.w(TAG, "Failed to enumerate htp in companion pack ${pack.packageName}: ${e.message}")
+                                emptyList()
+                            }
+                            if (packLegacyList.isNotEmpty()) {
+                                assetSourceByBackend[backend] = pack.assets to "htp"
+                                map[backend] = packLegacyList
+                                usedCompanionStamps.add("${pack.packageName}@${pack.versionCode}:${pack.lastUpdateTime}")
+                                Log.i(TAG, "Resolved legacy HTP assets from companion pack ${pack.packageName}")
+                                break
+                            }
                         }
                     }
                 }
@@ -620,14 +670,19 @@ object EngineBridge {
             }
         }
 
-        val fallbackStamp = appInstallStamp(appCtx)
+        val baseInstallStamp = appInstallStamp(appCtx)
+        val fallbackStamp = if (usedCompanionStamps.isEmpty() || baseInstallStamp.isEmpty()) {
+            baseInstallStamp
+        } else {
+            "$baseInstallStamp+${usedCompanionStamps.sorted().joinToString("+")}"
+        }
         val effectiveStamp = if (backendAssets != null) {
             computeAccelContentStamp(
                 backendAssets = backendAssets,
                 readManifestBytes = { backend ->
-                    val prefix = assetPrefixByBackend[backend] ?: return@computeAccelContentStamp null
+                    val (am, prefix) = assetSourceByBackend[backend] ?: return@computeAccelContentStamp null
                     try {
-                        appCtx.assets.open("$prefix/$ACCEL_BUNDLE_MANIFEST_NAME").use { input ->
+                        am.open("$prefix/$ACCEL_BUNDLE_MANIFEST_NAME").use { input ->
                             readBoundedBytes(input, MAX_BUNDLE_MANIFEST_BYTES)
                         }
                     } catch (_: IOException) {
@@ -645,17 +700,17 @@ object EngineBridge {
             currentStamp = effectiveStamp,
             backendAssets = backendAssets,
             expectedLength = { backend, name ->
-                val prefix = assetPrefixByBackend[backend] ?: return@syncAccelAssets -1L
+                val (am, prefix) = assetSourceByBackend[backend] ?: return@syncAccelAssets -1L
                 try {
-                    appCtx.assets.openFd("$prefix/$name").use { it.length }
+                    am.openFd("$prefix/$name").use { it.length }
                 } catch (_: IOException) {
                     -1L
                 }
             },
             copyAsset = { backend, name, tmp ->
-                val prefix = assetPrefixByBackend[backend]
-                    ?: throw IOException("missing asset prefix for backend $backend")
-                appCtx.assets.open("$prefix/$name").use { input ->
+                val (am, prefix) = assetSourceByBackend[backend]
+                    ?: throw IOException("missing asset source for backend $backend")
+                am.open("$prefix/$name").use { input ->
                     tmp.outputStream().use { output -> input.copyTo(output, 1024 * 1024) }
                 }
             },
@@ -670,23 +725,77 @@ object EngineBridge {
         }
     }
 
+    private fun tryInitFromAssetManager(
+        appCtx: Context,
+        assets: AssetManager,
+        assetName: String,
+        sourceLabel: String,
+        cacheDir: String,
+    ): String? {
+        return try {
+            val status = assets.openFd(assetName).use { afd ->
+                nativeInitFromFd(
+                    afd.parcelFileDescriptor.fd,
+                    afd.startOffset,
+                    afd.length,
+                    cacheDir,
+                )
+            }
+            if (status == STATUS_OK) {
+                initialized = true
+                activeModelName = assetName
+                lastInitError = null
+                cachedVoices = parseVoicesJson(nativeListVoicesJson())
+                registerThermalObserver(appCtx)
+                Log.i(TAG, "Bellbird native engine initialized from $sourceLabel: $assetName")
+                null
+            } else {
+                val err = "模型加载失败（$sourceLabel / $assetName，错误码 $status）"
+                Log.e(TAG, err)
+                err
+            }
+        } catch (e: IOException) {
+            val err = "模型无法零拷贝打开（$sourceLabel / $assetName）：${e.message}"
+            Log.e(TAG, err)
+            err
+        }
+    }
+
+    private fun listQttsFilesInDir(dir: File?): List<File> {
+        if (dir == null || !dir.exists() || !dir.isDirectory) return emptyList()
+        if (try { Files.isSymbolicLink(dir.toPath()) } catch (_: Exception) { true }) {
+            return emptyList()
+        }
+        val files = dir.listFiles()
+            ?.filter { f ->
+                f.isFile &&
+                    f.name.endsWith(".qtts", ignoreCase = true) &&
+                    try { !Files.isSymbolicLink(f.toPath()) } catch (_: Exception) { false }
+            }
+            .orEmpty()
+        val byName = files.associateBy { it.name }
+        return sortModelCandidates(files.map { it.name }).mapNotNull { byName[it] }
+    }
+
     fun ensureInitialized(context: Context): Boolean {
         if (initialized) return true
         synchronized(initLock) {
             if (initialized) return true
             val appCtx = context.applicationContext
+            val trustedPacks = discoverTrustedModelPacks(appCtx)
+
             // Register durable custom-voice storage (`filesDir/voices`, never `cacheDir`) before
             // loading the model so persisted `.bbvoice` characters and built-in anchors are available immediately.
             val voicesDir = voicesDirectory(appCtx)
             if (!voicesDir.exists()) {
                 voicesDir.mkdirs()
             }
-            seedBundledBuiltinAnchors(appCtx, voicesDir)
+            seedBundledBuiltinAnchors(appCtx, voicesDir, trustedPacks)
             val voicesDirStatus = nativeSetVoicesDir(voicesDir.absolutePath)
             if (voicesDirStatus != STATUS_OK) {
                 Log.w(TAG, "Failed to register custom voices dir ${voicesDir.absolutePath}: status=$voicesDirStatus")
             }
-            val safeCacheDir = configureOptionalAccelPlugins(appCtx) ?: run {
+            val safeCacheDir = configureOptionalAccelPlugins(appCtx, trustedPacks) ?: run {
                 activeModelName = ""
                 lastInitError = "加速插件缓存目录校验失败，已安全中止初始化，请清理应用缓存后重试"
                 Log.e(TAG, "Bellbird native engine init aborted fail-closed: $lastInitError")
@@ -695,7 +804,7 @@ object EngineBridge {
             val cacheDir = safeCacheDir.absolutePath
             var firstFailure: String? = null
 
-            // (a) Prefer zero-copy APK uncompressed assets/*.qtts via AssetFileDescriptor mmap.
+            // Tier 1: Prefer zero-copy local APK / Split / AAB uncompressed `assets/*.qtts` via AssetFileDescriptor mmap.
             val assetCandidates = try {
                 appCtx.assets.list("")
                     ?.filter { it.endsWith(".qtts", ignoreCase = true) }
@@ -707,85 +816,103 @@ object EngineBridge {
             }
 
             for (assetName in assetCandidates) {
-                try {
-                    val status = appCtx.assets.openFd(assetName).use { afd ->
-                        nativeInitFromFd(
-                            afd.parcelFileDescriptor.fd,
-                            afd.startOffset,
-                            afd.length,
-                            cacheDir,
-                        )
-                    }
-                    if (status == STATUS_OK) {
-                        initialized = true
-                        activeModelName = assetName
-                        lastInitError = null
-                        cachedVoices = parseVoicesJson(nativeListVoicesJson())
-                        registerThermalObserver(appCtx)
-                        Log.i(TAG, "Bellbird native engine initialized from APK asset: $assetName")
-                        return true
-                    }
-                    val err = "内置模型加载失败（$assetName，错误码 $status）"
-                    Log.e(TAG, err)
-                    if (firstFailure == null) firstFailure = err
-                } catch (e: IOException) {
-                    val err = "内置模型无法零拷贝打开（$assetName）：${e.message}"
-                    Log.e(TAG, err)
-                    if (firstFailure == null) firstFailure = err
-                }
-            }
-
-            // (b) Fallback to app-private external storage: getExternalFilesDir("models")/*.qtts
-            val externalModelsDir = appCtx.getExternalFilesDir("models")
-            val externalCandidates: List<File> = externalModelsDir
-                ?.takeIf { it.exists() && it.isDirectory }
-                ?.listFiles()
-                ?.filter { it.isFile && it.name.endsWith(".qtts", ignoreCase = true) }
-                .orEmpty()
-                .let { files ->
-                    val byName = files.associateBy { it.name }
-                    sortModelCandidates(files.map { it.name }).mapNotNull { byName[it] }
-                }
-
-            for (modelFile in externalCandidates) {
-                val status = nativeInitFromPath(modelFile.absolutePath, cacheDir)
-                if (status == STATUS_OK) {
-                    initialized = true
-                    activeModelName = modelFile.name
-                    lastInitError = null
-                    cachedVoices = parseVoicesJson(nativeListVoicesJson())
-                    registerThermalObserver(appCtx)
-                    Log.i(TAG, "Bellbird native engine initialized from external storage: ${modelFile.absolutePath}")
-                    return true
-                }
-                val err = "外部模型加载失败（${modelFile.name}，错误码 $status）"
-                Log.e(TAG, err)
+                val err = tryInitFromAssetManager(appCtx, appCtx.assets, assetName, "APK asset", cacheDir)
+                if (err == null) return true
                 if (firstFailure == null) firstFailure = err
             }
 
-            // (c) Neither asset nor external model found / initialized.
+            // Tier 2: Zero-copy trusted same-signature Companion Model Pack APKs (`io.bellbird.pack.*`).
+            for (pack in trustedPacks) {
+                val packCandidates = try {
+                    pack.assets.list("")
+                        ?.filter { it.endsWith(".qtts", ignoreCase = true) }
+                        .orEmpty()
+                        .let(::sortModelCandidates)
+                } catch (e: IOException) {
+                    Log.w(TAG, "Failed to enumerate companion pack ${pack.packageName} assets: ${e.message}")
+                    emptyList()
+                }
+                for (assetName in packCandidates) {
+                    val err = tryInitFromAssetManager(
+                        appCtx,
+                        pack.assets,
+                        assetName,
+                        "companion pack ${pack.packageName}",
+                        cacheDir,
+                    )
+                    if (err == null) return true
+                    if (firstFailure == null) firstFailure = err
+                }
+            }
+
+            // Tier 3: App-private local storage (`filesDir/models/*.qtts`, then `getExternalFilesDir("models")/*.qtts`).
+            val localModelDirs = listOf(
+                File(appCtx.filesDir, "models"),
+                appCtx.getExternalFilesDir("models"),
+            )
+            for (modelsDir in localModelDirs) {
+                for (modelFile in listQttsFilesInDir(modelsDir)) {
+                    val status = nativeInitFromPath(modelFile.absolutePath, cacheDir)
+                    if (status == STATUS_OK) {
+                        initialized = true
+                        activeModelName = modelFile.name
+                        lastInitError = null
+                        cachedVoices = parseVoicesJson(nativeListVoicesJson())
+                        registerThermalObserver(appCtx)
+                        Log.i(TAG, "Bellbird native engine initialized from local file: ${modelFile.absolutePath}")
+                        return true
+                    }
+                    val err = "本地模型加载失败（${modelFile.name}，错误码 $status）"
+                    Log.e(TAG, err)
+                    if (firstFailure == null) firstFailure = err
+                }
+            }
+
+            // Neither APK asset, companion pack, nor local file found / initialized.
             activeModelName = ""
-            lastInitError = firstFailure ?: "未找到内置模型文件（.qtts）"
+            lastInitError = firstFailure ?: "未找到模型文件（.qtts），请安装配套模型包或导入本地模型"
             Log.w(TAG, "Bellbird native engine unavailable: $lastInitError")
             return false
         }
     }
 
-    private fun seedBundledBuiltinAnchors(appCtx: Context, voicesDir: File) {
-        val assetNames = try {
+    private fun seedBundledBuiltinAnchors(
+        appCtx: Context,
+        voicesDir: File,
+        trustedPacks: List<TrustedModelPack>,
+    ) {
+        val localAssetNames = try {
             appCtx.assets.list("voices")?.toList().orEmpty()
         } catch (e: IOException) {
             Log.w(TAG, "Failed to enumerate bundled voice anchors: ${e.message}")
-            return
+            emptyList()
         }
-        if (assetNames.isEmpty()) return
-        seedBundledBuiltinAnchors(
-            voicesDir = voicesDir,
-            assetNames = assetNames,
-            openAsset = { name -> appCtx.assets.open("voices/$name") },
-            logInfo = { Log.i(TAG, it) },
-            logWarn = { Log.w(TAG, it) },
-        )
+        if (localAssetNames.isNotEmpty()) {
+            seedBundledBuiltinAnchors(
+                voicesDir = voicesDir,
+                assetNames = localAssetNames,
+                openAsset = { name -> appCtx.assets.open("voices/$name") },
+                logInfo = { Log.i(TAG, it) },
+                logWarn = { Log.w(TAG, it) },
+            )
+        }
+        for (pack in trustedPacks) {
+            val packAssetNames = try {
+                pack.assets.list("voices")?.toList().orEmpty()
+            } catch (e: IOException) {
+                Log.w(TAG, "Failed to enumerate voice anchors in companion pack ${pack.packageName}: ${e.message}")
+                emptyList()
+            }
+            if (packAssetNames.isNotEmpty()) {
+                seedBundledBuiltinAnchors(
+                    voicesDir = voicesDir,
+                    assetNames = packAssetNames,
+                    openAsset = { name -> pack.assets.open("voices/$name") },
+                    logInfo = { Log.i(TAG, "[${pack.packageName}] $it") },
+                    logWarn = { Log.w(TAG, "[${pack.packageName}] $it") },
+                )
+            }
+        }
     }
 
     fun voicesDirectory(context: Context): File =

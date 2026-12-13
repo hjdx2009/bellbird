@@ -252,15 +252,35 @@ object ProsodyModelManager {
      * SAF user import, and respects any prior explicit user configuration (including OFF/delete).
      */
     private fun seedBundledProsodyAssetLocked(context: Context, capturedVersion: Long) {
-        val bundledName = try {
+        var sourceAssets = context.assets
+        var sourceStampPrefix = bundledProsodyInstallStamp(context)
+        var bundledName = try {
             context.assets.list("prosody")
                 ?.sorted()
                 ?.firstOrNull { it.endsWith(".qtts.bin") || it.endsWith(".qtts") }
         } catch (_: Throwable) {
             null
-        } ?: return
+        }
+        if (bundledName == null) {
+            for (pack in discoverTrustedModelPacks(context)) {
+                val cand = try {
+                    pack.assets.list("prosody")
+                        ?.sorted()
+                        ?.firstOrNull { it.endsWith(".qtts.bin") || it.endsWith(".qtts") }
+                } catch (_: Throwable) {
+                    null
+                }
+                if (cand != null) {
+                    sourceAssets = pack.assets
+                    sourceStampPrefix = "pack:${pack.packageName}:${pack.versionCode}_${pack.lastUpdateTime}"
+                    bundledName = cand
+                    break
+                }
+            }
+        }
+        if (bundledName == null) return
 
-        val stamp = "${bundledProsodyInstallStamp(context)}:$bundledName"
+        val stamp = "$sourceStampPrefix:$bundledName"
         if (VoicePreferences.getBundledProsodySeededStamp(context) == stamp) {
             return
         }
@@ -274,7 +294,7 @@ object ProsodyModelManager {
         val tmpFile = File(dir, ".tmp_bundled_${UUID.randomUUID()}.qtts")
         try {
             var totalBytes = 0L
-            context.assets.open("prosody/$bundledName").use { src ->
+            sourceAssets.open("prosody/$bundledName").use { src ->
                 FileOutputStream(tmpFile).use { dst ->
                     val buf = ByteArray(256 * 1024)
                     while (true) {
