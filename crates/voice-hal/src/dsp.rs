@@ -405,7 +405,8 @@ impl SonicStreamScaler {
         let syn_hop = overlap_len; // Exact 50% overlap (COLA)
         let half_search = ((sample_rate * 15) / 2000).max(24);
         let silence_grace_samples = ((sample_rate * 60) / 1000).max(overlap_len);
-        let max_debt_samples = (sample_rate as f64) * 0.12; // ±120 ms
+        // Strictly positive finite bound even if caller passes `sample_rate == 0`.
+        let max_debt_samples = ((sample_rate as f64) * 0.12).max(window_len as f64).max(1.0); // ±120 ms
         let hann_fade_in: Vec<f32> = (0..overlap_len)
             .map(|i| 0.5 * (1.0 - (PI * (i as f32) / (overlap_len as f32)).cos()))
             .collect();
@@ -525,9 +526,31 @@ impl SonicStreamScaler {
     }
 
     #[inline]
+    fn steady_debt_ana_hop(&self, speed: f32, normal_hop: f64) -> f64 {
+        let max_steady = self.max_steady_ana_hop(speed);
+        let min_steady = self.min_steady_ana_hop(speed);
+        if self.time_debt_samples > 0.0 {
+            let max_extra = (max_steady - normal_hop).max(0.0);
+            let repay = (self.time_debt_samples * 0.35).min(max_extra);
+            (normal_hop + repay).min(max_steady)
+        } else if self.time_debt_samples < 0.0 {
+            let max_relax = (normal_hop - min_steady).max(0.0);
+            let relax = (-self.time_debt_samples * 0.15).min(max_relax);
+            (normal_hop - relax).max(min_steady)
+        } else {
+            normal_hop
+        }
+    }
+
+    #[inline]
     fn update_time_debt(&mut self, nominal_ana_hop: f64, actual_hop: f64) {
-        self.time_debt_samples = (self.time_debt_samples + (nominal_ana_hop - actual_hop))
-            .clamp(-self.max_debt_samples, self.max_debt_samples);
+        let next = self.time_debt_samples + (nominal_ana_hop - actual_hop);
+        let bound = self.max_debt_samples.max(1.0);
+        self.time_debt_samples = if next.is_finite() {
+            next.clamp(-bound, bound)
+        } else {
+            0.0
+        };
     }
 
     #[inline]
@@ -849,41 +872,38 @@ impl SonicStreamScaler {
             // P1-4: cap consecutive transient protection (45 ms max streak) and taper smoothly as
             // positive debt rises or repayment headroom narrows so sustained high-ZCR speech never
             // drags effective playback rate far below target.
-            let streak_factor =
-                if self.consecutive_transient_frames < MAX_CONSECUTIVE_TRANSIENT_FRAMES {
-                    1.0
-                } else {
-                    0.0
-                };
-            self.consecutive_transient_frames = self.consecutive_transient_frames.saturating_add(1);
+            let streak = self.consecutive_transient_frames;
+            let streak_factor = if streak < MAX_CONSECUTIVE_TRANSIENT_FRAMES {
+                1.0
+            } else {
+                0.0
+            };
+            self.consecutive_transient_frames = streak.saturating_add(1);
 
             let headroom = (self.max_steady_speed(speed) - speed).max(0.0);
             let headroom_factor = (headroom / (0.15 * speed)).clamp(0.0, 1.0) as f64;
             let pos_debt_ratio =
-                (self.time_debt_samples.max(0.0) / self.max_debt_samples).clamp(0.0, 1.0);
+                (self.time_debt_samples.max(0.0) / self.max_debt_samples.max(1.0)).clamp(0.0, 1.0);
             let debt_factor = if pos_debt_ratio < 0.25 {
                 1.0
             } else {
                 ((0.60 - pos_debt_ratio) / 0.35).clamp(0.0, 1.0)
             };
             let protection_scale = streak_factor * headroom_factor * debt_factor;
-            let base_tr = self.transient_ana_hop(speed);
-            normal_hop - (normal_hop - base_tr) * protection_scale
-        } else {
-            self.consecutive_transient_frames = 0;
-            let max_steady = self.max_steady_ana_hop(speed);
-            let min_steady = self.min_steady_ana_hop(speed);
-            if self.time_debt_samples > 0.0 {
-                let max_extra = (max_steady - normal_hop).max(0.0);
-                let repay = (self.time_debt_samples * 0.35).min(max_extra);
-                (normal_hop + repay).min(max_steady)
-            } else if self.time_debt_samples < 0.0 {
-                let max_relax = (normal_hop - min_steady).max(0.0);
-                let relax = (-self.time_debt_samples * 0.15).min(max_relax);
-                (normal_hop - relax).max(min_steady)
+            if protection_scale > 0.0 {
+                let base_tr = self.transient_ana_hop(speed);
+                normal_hop - (normal_hop - base_tr) * protection_scale
+            } else if streak > MAX_CONSECUTIVE_TRANSIENT_FRAMES || debt_factor == 0.0 {
+                // Beyond a 1-frame neutral cushion past the streak cap (or at saturated debt),
+                // allow bounded debt repayment so continuous high-ZCR input converges to target speed
+                // without accelerating the tail of a normal 60 ms consonant.
+                self.steady_debt_ana_hop(speed, normal_hop)
             } else {
                 normal_hop
             }
+        } else {
+            self.consecutive_transient_frames = 0;
+            self.steady_debt_ana_hop(speed, normal_hop)
         };
 
         self.ana_pos += chosen_hop;
@@ -1840,33 +1860,52 @@ mod tests {
                 oneshot.len()
             );
 
-            // Smooth boundary genuinely spanning BEFORE and AFTER the silence -> resume transition.
+            // Smooth boundary genuinely spanning BEFORE and AFTER the first actual non-zero
+            // resumed speech sample after the silence gap (with negative click-detection control).
             let mut active_flags = Vec::new();
             for ch in oneshot.chunks_exact(frame_len) {
                 active_flags.push(!is_smart_speed_silence(ch));
             }
             let first_si = active_flags.iter().position(|&a| !a).expect("silence gap");
-            let resume = active_flags[first_si..]
+            let search_from = first_si * frame_len;
+            let first_active = oneshot[search_from..]
                 .iter()
-                .position(|&a| a)
-                .map(|p| first_si + p)
-                .expect("second speech");
-            let resume_sample = resume * frame_len;
-            let seam_start = resume_sample.saturating_sub(ms(3));
-            let seam_end = (resume_sample + ms(3)).min(oneshot.len());
+                .position(|&x| x.abs() >= SMART_SPEED_SILENCE_PEAK_THRESH)
+                .map(|p| search_from + p)
+                .expect("resumed speech sample");
+            let seam_start = first_active.saturating_sub(72);
+            let seam_end = (first_active + 72).min(oneshot.len());
+            let pre_peak = slice_rms_and_peak(&oneshot[seam_start..first_active]).1;
+            let post_peak = slice_rms_and_peak(&oneshot[first_active..seam_end]).1;
             assert!(
-                seam_start < resume_sample && seam_end > resume_sample,
-                "seam window [{seam_start}..{seam_end}) did not cross resume boundary {resume_sample}"
+                seam_start < first_active
+                    && seam_end > first_active
+                    && pre_peak < SMART_SPEED_SILENCE_PEAK_THRESH
+                    && post_peak >= 0.05,
+                "seam window [{seam_start}..{seam_end}) did not span silence->speech at {speed}x (pre_peak={pre_peak}, post_peak={post_peak})"
             );
             let max_seam_step = oneshot[seam_start..seam_end]
                 .windows(2)
                 .map(|w| (w[1] - w[0]).abs())
                 .fold(0.0f32, f32::max);
-            // Resumed 3.6 kHz transient has peak 0.28 and 3 ms fade-in; analytical max adjacent
-            // slope is ~0.264 at full amplitude, so a smooth Hann seam stays well below 0.28.
+            // Resumed 3.6 kHz transient has peak 0.28 and 3 ms fade-in; smooth Hann resumption
+            // stays well below 0.25 while a hard DC step click exceeds it.
             assert!(
-                max_seam_step < 0.28,
+                max_seam_step < 0.25,
                 "unexpected discontinuity across silence->resume seam at {speed}x: max_step={max_seam_step}"
+            );
+            let mut clicked = oneshot[seam_start..seam_end].to_vec();
+            let rel = first_active - seam_start;
+            for s in &mut clicked[rel..] {
+                *s += 0.35;
+            }
+            let clicked_step = clicked
+                .windows(2)
+                .map(|w| (w[1] - w[0]).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                clicked_step >= 0.25,
+                "negative control failed to catch injected discontinuity: clicked_step={clicked_step}"
             );
         }
 
@@ -2179,9 +2218,9 @@ mod tests {
             "P1-4b: 8x(60ms 3600Hz + 120ms 220Hz) at 2.5x drifted outside ±8%: got {rate25:.3}x"
         );
 
-        // 3. Continuous pure 3600 Hz signal (1000 ms) at 1.5x and 2.0x -> within ±8%
+        // 3. Continuous pure 3600 Hz signal (1000 ms) at 1.5x, 2.0x, and 2.5x -> within ±8%
         let pure_hf = ramped_sine(1000, 3600.0, 0.2, 5);
-        for &target in &[1.5f32, 2.0f32] {
+        for &target in &[1.5f32, 2.0f32, 2.5f32] {
             let out = run(&pure_hf, target, pure_hf.len());
             assert_eq!(out, run(&pure_hf, target, 3060));
             assert_eq!(out, run(&pure_hf, target, 480));
@@ -2189,9 +2228,32 @@ mod tests {
             let rel_err = (rate - target).abs() / target;
             assert!(
                 rel_err <= 0.08,
-                "P1-4c: continuous 3600Hz at {target}x drifted >8%: got {rate:.3}x (err={:.2}%)",
+                "P1-4c/P2-2: continuous 3600Hz at {target}x drifted >8%: got {rate:.3}x (err={:.2}%)",
                 rel_err * 100.0
             );
         }
+    }
+
+    #[test]
+    fn zero_sample_rate_terminates_cleanly_with_finite_output_and_state() {
+        let input = [0.2f32, -0.2].repeat(128);
+
+        let mut scaler = SonicStreamScaler::new(0);
+        let mut out = scaler.push(&input, 1.5);
+        assert!(scaler.ana_pos.is_finite());
+        assert!(scaler.time_debt_samples.is_finite());
+        assert!(scaler.max_debt_samples.is_finite() && scaler.max_debt_samples >= 1.0);
+        out.extend_from_slice(&scaler.flush(1.5));
+        assert!(!out.is_empty());
+        assert!(out.iter().all(|x| x.is_finite()));
+        assert!(scaler.ana_pos.is_finite());
+        assert!(scaler.time_debt_samples.is_finite());
+
+        // StreamingSilenceTrimmer::new(0) must also handle zero sample rate without panic/NaN.
+        let mut trimmer = StreamingSilenceTrimmer::new(0);
+        let mut trimmed = trimmer.push(&input);
+        trimmed.extend_from_slice(&trimmer.flush());
+        assert!(!trimmed.is_empty());
+        assert!(trimmed.iter().all(|x| x.is_finite()));
     }
 }
