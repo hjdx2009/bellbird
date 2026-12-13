@@ -440,6 +440,68 @@ class AccelAssetStagingTest {
             assertTrue(File(qnnDir, "${generationDirName("57:1400")}/accel_bundle_manifest.json").exists())
             assertEquals("KEEP_ME", unownedNote.readText())
             assertEquals("USER_ROOT_DO_NOT_DELETE", userSameName.readText())
+
+            // 7. Single-column legacy migration rejected because an extra user file exists inside
+            //    `prev.genDir` (AND when a managed file's SHA-256 differs): quarantine MUST preserve
+            //    that directory AND its user file (never re-infer ownership in failClosed!), and
+            //    the next launch with the SAME stamp MUST recover into a non-colliding `gen_*` dir
+            //    and hit fast-path cache on the 3rd launch!
+            val gen57 = generationDirName("57:1400")
+            val userExtraInsideGen57 = File(qnnDir, "$gen57/user_extra.txt").apply {
+                writeText("DO_NOT_DELETE_ON_MIGRATION_REJECT")
+            }
+            File(qnnDir, ".accel_owned_gens").writeText("$gen57\n")
+            val rejectMig = syncAccelAssets(
+                cacheDir = cache,
+                currentStamp = "57:1400",
+                backendAssets = mapOf("qnn" to listOf("accel_bundle_manifest.json")),
+                expectedLength = { _, _ -> 2L },
+                copyAsset = { _, _, tmp -> tmp.writeText("{}") },
+            )
+            assertFalse("single-col migration with extra user file must fail closed", rejectMig)
+            assertEquals(
+                "user file inside rejected gen57 MUST survive quarantine + failClosed!",
+                "DO_NOT_DELETE_ON_MIGRATION_REJECT",
+                userExtraInsideGen57.readText(),
+            )
+            assertFalse(
+                "top-level manifest must be revoked after quarantine",
+                File(cache, ".accel_staged_manifest").exists(),
+            )
+
+            // Launch 2 with the SAME stamp `57:1400` while orphan `gen57` still exists on disk:
+            // MUST preserve `gen57` untouched and stage cleanly into non-colliding `57:1400#1`!
+            var copyCount = 0
+            val recoverSlot = syncAccelAssets(
+                cacheDir = cache,
+                currentStamp = "57:1400",
+                backendAssets = mapOf("qnn" to listOf("accel_bundle_manifest.json")),
+                expectedLength = { _, _ -> 2L },
+                copyAsset = { _, _, tmp ->
+                    copyCount += 1
+                    tmp.writeText("{}")
+                },
+            )
+            assertTrue("launch 2 with same stamp & existing orphan dir must recover cleanly", recoverSlot)
+            assertEquals(1, copyCount)
+            val gen57Alt = generationDirName("57:1400#1")
+            assertTrue(File(qnnDir, "$gen57Alt/accel_bundle_manifest.json").exists())
+            assertEquals("DO_NOT_DELETE_ON_MIGRATION_REJECT", userExtraInsideGen57.readText())
+
+            // Launch 3 with the SAME stamp `57:1400`: MUST hit fast-path cache (0 copies) while
+            // keeping orphan `gen57` & its user file completely intact!
+            val cacheHit = syncAccelAssets(
+                cacheDir = cache,
+                currentStamp = "57:1400",
+                backendAssets = mapOf("qnn" to listOf("accel_bundle_manifest.json")),
+                expectedLength = { _, _ -> 2L },
+                copyAsset = { _, _, _ -> copyCount += 1 },
+            )
+            assertTrue("launch 3 must hit fast-path cache on alternate generation slot", cacheHit)
+            assertEquals(1, copyCount)
+            assertEquals("DO_NOT_DELETE_ON_MIGRATION_REJECT", userExtraInsideGen57.readText())
+            assertEquals("KEEP_ME", unownedNote.readText())
+            assertEquals("USER_ROOT_DO_NOT_DELETE", userSameName.readText())
         } finally {
             cache.deleteRecursively()
         }
