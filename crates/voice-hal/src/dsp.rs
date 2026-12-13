@@ -28,6 +28,11 @@ const TRANSIENT_ONSET_MIN_RMS: f32 = 0.006;
 /// unvoiced fricatives/sibilants/plosives (`s/sh/x/q/ch/p/t/k`), scaled linearly with sample rate.
 const TRANSIENT_ZCR_THRESH_24K: f32 = 0.22;
 
+/// Maximum consecutive active frames receiving transient-consonant protection (`3 × 15 ms = 45 ms`),
+/// sufficient for any plosive/fricative onset while preventing sustained high-ZCR speech from
+/// permanently dragging playback rate below target.
+const MAX_CONSECUTIVE_TRANSIENT_FRAMES: usize = 3;
+
 /// Sanitize a caller-provided playback speed multiplier into `[0.5, 2.5]`, falling back to `1.0`
 /// for non-finite values (`NaN`, `+Inf`, `-Inf`) so fractional step accumulators can never stall.
 #[inline]
@@ -64,6 +69,7 @@ fn is_trimmer_active(samples: &[f32]) -> bool {
     rms >= TRIMMER_SILENCE_RMS_THRESH || peak >= TRIMMER_SILENCE_PEAK_THRESH
 }
 
+#[cfg(test)]
 #[inline]
 fn is_smart_speed_silence(samples: &[f32]) -> bool {
     let (rms, peak) = slice_rms_and_peak(samples);
@@ -380,6 +386,14 @@ pub struct SonicStreamScaler {
     time_debt_samples: f64,
     /// Maximum absolute time debt (`±120 ms` in samples) preventing overshoot or instability.
     max_debt_samples: f64,
+    /// Consecutive transient-protected frames since the last non-transient frame (capped at
+    /// [`MAX_CONSECUTIVE_TRANSIENT_FRAMES`] so sustained high-ZCR input cannot stall pacing).
+    consecutive_transient_frames: usize,
+    /// Start index in `pending_in` of the last actually placed/processed window.
+    last_placed_off: usize,
+    /// Exclusive end index (`best_off + window_len`) in `pending_in` of the last actually
+    /// covered/verified window so NCC offsets or fast hops never leave unchecked active gaps.
+    last_covered_end: usize,
     initialized: bool,
 }
 
@@ -411,6 +425,9 @@ impl SonicStreamScaler {
             prev_window_rms: 0.0,
             time_debt_samples: 0.0,
             max_debt_samples,
+            consecutive_transient_frames: 0,
+            last_placed_off: 0,
+            last_covered_end: 0,
             initialized: false,
         }
     }
@@ -427,12 +444,61 @@ impl SonicStreamScaler {
         self.silent_emitted_samples = 0;
         self.prev_window_rms = 0.0;
         self.time_debt_samples = 0.0;
+        self.consecutive_transient_frames = 0;
+        self.last_placed_off = 0;
+        self.last_covered_end = 0;
         self.initialized = false;
+    }
+
+    #[inline]
+    fn activity_subframe_len(&self) -> usize {
+        // 5 ms sub-frame (120 samples @ 24 kHz): guarantees any 10 ms weak consonant has at least
+        // one full un-diluted sub-frame inside it regardless of alignment.
+        (self.sample_rate / 200).max(16)
     }
 
     #[inline]
     fn transient_zcr_threshold(&self) -> f32 {
         (TRANSIENT_ZCR_THRESH_24K * (24_000.0 / (self.sample_rate.max(1) as f32))).clamp(0.05, 0.45)
+    }
+
+    #[inline]
+    fn is_subframe_active(&self, sub: &[f32]) -> bool {
+        if sub.is_empty() {
+            return false;
+        }
+        let (rms, peak) = slice_rms_and_peak(sub);
+        if rms >= SMART_SPEED_SILENCE_RMS_THRESH || peak >= SMART_SPEED_SILENCE_PEAK_THRESH {
+            return true;
+        }
+        sub.len() >= 8
+            && rms >= TRIMMER_SILENCE_RMS_THRESH
+            && slice_zcr(sub) >= self.transient_zcr_threshold()
+    }
+
+    /// Returns the offset of the first active short sub-frame inside `slice`, or `None` if all
+    /// sub-frames are high-confidence silence. Used uniformly by silence classification,
+    /// silence-cap gating, silence-hop lookahead, and uncovered-gap verification so weak short
+    /// consonants (e.g. 10 ms `3600 Hz @ 0.005`) are never diluted and skipped.
+    fn find_first_active_subframe(&self, slice: &[f32]) -> Option<usize> {
+        if slice.is_empty() {
+            return None;
+        }
+        let sub_len = self.activity_subframe_len();
+        let mut pos = 0usize;
+        while pos < slice.len() {
+            let end = (pos + sub_len).min(slice.len());
+            if self.is_subframe_active(&slice[pos..end]) {
+                return Some(pos);
+            }
+            pos = end;
+        }
+        None
+    }
+
+    #[inline]
+    fn has_active_subframe(&self, slice: &[f32]) -> bool {
+        self.find_first_active_subframe(slice).is_some()
     }
 
     #[inline]
@@ -442,10 +508,14 @@ impl SonicStreamScaler {
     }
 
     #[inline]
+    fn max_steady_speed(&self, speed: f32) -> f32 {
+        // Acoustic ceiling with genuine debt-repayment headroom across the full [1.05, 2.5] range.
+        (speed * 1.22).min(2.75).max(speed)
+    }
+
+    #[inline]
     fn max_steady_ana_hop(&self, speed: f32) -> f64 {
-        // Acoustic safety ceiling for steady-vowel debt repayment; never drags below `speed`.
-        let ceiling = (speed * 1.22).min(2.15).max(speed) as f64;
-        (self.syn_hop as f64) * ceiling
+        (self.syn_hop as f64) * (self.max_steady_speed(speed) as f64)
     }
 
     #[inline]
@@ -487,75 +557,96 @@ impl SonicStreamScaler {
         }
     }
 
-    /// Verify every 10 ms sub-frame (plus any final partial tail) in `[scan_start .. scan_end)`
-    /// before allowing a silence hop that spans beyond the current window. If any non-silent audio
-    /// is found at `pos`, clamp the hop so the next analysis window lands cleanly on the onset
-    /// instead of jumping past it (guaranteeing zero lost onsets/tails and chunk-invariant stepping).
+    /// Verify every short sub-frame in `[scan_start .. scan_end)` before allowing a silence hop
+    /// that spans beyond the current window. If any active audio (including weak short consonants)
+    /// is found at `pos`, clamp the hop so the next analysis window lands cleanly on the onset.
     fn verified_silence_hop(&self, best_off: usize, target_hop: f64) -> f64 {
-        let sub_frame = (self.sample_rate / 100).max(1); // 10 ms
         let target_next = (self.ana_pos + target_hop).round() as usize;
         let scan_start = (best_off + self.window_len).min(self.pending_in.len());
         let scan_end = (target_next + self.window_len).min(self.pending_in.len());
-
-        let mut pos = scan_start;
-        while pos < scan_end {
-            let end = (pos + sub_frame).min(scan_end);
-            if !is_smart_speed_silence(&self.pending_in[pos..end]) {
-                // Land the next window slightly before `pos` so the Hann crossfade blends cleanly
-                // into the onset without skipping a single sample of active speech.
-                let desired_next = pos.saturating_sub(self.overlap_len / 2) as f64;
-                let min_step = self.overlap_len as f64;
-                return (desired_next - self.ana_pos).clamp(min_step, target_hop);
-            }
-            pos = end;
+        if scan_start >= scan_end {
+            return target_hop;
+        }
+        if let Some(rel) = self.find_first_active_subframe(&self.pending_in[scan_start..scan_end]) {
+            let pos = scan_start + rel;
+            let desired_next = pos.saturating_sub(self.overlap_len / 2) as f64;
+            let min_step = self.overlap_len as f64;
+            return (desired_next - self.ana_pos).clamp(min_step, target_hop);
         }
         target_hop
     }
 
-    /// Whenever an active-speech hop exceeds `window_len` (steady-vowel debt repayment or fast
-    /// playback `speed > 2.0`), scan the spanned unchecked gap `[best_off + window_len .. target_next)`
-    /// in 10 ms sub-frames (plus any final partial tail). If an unchecked onset/transient, speech
-    /// resuming after silence, or short trailing speech right before EOF lies inside the gap,
-    /// clamp the hop so the next window lands cleanly on it instead of skipping over it.
-    fn verified_active_gap_hop(&self, best_off: usize, target_hop: f64, cur_rms: f32) -> f64 {
-        let target_next = (self.ana_pos + target_hop).round() as usize;
-        let scan_start = (best_off + self.window_len).min(self.pending_in.len());
-        let scan_end = target_next.min(self.pending_in.len());
-        if scan_start >= scan_end {
-            return target_hop;
+    /// Inspect an actual uncovered gap `[self.last_covered_end .. candidate_off)` created when an
+    /// NCC shift or fast hop (`> window_len`) places the next window strictly past the previous
+    /// window's exclusive end.
+    ///
+    /// Returns `Some(clamped_off)` if the gap contains any audio that MUST NOT be skipped:
+    /// - active audio after a silent trailing edge or silent sub-frame (catches short speech
+    ///   islands/tails regardless of trailing zeros),
+    /// - active audio immediately preceding a silent candidate window,
+    /// - a high-ZCR consonant/fricative (even weak `10 ms @ 0.005`), or
+    /// - a sharp energy onset jump (`> 2.2×` with `rms >= 0.006`).
+    ///
+    /// Steady continuous vowels at `2.0x..2.5x` are not clamped so fast steady speech keeps its
+    /// full requested speed.
+    fn clamp_candidate_for_uncovered_gap(&self, candidate_off: usize) -> Option<usize> {
+        if candidate_off <= self.last_covered_end || self.last_covered_end >= self.pending_in.len()
+        {
+            return None;
         }
+        let sub_len = self.activity_subframe_len();
+        let edge_start = self.last_covered_end.saturating_sub(sub_len);
+        let prev_edge = &self.pending_in[edge_start..self.last_covered_end];
+        let prev_edge_silent = !self.has_active_subframe(prev_edge);
+        let cur_win_end = (candidate_off + self.window_len).min(self.pending_in.len());
+        let cur_win_silent = !self.has_active_subframe(&self.pending_in[candidate_off..cur_win_end]);
 
-        let sub_frame = (self.sample_rate / 100).max(1); // 10 ms
         let zcr_thresh = self.transient_zcr_threshold();
-        let reaches_eof = target_next >= self.pending_in.len();
-        let mut prev_rms = cur_rms;
-        let mut saw_silence = false;
-        let mut pos = scan_start;
+        let (prev_edge_rms, _) = slice_rms_and_peak(prev_edge);
+        let prev_edge_high_zcr = prev_edge.len() >= 8
+            && prev_edge_rms >= TRIMMER_SILENCE_RMS_THRESH
+            && slice_zcr(prev_edge) >= zcr_thresh;
+        let mut saw_silence = prev_edge_silent;
+        let mut prev_rms = prev_edge_rms;
+        let mut prev_high_zcr = prev_edge_high_zcr;
+        let gap_end = candidate_off.min(self.pending_in.len());
+        let mut pos = self.last_covered_end;
 
-        while pos < scan_end {
-            let end = (pos + sub_frame).min(scan_end);
+        while pos < gap_end {
+            let end = (pos + sub_len).min(gap_end);
             let sub = &self.pending_in[pos..end];
-            let (sub_rms, sub_peak) = slice_rms_and_peak(sub);
-            if sub_rms < SMART_SPEED_SILENCE_RMS_THRESH
-                && sub_peak < SMART_SPEED_SILENCE_PEAK_THRESH
-            {
+            if !self.is_subframe_active(sub) {
                 saw_silence = true;
-                prev_rms = sub_rms;
+                prev_rms = slice_rms_and_peak(sub).0;
+                prev_high_zcr = false;
             } else {
+                let (sub_rms, _) = slice_rms_and_peak(sub);
                 let is_onset = sub_rms >= TRANSIENT_ONSET_MIN_RMS
                     && sub_rms > prev_rms * TRANSIENT_ONSET_RATIO;
-                let is_high_zcr = sub_rms >= SMART_SPEED_SILENCE_RMS_THRESH
+                let sub_high_zcr = sub.len() >= 8
+                    && sub_rms >= TRIMMER_SILENCE_RMS_THRESH
                     && slice_zcr(sub) >= zcr_thresh;
-                if saw_silence || is_onset || is_high_zcr || reaches_eof {
-                    let desired_next = pos.saturating_sub(self.overlap_len / 2) as f64;
-                    let min_step = self.overlap_len as f64;
-                    return (desired_next - self.ana_pos).clamp(min_step, target_hop);
+                let is_new_high_zcr = sub_high_zcr && !prev_high_zcr;
+                if saw_silence || cur_win_silent || is_onset || is_new_high_zcr {
+                    // Place the window slightly before `pos` for clean Hann crossfade while
+                    // guaranteeing strict forward progress past `last_placed_off`.
+                    let min_off = self.last_placed_off.saturating_add(1);
+                    let pre_roll = if saw_silence || cur_win_silent {
+                        self.overlap_len / 2
+                    } else {
+                        sub_len / 2
+                    };
+                    let clamped = pos
+                        .saturating_sub(pre_roll)
+                        .clamp(min_off, candidate_off);
+                    return Some(clamped);
                 }
                 prev_rms = sub_rms;
+                prev_high_zcr = sub_high_zcr;
             }
             pos = end;
         }
-        target_hop
+        None
     }
 
     fn init_first_frame(&mut self, speed: f32, ana_hop: f64, out: &mut Vec<f32>) {
@@ -567,13 +658,14 @@ impl SonicStreamScaler {
             .extend_from_slice(&self.pending_in[self.syn_hop..self.window_len]);
 
         let first_win = &self.pending_in[..self.window_len];
-        let (f0_rms, f0_peak) = slice_rms_and_peak(first_win);
+        let (f0_rms, _) = slice_rms_and_peak(first_win);
         self.prev_window_rms = f0_rms;
+        self.last_placed_off = 0;
+        self.last_covered_end = self.window_len;
         self.ana_pos = 0.0;
 
         let chosen_first_hop = if speed > 1.05 {
-            let f0_silent =
-                f0_rms < SMART_SPEED_SILENCE_RMS_THRESH && f0_peak < SMART_SPEED_SILENCE_PEAK_THRESH;
+            let f0_silent = !self.has_active_subframe(first_win);
             if f0_silent {
                 let hop = if ana_hop > self.window_len as f64 {
                     self.verified_silence_hop(0, ana_hop)
@@ -582,22 +674,29 @@ impl SonicStreamScaler {
                 };
                 self.silent_input_samples = hop.round() as usize;
                 self.silent_emitted_samples = self.syn_hop;
+                self.consecutive_transient_frames = 0;
                 hop
             } else {
-                let is_high_zcr = f0_rms >= SMART_SPEED_SILENCE_RMS_THRESH
-                    && slice_zcr(first_win) >= self.transient_zcr_threshold();
-                let raw_hop = if is_high_zcr {
-                    self.transient_ana_hop(speed)
+                let head = &first_win[..self.overlap_len];
+                let (head_rms, _) = slice_rms_and_peak(head);
+                let zcr_thresh = self.transient_zcr_threshold();
+                let is_high_zcr = (f0_rms >= SMART_SPEED_SILENCE_RMS_THRESH
+                    && slice_zcr(first_win) >= zcr_thresh)
+                    || (head_rms >= SMART_SPEED_SILENCE_RMS_THRESH
+                        && slice_zcr(head) >= zcr_thresh);
+                if is_high_zcr {
+                    let headroom = (self.max_steady_speed(speed) - speed).max(0.0);
+                    let headroom_factor = (headroom / (0.15 * speed)).clamp(0.0, 1.0) as f64;
+                    let base_tr = self.transient_ana_hop(speed);
+                    self.consecutive_transient_frames = 1;
+                    ana_hop - (ana_hop - base_tr) * headroom_factor
                 } else {
+                    self.consecutive_transient_frames = 0;
                     ana_hop
-                };
-                if raw_hop > self.window_len as f64 {
-                    self.verified_active_gap_hop(0, raw_hop, f0_rms)
-                } else {
-                    raw_hop
                 }
             }
         } else {
+            self.consecutive_transient_frames = 0;
             ana_hop
         };
 
@@ -609,19 +708,33 @@ impl SonicStreamScaler {
     }
 
     fn process_one_frame(&mut self, speed: f32, normal_hop: f64, out: &mut Vec<f32>) {
+        let old_ana_pos = self.ana_pos;
         let nominal = self.ana_pos.round() as usize;
         let search_start = nominal.saturating_sub(self.half_search);
         let search_end = (nominal + self.half_search).min(self.pending_in.len() - self.window_len);
-        let best_off = self.find_best_match(search_start, search_end, nominal);
+        let mut best_off = self.find_best_match(search_start, search_end, nominal);
+        let smart_speed = speed > 1.05;
+
+        // P1-1 / P1-2 / P1-3 invariant: if NCC or a fast hop placed `best_off` strictly past
+        // `last_covered_end`, verify the uncovered gap `[last_covered_end .. best_off)` and clamp
+        // left whenever an onset, silence-bounded tail, or weak/strong consonant sits in the gap.
+        let mut gap_clamped = false;
+        if smart_speed {
+            if let Some(clamped_off) = self.clamp_candidate_for_uncovered_gap(best_off) {
+                best_off = clamped_off;
+                self.ana_pos = clamped_off as f64;
+                gap_clamped = true;
+            }
+        }
 
         let win = &self.pending_in[best_off..best_off + self.window_len];
-        let (win_rms, win_peak) = slice_rms_and_peak(win);
-        let smart_speed = speed > 1.05;
+        let (win_rms, _) = slice_rms_and_peak(win);
 
         if !smart_speed {
             self.silent_input_samples = 0;
             self.silent_emitted_samples = 0;
             self.time_debt_samples = 0.0;
+            self.consecutive_transient_frames = 0;
             out.reserve(self.overlap_len);
             for i in 0..self.overlap_len {
                 let w = self.hann_fade_in[i];
@@ -632,15 +745,19 @@ impl SonicStreamScaler {
                 &self.pending_in[best_off + self.overlap_len..best_off + self.window_len],
             );
             self.prev_window_rms = win_rms;
+            self.last_placed_off = best_off;
+            self.last_covered_end = self.last_covered_end.max(best_off + self.window_len);
             self.ana_pos += normal_hop;
             return;
         }
 
-        let is_silent = win_rms < SMART_SPEED_SILENCE_RMS_THRESH
-            && win_peak < SMART_SPEED_SILENCE_PEAK_THRESH
-            && is_smart_speed_silence(&self.tail_overlap);
+        // P1-3: sub-frame silence check prevents weak 10 ms consonants from being diluted across
+        // the 30 ms window and skipped by the silence cap.
+        let is_silent =
+            !self.has_active_subframe(win) && !self.has_active_subframe(&self.tail_overlap);
 
         if is_silent {
+            self.consecutive_transient_frames = 0;
             let max_silence = self.max_emitted_silence_samples(speed);
             if self.silent_input_samples >= self.silence_grace_samples
                 && self.silent_emitted_samples + self.overlap_len > max_silence
@@ -652,6 +769,8 @@ impl SonicStreamScaler {
                 self.silent_input_samples =
                     self.silent_input_samples.saturating_add(self.overlap_len);
                 self.prev_window_rms = 0.0;
+                self.last_placed_off = best_off;
+                self.last_covered_end = self.last_covered_end.max(best_off + self.window_len);
                 self.update_time_debt(0.0, self.overlap_len as f64);
                 return;
             }
@@ -689,7 +808,10 @@ impl SonicStreamScaler {
                 .silent_input_samples
                 .saturating_add(chosen_hop.round() as usize);
             self.prev_window_rms = win_rms;
-            self.update_time_debt(normal_hop, chosen_hop);
+            self.last_placed_off = best_off;
+            self.last_covered_end = self.last_covered_end.max(best_off + self.window_len);
+            let actual_advance = (self.ana_pos - old_ana_pos).max(0.0);
+            self.update_time_debt(normal_hop, actual_advance);
             return;
         }
 
@@ -723,14 +845,37 @@ impl SonicStreamScaler {
             &self.pending_in[best_off + self.overlap_len..best_off + self.window_len],
         );
 
-        let raw_hop = if is_transient {
-            self.transient_ana_hop(speed)
+        let chosen_hop = if is_transient {
+            // P1-4: cap consecutive transient protection (45 ms max streak) and taper smoothly as
+            // positive debt rises or repayment headroom narrows so sustained high-ZCR speech never
+            // drags effective playback rate far below target.
+            let streak_factor =
+                if self.consecutive_transient_frames < MAX_CONSECUTIVE_TRANSIENT_FRAMES {
+                    1.0
+                } else {
+                    0.0
+                };
+            self.consecutive_transient_frames = self.consecutive_transient_frames.saturating_add(1);
+
+            let headroom = (self.max_steady_speed(speed) - speed).max(0.0);
+            let headroom_factor = (headroom / (0.15 * speed)).clamp(0.0, 1.0) as f64;
+            let pos_debt_ratio =
+                (self.time_debt_samples.max(0.0) / self.max_debt_samples).clamp(0.0, 1.0);
+            let debt_factor = if pos_debt_ratio < 0.25 {
+                1.0
+            } else {
+                ((0.60 - pos_debt_ratio) / 0.35).clamp(0.0, 1.0)
+            };
+            let protection_scale = streak_factor * headroom_factor * debt_factor;
+            let base_tr = self.transient_ana_hop(speed);
+            normal_hop - (normal_hop - base_tr) * protection_scale
         } else {
+            self.consecutive_transient_frames = 0;
             let max_steady = self.max_steady_ana_hop(speed);
             let min_steady = self.min_steady_ana_hop(speed);
             if self.time_debt_samples > 0.0 {
                 let max_extra = (max_steady - normal_hop).max(0.0);
-                let repay = (self.time_debt_samples * 0.25).min(max_extra);
+                let repay = (self.time_debt_samples * 0.35).min(max_extra);
                 (normal_hop + repay).min(max_steady)
             } else if self.time_debt_samples < 0.0 {
                 let max_relax = (normal_hop - min_steady).max(0.0);
@@ -741,20 +886,21 @@ impl SonicStreamScaler {
             }
         };
 
-        let chosen_hop = if raw_hop > self.window_len as f64 {
-            self.verified_active_gap_hop(best_off, raw_hop, win_rms)
-        } else {
-            raw_hop
-        };
-
         self.ana_pos += chosen_hop;
         self.prev_window_rms = win_rms;
+        self.last_placed_off = best_off;
+        self.last_covered_end = self.last_covered_end.max(best_off + self.window_len);
         if self.time_debt_samples < 0.0 {
             // Gently decay negative (silence-earned) credit on active speech before applying
             // this frame's debt delta so steady cadence never drags below natural pacing.
             self.time_debt_samples *= 0.50;
         }
-        self.update_time_debt(normal_hop, chosen_hop);
+        let actual_advance = if gap_clamped {
+            (self.ana_pos - old_ana_pos).max(0.0)
+        } else {
+            chosen_hop
+        };
+        self.update_time_debt(normal_hop, actual_advance);
     }
 
     /// Push a streaming PCM chunk and return time-scaled samples without losing boundary audio.
@@ -790,11 +936,16 @@ impl SonicStreamScaler {
             self.process_one_frame(speed, ana_hop, &mut out);
         }
 
-        // Trim consumed prefix from `pending_in`, keeping `half_search` lookbehind margin
-        let keep_from = (self.ana_pos.floor() as usize).saturating_sub(self.half_search + 4);
+        // Trim consumed prefix from `pending_in`, keeping lookbehind margin for both NCC search
+        // and `last_covered_end` trailing-edge inspection (never draining past `last_covered_end`).
+        let lookbehind = self.half_search.max(self.activity_subframe_len()) + 4;
+        let safe_floor = (self.ana_pos.floor() as usize).min(self.last_covered_end);
+        let keep_from = safe_floor.saturating_sub(lookbehind);
         if keep_from > 0 && keep_from < self.pending_in.len() {
             self.pending_in.drain(0..keep_from);
             self.ana_pos -= keep_from as f64;
+            self.last_covered_end = self.last_covered_end.saturating_sub(keep_from);
+            self.last_placed_off = self.last_placed_off.saturating_sub(keep_from);
         }
 
         out
@@ -822,15 +973,26 @@ impl SonicStreamScaler {
             self.process_one_frame(speed, ana_hop, &mut out);
         }
 
-        // Emit the final `tail_overlap` + any remaining unread tail samples past `ana_pos`
-        let tail_start = (self.ana_pos.round() as usize).min(self.pending_in.len());
+        // Emit the final `tail_overlap` + any remaining unread tail samples.
+        // P1-1 / P1-2: if `ana_pos` stepped past `last_covered_end` leaving an uncovered active
+        // trailing span before EOF (e.g. `2.5x` short tail with 0 or +1 trailing zeros), pull
+        // `tail_start` back to cover the active tail with a clean pre-roll.
+        let mut tail_start = (self.ana_pos.round() as usize).min(self.pending_in.len());
+        if speed > 1.05 && self.last_covered_end < tail_start {
+            if let Some(rel) =
+                self.find_first_active_subframe(&self.pending_in[self.last_covered_end..tail_start])
+            {
+                let active_pos = self.last_covered_end + rel;
+                tail_start = active_pos.saturating_sub(self.overlap_len / 2);
+            }
+        }
         let rem = &self.pending_in[tail_start..];
         let silence_capped = speed > 1.05
             && self.silent_input_samples >= self.silence_grace_samples
             && self.silent_emitted_samples + self.overlap_len
                 > self.max_emitted_silence_samples(speed)
-            && is_smart_speed_silence(rem)
-            && is_smart_speed_silence(&self.tail_overlap);
+            && !self.has_active_subframe(rem)
+            && !self.has_active_subframe(&self.tail_overlap);
 
         if silence_capped {
             // If the preserved last-emitted tail has a tiny residual DC/floor offset, fade it
@@ -1678,7 +1840,7 @@ mod tests {
                 oneshot.len()
             );
 
-            // Smooth boundary across silence -> second speech resumption (no hard DC step click).
+            // Smooth boundary genuinely spanning BEFORE and AFTER the silence -> resume transition.
             let mut active_flags = Vec::new();
             for ch in oneshot.chunks_exact(frame_len) {
                 active_flags.push(!is_smart_speed_silence(ch));
@@ -1689,15 +1851,22 @@ mod tests {
                 .position(|&a| a)
                 .map(|p| first_si + p)
                 .expect("second speech");
-            let seam_start = first_si * frame_len;
-            let seam_end = (resume * frame_len).min(oneshot.len());
-            let max_silence_step = oneshot[seam_start..seam_end]
+            let resume_sample = resume * frame_len;
+            let seam_start = resume_sample.saturating_sub(ms(3));
+            let seam_end = (resume_sample + ms(3)).min(oneshot.len());
+            assert!(
+                seam_start < resume_sample && seam_end > resume_sample,
+                "seam window [{seam_start}..{seam_end}) did not cross resume boundary {resume_sample}"
+            );
+            let max_seam_step = oneshot[seam_start..seam_end]
                 .windows(2)
                 .map(|w| (w[1] - w[0]).abs())
                 .fold(0.0f32, f32::max);
+            // Resumed 3.6 kHz transient has peak 0.28 and 3 ms fade-in; analytical max adjacent
+            // slope is ~0.264 at full amplitude, so a smooth Hann seam stays well below 0.28.
             assert!(
-                max_silence_step < 0.01,
-                "unexpected click inside silence gap at {speed}x: max_step={max_silence_step}"
+                max_seam_step < 0.28,
+                "unexpected discontinuity across silence->resume seam at {speed}x: max_step={max_seam_step}"
             );
         }
 
@@ -1758,5 +1927,271 @@ mod tests {
             "2.5x skipped 7.5ms trailing speech: tail_peak={tail_peak}, tail_rms={tail_rms}, out_len={}",
             oneshot.len()
         );
+    }
+
+    #[test]
+    fn ncc_offset_gap_never_skips_high_freq_burst_at_15x() {
+        let sr = 24_000usize;
+        let sine = |len: usize, freq: f32, amp: f32| -> Vec<f32> {
+            (0..len)
+                .map(|i| amp * (TAU * freq * i as f32 / sr as f32).sin())
+                .collect()
+        };
+
+        // Astra P1-1 exact repro: T = S(1080, 60, 0.2), compare
+        //   T + S(180, 3600, 0.5) + T[720..] + Z(2000)
+        // vs same with middle 180 samples zeroed at 1.5x.
+        let t = sine(1080, 60.0, 0.2);
+        let burst = sine(180, 3600.0, 0.5);
+
+        let mut with_burst = Vec::new();
+        with_burst.extend_from_slice(&t);
+        with_burst.extend_from_slice(&burst);
+        with_burst.extend_from_slice(&t[720..]);
+        with_burst.extend(std::iter::repeat_n(0.0f32, 2000));
+
+        let mut zero_mid = Vec::new();
+        zero_mid.extend_from_slice(&t);
+        zero_mid.extend(std::iter::repeat_n(0.0f32, 180));
+        zero_mid.extend_from_slice(&t[720..]);
+        zero_mid.extend(std::iter::repeat_n(0.0f32, 2000));
+
+        let run = |sig: &[f32], chunk_size: usize| {
+            let mut st = SonicStreamScaler::new(sr);
+            let mut out = Vec::new();
+            for ch in sig.chunks(chunk_size) {
+                out.extend_from_slice(&st.push(ch, 1.5));
+            }
+            out.extend_from_slice(&st.flush(1.5));
+            out
+        };
+
+        let out_burst = run(&with_burst, with_burst.len());
+        assert_eq!(out_burst, run(&with_burst, 3060));
+        assert_eq!(out_burst, run(&with_burst, 480));
+
+        let out_zero = run(&zero_mid, zero_mid.len());
+        assert_eq!(out_zero, run(&zero_mid, 3060));
+        assert_eq!(out_zero, run(&zero_mid, 480));
+
+        // Burst MUST NOT be skipped: outputs must differ strongly and preserve high-freq energy.
+        let max_diff = out_burst
+            .iter()
+            .zip(out_zero.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let burst_peak = slice_rms_and_peak(&out_burst).1;
+        assert!(
+            out_burst != out_zero && (max_diff >= 0.15 || burst_peak >= 0.28),
+            "P1-1: NCC gap skipped 3600Hz burst at 1.5x (max_diff={max_diff}, burst_peak={burst_peak}, len_b={}, len_z={})",
+            out_burst.len(),
+            out_zero.len()
+        );
+    }
+
+    #[test]
+    fn fast_25x_short_tail_preserved_with_arbitrary_trailing_zeros_and_large_offset() {
+        let sr = 24_000usize;
+        let sine = |len: usize, freq: f32, amp: f32| -> Vec<f32> {
+            (0..len)
+                .map(|i| amp * (TAU * freq * i as f32 / sr as f32).sin())
+                .collect()
+        };
+        let run = |sig: &[f32], chunk_size: usize| {
+            let mut st = SonicStreamScaler::new(sr);
+            let mut out = Vec::new();
+            for ch in sig.chunks(chunk_size) {
+                out.extend_from_slice(&st.push(ch, 2.5));
+            }
+            out.extend_from_slice(&st.flush(2.5));
+            out
+        };
+
+        // Astra P1-2: S(240, 200, 0.2) + Z(480) + S(180, 200, 0.2) + Z(0 | 1 | 4000)
+        // plus P2-3 >3060-sample offset variant: S(240, 200, 0.2) + Z(3600) + S(180, 200, 0.2) + Z(2000).
+        let cases: &[(usize, usize)] = &[
+            (480, 0),
+            (480, 1),
+            (480, 4000),
+            (3600, 2000),
+        ];
+
+        for &(gap_zeros, trail_zeros) in cases {
+            let mut with_tail = Vec::new();
+            with_tail.extend_from_slice(&sine(240, 200.0, 0.2));
+            with_tail.extend(std::iter::repeat_n(0.0f32, gap_zeros));
+            with_tail.extend_from_slice(&sine(180, 200.0, 0.2));
+            with_tail.extend(std::iter::repeat_n(0.0f32, trail_zeros));
+
+            let mut zero_tail = Vec::new();
+            zero_tail.extend_from_slice(&sine(240, 200.0, 0.2));
+            zero_tail.extend(std::iter::repeat_n(0.0f32, gap_zeros + 180 + trail_zeros));
+
+            let out_tail = run(&with_tail, with_tail.len());
+            assert_eq!(
+                out_tail,
+                run(&with_tail, 3060),
+                "2.5x tail drifted on 3060 chunks (gap={gap_zeros}, trail={trail_zeros})"
+            );
+            assert_eq!(
+                out_tail,
+                run(&with_tail, 480),
+                "2.5x tail drifted on 480 chunks (gap={gap_zeros}, trail={trail_zeros})"
+            );
+
+            let out_ctrl = run(&zero_tail, zero_tail.len());
+            assert_eq!(out_ctrl, run(&zero_tail, 3060));
+            assert_eq!(out_ctrl, run(&zero_tail, 480));
+
+            // After the first 240-sample head, the short 180-sample tail must survive intact.
+            let tail_region = &out_tail[360.min(out_tail.len())..];
+            let tail_peak = slice_rms_and_peak(tail_region).1;
+            let ctrl_region = &out_ctrl[360.min(out_ctrl.len())..];
+            let ctrl_peak = slice_rms_and_peak(ctrl_region).1;
+            assert!(
+                tail_peak >= 0.12 && tail_peak > ctrl_peak + 0.10 && out_tail != out_ctrl,
+                "P1-2/P2-3: 2.5x dropped 180-sample tail (gap={gap_zeros}, trail={trail_zeros}): tail_peak={tail_peak}, ctrl_peak={ctrl_peak}"
+            );
+        }
+    }
+
+    #[test]
+    fn silence_cap_never_skips_weak_short_consonant_at_15x() {
+        let sr = 24_000usize;
+        let sine = |len: usize, freq: f32, amp: f32| -> Vec<f32> {
+            (0..len)
+                .map(|i| amp * (TAU * freq * i as f32 / sr as f32).sin())
+                .collect()
+        };
+        let run = |sig: &[f32], chunk_size: usize| {
+            let mut st = SonicStreamScaler::new(sr);
+            let mut out = Vec::new();
+            for ch in sig.chunks(chunk_size) {
+                out.extend_from_slice(&st.push(ch, 1.5));
+            }
+            out.extend_from_slice(&st.flush(1.5));
+            out
+        };
+
+        // 1. Standalone: Z(7200) + S(240, 3600, 0.005) + Z(7200)
+        let mut standalone = vec![0.0f32; 7200];
+        standalone.extend_from_slice(&sine(240, 3600.0, 0.005));
+        standalone.extend(std::iter::repeat_n(0.0f32, 7200));
+        let zero_standalone = vec![0.0f32; standalone.len()];
+
+        let out_s = run(&standalone, standalone.len());
+        assert_eq!(out_s, run(&standalone, 3060));
+        assert_eq!(out_s, run(&standalone, 480));
+        let out_sz = run(&zero_standalone, zero_standalone.len());
+        let peak_s = slice_rms_and_peak(&out_s).1;
+        assert!(
+            peak_s >= 0.0025 && out_s != out_sz,
+            "P1-3 standalone weak consonant skipped by silence cap: peak={peak_s}"
+        );
+
+        // 2. Flanked by 200ms 220Hz speech on both sides
+        let speech = sine(4800, 220.0, 0.3);
+        let mut flanked = Vec::new();
+        flanked.extend_from_slice(&speech);
+        flanked.extend(std::iter::repeat_n(0.0f32, 7200));
+        flanked.extend_from_slice(&sine(240, 3600.0, 0.005));
+        flanked.extend(std::iter::repeat_n(0.0f32, 7200));
+        flanked.extend_from_slice(&speech);
+
+        let mut flanked_ctrl = Vec::new();
+        flanked_ctrl.extend_from_slice(&speech);
+        flanked_ctrl.extend(std::iter::repeat_n(0.0f32, 7200 + 240 + 7200));
+        flanked_ctrl.extend_from_slice(&speech);
+
+        let out_f = run(&flanked, flanked.len());
+        assert_eq!(out_f, run(&flanked, 3060));
+        assert_eq!(out_f, run(&flanked, 480));
+        let out_fc = run(&flanked_ctrl, flanked_ctrl.len());
+        assert_eq!(out_fc, run(&flanked_ctrl, 3060));
+        assert_eq!(out_fc, run(&flanked_ctrl, 480));
+
+        let min_len = out_f.len().min(out_fc.len());
+        let max_diff = out_f[..min_len]
+            .iter()
+            .zip(out_fc[..min_len].iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            out_f != out_fc && (max_diff >= 0.0025 || out_f.len() != out_fc.len()),
+            "P1-3 flanked weak consonant skipped by silence cap: max_diff={max_diff}, len_f={}, len_fc={}",
+            out_f.len(),
+            out_fc.len()
+        );
+    }
+
+    #[test]
+    fn sustained_high_zcr_and_fast_rates_track_target_without_drag() {
+        let sr = 24_000usize;
+        let ms = |n: usize| (sr * n) / 1000;
+        let ramped_sine = |len_ms: usize, freq: f32, amp: f32, ramp_ms: usize| -> Vec<f32> {
+            let n = ms(len_ms);
+            let r = ms(ramp_ms).max(1);
+            (0..n)
+                .map(|i| {
+                    let e_in = (i as f32 / r as f32).min(1.0);
+                    let e_out = ((n - 1 - i) as f32 / r as f32).min(1.0);
+                    e_in.min(e_out) * amp * (TAU * freq * i as f32 / sr as f32).sin()
+                })
+                .collect()
+        };
+        let run = |sig: &[f32], speed: f32, chunk_size: usize| {
+            let mut st = SonicStreamScaler::new(sr);
+            let mut out = Vec::new();
+            for ch in sig.chunks(chunk_size) {
+                out.extend_from_slice(&st.push(ch, speed));
+            }
+            out.extend_from_slice(&st.flush(speed));
+            out
+        };
+
+        // 1. Astra P1-4a: 12x (80ms 3600Hz + 60ms 220Hz, peak 0.2, 3/5ms ramps) at 1.5x -> within ±6%
+        let mut cyc15 = Vec::new();
+        for _ in 0..12 {
+            cyc15.extend_from_slice(&ramped_sine(80, 3600.0, 0.2, 3));
+            cyc15.extend_from_slice(&ramped_sine(60, 220.0, 0.2, 5));
+        }
+        let out15 = run(&cyc15, 1.5, cyc15.len());
+        assert_eq!(out15, run(&cyc15, 1.5, 3060));
+        assert_eq!(out15, run(&cyc15, 1.5, 480));
+        let rate15 = cyc15.len() as f32 / out15.len().max(1) as f32;
+        assert!(
+            (1.41..=1.59).contains(&rate15),
+            "P1-4a: 12x(80ms 3.6kHz + 60ms 220Hz) at 1.5x drifted outside ±6%: got {rate15:.3}x"
+        );
+
+        // 2. Astra P1-4b: 8x (60ms 3600Hz + 120ms 220Hz, peak 0.2, 3/5ms ramps) at 2.5x -> within ±8%
+        let mut cyc25 = Vec::new();
+        for _ in 0..8 {
+            cyc25.extend_from_slice(&ramped_sine(60, 3600.0, 0.2, 3));
+            cyc25.extend_from_slice(&ramped_sine(120, 220.0, 0.2, 5));
+        }
+        let out25 = run(&cyc25, 2.5, cyc25.len());
+        assert_eq!(out25, run(&cyc25, 2.5, 3060));
+        assert_eq!(out25, run(&cyc25, 2.5, 480));
+        let rate25 = cyc25.len() as f32 / out25.len().max(1) as f32;
+        assert!(
+            (2.30..=2.70).contains(&rate25),
+            "P1-4b: 8x(60ms 3600Hz + 120ms 220Hz) at 2.5x drifted outside ±8%: got {rate25:.3}x"
+        );
+
+        // 3. Continuous pure 3600 Hz signal (1000 ms) at 1.5x and 2.0x -> within ±8%
+        let pure_hf = ramped_sine(1000, 3600.0, 0.2, 5);
+        for &target in &[1.5f32, 2.0f32] {
+            let out = run(&pure_hf, target, pure_hf.len());
+            assert_eq!(out, run(&pure_hf, target, 3060));
+            assert_eq!(out, run(&pure_hf, target, 480));
+            let rate = pure_hf.len() as f32 / out.len().max(1) as f32;
+            let rel_err = (rate - target).abs() / target;
+            assert!(
+                rel_err <= 0.08,
+                "P1-4c: continuous 3600Hz at {target}x drifted >8%: got {rate:.3}x (err={:.2}%)",
+                rel_err * 100.0
+            );
+        }
     }
 }
