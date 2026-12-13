@@ -652,67 +652,87 @@ class AccelAssetStagingTest {
     }
 
     @Test
-    fun contentAddressedStampFallsBackCleanlyOnMissingMalformedOrIncompleteManifest() {
+    fun contentAddressedStampDistinguishesLegacyNoManifestFromInvalidManifestFailClosed() {
         val fallback = "12:1700000123"
         val validSha = "b".repeat(64)
         val assets = mapOf(
             "qnn" to listOf("voxcpm2.locdit.b1.ctx.onnx", ACCEL_BUNDLE_MANIFEST_NAME),
         )
-
-        // 1. Missing manifest bytes (`null`) -> fallback
-        assertEquals(fallback, computeAccelContentStamp(assets, { null }, fallback))
-
-        // 2. Malformed JSON -> fallback
-        assertEquals(fallback, computeAccelContentStamp(assets, { "{not json".toByteArray() }, fallback))
-
-        // 3. Oversized manifest (> 256 KiB) -> fallback
-        val oversized = ByteArray(MAX_BUNDLE_MANIFEST_BYTES + 1) { ' '.code.toByte() }
-        assertEquals(fallback, computeAccelContentStamp(assets, { oversized }, fallback))
-
-        // 4. Manifest missing a listed non-manifest asset -> fallback
-        val incomplete = buildValidBundleManifestJson(
-            backend = "qnn",
-            filesBySubgraph = mapOf("other" to mapOf("other.ctx.onnx" to validSha)),
-        )
-        assertEquals(fallback, computeAccelContentStamp(assets, { incomplete }, fallback))
-
-        // 5. Invalid non-64-hex sha256 inside manifest -> fallback
-        val badShaManifest = buildValidBundleManifestJson(
-            backend = "qnn",
-            filesBySubgraph = mapOf("voxcpm2.locdit.b1" to mapOf("voxcpm2.locdit.b1.ctx.onnx" to "not_a_sha")),
-        )
-        assertEquals(fallback, computeAccelContentStamp(assets, { badShaManifest }, fallback))
-
-        // 6. Mismatched `backend_id` inside manifest -> fallback
-        val wrongBackend = buildValidBundleManifestJson(
-            backend = "vulkan",
-            filesBySubgraph = mapOf("voxcpm2.locdit.b1" to mapOf("voxcpm2.locdit.b1.ctx.onnx" to validSha)),
-        )
-        assertEquals(fallback, computeAccelContentStamp(assets, { wrongBackend }, fallback))
-
-        // 7. Backend assets omitting `accel_bundle_manifest.json` from listed files -> fallback
-        val noManifestListed = mapOf("qnn" to listOf("voxcpm2.locdit.b1.ctx.onnx"))
         val goodManifest = buildValidBundleManifestJson(
             backend = "qnn",
             filesBySubgraph = mapOf("voxcpm2.locdit.b1" to mapOf("voxcpm2.locdit.b1.ctx.onnx" to validSha)),
         )
-        assertEquals(fallback, computeAccelContentStamp(noManifestListed, { goodManifest }, fallback))
 
-        // 8. One valid backend + one invalid backend -> fallback (all-or-nothing)
-        val multiAssets = mapOf(
+        // A. Genuine LEGACY_NO_MANIFEST (manifest absent from backend asset list) -> clean fallback, NOT invalid.
+        val noManifestListed = mapOf("qnn" to listOf("voxcpm2.locdit.b1.ctx.onnx"))
+        val legacyPlan = resolveAccelContentStampAndDigests(noManifestListed, { goodManifest }, fallback)
+        assertFalse("manifestless legacy backend must not be flagged invalid", legacyPlan.hasInvalidManifest)
+        assertEquals(BackendManifestStatus.LEGACY_NO_MANIFEST, legacyPlan.backendStatuses["qnn"])
+        assertEquals(fallback, legacyPlan.stamp)
+
+        // B. Present-but-invalid manifests MUST be marked INVALID_MANIFEST (never silently downgraded to fallback!).
+        fun assertInvalidManifest(
+            desc: String,
+            backendAssets: Map<String, List<String>>,
+            reader: (String) -> ByteArray?,
+            expectedInvalidBackend: String = "qnn",
+        ) {
+            val plan = resolveAccelContentStampAndDigests(backendAssets, reader, fallback)
+            assertTrue("$desc: must set hasInvalidManifest", plan.hasInvalidManifest)
+            assertTrue("$desc: must flag $expectedInvalidBackend", expectedInvalidBackend in plan.invalidBackends)
+            assertEquals(BackendManifestStatus.INVALID_MANIFEST, plan.backendStatuses[expectedInvalidBackend])
+            assertNotEquals("$desc: must NOT silently return fallbackStamp", fallback, plan.stamp)
+            assertFalse("$desc: must NOT return content stamp", plan.stamp.startsWith("content:"))
+        }
+
+        // 1. Missing/unreadable manifest bytes (`null`) when manifest is listed
+        assertInvalidManifest("unreadable manifest", assets, { null })
+
+        // 2. Malformed JSON
+        assertInvalidManifest("malformed JSON", assets, { "{not json".toByteArray() })
+
+        // 3. Oversized manifest (> 256 KiB)
+        val oversized = ByteArray(MAX_BUNDLE_MANIFEST_BYTES + 1) { ' '.code.toByte() }
+        assertInvalidManifest("oversized manifest", assets, { oversized })
+
+        // 4. Manifest missing a listed non-manifest asset
+        val incomplete = buildValidBundleManifestJson(
+            backend = "qnn",
+            filesBySubgraph = mapOf("other" to mapOf("other.ctx.onnx" to validSha)),
+        )
+        assertInvalidManifest("missing asset declaration", assets, { incomplete })
+
+        // 5. Invalid non-64-hex sha256 inside manifest
+        val badShaManifest = buildValidBundleManifestJson(
+            backend = "qnn",
+            filesBySubgraph = mapOf("voxcpm2.locdit.b1" to mapOf("voxcpm2.locdit.b1.ctx.onnx" to "not_a_sha")),
+        )
+        assertInvalidManifest("invalid hex sha256", assets, { badShaManifest })
+
+        // 6. Mismatched `backend_id` inside manifest
+        val wrongBackend = buildValidBundleManifestJson(
+            backend = "vulkan",
+            filesBySubgraph = mapOf("voxcpm2.locdit.b1" to mapOf("voxcpm2.locdit.b1.ctx.onnx" to validSha)),
+        )
+        assertInvalidManifest("mismatched backend_id", assets, { wrongBackend })
+
+        // 7. One valid backend + one invalid backend -> fails closed while preserving valid backend status
+        val multiInvalidAssets = mapOf(
             "qnn" to listOf("voxcpm2.locdit.b1.ctx.onnx", ACCEL_BUNDLE_MANIFEST_NAME),
             "vulkan" to listOf("shader.bin", ACCEL_BUNDLE_MANIFEST_NAME),
         )
-        assertEquals(
+        val multiInvalidPlan = resolveAccelContentStampAndDigests(
+            multiInvalidAssets,
+            { b -> if (b == "qnn") goodManifest else null },
             fallback,
-            computeAccelContentStamp(
-                multiAssets,
-                { b -> if (b == "qnn") goodManifest else null },
-                fallback,
-            ),
         )
+        assertTrue(multiInvalidPlan.hasInvalidManifest)
+        assertEquals(setOf("vulkan"), multiInvalidPlan.invalidBackends)
+        assertEquals(BackendManifestStatus.VALID_MANIFEST, multiInvalidPlan.backendStatuses["qnn"])
+        assertEquals(BackendManifestStatus.INVALID_MANIFEST, multiInvalidPlan.backendStatuses["vulkan"])
+        assertTrue("valid backend digests preserved", multiInvalidPlan.expectedDigestsByBackend.containsKey("qnn"))
 
-        // 9. Exact two-way coverage: manifest declares an EXTRA file missing from backendAssets -> fallback!
+        // 8. Exact two-way coverage: manifest declares an EXTRA file missing from backendAssets
         val manifestWithExtra = buildValidBundleManifestJson(
             backend = "qnn",
             filesBySubgraph = mapOf(
@@ -722,21 +742,129 @@ class AccelAssetStagingTest {
                 ),
             ),
         )
-        assertEquals(
-            "manifest declaring missing asset must be rejected",
-            fallback,
-            computeAccelContentStamp(assets, { manifestWithExtra }, fallback),
-        )
+        assertInvalidManifest("manifest declaring missing asset", assets, { manifestWithExtra })
 
-        // 10. Exact two-way coverage: backendAssets contains an EXTRA undeclared file -> fallback!
+        // 9. Exact two-way coverage: backendAssets contains an EXTRA undeclared file
         val assetsWithStray = mapOf(
             "qnn" to listOf("voxcpm2.locdit.b1.ctx.onnx", "undeclared_stray.bin", ACCEL_BUNDLE_MANIFEST_NAME),
         )
-        assertEquals(
-            "undeclared extra asset must be rejected",
-            fallback,
-            computeAccelContentStamp(assetsWithStray, { goodManifest }, fallback),
-        )
+        assertInvalidManifest("undeclared extra asset", assetsWithStray, { goodManifest })
+    }
+
+    @Test
+    fun tamperedBundleWithUndeclaredExtraFileFailsClosedAndMixedLegacyPreservesValidBackendDigests() {
+        val cache = newTempDir("bellbird_accel_p1a_")
+        try {
+            val goodCtx = "GOOD".toByteArray()
+            val wrongCtx = "WRNG".toByteArray()
+            val extraBytes = "STRAY_EXTRA_FILE".toByteArray()
+            val validManifest = buildValidBundleManifestJson(
+                backend = "qnn",
+                filesBySubgraph = mapOf(
+                    "voxcpm2.locdit.b1" to mapOf("voxcpm2.locdit.b1.ctx.onnx" to sha256(goodCtx)),
+                ),
+            )
+
+            // Seed a prior valid generation so we also prove `.accel_staged_manifest` gets revoked on failure.
+            val cleanAssets = mapOf("qnn" to listOf("voxcpm2.locdit.b1.ctx.onnx", ACCEL_BUNDLE_MANIFEST_NAME))
+            val cleanPayloads = mapOf(
+                ("qnn" to "voxcpm2.locdit.b1.ctx.onnx") to goodCtx,
+                ("qnn" to ACCEL_BUNDLE_MANIFEST_NAME) to validManifest,
+            )
+            val cleanPlan = resolveAccelContentStampAndDigests(cleanAssets, { validManifest }, fallbackStamp = "1:100")
+            assertFalse(cleanPlan.hasInvalidManifest)
+            assertTrue(
+                syncAccelAssets(
+                    cacheDir = cache,
+                    currentStamp = cleanPlan.stamp,
+                    backendAssets = cleanAssets,
+                    expectedLength = { b, n -> cleanPayloads.getValue(b to n).size.toLong() },
+                    copyAsset = { b, n, tmp -> tmp.writeBytes(cleanPayloads.getValue(b to n)) },
+                    expectedDigests = cleanPlan.expectedDigestsByBackend,
+                    invalidManifestBackends = cleanPlan.invalidBackends,
+                ),
+            )
+            assertTrue(File(cache, ".accel_staged_manifest").isFile)
+
+            // 1. Exact Astra reproducer: manifest declares SHA(GOOD), supplied bytes are WRNG, AND
+            //    an undeclared `extra.bin` is added. MUST fail closed (sync=false), revoke top-level
+            //    manifest, publish NO generation, and route to clean `cpu_fallback`!
+            val tamperedAssets = mapOf(
+                "qnn" to listOf("voxcpm2.locdit.b1.ctx.onnx", "extra.bin", ACCEL_BUNDLE_MANIFEST_NAME),
+            )
+            val tamperedPayloads = mapOf(
+                ("qnn" to "voxcpm2.locdit.b1.ctx.onnx") to wrongCtx,
+                ("qnn" to "extra.bin") to extraBytes,
+                ("qnn" to ACCEL_BUNDLE_MANIFEST_NAME) to validManifest,
+            )
+            val tamperedPlan = resolveAccelContentStampAndDigests(tamperedAssets, { validManifest }, fallbackStamp = "2:200")
+            assertTrue("tampered bundle with extra.bin must flag invalid manifest", tamperedPlan.hasInvalidManifest)
+            val tamperedSync = syncAccelAssets(
+                cacheDir = cache,
+                currentStamp = tamperedPlan.stamp,
+                backendAssets = tamperedAssets,
+                expectedLength = { b, n -> tamperedPayloads.getValue(b to n).size.toLong() },
+                copyAsset = { _, _, _ -> throw AssertionError("invalid manifest must fail closed before copying") },
+                expectedDigests = tamperedPlan.expectedDigestsByBackend,
+                invalidManifestBackends = tamperedPlan.invalidBackends,
+            )
+            assertFalse("tampered bundle MUST fail closed (sync=false)", tamperedSync)
+            assertFalse("top-level .accel_staged_manifest MUST NOT exist", File(cache, ".accel_staged_manifest").exists())
+            val fbDir = resolveEffectiveCacheDir(cache, tamperedSync)
+            assertEquals("cpu_fallback", fbDir.name)
+            assertFalse(File(fbDir, ".accel_staged_manifest").exists())
+
+            // 2. Mixed backends: `qnn` has a VALID manifest while `vulkan` is LEGACY_NO_MANIFEST.
+            //    Overall stamp falls back to install stamp, AND `qnn`'s SHA-256 verification MUST stay active!
+            val mixedAssets = mapOf(
+                "qnn" to listOf("voxcpm2.locdit.b1.ctx.onnx", ACCEL_BUNDLE_MANIFEST_NAME),
+                "vulkan" to listOf("shader.bin"),
+            )
+            val mixedPlan = resolveAccelContentStampAndDigests(
+                mixedAssets,
+                { b -> if (b == "qnn") validManifest else null },
+                fallbackStamp = "3:300",
+            )
+            assertFalse(mixedPlan.hasInvalidManifest)
+            assertEquals("3:300", mixedPlan.stamp)
+            assertEquals(BackendManifestStatus.VALID_MANIFEST, mixedPlan.backendStatuses["qnn"])
+            assertEquals(BackendManifestStatus.LEGACY_NO_MANIFEST, mixedPlan.backendStatuses["vulkan"])
+            assertTrue("qnn digests must NOT be discarded by legacy vulkan backend", mixedPlan.expectedDigestsByBackend.containsKey("qnn"))
+
+            // Tampered `qnn` bytes under mixed plan MUST STILL fail closed!
+            val mixedTamperedPayloads = mapOf(
+                ("qnn" to "voxcpm2.locdit.b1.ctx.onnx") to wrongCtx,
+                ("qnn" to ACCEL_BUNDLE_MANIFEST_NAME) to validManifest,
+                ("vulkan" to "shader.bin") to "SPV_OK".toByteArray(),
+            )
+            val mixedTamperedOk = syncAccelAssets(
+                cacheDir = cache,
+                currentStamp = mixedPlan.stamp,
+                backendAssets = mixedAssets,
+                expectedLength = { b, n -> mixedTamperedPayloads.getValue(b to n).size.toLong() },
+                copyAsset = { b, n, tmp -> tmp.writeBytes(mixedTamperedPayloads.getValue(b to n)) },
+                expectedDigests = mixedPlan.expectedDigestsByBackend,
+                invalidManifestBackends = mixedPlan.invalidBackends,
+            )
+            assertFalse("valid backend SHA-256 check must still catch tampered bytes in mixed mode", mixedTamperedOk)
+            assertFalse(File(cache, ".accel_staged_manifest").exists())
+
+            // Valid `qnn` bytes + legacy `vulkan` succeeds cleanly!
+            val mixedGoodPayloads = mixedTamperedPayloads + mapOf(("qnn" to "voxcpm2.locdit.b1.ctx.onnx") to goodCtx)
+            val mixedGoodOk = syncAccelAssets(
+                cacheDir = cache,
+                currentStamp = mixedPlan.stamp,
+                backendAssets = mixedAssets,
+                expectedLength = { b, n -> mixedGoodPayloads.getValue(b to n).size.toLong() },
+                copyAsset = { b, n, tmp -> tmp.writeBytes(mixedGoodPayloads.getValue(b to n)) },
+                expectedDigests = mixedPlan.expectedDigestsByBackend,
+                invalidManifestBackends = mixedPlan.invalidBackends,
+            )
+            assertTrue("valid qnn + legacy vulkan must succeed", mixedGoodOk)
+            assertTrue(File(cache, ".accel_staged_manifest").isFile)
+        } finally {
+            cache.deleteRecursively()
+        }
     }
 
     @Test
