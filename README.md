@@ -38,7 +38,7 @@ Bellbird 是免费开源的安卓离线 AI 听书引擎，聚焦 **2.0B [VoxCPM2
 
 ## 核心亮点
 
-- **极致自然的 48 kHz 广播级人声。** 告别机械电子音——`2.0B` 语音大模型原生理解语境，端侧直出 48 kHz 高解析度人声，音色稳如磐石、气口停顿自然，听长篇小说久听不累（引擎层亦保留可选情感导演开关，默认关闭零开销）。
+- **极致自然的 48 kHz 广播级人声。** 告别机械电子音——`2.0B` 语音大模型原生理解语境，端侧直出 48 kHz 高解析度人声，音色稳如磐石、气口停顿自然，听长篇小说久听不累。
 - **随心克隆与创建角色。** 导入几秒钟参考音频即可在手机本地克隆任意声音，也可以直接用文字描述“捏”出新声线并保存到专属角色库，给不同的书配上最贴合的播讲声音。
 - **低功耗、长时间后台稳播。** 专为手机 NPU 深度优化续航与温控——实测整机功耗低至 `2.50 W`、边播边降温；后台静默接管安卓系统朗读，息屏揣兜里也能安心连听数小时，且全程 **100% 离线、零网络权限**。
 
@@ -76,9 +76,9 @@ PYTHONPATH=tools/qtts-packer python3 -m qtts_packer.cli pack \
   --input /path/to/VoxCPM2 \
   --output target/models/voxcpm2.qtts
 
-# 3. 配置化一键打包 Full-NPU 精简 APK（可选 --bundle-prosody 内嵌导演模型；详见 docs/BUILD_APK.zh-CN.md）
+# 3. 配置化一键打包 Full-NPU 精简 APK（详见 docs/BUILD_APK.zh-CN.md）
 python3 scripts/build-apk.py --doctor
-python3 scripts/build-apk.py --profile voxcpm2-npu-v79 [--bundle-prosody]
+python3 scripts/build-apk.py --profile voxcpm2-npu-v79
 
 # 4. 编译零权限 Bellbird-Detect.apk 或验收独立 ABI v3 NPU 插件
 ./tools/detect-app/build.sh
@@ -135,7 +135,7 @@ Bellbird is an open-source, fully offline Android AI reading engine focused on *
 
 ## Real-Device Audio Samples (Xiaomi 15 Native 48 kHz Full-NPU · Click to Play)
 
-> Every sample below was synthesized **100% offline on a real Xiaomi 15** running **pure VoxCPM2 2.0B (native 48 kHz Full-NPU, zero external director)** — no cloud, no downsampling, and no dynamic compression:
+> Every sample below was synthesized **100% offline on a real Xiaomi 15** running **VoxCPM2 2.0B (native 48 kHz Full-NPU)** — no cloud, no downsampling, and no dynamic compression:
 
 | Sample | Voice Persona | Character & Acoustic Notes | Click to Listen |
 | :--- | :--- | :--- | :--- |
@@ -150,7 +150,7 @@ Bellbird is an open-source, fully offline Android AI reading engine focused on *
 
 ## Why Bellbird
 
-- **Studio-grade native 48 kHz voices.** Leave robotic TTS behind — a `2.0B` speech language model renders crisp, expressive 48 kHz narration directly on your phone with rock-steady timbre and natural breathing pauses for hours of effortless listening (with an optional prosody director switch kept off by default at zero overhead).
+- **Studio-grade native 48 kHz voices.** Leave robotic TTS behind — a `2.0B` speech language model renders crisp, expressive 48 kHz narration directly on your phone with rock-steady timbre and natural breathing pauses for hours of effortless listening.
 - **Clone & create character voices effortlessly.** Drop in a few seconds of audio to clone a voice locally on-device, or design new character voices with plain text prompts and save them to your own voice library for every book.
 - **Low-power, all-day background reading.** Tuned for on-device NPU efficiency (`2.50 W` whole-device power — stays cool while playing) with native Android system TTS in the background, so you can lock your screen and listen for hours in Moon+ Reader, ReadEra, Librera, or any reader app — **100% offline, zero `INTERNET` permission**.
 
@@ -210,9 +210,9 @@ PYTHONPATH=tools/qtts-packer python3 -m qtts_packer.cli pack \
   --input /path/to/VoxCPM2 \
   --output target/models/voxcpm2.qtts
 
-# 3. Config-driven Full-NPU Slim APK build (optional --bundle-prosody; see docs/BUILD_APK.md)
+# 3. Config-driven Full-NPU Slim APK build (see docs/BUILD_APK.md)
 python3 scripts/build-apk.py --doctor
-python3 scripts/build-apk.py --profile voxcpm2-npu-v79 [--bundle-prosody]
+python3 scripts/build-apk.py --profile voxcpm2-npu-v79
 
 # 4. Build zero-permission Bellbird-Detect.apk or verify a standalone ABI v3 NPU plugin
 ./tools/detect-app/build.sh

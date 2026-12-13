@@ -31,7 +31,7 @@ Bellbird 是免费开源的安卓离线 AI 听书引擎，聚焦 **2.0B [VoxCPM2
 
 ## 真机试听（小米 15 原生 48 kHz Full-NPU 直出 · 点击即听）
 
-> 以下全部试听音频均在 **小米 15（纯 VoxCPM2 2.0B · 原生 48 kHz Full-NPU · 无外置导演干预）** 离线直出，零云端、零降采样、零动态压缩，展现 2.0B 语音大模型原生音色锁定与自然叙事张力：
+> 以下全部试听音频均在 **小米 15（VoxCPM2 2.0B · 原生 48 kHz Full-NPU）** 离线直出，零云端、零降采样、零动态压缩，展现 2.0B 语音大模型原生音色锁定与自然叙事张力：
 
 | 试听片段 | 音色与场景 | 风格与听感特点 | 点击即听 |
 | :--- | :--- | :--- | :--- |
@@ -44,7 +44,7 @@ Bellbird 是免费开源的安卓离线 AI 听书引擎，聚焦 **2.0B [VoxCPM2
 
 ## 核心亮点
 
-- **极致自然的 48 kHz 广播级人声。** 告别机械电子音——`2.0B` 语音大模型原生理解语境，端侧直出 48 kHz 高解析度人声，音色稳如磐石、气口停顿自然，听长篇小说久听不累（引擎层亦保留可选情感导演开关，默认关闭零开销）。
+- **极致自然的 48 kHz 广播级人声。** 告别机械电子音——`2.0B` 语音大模型原生理解语境，端侧直出 48 kHz 高解析度人声，音色稳如磐石、气口停顿自然，听长篇小说久听不累。
 - **随心克隆与创建角色。** 导入几秒钟参考音频即可在手机本地克隆任意声音，也可以直接用文字描述“捏”出新声线并保存到专属角色库，给不同的书配上最贴合的播讲声音。
 - **低功耗、长时间后台稳播。** 专为手机 NPU 深度优化续航与温控——实测整机功耗低至 `2.50 W`、边播边降温；后台静默接管安卓系统朗读，息屏揣兜里也能安心连听数小时，且全程 **100% 离线、零网络权限**。
 
@@ -104,9 +104,9 @@ PYTHONPATH=tools/qtts-packer python3 -m qtts_packer.cli pack \
   --input /path/to/VoxCPM2 \
   --output target/models/voxcpm2.qtts
 
-# 3. 配置化一键打包 Full-NPU 精简 APK（可选 --bundle-prosody 内嵌导演模型；详见 docs/BUILD_APK.zh-CN.md）
+# 3. 配置化一键打包 Full-NPU 精简 APK（详见 docs/BUILD_APK.zh-CN.md）
 python3 scripts/build-apk.py --doctor
-python3 scripts/build-apk.py --profile voxcpm2-npu-v79 [--bundle-prosody]
+python3 scripts/build-apk.py --profile voxcpm2-npu-v79
 
 # 4. 编译零权限 Bellbird-Detect.apk 或验收独立 ABI v3 NPU 插件
 ./tools/detect-app/build.sh
