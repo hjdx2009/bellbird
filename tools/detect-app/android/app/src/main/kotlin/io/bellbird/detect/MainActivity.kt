@@ -43,10 +43,10 @@ class MainActivity : Activity() {
     }
 
     private val stageOrder = listOf(
-        NativeProbe.STAGE_BENCH to "KleidiAI 2s Bench",
-        NativeProbe.STAGE_FASTRPC_DLOPEN to "Qualcomm FastRPC dlopen",
-        NativeProbe.STAGE_NNAPI to "ANeuralNetworks",
-        NativeProbe.STAGE_VULKAN to "Vulkan Compute",
+        NativeProbe.STAGE_BENCH to R.string.stage_bench,
+        NativeProbe.STAGE_FASTRPC_DLOPEN to R.string.stage_fastrpc,
+        NativeProbe.STAGE_NNAPI to R.string.stage_nnapi,
+        NativeProbe.STAGE_VULKAN to R.string.stage_vulkan,
     )
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -199,23 +199,24 @@ class MainActivity : Activity() {
         }
 
         val title = TextView(this).apply {
-            text = "Bellbird Detect"
+            text = getString(R.string.app_name)
             textSize = 22f
             setTypeface(Typeface.DEFAULT_BOLD)
         }
         val subtitle = TextView(this).apply {
-            text = "0 Network Permissions · Zero PII · Isolated :probe Sandbox"
+            text = getString(R.string.subtitle)
             textSize = 12f
             setPadding(0, dp(4), 0, dp(12))
         }
 
         detectBtn = Button(this).apply {
-            text = "Run Hardware Detect"
+            text = getString(R.string.btn_run_detect)
+            isAllCaps = false
             setOnClickListener { startDetection() }
         }
 
         statusText = TextView(this).apply {
-            text = "Tap 'Run Hardware Detect' to collect a sanitized device capability report."
+            text = getString(R.string.status_idle)
             textSize = 13f
             setPadding(0, dp(10), 0, dp(8))
         }
@@ -232,42 +233,48 @@ class MainActivity : Activity() {
             }
         }
         copyMdBtn = Button(this).apply {
-            text = "Copy MD"
+            text = getString(R.string.btn_copy_md)
             textSize = 12f
             isSingleLine = true
+            isAllCaps = false
             setPadding(btnPadH, btnPadV, btnPadH, btnPadV)
             isEnabled = false
             layoutParams = makeActionParams(1.0f, true)
             setOnClickListener { copyMarkdown() }
         }
         shareBtn = Button(this).apply {
-            text = "Share"
+            text = getString(R.string.btn_share)
             textSize = 12f
             isSingleLine = true
+            isAllCaps = false
             setPadding(btnPadH, btnPadV, btnPadH, btnPadV)
             isEnabled = false
             layoutParams = makeActionParams(0.85f, true)
             setOnClickListener { shareReport() }
         }
         exportJsonBtn = Button(this).apply {
-            text = "Save JSON"
+            text = getString(R.string.btn_save_json)
             textSize = 12f
             isSingleLine = true
+            isAllCaps = false
             setPadding(btnPadH, btnPadV, btnPadH, btnPadV)
             isEnabled = false
             layoutParams = makeActionParams(1.1f, true)
             setOnClickListener { exportJsonViaSaf() }
         }
         togglePreviewBtn = Button(this).apply {
-            text = "JSON"
+            text = getString(R.string.btn_toggle_json)
             textSize = 12f
             isSingleLine = true
+            isAllCaps = false
             setPadding(btnPadH, btnPadV, btnPadH, btnPadV)
             isEnabled = false
             layoutParams = makeActionParams(0.85f, false)
             setOnClickListener {
                 showJsonPreview = !showJsonPreview
-                togglePreviewBtn.text = if (showJsonPreview) "MD" else "JSON"
+                togglePreviewBtn.text = getString(
+                    if (showJsonPreview) R.string.btn_toggle_md else R.string.btn_toggle_json,
+                )
                 refreshPreview()
             }
         }
@@ -454,15 +461,20 @@ class MainActivity : Activity() {
         reportJson = json
         reportMarkdown = md
 
-        statusText.text = "Done. Review sanitized report below before copying or exporting."
+        statusText.text = getString(R.string.status_done)
         detectBtn.isEnabled = true
         setActionButtonsEnabled(true)
         refreshPreview()
     }
 
     private fun updateProgressLabel() {
-        val label = stageOrder.getOrNull(currentStageIdx)?.second ?: "Finalizing"
-        statusText.text = "Probing [${currentStageIdx + 1}/${stageOrder.size}]: $label..."
+        val labelRes = stageOrder.getOrNull(currentStageIdx)?.second ?: R.string.stage_finalizing
+        statusText.text = getString(
+            R.string.status_probing,
+            currentStageIdx + 1,
+            stageOrder.size,
+            getString(labelRes),
+        )
     }
 
     private fun refreshPreview() {
@@ -514,10 +526,10 @@ class MainActivity : Activity() {
     private fun copyMarkdown() {
         val md = buildIssueMarkdownWithJson() ?: return
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("Bellbird Device Report", md))
+        cm.setPrimaryClip(ClipData.newPlainText(getString(R.string.share_subject), md))
         Toast.makeText(
             this,
-            "Markdown + JSON copied — paste into github.com/keanji-x/bellbird Issues",
+            getString(R.string.toast_copied),
             Toast.LENGTH_LONG,
         ).show()
     }
@@ -527,10 +539,10 @@ class MainActivity : Activity() {
         if (text.isNullOrEmpty()) return
         val send = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
-            putExtra(Intent.EXTRA_SUBJECT, "Bellbird Device Hardware Report")
+            putExtra(Intent.EXTRA_SUBJECT, getString(R.string.share_subject))
             putExtra(Intent.EXTRA_TEXT, text)
         }
-        startActivity(Intent.createChooser(send, "Share Bellbird Device Report"))
+        startActivity(Intent.createChooser(send, getString(R.string.share_chooser)))
     }
 
     private fun exportJsonViaSaf() {
@@ -553,9 +565,9 @@ class MainActivity : Activity() {
                 contentResolver.openOutputStream(uri)?.use { out ->
                     out.write(json.toByteArray(Charsets.UTF_8))
                 }
-                Toast.makeText(this, "Saved bellbird-device-report.json", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, getString(R.string.toast_saved_json), Toast.LENGTH_SHORT).show()
             } catch (_: Exception) {
-                Toast.makeText(this, "Failed to save JSON", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, getString(R.string.toast_save_failed), Toast.LENGTH_SHORT).show()
             }
         }
     }

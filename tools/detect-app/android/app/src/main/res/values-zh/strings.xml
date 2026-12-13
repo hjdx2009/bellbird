@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Bellbird Detect</string>
+    <string name="subtitle">0 网络权限 · 零隐私采集 · 独立 :probe 隔离沙箱</string>
+    <string name="btn_run_detect">运行硬件检测</string>
+    <string name="status_idle">点击「运行硬件检测」，生成脱敏设备能力报告。</string>
+    <string name="status_probing">正在检测 [%1$d/%2$d]：%3$s…</string>
+    <string name="status_done">检测完成。请核对下方脱敏报告后再复制或导出（报告正文保持英文以便提交 GitHub Issue）。</string>
+    <string name="stage_bench">KleidiAI 2 秒微基准</string>
+    <string name="stage_fastrpc">FastRPC 与 CDSP 硅片能力</string>
+    <string name="stage_nnapi">ANeuralNetworks 加速器</string>
+    <string name="stage_vulkan">Vulkan 计算能力</string>
+    <string name="stage_finalizing">汇总报告</string>
+    <string name="btn_copy_md">复制报告</string>
+    <string name="btn_share">分享</string>
+    <string name="btn_save_json">导出 JSON</string>
+    <string name="btn_toggle_json">JSON</string>
+    <string name="btn_toggle_md">报告</string>
+    <string name="toast_copied">已复制 Markdown + JSON，可直接粘贴到 github.com/keanji-x/bellbird 的 Issue</string>
+    <string name="toast_saved_json">已保存 bellbird-device-report.json</string>
+    <string name="toast_save_failed">保存 JSON 失败</string>
+    <string name="share_subject">Bellbird 设备硬件检测报告</string>
+    <string name="share_chooser">分享 Bellbird 硬件报告</string>
+</resources>

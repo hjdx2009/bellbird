@@ -1,5 +1,28 @@
+import java.io.File
+import java.io.FileInputStream
+import java.util.Properties
+
 plugins {
     id("com.android.application")
+}
+
+val keyPropertiesFile: File? = run {
+    val explicit = System.getenv("DETECT_KEY_PROPERTIES")?.takeIf { it.isNotBlank() }?.let(::File)
+    val candidates = listOfNotNull(
+        explicit,
+        rootProject.file("key.properties"),
+        rootProject.file("../../../app/android/key.properties"),
+    )
+    candidates.firstOrNull { it.isFile }
+}
+val keystoreProperties = Properties()
+val hasReleaseKeystore = keyPropertiesFile != null
+if (keyPropertiesFile != null) {
+    FileInputStream(keyPropertiesFile).use { keystoreProperties.load(it) }
+}
+val requireReleaseSigning = System.getenv("REQUIRE_RELEASE_SIGNING") == "1"
+if (requireReleaseSigning && !hasReleaseKeystore) {
+    error("REQUIRE_RELEASE_SIGNING=1 set, but no release key.properties found.")
 }
 
 android {
@@ -30,10 +53,33 @@ android {
         }
     }
 
+    signingConfigs {
+        if (hasReleaseKeystore) {
+            create("release") {
+                val baseDir = keyPropertiesFile!!.parentFile
+                val storeFilePath = keystoreProperties.getProperty("storeFile")
+                    ?: error("storeFile missing in key.properties")
+                storeFile = File(storeFilePath).let { candidate ->
+                    if (candidate.isAbsolute) candidate else File(baseDir, storeFilePath)
+                }
+                storePassword = keystoreProperties.getProperty("storePassword")
+                    ?: error("storePassword missing in key.properties")
+                keyAlias = keystoreProperties.getProperty("keyAlias")
+                    ?: error("keyAlias missing in key.properties")
+                keyPassword = keystoreProperties.getProperty("keyPassword")
+                    ?: error("keyPassword missing in key.properties")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (hasReleaseKeystore) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 }

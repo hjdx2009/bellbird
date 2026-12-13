@@ -1,4 +1,24 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Bellbird Detect</string>
+    <string name="subtitle">0 Network Permissions · Zero PII · Isolated :probe Sandbox</string>
+    <string name="btn_run_detect">Run Hardware Detect</string>
+    <string name="status_idle">Tap \'Run Hardware Detect\' to collect a sanitized device capability report.</string>
+    <string name="status_probing">Probing [%1$d/%2$d]: %3$s…</string>
+    <string name="status_done">Done. Review sanitized report below before copying or exporting.</string>
+    <string name="stage_bench">KleidiAI 2s Bench</string>
+    <string name="stage_fastrpc">FastRPC &amp; CDSP Silicon</string>
+    <string name="stage_nnapi">ANeuralNetworks</string>
+    <string name="stage_vulkan">Vulkan Compute</string>
+    <string name="stage_finalizing">Finalizing</string>
+    <string name="btn_copy_md">Copy MD</string>
+    <string name="btn_share">Share</string>
+    <string name="btn_save_json">Save JSON</string>
+    <string name="btn_toggle_json">JSON</string>
+    <string name="btn_toggle_md">MD</string>
+    <string name="toast_copied">Markdown + JSON copied — paste into github.com/keanji-x/bellbird Issues</string>
+    <string name="toast_saved_json">Saved bellbird-device-report.json</string>
+    <string name="toast_save_failed">Failed to save JSON</string>
+    <string name="share_subject">Bellbird Device Hardware Report</string>
+    <string name="share_chooser">Share Bellbird Device Report</string>
 </resources>
