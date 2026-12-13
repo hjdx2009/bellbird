@@ -53,7 +53,15 @@ for jni_sym in \
   Java_io_bellbird_tts_EngineBridge_nativeListCustomVoicesJson \
   Java_io_bellbird_tts_EngineBridge_nativeCreateVoiceFromPcm \
   Java_io_bellbird_tts_EngineBridge_nativeDeleteCustomVoice \
-  Java_io_bellbird_tts_EngineBridge_nativeRenameCustomVoice; do
+  Java_io_bellbird_tts_EngineBridge_nativeRenameCustomVoice \
+  Java_io_bellbird_tts_EngineBridge_nativeSynthesizeStreamWithIntent \
+  Java_io_bellbird_tts_EngineBridge_nativeProsodySetConfig \
+  Java_io_bellbird_tts_EngineBridge_nativeProsodyLoadPath \
+  Java_io_bellbird_tts_EngineBridge_nativeProsodyLoadFd \
+  Java_io_bellbird_tts_EngineBridge_nativeProsodyUnload \
+  Java_io_bellbird_tts_EngineBridge_nativeProsodyStatusJson \
+  Java_io_bellbird_tts_EngineBridge_nativeProsodyInspectJson \
+  Java_io_bellbird_tts_EngineBridge_nativeProsodyValidateFileJson; do
   "$TOOLCHAIN/llvm-nm" -D --defined-only "$JNILIBS_DIR/libvoice_jni.so" |
     awk '{print $3}' | grep -x "$jni_sym"
 done

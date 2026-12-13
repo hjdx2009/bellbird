@@ -40,9 +40,12 @@ class BellbirdTtsService : TextToSpeechService() {
 
     override fun onCreate() {
         super.onCreate()
-        // Warm up native engine off the Android main thread so binding the TTS service
-        // (e.g. from Legado or system settings) never freezes the foreground UI.
-        Thread({ EngineBridge.ensureInitialized(applicationContext) }, "BellbirdTtsInit").start()
+        // Warm up native engine + serialized optional prosody config off the Android main thread so binding
+        // the TTS service (e.g. from Legado or system settings) never freezes the foreground UI.
+        Thread({
+            EngineBridge.ensureInitialized(applicationContext)
+            ProsodyModelManager.syncFromPreferencesAsync(applicationContext)
+        }, "BellbirdTtsInit").start()
     }
 
     override fun onIsLanguageAvailable(lang: String?, country: String?, variant: String?): Int {
@@ -178,10 +181,11 @@ class BellbirdTtsService : TextToSpeechService() {
                 return
             }
             streamHandle = if (supportsStyleControl) {
-                EngineBridge.nativeSynthesizeStreamWithControl(
+                EngineBridge.nativeSynthesizeStreamWithIntent(
                     text,
                     voiceId,
                     speechRate,
+                    EngineBridge.INTENT_FOLLOW_SETTINGS,
                     controlPrompt,
                     cancelToken,
                     statusBuf,

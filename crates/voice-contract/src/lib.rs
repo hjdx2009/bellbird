@@ -134,3 +134,155 @@ impl fmt::Display for TtsError {
 }
 
 impl std::error::Error for TtsError {}
+
+// ---------------------------------------------------------------------------
+// Pluggable Prosody / System 1 Direction Contracts (zero model coupling)
+// ---------------------------------------------------------------------------
+
+/// Operating mode for optional System 1 prosody / emotion direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ProsodyMode {
+    /// Completely disabled: zero model memory, zero rules/DSP overhead, pure manual preset path.
+    Off = 0,
+    /// Lightweight zero-model Layer 0 heuristics only (dialogue/whisper cues).
+    RulesOnly = 1,
+    /// Layer 0 rules + swappable on-device System 1 model (with automatic thermal/timeout fallback).
+    AutoModel = 2,
+}
+
+impl From<u8> for ProsodyMode {
+    fn from(v: u8) -> Self {
+        match v {
+            1 => Self::RulesOnly,
+            2 => Self::AutoModel,
+            _ => Self::Off,
+        }
+    }
+}
+
+/// Expressiveness intensity scaling for System 1 prosody gating and pauses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ProsodyIntensity {
+    Subtle = 0,
+    Standard = 1,
+    Dramatic = 2,
+}
+
+impl From<u8> for ProsodyIntensity {
+    fn from(v: u8) -> Self {
+        match v {
+            0 => Self::Subtle,
+            2 => Self::Dramatic,
+            _ => Self::Standard,
+        }
+    }
+}
+
+/// Runtime lifecycle state of the optional System 1 prosody subsystem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProsodyState {
+    Off,
+    Loading,
+    Ready,
+    Degraded,
+    Unloading,
+    Unloaded,
+    Error,
+}
+
+impl ProsodyState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Loading => "loading",
+            Self::Ready => "ready",
+            Self::Degraded => "degraded",
+            Self::Unloading => "unloading",
+            Self::Unloaded => "unloaded",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Caller intent distinguishing explicit manual preview overrides from normal settings-driven reading.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProsodyControlIntent {
+    /// Explicit manual preset (including `None` for explicit `"natural"` neutral preview).
+    /// Always bypasses System 1 prosody direction.
+    ManualOverride(Option<String>),
+    /// Normal audiobook/TTS playback: use System 1 when enabled and ready within budget,
+    /// otherwise fall back to `fallback_control` (the user's saved manual preset).
+    FollowSettings { fallback_control: Option<String> },
+}
+
+/// Origin of a per-sentence [`ProsodyDecision`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProsodyDecisionSource {
+    AutoModel,
+    Rules,
+    Fallback,
+    ManualOverride,
+}
+
+/// Per-sentence direction returned by a [`ProsodyResolver`] for TTS synthesis.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProsodyDecision {
+    /// Sanitized semantic control prompt (`None` = intentional neutral reading).
+    pub control_prompt: Option<String>,
+    /// Post-sentence silence duration in milliseconds (bounded).
+    pub pause_after_ms: u32,
+    /// Optional bounded linear loudness adjustment in dB (`0.0` = bypass).
+    pub gain_db: f32,
+    pub source: ProsodyDecisionSource,
+}
+
+/// Read-only context for resolving one sentence's prosody directive.
+pub struct ProsodyRequest<'a> {
+    /// Original unstripped sentence slice (retains quotation marks for dialogue/narration cues).
+    pub raw_text: &'a str,
+    /// Cleaned spoken text that will actually be synthesized.
+    pub spoken_text: &'a str,
+    /// Monotonic stream identifier (prevents cross-stream state bleed).
+    pub stream_id: u64,
+    /// Zero-based sentence index within the current stream.
+    pub sentence_index: usize,
+    /// Current OS thermal status.
+    pub thermal: ThermalLevel,
+    /// Read-only stream cancellation handle (never mutated by classifier OFF/timeout).
+    pub cancel: &'a CancelToken,
+    /// Maximum wall-clock wait budget in milliseconds before returning `None` (fallback).
+    pub timeout_ms: u64,
+}
+
+/// Lightweight, model-agnostic per-sentence prosody resolver injected into TTS pipelines.
+///
+/// Implementations live outside `voice-models` (e.g., in `voice-service` / `voice-prosody`) so
+/// TTS pipelines remain completely decoupled from any System 1 model or lifecycle management.
+pub trait ProsodyResolver: Send + Sync {
+    /// Resolve prosody for a single sentence.
+    ///
+    /// Returns:
+    /// - `Some(decision)` when a definitive decision was produced (including intentional AI Neutral
+    ///   with `control_prompt: None`).
+    /// - `None` when prosody is OFF, unavailable, degraded, timed out, or cancelled — signaling
+    ///   the pipeline to fall back to the saved manual preset.
+    fn resolve(&self, req: &ProsodyRequest<'_>) -> Option<ProsodyDecision>;
+
+    /// Optional non-blocking hint to asynchronously pre-classify the next sentence (`i + 1`)
+    /// within the same synthesis stream while the current sentence synthesizes.
+    fn prefetch(&self, _req: &ProsodyRequest<'_>) {}
+}
+
+/// Safe metadata summary for a discoverable or loaded System 1 prosody model package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProsodyModelSummary {
+    pub model_id: String,
+    pub display_name: String,
+    pub backbone: String,
+    pub quant: String,
+    pub schema_version: u32,
+    pub file_size_bytes: u64,
+    pub label_count: usize,
+}

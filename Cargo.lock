@@ -214,12 +214,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "voice-prosody"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "unicode-normalization",
+ "voice-contract",
+ "voice-hal",
+ "voice-models",
+]
+
+[[package]]
 name = "voice-service"
 version = "0.1.0"
 dependencies = [
  "voice-contract",
  "voice-hal",
  "voice-models",
+ "voice-prosody",
 ]
 
 [[package]]

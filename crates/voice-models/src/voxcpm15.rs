@@ -28,10 +28,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use voice_contract::{
-    CancelToken, ModelSource, SynthesisRequest, ThermalLevel, TtsError, VoiceInfo,
-    AUDIO_BYTES_PER_SAMPLE, AUDIO_SAMPLE_RATE,
+    CancelToken, ModelSource, ProsodyControlIntent, ProsodyRequest, ProsodyResolver,
+    SynthesisRequest, ThermalLevel, TtsError, VoiceInfo, AUDIO_BYTES_PER_SAMPLE,
+    AUDIO_SAMPLE_RATE,
 };
-use voice_hal::dsp::{f32_to_pcm16_le, SonicStreamScaler};
+use voice_hal::dsp::{f32_to_pcm16_le_with_gain_limit, SonicStreamScaler};
 use voice_hal::{
     ClusterRole, ClusterThreadPool, DeviceProfile, IsaTier, KleidiCpuBackend, RepackCache,
     StaticArena,
@@ -48,7 +49,7 @@ use crate::runtime::subgraph::{
     PerfHint, VoxCpmHtpBundle,
 };
 use crate::runtime::{ModelLoadConfig, VocoderPrecision, INTER_SENTENCE_PAUSE_MS};
-use crate::text_frontend::split_sentences;
+use crate::text_frontend::split_with_ranges;
 use crate::{PcmStream, VoicePipeline};
 
 mod audio_vae;
@@ -1110,6 +1111,24 @@ impl<'a> VoxCpm15Engine<'a> {
         cfg.prompt.as_ref().filter(|pr| {
             !pr.prompt_patches.is_empty() && (ref_only_ok || !pr.prompt_text.trim().is_empty())
         })
+    }
+
+    /// Compute the exact prefill token length for a VoxCPM2 controlled utterance using the exact
+    /// same `encode_control_tag` + `encode_tts_prompt_after_control` encoding path as prefill.
+    pub fn exact_controlled_prefill_len(
+        &self,
+        ref_patches: usize,
+        sentence: &str,
+        control: &str,
+    ) -> usize {
+        let control_tokens = self.tokenizer.encode_control_tag(control);
+        let (target_tokens, _) = if control_tokens.is_empty() {
+            self.tokenizer.encode_tts_prompt(sentence)
+        } else {
+            self.tokenizer.encode_tts_prompt_after_control(sentence)
+        };
+        let ref_len = ref_patches.min(VOXCPM2_REF_PREFIX_MAX_PATCHES);
+        ref_len + 2 + control_tokens.len() + target_tokens.len()
     }
 
     /// VoxCPM2 native reference-only prefill with in-place persistent HTP LM KV prefix reuse:

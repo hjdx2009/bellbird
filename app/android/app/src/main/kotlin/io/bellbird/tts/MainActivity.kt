@@ -21,6 +21,7 @@ class MainActivity : FlutterActivity() {
         private const val RECORDING_EVENT_CHANNEL = "io.bellbird.tts/voice_recording_events"
         private const val REQUEST_CODE_RECORD_AUDIO = 4101
         private const val REQUEST_CODE_PICK_AUDIO = 4102
+        private const val REQ_IMPORT_PROSODY_MODEL = 4201
     }
 
     private data class PendingAudioPick(
@@ -37,6 +38,7 @@ class MainActivity : FlutterActivity() {
     private lateinit var voiceRecorder: VoiceRecorder
     private var pendingRecordStartResult: MethodChannel.Result? = null
     private var pendingAudioPick: PendingAudioPick? = null
+    private var pendingImportResult: MethodChannel.Result? = null
     private val activityDestroyed = AtomicBoolean(false)
     private val enrollCancelLock = Any()
     private val activeEnrollTokens = HashSet<Long>()
@@ -44,8 +46,11 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         roleMedia.register(flutterEngine.dartExecutor.binaryMessenger)
-        // Warm up native .qtts mmap + first-launch KleidiAI repack off the Android UI thread.
-        Thread({ EngineBridge.ensureInitialized(applicationContext) }, "BellbirdInit").start()
+        // Warm up native .qtts mmap + serialized optional prosody config off the Android UI thread.
+        Thread({
+            EngineBridge.ensureInitialized(applicationContext)
+            ProsodyModelManager.syncFromPreferencesAsync(applicationContext)
+        }, "BellbirdInit").start()
 
         previewPlayer = PreviewPlayer(applicationContext) { payload ->
             eventSink?.success(payload)
@@ -430,6 +435,67 @@ class MainActivity : FlutterActivity() {
                             }, "BellbirdRenameVoice").start()
                         }
                     }
+                    "getProsodyStatus" -> {
+                        ProsodyModelManager.getStatusAsync(applicationContext) { payload, error ->
+                            runOnUiThread {
+                                if (error != null) {
+                                    result.error("INTERNAL", error.message ?: "Failed to read prosody status", null)
+                                } else {
+                                    result.success(payload)
+                                }
+                            }
+                        }
+                    }
+                    "setProsodyConfig" -> {
+                        val mode = call.argument<Int>("mode") ?: VoicePreferences.PROSODY_MODE_OFF
+                        val intensity = call.argument<Int>("intensity")
+                            ?: VoicePreferences.PROSODY_INTENSITY_STANDARD
+                        val modelPath = call.argument<String>("modelPath")
+                        ProsodyModelManager.updateConfigAsync(
+                            applicationContext,
+                            mode,
+                            intensity,
+                            modelPath,
+                        ) { payload, error ->
+                            runOnUiThread {
+                                if (error != null) {
+                                    result.error("INTERNAL", error.message ?: "Failed to update prosody config", null)
+                                } else {
+                                    result.success(payload)
+                                }
+                            }
+                        }
+                    }
+                    "importProsodyModel" -> {
+                        if (pendingImportResult != null) {
+                            result.success(mapOf("ok" to false, "error" to "已有导入任务正在进行"))
+                        } else {
+                            pendingImportResult = result
+                            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                                addCategory(Intent.CATEGORY_OPENABLE)
+                                type = "*/*"
+                            }
+                            try {
+                                @Suppress("DEPRECATION")
+                                startActivityForResult(intent, REQ_IMPORT_PROSODY_MODEL)
+                            } catch (e: Exception) {
+                                pendingImportResult = null
+                                result.success(mapOf("ok" to false, "error" to "无法打开文件选择器：${e.message}"))
+                            }
+                        }
+                    }
+                    "deleteProsodyModel" -> {
+                        val path = call.argument<String>("modelPath").orEmpty()
+                        ProsodyModelManager.deleteModelAsync(applicationContext, path) { payload, error ->
+                            runOnUiThread {
+                                if (error != null) {
+                                    result.error("INTERNAL", error.message ?: "Failed to delete prosody model", null)
+                                } else {
+                                    result.success(payload)
+                                }
+                            }
+                        }
+                    }
                     else -> result.notImplemented()
                 }
             }
@@ -554,6 +620,27 @@ class MainActivity : FlutterActivity() {
             }
             return
         }
+        if (requestCode == REQ_IMPORT_PROSODY_MODEL) {
+            val pending = pendingImportResult
+            pendingImportResult = null
+            if (pending == null || activityDestroyed.get()) return
+            val uri = if (resultCode == Activity.RESULT_OK) data?.data else null
+            if (uri == null) {
+                pending.success(mapOf("ok" to false, "cancelled" to true))
+                return
+            }
+            ProsodyModelManager.importFromUriAsync(applicationContext, uri) { payload, error ->
+                runOnUiThread {
+                    if (activityDestroyed.get()) return@runOnUiThread
+                    if (error != null) {
+                        pending.error("INTERNAL", error.message ?: "Failed to import prosody model", null)
+                    } else {
+                        pending.success(payload)
+                    }
+                }
+            }
+            return
+        }
         super.onActivityResult(requestCode, resultCode, data)
     }
 
@@ -580,6 +667,8 @@ class MainActivity : FlutterActivity() {
         pendingRecordStartResult = null
         pendingAudioPick?.result?.error("CANCELLED", "Activity destroyed", null)
         pendingAudioPick = null
+        pendingImportResult?.success(mapOf("ok" to false, "cancelled" to true))
+        pendingImportResult = null
         if (::voiceRecorder.isInitialized) {
             voiceRecorder.cancelAsync()
         }

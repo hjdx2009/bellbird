@@ -117,7 +117,8 @@ class PreviewPlayer(
                 estimatedTotalMs = ((nonWsFull * 180.0 / effectiveRate).toLong()).coerceIn(1_500L, 120_000L)
                 baseElapsedMs = (estimatedTotalMs * clampedStart).toLong()
                 streamHandle = if (supportsStyleControl) {
-                    val effectivePrompt = if (controlPromptOverride != null) {
+                    val isExplicitOverride = controlPromptOverride != null
+                    val effectivePrompt = if (isExplicitOverride) {
                         VoicePreferences.sanitizeControlPrompt(controlPromptOverride)
                             .takeIf { it.isNotEmpty() }
                     } else {
@@ -126,11 +127,17 @@ class PreviewPlayer(
                             EngineBridge.listBuiltinStylePresets(),
                         )
                     }
+                    val intentMode = if (isExplicitOverride) {
+                        EngineBridge.INTENT_MANUAL_OVERRIDE
+                    } else {
+                        EngineBridge.INTENT_FOLLOW_SETTINGS
+                    }
                     // No WSOLA stacking when native style control is active.
-                    EngineBridge.nativeSynthesizeStreamWithControl(
+                    EngineBridge.nativeSynthesizeStreamWithIntent(
                         sliceText,
                         voiceId,
                         1.0f,
+                        intentMode,
                         effectivePrompt,
                         cancelToken,
                         statusBuf,

@@ -186,6 +186,22 @@ extern VoiceStatus bellbird_rename_custom_voice(
     const char* display_name,
     char** out_voice_json
 );
+extern VoiceStatus bellbird_synthesize_stream_with_intent(
+    const char* text,
+    const char* voice_id,
+    float speech_rate,
+    uint8_t intent_mode,
+    const char* control_prompt,
+    const VoiceCancelToken* cancel_token,
+    VoiceStreamHandle** out_handle
+);
+extern VoiceStatus bellbird_prosody_set_config(uint8_t mode, uint8_t intensity);
+extern VoiceStatus bellbird_prosody_load_path(const char* model_path);
+extern VoiceStatus bellbird_prosody_load_fd(int32_t fd, uint64_t offset, uint64_t len, const char* label);
+extern VoiceStatus bellbird_prosody_unload(void);
+extern char* bellbird_prosody_status_json(void);
+extern char* bellbird_prosody_inspect_json(const char* model_path);
+extern char* bellbird_prosody_validate_file_json(const char* model_path);
 
 static void write_out_status(JNIEnv* env, jintArray j_out_status, VoiceStatus status) {
     if (!(*env)->ExceptionCheck(env) && j_out_status &&
@@ -519,6 +535,7 @@ static jlong synthesize_stream_impl(
     jstring j_text,
     jstring j_voice_id,
     jfloat speech_rate,
+    jint intent_mode,
     jstring j_control_prompt,
     jlong cancel_token_ptr,
     jintArray j_out_status,
@@ -575,7 +592,17 @@ static jlong synthesize_stream_impl(
 
     VoiceStreamHandle* handle = NULL;
     VoiceStatus status;
-    if (use_control_entry) {
+    if (use_control_entry == 2) {
+        status = bellbird_synthesize_stream_with_intent(
+            text,
+            voice_id,
+            (float)speech_rate,
+            (uint8_t)(intent_mode == 1 ? 1 : 0),
+            control_prompt,
+            (const VoiceCancelToken*)(uintptr_t)cancel_token_ptr,
+            &handle
+        );
+    } else if (use_control_entry == 1) {
         status = bellbird_synthesize_stream_with_control(
             text,
             voice_id,
@@ -618,7 +645,7 @@ Java_io_bellbird_tts_EngineBridge_nativeSynthesizeStream(
 ) {
     (void)clazz;
     return synthesize_stream_impl(
-        env, j_text, j_voice_id, speech_rate, NULL, cancel_token_ptr, j_out_status, 0
+        env, j_text, j_voice_id, speech_rate, 0, NULL, cancel_token_ptr, j_out_status, 0
     );
 }
 
@@ -635,7 +662,25 @@ Java_io_bellbird_tts_EngineBridge_nativeSynthesizeStreamWithControl(
 ) {
     (void)clazz;
     return synthesize_stream_impl(
-        env, j_text, j_voice_id, speech_rate, j_control_prompt, cancel_token_ptr, j_out_status, 1
+        env, j_text, j_voice_id, speech_rate, 0, j_control_prompt, cancel_token_ptr, j_out_status, 1
+    );
+}
+
+JNIEXPORT jlong JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeSynthesizeStreamWithIntent(
+    JNIEnv* env,
+    jclass clazz,
+    jstring j_text,
+    jstring j_voice_id,
+    jfloat speech_rate,
+    jint intent_mode,
+    jstring j_control_prompt,
+    jlong cancel_token_ptr,
+    jintArray j_out_status
+) {
+    (void)clazz;
+    return synthesize_stream_impl(
+        env, j_text, j_voice_id, speech_rate, intent_mode, j_control_prompt, cancel_token_ptr, j_out_status, 2
     );
 }
 
@@ -698,4 +743,129 @@ Java_io_bellbird_tts_EngineBridge_nativeNotifyThermalStatus(
     if (level < 0) level = 0;
     if (level > 4) level = 4;
     voice_notify_thermal_status((uint8_t)level);
+}
+
+JNIEXPORT jint JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeProsodySetConfig(
+    JNIEnv* env,
+    jclass clazz,
+    jint mode,
+    jint intensity
+) {
+    (void)env;
+    (void)clazz;
+    uint8_t m = (mode < 0) ? 0 : (mode > 2 ? 2 : (uint8_t)mode);
+    uint8_t it = (intensity < 0) ? 0 : (intensity > 2 ? 2 : (uint8_t)intensity);
+    return (jint)bellbird_prosody_set_config(m, it);
+}
+
+JNIEXPORT jint JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeProsodyLoadPath(
+    JNIEnv* env,
+    jclass clazz,
+    jstring j_model_path
+) {
+    (void)clazz;
+    if (!j_model_path) {
+        return (jint)VOICE_ERR_INVALID_ARG;
+    }
+    char* path = jstring_to_utf8(env, j_model_path);
+    if (!path) {
+        return (jint)VOICE_ERR_INTERNAL;
+    }
+    VoiceStatus status = bellbird_prosody_load_path(path);
+    free(path);
+    return (jint)status;
+}
+
+JNIEXPORT jint JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeProsodyLoadFd(
+    JNIEnv* env,
+    jclass clazz,
+    jint fd,
+    jlong offset,
+    jlong len,
+    jstring j_label
+) {
+    (void)clazz;
+    if (offset < 0 || len <= 0) {
+        return (jint)VOICE_ERR_INVALID_ARG;
+    }
+    char* label = j_label ? jstring_to_utf8(env, j_label) : NULL;
+    VoiceStatus status = bellbird_prosody_load_fd((int32_t)fd, (uint64_t)offset, (uint64_t)len, label);
+    free(label);
+    return (jint)status;
+}
+
+JNIEXPORT jint JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeProsodyUnload(
+    JNIEnv* env,
+    jclass clazz
+) {
+    (void)env;
+    (void)clazz;
+    return (jint)bellbird_prosody_unload();
+}
+
+JNIEXPORT jstring JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeProsodyStatusJson(
+    JNIEnv* env,
+    jclass clazz
+) {
+    (void)clazz;
+    char* json = bellbird_prosody_status_json();
+    if (!json) {
+        return (*env)->NewStringUTF(env, "{}");
+    }
+    jstring result = utf8_to_jstring(env, json);
+    voice_free_string(json);
+    return result;
+}
+
+JNIEXPORT jstring JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeProsodyInspectJson(
+    JNIEnv* env,
+    jclass clazz,
+    jstring j_model_path
+) {
+    (void)clazz;
+    if (!j_model_path) {
+        return (*env)->NewStringUTF(env, "{\"ok\":false,\"error\":\"null path\"}");
+    }
+    char* path = jstring_to_utf8(env, j_model_path);
+    if (!path) {
+        return (*env)->NewStringUTF(env, "{\"ok\":false,\"error\":\"utf8 failed\"}");
+    }
+    char* json = bellbird_prosody_inspect_json(path);
+    free(path);
+    if (!json) {
+        return (*env)->NewStringUTF(env, "{\"ok\":false,\"error\":\"internal\"}");
+    }
+    jstring result = utf8_to_jstring(env, json);
+    voice_free_string(json);
+    return result;
+}
+
+JNIEXPORT jstring JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeProsodyValidateFileJson(
+    JNIEnv* env,
+    jclass clazz,
+    jstring j_model_path
+) {
+    (void)clazz;
+    if (!j_model_path) {
+        return (*env)->NewStringUTF(env, "{\"ok\":false,\"error\":\"null path\"}");
+    }
+    char* path = jstring_to_utf8(env, j_model_path);
+    if (!path) {
+        return (*env)->NewStringUTF(env, "{\"ok\":false,\"error\":\"utf8 failed\"}");
+    }
+    char* json = bellbird_prosody_validate_file_json(path);
+    free(path);
+    if (!json) {
+        return (*env)->NewStringUTF(env, "{\"ok\":false,\"error\":\"internal\"}");
+    }
+    jstring result = utf8_to_jstring(env, json);
+    voice_free_string(json);
+    return result;
 }
