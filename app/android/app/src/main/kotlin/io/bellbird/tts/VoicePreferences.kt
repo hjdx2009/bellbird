@@ -17,6 +17,7 @@ object VoicePreferences {
     private const val KEY_PROSODY_INTENSITY = "prosody_intensity"
     private const val KEY_PROSODY_MODEL_PATH = "prosody_model_path"
     private const val KEY_BUNDLED_PROSODY_SEEDED_STAMP = "bundled_prosody_seeded_stamp"
+    private const val KEY_LAST_MODEL_SOURCE_KEY = "last_model_source_key"
     private const val FALLBACK_VOICE_ID = "zh_story_warm"
 
     private const val BASE_VOX_VOICE = "voxcpm_default"
@@ -51,6 +52,19 @@ object VoicePreferences {
 
     fun setSpeechRate(context: Context, rate: Float) {
         prefs(context).edit().putFloat(KEY_SPEECH_RATE, rate.coerceIn(0.5f, 2.5f)).apply()
+    }
+
+    fun getLastModelSourceKey(context: Context): String? =
+        prefs(context).getString(KEY_LAST_MODEL_SOURCE_KEY, null)?.takeIf { it.isNotBlank() }
+
+    fun setLastModelSourceKey(context: Context, sourceKey: String?) {
+        val editor = prefs(context).edit()
+        if (sourceKey.isNullOrBlank()) {
+            editor.remove(KEY_LAST_MODEL_SOURCE_KEY)
+        } else {
+            editor.putString(KEY_LAST_MODEL_SOURCE_KEY, sourceKey)
+        }
+        editor.apply()
     }
 
     /**

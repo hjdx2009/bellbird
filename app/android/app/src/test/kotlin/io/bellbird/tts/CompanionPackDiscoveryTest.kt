@@ -1,13 +1,17 @@
 package io.bellbird.tts
 
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.file.Files
 import java.security.MessageDigest
+import java.util.zip.CRC32
 
 class CompanionPackDiscoveryTest {
 
@@ -60,6 +64,7 @@ class CompanionPackDiscoveryTest {
             expectedLength = { b, n -> source.payload.accelFiles[b]?.get(n)?.size?.toLong() ?: -1L },
             copyAsset = { b, n, tmp -> tmp.writeBytes(source.payload.accelFiles.getValue(b).getValue(n)) },
             expectedDigests = stampPlan.expectedDigestsByBackend,
+            invalidManifestBackends = stampPlan.invalidBackends,
         )
         return resolveEffectiveCacheDir(cacheDir, ok)
     }
@@ -432,6 +437,237 @@ class CompanionPackDiscoveryTest {
             )
             assertNotNull(outcomeFs)
             assertEquals(ModelSourceTier.PRIVATE_FILES_DIR, outcomeFs!!.source.tier)
+        } finally {
+            cache.deleteRecursively()
+        }
+    }
+
+    private fun buildValidBbvoice(voiceId: String, fillByte: Byte): ByteArray {
+        val metaJson =
+            """{"voice_id":"$voiceId","display_name":"$voiceId","language_tag":"zh-CN","preview_text":"test","created_at_ms":1700000000000}"""
+                .toByteArray(Charsets.UTF_8)
+        val latentBytes = ByteArray(2 * 4 * 64 * 2) { fillByte }
+        val payload = ByteArray(metaJson.size + latentBytes.size)
+        System.arraycopy(metaJson, 0, payload, 0, metaJson.size)
+        System.arraycopy(latentBytes, 0, payload, metaJson.size, latentBytes.size)
+        val crc = CRC32().apply { update(payload) }.value.toInt()
+        val out = ByteArray(32 + payload.size)
+        val header = ByteBuffer.wrap(out, 0, 32).order(ByteOrder.LITTLE_ENDIAN)
+        "BBVC0001".toByteArray(Charsets.US_ASCII).copyInto(out, 0)
+        header.putInt(8, 1)
+        header.putInt(12, 2)
+        header.putShort(16, 4)
+        header.putShort(18, 64)
+        header.putShort(20, 2)
+        header.putShort(22, 0)
+        header.putInt(24, metaJson.size)
+        header.putInt(28, crc)
+        System.arraycopy(payload, 0, out, 32, payload.size)
+        return out
+    }
+
+    @Test
+    fun failedCandidateNeverSeedsVoiceAnchorsWhileWinningSourceSeedsCleanly() {
+        val cache = Files.createTempDirectory("bellbird_anchor_defer_cache_").toFile()
+        val voicesDir = Files.createTempDirectory("bellbird_anchor_defer_voices_").toFile()
+        try {
+            val anchorName = "voxcpm_default.bbvoice"
+            val packAAnchor = buildValidBbvoice("voxcpm_default", fillByte = 0x11)
+            val packBAnchor = buildValidBbvoice("voxcpm_default", fillByte = 0x22)
+            val anchorsBySource = mapOf(
+                "companion pack io.bellbird.pack.broken_a" to mapOf(anchorName to packAAnchor),
+                "companion pack io.bellbird.pack.valid_b" to mapOf(anchorName to packBAnchor),
+            )
+
+            val packACtx = "PACK_A_GRAPH".toByteArray()
+            val packBCtx = "PACK_B_GRAPH".toByteArray()
+            val packA = ModelSourceBundle(
+                tier = ModelSourceTier.COMPANION_PACK,
+                sourceLabel = "companion pack io.bellbird.pack.broken_a",
+                modelNames = listOf("voxcpm2.qtts"),
+                allowsSourceAccel = true,
+                payload = FakeSourceAssets(
+                    mapOf(
+                        "qnn" to mapOf(
+                            "voxcpm2.locdit.b1.ctx.onnx" to packACtx,
+                            ACCEL_BUNDLE_MANIFEST_NAME to buildManifest("qnn", mapOf("voxcpm2.locdit.b1.ctx.onnx" to packACtx)),
+                        ),
+                    ),
+                ),
+                sourceKey = "companion:io.bellbird.pack.broken_a:20:2000",
+            )
+            val packB = ModelSourceBundle(
+                tier = ModelSourceTier.COMPANION_PACK,
+                sourceLabel = "companion pack io.bellbird.pack.valid_b",
+                modelNames = listOf("voxcpm2.qtts"),
+                allowsSourceAccel = true,
+                payload = FakeSourceAssets(
+                    mapOf(
+                        "qnn" to mapOf(
+                            "voxcpm2.locdit.b1.ctx.onnx" to packBCtx,
+                            ACCEL_BUNDLE_MANIFEST_NAME to buildManifest("qnn", mapOf("voxcpm2.locdit.b1.ctx.onnx" to packBCtx)),
+                        ),
+                    ),
+                ),
+                sourceKey = "companion:io.bellbird.pack.valid_b:10:1000",
+            )
+
+            val seededAnchorFile = File(voicesDir, "anchors/$anchorName")
+            val seededFromSources = mutableListOf<String>()
+            val outcome = tryInitializeOrderedModelSources(
+                sources = buildOrderedModelSources(null, listOf(packA, packB), null, null),
+                prepareSource = { src -> stageSourceIntoCache(cache, src, "1:100").absolutePath },
+                openModel = { src, _, _ ->
+                    // During openModel of packA and packB, voicesDir/anchors MUST NOT have been polluted by packA!
+                    assertFalse("failed source A must not pre-seed anchors before init succeeds", seededAnchorFile.exists())
+                    if (src === packA) "pack A init failed" else null
+                },
+                onModelOpened = { src, _ ->
+                    seededFromSources.add(src.sourceLabel)
+                    val anchors = anchorsBySource[src.sourceLabel].orEmpty()
+                    seedBundledBuiltinAnchors(
+                        voicesDir = voicesDir,
+                        assetNames = anchors.keys.toList(),
+                        openAsset = { name -> anchors.getValue(name).inputStream() },
+                    )
+                },
+            )
+
+            assertNotNull(outcome)
+            assertEquals(listOf(packB.sourceLabel), seededFromSources)
+            assertTrue("winning source B must seed anchor into voicesDir/anchors/", seededAnchorFile.isFile)
+            assertArrayEquals(packBAnchor, seededAnchorFile.readBytes())
+        } finally {
+            cache.deleteRecursively()
+            voicesDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun lastWinnerHintPreventsV81CacheEvictionChurnOnConsecutiveLaunches() {
+        val cache = Files.createTempDirectory("bellbird_last_winner_cache_").toFile()
+        try {
+            val v81Ctx = "V81_INCOMPATIBLE_GRAPH".toByteArray()
+            val v79Ctx = "V79_COMPATIBLE_GRAPH".toByteArray()
+            val v81 = ModelSourceBundle(
+                tier = ModelSourceTier.COMPANION_PACK,
+                sourceLabel = "companion pack io.bellbird.pack.voxcpm2_npu_v81",
+                modelNames = listOf("voxcpm2.qtts"),
+                allowsSourceAccel = true,
+                payload = FakeSourceAssets(
+                    mapOf(
+                        "qnn" to mapOf(
+                            "voxcpm2.locdit.b1.ctx.onnx" to v81Ctx,
+                            ACCEL_BUNDLE_MANIFEST_NAME to buildManifest("qnn", mapOf("voxcpm2.locdit.b1.ctx.onnx" to v81Ctx)),
+                        ),
+                    ),
+                ),
+                sourceKey = "companion:io.bellbird.pack.voxcpm2_npu_v81:20:5000",
+            )
+            val v79 = ModelSourceBundle(
+                tier = ModelSourceTier.COMPANION_PACK,
+                sourceLabel = "companion pack io.bellbird.pack.voxcpm2_npu_v79",
+                modelNames = listOf("voxcpm2.qtts"),
+                allowsSourceAccel = true,
+                payload = FakeSourceAssets(
+                    mapOf(
+                        "qnn" to mapOf(
+                            "voxcpm2.locdit.b1.ctx.onnx" to v79Ctx,
+                            ACCEL_BUNDLE_MANIFEST_NAME to buildManifest("qnn", mapOf("voxcpm2.locdit.b1.ctx.onnx" to v79Ctx)),
+                        ),
+                    ),
+                ),
+                sourceKey = "companion:io.bellbird.pack.voxcpm2_npu_v79:10:4000",
+            )
+
+            var lastWinnerKey: String? = null
+            var totalCopies = 0
+            fun stageCounting(src: ModelSourceBundle<FakeSourceAssets>, fallbackStamp: String): File {
+                val backendAssets = src.payload.accelFiles.mapValues { (_, files) -> files.keys.sorted() }
+                val plan = resolveAccelContentStampAndDigests(
+                    backendAssets = backendAssets,
+                    readManifestBytes = { b -> src.payload.accelFiles[b]?.get(ACCEL_BUNDLE_MANIFEST_NAME) },
+                    fallbackStamp = fallbackStamp,
+                )
+                val ok = syncAccelAssets(
+                    cacheDir = cache,
+                    currentStamp = plan.stamp,
+                    backendAssets = backendAssets,
+                    expectedLength = { b, n -> src.payload.accelFiles[b]?.get(n)?.size?.toLong() ?: -1L },
+                    copyAsset = { b, n, tmp ->
+                        totalCopies += 1
+                        tmp.writeBytes(src.payload.accelFiles.getValue(b).getValue(n))
+                    },
+                    expectedDigests = plan.expectedDigestsByBackend,
+                    invalidManifestBackends = plan.invalidBackends,
+                )
+                return resolveEffectiveCacheDir(cache, ok)
+            }
+
+            // Launch 1 (no hint yet): tries v81 -> fails -> falls back to v79 -> remembers v79 snapshot key.
+            val launch1Order = prioritizeLastWinner(
+                buildOrderedModelSources(null, listOf(v81, v79), null, null),
+                lastWinnerKey,
+            )
+            val launch1Tried = mutableListOf<String>()
+            val out1 = tryInitializeOrderedModelSources(
+                sources = launch1Order,
+                prepareSource = { src ->
+                    launch1Tried.add(src.sourceKey)
+                    stageCounting(src, "5:1000").absolutePath
+                },
+                openModel = { src, _, _ -> if (src === v81) "v81 unsupported on v79 SoC" else null },
+                onModelOpened = { src, _ -> lastWinnerKey = src.sourceKey },
+            )
+            assertNotNull(out1)
+            assertEquals(listOf(v81.sourceKey, v79.sourceKey), launch1Tried)
+            assertEquals(v79.sourceKey, lastWinnerKey)
+            val copiesAfterLaunch1 = totalCopies
+            assertEquals(4, copiesAfterLaunch1) // 2 files for v81 + 2 files for v79
+
+            // Launch 2 (with lastWinnerKey): tries v79 FIRST -> ZERO v81 staging churn & ZERO recopies!
+            val launch2Order = prioritizeLastWinner(
+                buildOrderedModelSources(null, listOf(v81, v79), null, null),
+                lastWinnerKey,
+            )
+            val launch2Tried = mutableListOf<String>()
+            val out2 = tryInitializeOrderedModelSources(
+                sources = launch2Order,
+                prepareSource = { src ->
+                    launch2Tried.add(src.sourceKey)
+                    stageCounting(src, "6:2000").absolutePath // Even after Core APK code upgrade!
+                },
+                openModel = { src, _, _ -> if (src === v81) "v81 unsupported" else null },
+            )
+            assertNotNull(out2)
+            assertEquals("Launch 2 must try v79 first without touching v81", listOf(v79.sourceKey), launch2Tried)
+            assertEquals("Launch 2 must hit warm v79 cache with ZERO recopies", copiesAfterLaunch1, totalCopies)
+
+            // Tier safety: if user upgrades Core -> All-in-One (LOCAL_APK has model), LOCAL_APK still wins over companion hint!
+            val localAllInOne = ModelSourceBundle(
+                tier = ModelSourceTier.LOCAL_APK,
+                sourceLabel = "APK asset",
+                modelNames = listOf("voxcpm2.qtts"),
+                allowsSourceAccel = true,
+                payload = FakeSourceAssets(emptyMap()),
+                sourceKey = "local_apk",
+            )
+            val upgradedOrder = prioritizeLastWinner(
+                buildOrderedModelSources(localAllInOne, listOf(v81, v79), null, null),
+                lastWinnerKey,
+            )
+            assertEquals(
+                listOf("local_apk", v79.sourceKey, v81.sourceKey),
+                upgradedOrder.map { it.sourceKey },
+            )
+
+            // Snapshot invalidation: if v79 is updated (new versionCode), standard deterministic order resumes.
+            val v79Updated = v79.copy(sourceKey = "companion:io.bellbird.pack.voxcpm2_npu_v79:11:9000")
+            val updatedOrder = prioritizeLastWinner(
+                buildOrderedModelSources(null, listOf(v81, v79Updated), null, null),
+                lastWinnerKey,
+            )
+            assertEquals(listOf(v81.sourceKey, v79Updated.sourceKey), updatedOrder.map { it.sourceKey })
         } finally {
             cache.deleteRecursively()
         }

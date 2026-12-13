@@ -148,6 +148,7 @@ internal data class ModelSourceBundle<P>(
     val modelNames: List<String>,
     val allowsSourceAccel: Boolean,
     val payload: P,
+    val sourceKey: String = "",
 )
 
 internal data class ModelInitOutcome<P>(
@@ -186,16 +187,51 @@ internal fun <P> buildOrderedModelSources(
 }
 
 /**
+ * Reorder [sources] so a previously successful source snapshot ([lastWinnerKey]) is tried first
+ * within its [ModelSourceTier], preventing warm cache eviction and redundant staging churn when
+ * an incompatible higher-version companion pack is installed alongside a working pack.
+ *
+ * Security & tier invariants:
+ * - Never promotes a lower-priority tier (e.g. `COMPANION_PACK`) ahead of a higher-priority tier
+ *   (e.g. `LOCAL_APK` when upgrading from Core to All-in-One).
+ * - If the previously winning pack was uninstalled or updated (versionCode / lastUpdateTime changed),
+ *   its [ModelSourceBundle.sourceKey] no longer matches and standard deterministic order applies.
+ */
+internal fun <P> prioritizeLastWinner(
+    sources: List<ModelSourceBundle<P>>,
+    lastWinnerKey: String?,
+): List<ModelSourceBundle<P>> {
+    if (lastWinnerKey.isNullOrBlank() || sources.size <= 1) return sources
+    val winnerIdx = sources.indexOfFirst { it.sourceKey.isNotEmpty() && it.sourceKey == lastWinnerKey }
+    if (winnerIdx < 0) return sources
+    val winnerTier = sources[winnerIdx].tier
+    val tierStart = sources.indexOfFirst { it.tier == winnerTier }
+    if (tierStart < 0 || winnerIdx <= tierStart) return sources
+    val reordered = ArrayList<ModelSourceBundle<P>>(sources.size)
+    for (i in 0 until tierStart) {
+        reordered.add(sources[i])
+    }
+    reordered.add(sources[winnerIdx])
+    for (i in tierStart until sources.size) {
+        if (i != winnerIdx) {
+            reordered.add(sources[i])
+        }
+    }
+    return reordered
+}
+
+/**
  * Production per-source model initialization coordinator called directly by
  * `EngineBridge.ensureInitialized`.
  *
- * Guarantees strict model + accelerator coupling:
+ * Guarantees strict model + accelerator coupling and deferred anchor seeding:
  * - Immediately before attempting any `.qtts` from a source, calls [prepareSource] to stage ONLY
- *   that source's own accelerator assets (or an empty map for filesystem sources) and seed ONLY
- *   that source's own voice anchors.
+ *   that source's own accelerator assets (or an empty map for filesystem sources).
  * - If every `.qtts` in a source fails to open/init (e.g., a higher-version v81 slim companion pack
  *   on a v79 device, or a broken pack A), advances cleanly to the next source and re-stages THAT
  *   next source's own accelerator assets before trying its `.qtts`.
+ * - Calls [onModelOpened] ONLY after a candidate's [openModel] succeeds, so failed candidates NEVER
+ *   seed built-in voice anchors or overwrite the last-winner hint.
  * - If [prepareSource] returns `null` (unsafe/symlink cacheDir), aborts fail-closed immediately.
  */
 internal fun <P> tryInitializeOrderedModelSources(
@@ -203,6 +239,7 @@ internal fun <P> tryInitializeOrderedModelSources(
     prepareSource: (source: ModelSourceBundle<P>) -> String?,
     openModel: (source: ModelSourceBundle<P>, modelName: String, cacheDir: String) -> String?,
     onFirstError: (String) -> Unit = {},
+    onModelOpened: (source: ModelSourceBundle<P>, modelName: String) -> Unit = { _, _ -> },
 ): ModelInitOutcome<P>? {
     var hasRecordedError = false
     fun recordError(err: String) {
@@ -222,6 +259,7 @@ internal fun <P> tryInitializeOrderedModelSources(
         for (modelName in source.modelNames) {
             val err = openModel(source, modelName, cacheDir)
             if (err == null) {
+                onModelOpened(source, modelName)
                 return ModelInitOutcome(source, modelName)
             }
             recordError(err)

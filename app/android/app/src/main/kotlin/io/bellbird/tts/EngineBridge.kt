@@ -694,6 +694,7 @@ object EngineBridge {
             logInfo = { Log.i(TAG, it) },
             logWarn = { Log.w(TAG, it) },
             expectedDigests = stampPlan.expectedDigestsByBackend,
+            invalidManifestBackends = stampPlan.invalidBackends,
         )
         return try {
             resolveEffectiveCacheDir(appCtx.cacheDir, ok)
@@ -794,9 +795,11 @@ object EngineBridge {
                 modelNames = localApkModels,
                 allowsSourceAccel = true,
                 payload = ModelSourcePayload.AssetPayload(appCtx.assets, sourceStampSuffix = null),
+                sourceKey = "local_apk",
             )
             val companionSources = trustedPacks.map { pack ->
                 val packLabel = "companion pack ${pack.packageName}"
+                val packSnapshotKey = "${pack.packageName}:${pack.versionCode}:${pack.lastUpdateTime}"
                 ModelSourceBundle<ModelSourcePayload>(
                     tier = ModelSourceTier.COMPANION_PACK,
                     sourceLabel = packLabel,
@@ -806,6 +809,7 @@ object EngineBridge {
                         assets = pack.assets,
                         sourceStampSuffix = "${pack.packageName}@${pack.versionCode}:${pack.lastUpdateTime}",
                     ),
+                    sourceKey = "companion:$packSnapshotKey",
                 )
             }
             val privateFiles = listQttsFilesInDir(File(appCtx.filesDir, "models"))
@@ -815,6 +819,7 @@ object EngineBridge {
                 modelNames = privateFiles.map { it.name },
                 allowsSourceAccel = false,
                 payload = ModelSourcePayload.DirectoryPayload(privateFiles.associateBy { it.name }),
+                sourceKey = "private_files",
             )
             val externalFiles = listQttsFilesInDir(appCtx.getExternalFilesDir("models"))
             val externalSource = ModelSourceBundle<ModelSourcePayload>(
@@ -823,13 +828,17 @@ object EngineBridge {
                 modelNames = externalFiles.map { it.name },
                 allowsSourceAccel = false,
                 payload = ModelSourcePayload.DirectoryPayload(externalFiles.associateBy { it.name }),
+                sourceKey = "external_files",
             )
 
-            val orderedSources = buildOrderedModelSources(
-                localApk = localApkSource,
-                trustedPacks = companionSources,
-                privateFilesDir = privateSource,
-                externalFilesDir = externalSource,
+            val orderedSources = prioritizeLastWinner(
+                sources = buildOrderedModelSources(
+                    localApk = localApkSource,
+                    trustedPacks = companionSources,
+                    privateFilesDir = privateSource,
+                    externalFilesDir = externalSource,
+                ),
+                lastWinnerKey = VoicePreferences.getLastModelSourceKey(appCtx),
             )
 
             if (orderedSources.isEmpty()) {
@@ -853,11 +862,8 @@ object EngineBridge {
                 prepareSource = { source ->
                     when (val payload = source.payload) {
                         is ModelSourcePayload.AssetPayload -> {
-                            seedBundledBuiltinAnchorsFromSource(
-                                assets = payload.assets,
-                                voicesDir = voicesDir,
-                                sourceLabel = source.sourceLabel,
-                            )
+                            // Do NOT seed bundled voice anchors here: defer until openModel succeeds
+                            // so a failed candidate never pollutes voicesDir for the eventual winner.
                             syncAccelForSource(
                                 appCtx = appCtx,
                                 bundledBackends = bundledBackends,
@@ -913,6 +919,27 @@ object EngineBridge {
                     }
                 },
                 onFirstError = { err -> firstFailure = err },
+                onModelOpened = { source, _ ->
+                    // Seed bundled built-in voice anchors ONLY from the winning source, then re-call
+                    // nativeSetVoicesDir so the initialized engine immediately loads any newly seeded
+                    // `.bbvoice` anchors while preserving pre-existing user anchors.
+                    val payload = source.payload
+                    if (payload is ModelSourcePayload.AssetPayload) {
+                        seedBundledBuiltinAnchorsFromSource(
+                            assets = payload.assets,
+                            voicesDir = voicesDir,
+                            sourceLabel = source.sourceLabel,
+                        )
+                        val reloadStatus = nativeSetVoicesDir(voicesDir.absolutePath)
+                        if (reloadStatus != STATUS_OK) {
+                            Log.w(TAG, "Failed to reload custom voices dir after anchor seeding: status=$reloadStatus")
+                        }
+                        cachedVoices = parseVoicesJson(nativeListVoicesJson())
+                    }
+                    if (source.sourceKey.isNotEmpty()) {
+                        VoicePreferences.setLastModelSourceKey(appCtx, source.sourceKey)
+                    }
+                },
             )
 
             if (outcome != null) {
