@@ -415,7 +415,12 @@ object EngineBridge {
             if (voicesDirStatus != STATUS_OK) {
                 Log.w(TAG, "Failed to register custom voices dir ${voicesDir.absolutePath}: status=$voicesDirStatus")
             }
-            val safeCacheDir = configureOptionalAccelPlugins(appCtx) ?: return false
+            val safeCacheDir = configureOptionalAccelPlugins(appCtx) ?: run {
+                activeModelName = ""
+                lastInitError = "加速插件缓存目录校验失败，已安全中止初始化，请清理应用缓存后重试"
+                Log.e(TAG, "Bellbird native engine init aborted fail-closed: $lastInitError")
+                return false
+            }
             val cacheDir = safeCacheDir.absolutePath
             var firstFailure: String? = null
 

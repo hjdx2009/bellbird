@@ -131,6 +131,39 @@ def test_gpt2_byte_level_cjk_and_space_english_retained_during_pruning() -> None
     assert 380 in kept and 381 in kept and 390 in kept
 
 
+def test_general_punctuation_curly_quotes_ellipsis_emdash_survive_pruning() -> None:
+    import json
+    from qtts_packer.vocab_prune import _GPT2_UNICODE_TO_BYTE, prune_vocabulary
+
+    b2u = {v: k for k, v in _GPT2_UNICODE_TO_BYTE.items()}
+    enc = lambda s: "".join(b2u[b] for b in s.encode("utf-8"))
+
+    vocab: dict[str, int] = {b2u[b]: b for b in range(256)}
+    # Fill lower IDs with ASCII tokens (priority 3) so only priority <= 2 tokens survive tight pruning.
+    for i in range(256, 360):
+        vocab[f"ascii_{i}"] = i
+    punct_tokens = {
+        "“": 370,
+        "”": 371,
+        "……": 372,
+        "——": 373,
+    }
+    for tok, tid in punct_tokens.items():
+        vocab[enc(tok)] = tid
+    tok_data = {
+        "version": "1.0",
+        "added_tokens": [{"id": 380, "content": "<|im_start|>", "special": True}],
+        "model": {"type": "BPE", "vocab": vocab},
+    }
+    pruned = prune_vocabulary(tok_data, orig_vocab_size=381, target_vocab_size=280)
+    pruned_vocab = json.loads(pruned.pruned_tokenizer_json)["model"]["vocab"]
+    kept = set(int(x) for x in pruned.pruned_to_orig_ids.tolist())
+    for tok, tid in punct_tokens.items():
+        assert enc(tok) in pruned_vocab, f"General punctuation token {tok!r} was pruned"
+        assert tid in kept, f"Original token ID {tid} for {tok!r} missing from remap"
+    assert 380 in kept
+
+
 def test_voxcpm15_weight_norm_folding_matches_pytorch() -> None:
     import warnings
     import torch
