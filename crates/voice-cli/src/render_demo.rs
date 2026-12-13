@@ -18,10 +18,16 @@ use voice_contract::{
     AUDIO_BYTES_PER_SAMPLE, AUDIO_SAMPLE_RATE,
 };
 use voice_engine::prosody as svc_prosody;
-use voice_hal::DeviceProfile;
-use voice_models::runtime::subgraph::{HtpOffloadConfig, PerfHint};
+use voice_hal::{ClusterRole, ClusterThreadPool, DeviceProfile};
+use voice_models::qtts_format::QttsContainer;
+use voice_models::runtime::subgraph::{
+    resolve_voxcpm_accel_bundle, HtpOffloadConfig, PerfHint,
+};
 use voice_models::runtime::{ModelLoadConfig, VocoderPrecision};
-use voice_models::voxcpm15::VoxCpm15Pipeline;
+use voice_models::voxcpm15::{
+    VoxCpm15Dims, VoxCpm15Engine, VoxCpm15Pipeline, VoxCpmGenerateConfig, VoxCpmSharedCache,
+    VoxCpmVoicePrompt,
+};
 use voice_models::VoicePipeline;
 
 struct TrackSpec {
@@ -30,6 +36,8 @@ struct TrackSpec {
     voice_design: Option<String>,
     anchor_text: Option<String>,
     rate: Option<f32>,
+    seed: Option<u64>,
+    timesteps: Option<usize>,
     lines: Vec<String>,
     line_controls: Vec<Option<String>>,
 }
@@ -60,6 +68,8 @@ fn parse_tracks_manifest(text: &str) -> Vec<TrackSpec> {
                 voice_design: item["voice_design"].as_str().map(str::to_string),
                 anchor_text: item["anchor_text"].as_str().map(str::to_string),
                 rate: item["rate"].as_f64().map(|v| v as f32),
+                seed: item["seed"].as_u64(),
+                timesteps: item["timesteps"].as_u64().map(|v| v as usize),
                 lines,
                 line_controls,
             }
@@ -181,6 +191,383 @@ fn source_label(src: ProsodyDecisionSource) -> &'static str {
     }
 }
 
+fn trim_edge_silence_f32(pcm: &[f32], pad_samples: usize) -> &[f32] {
+    let thresh = 0.0055f32;
+    let first = pcm.iter().position(|&s| s.abs() > thresh);
+    let last = pcm.iter().rposition(|&s| s.abs() > thresh);
+    match (first, last) {
+        (Some(a), Some(b)) if b >= a => {
+            let start = a.saturating_sub(pad_samples);
+            let end = (b + 1 + pad_samples).min(pcm.len());
+            &pcm[start..end]
+        }
+        _ => pcm,
+    }
+}
+
+fn active_rms_dbfs(samples: &[f32]) -> Option<f32> {
+    let mut sum_sq = 0.0f64;
+    let mut count = 0usize;
+    for &s in samples {
+        if s.abs() > 0.012 {
+            let v = s as f64;
+            sum_sq += v * v;
+            count += 1;
+        }
+    }
+    if count < 64 {
+        return None;
+    }
+    let rms = (sum_sq / count as f64).sqrt();
+    if rms > 1e-6 {
+        Some((20.0 * rms.log10()) as f32)
+    } else {
+        None
+    }
+}
+
+fn simplify_control_prompt(ctrl: Option<String>) -> Option<String> {
+    let raw = ctrl?;
+    let mapped = if raw.contains("轻柔") || raw.contains("温暖") {
+        "温柔"
+    } else if raw.contains("紧张") {
+        "紧张"
+    } else if raw.contains("愤怒") || raw.contains("激动") {
+        "生气"
+    } else if raw.contains("悲伤") || raw.contains("低沉") {
+        "难过"
+    } else if raw.contains("笑意") || raw.contains("愉快") {
+        "愉快"
+    } else {
+        return Some(raw);
+    };
+    Some(mapped.to_string())
+}
+
+fn expressive_target_offset_db(ctrl: Option<&str>, director_gain_db: f32) -> f32 {
+    match ctrl {
+        Some(c) if c.contains("耳语") || c.contains("气声") => -2.0,
+        Some(c) if c.contains("难过") || c.contains("悲伤") || c.contains("低沉") => -0.8,
+        Some(c) if c.contains("温柔") || c.contains("轻柔") || c.contains("温暖") => -0.4,
+        Some(c) if c.contains("紧张") || c.contains("压低") => 0.0,
+        Some(c) if c.contains("生气") || c.contains("愤怒") || c.contains("激动") => 1.0,
+        Some(c) if c.contains("愉快") || c.contains("笑意") => 0.3,
+        _ => director_gain_db.clamp(-1.0, 1.0),
+    }
+}
+
+fn apply_soft_edges_and_level(
+    samples: &[f32],
+    target_rms_db: f32,
+    expressive_offset_db: f32,
+    fade_samples: usize,
+) -> (Vec<f32>, f32) {
+    let desired_db = target_rms_db + expressive_offset_db;
+    let applied_db = match active_rms_dbfs(samples) {
+        Some(cur_db) => (desired_db - cur_db).clamp(-6.5, 6.5),
+        None => expressive_offset_db.clamp(-3.0, 3.0),
+    };
+    let gain = 10.0f32.powf(applied_db / 20.0);
+    let mut out: Vec<f32> = samples.iter().map(|&s| s * gain).collect();
+    let n = out.len();
+    let fade = fade_samples.min(n / 4);
+    for i in 0..fade {
+        let t = i as f32 / fade as f32;
+        let w = 0.5 - 0.5 * (std::f32::consts::PI * t).cos();
+        out[i] *= w;
+        out[n - 1 - i] *= w;
+    }
+    (out, applied_db)
+}
+
+fn normalize_linear_to_i16(pcm: &[f32], target_peak: f32) -> Vec<i16> {
+    let peak = pcm.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
+    let scale = if peak > 1e-6 { target_peak / peak } else { 1.0 };
+    pcm.iter()
+        .map(|&s| ((s * scale).clamp(-1.0, 1.0) * 32767.0).round() as i16)
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_native_48k(
+    qtts_path: &str,
+    repack_dir: &str,
+    plugin_dir: Option<PathBuf>,
+    prosody_qtts: Option<String>,
+    intensity: ProsodyIntensity,
+    simple_controls: bool,
+    tracks: &[TrackSpec],
+    out_dir: &Path,
+) {
+    let profile = DeviceProfile::probe();
+    let t0 = Instant::now();
+    let container = QttsContainer::open(&ModelSource::FilePath(qtts_path.to_string()))
+        .expect("open qtts");
+    let repack = container
+        .open_or_build_repack_cache(Path::new(repack_dir), profile.isa_tier)
+        .expect("repack");
+    let shared = VoxCpmSharedCache::from_qtts(&container).expect("shared cache");
+    let dims = VoxCpm15Dims::from_qtts(&container).expect("dims");
+    let htp_cfg = HtpOffloadConfig {
+        plugin_dir,
+        initial_perf_hint: PerfHint::Sustained,
+        enable_locenc: true,
+        enable_lm: true,
+        enable_batch4: Some(false),
+        ..HtpOffloadConfig::default()
+    };
+    let bundle = resolve_voxcpm_accel_bundle(
+        &profile,
+        Path::new(repack_dir),
+        container.model_fingerprint,
+        true,
+        dims.dit_mean_mode,
+        &htp_cfg,
+        None,
+    );
+    let eng = VoxCpm15Engine::load_with_bundle_and_precision(
+        &container,
+        &repack,
+        profile.isa_tier,
+        &shared,
+        &bundle,
+        VocoderPrecision::Auto,
+    )
+    .expect("load VoxCpm15Engine");
+    let sr = eng.dims.sample_rate;
+    println!(
+        "[render-demo 48k] loaded VoxCPM2 in {:.1}ms | sr={}Hz | profile={:?}",
+        t0.elapsed().as_secs_f64() * 1000.0,
+        sr,
+        eng.execution_profile()
+    );
+
+    let resolver: Option<Arc<dyn ProsodyResolver>> = if let Some(pq) = prosody_qtts {
+        let mgr = svc_prosody::global_prosody();
+        mgr.set_config(ProsodyMode::AutoModel, intensity);
+        let t_p = Instant::now();
+        mgr.load_from_source(
+            ModelSource::FilePath(pq.clone()),
+            Some(pq.clone()),
+            profile.clone(),
+        )
+        .expect("load prosody director");
+        println!(
+            "[render-demo 48k] loaded Prosody Director ({pq}) in {:.1}ms | intensity={intensity:?}",
+            t_p.elapsed().as_secs_f64() * 1000.0
+        );
+        Some(svc_prosody::service_resolver())
+    } else {
+        None
+    };
+
+    let ar_pool = ClusterThreadPool::for_role(&profile, ClusterRole::PerfSteady, Some(1));
+
+    for (t_idx, track) in tracks.iter().enumerate() {
+        let base_seed = track.seed.unwrap_or(42);
+        let steps = track.timesteps.unwrap_or(8);
+        println!(
+            "\n=== Rendering native {}Hz track `{}` (seed={}, steps={}) ===",
+            sr, track.id, base_seed, steps
+        );
+
+        // 1. Native latent-space Voice Design anchor (ZERO 24kHz resample / ZERO VAE re-encode!)
+        let prompt: Option<VoxCpmVoicePrompt> = if let (Some(desc), Some(anchor_text)) =
+            (track.voice_design.as_deref(), track.anchor_text.as_deref())
+        {
+            let t_a = Instant::now();
+            let anchor_cfg = VoxCpmGenerateConfig {
+                text: anchor_text.to_string(),
+                inference_timesteps: steps,
+                retry_badcase: true,
+                seed: base_seed,
+                perf_hint: PerfHint::Sustained,
+                prompt: None,
+                style_control: Some(desc.to_string()),
+                ..Default::default()
+            };
+            let anchor_out = eng
+                .synthesize_native_44k_with_patches(
+                    &profile,
+                    &anchor_cfg,
+                    Some(1),
+                    Some(1),
+                    &CancelToken::new(),
+                )
+                .expect("native anchor synth");
+            // Keep pristine native latent patches capped at 24 patches (~3.8s) so HTP KV has huge headroom.
+            let patches: Vec<Vec<f32>> = anchor_out.patches.into_iter().take(24).collect();
+            let embeds = eng
+                .preencode_prompt_patches(
+                    &ar_pool,
+                    &patches,
+                    PerfHint::Sustained,
+                    &CancelToken::new(),
+                )
+                .expect("preencode native anchor patches");
+            println!(
+                "  [native-anchor] {} patches ({:.2}s pristine {}Hz latents, 0 resample) in {:.1}ms | desc=\"{desc}\"",
+                patches.len(),
+                anchor_out.pcm.len() as f64 / sr as f64,
+                sr,
+                t_a.elapsed().as_secs_f64() * 1000.0
+            );
+            Some(VoxCpmVoicePrompt {
+                prompt_text: anchor_text.to_string(),
+                prompt_patches: patches,
+                cached_feat_embeds: Some(embeds),
+            })
+        } else {
+            None
+        };
+
+        let mut track_f32: Vec<f32> = Vec::new();
+        let mut times: Vec<f64> = Vec::with_capacity(track.lines.len() + 1);
+        let mut decisions: Vec<Value> = Vec::with_capacity(track.lines.len());
+        let stream_id = 1000 + t_idx as u64;
+        const BASELINE_RMS_DB: f32 = -21.0;
+
+        // Pre-resolve prosody decisions so transition pauses before emotional shifts feel organic.
+        let mut resolved_lines: Vec<(Option<String>, u32, f32, &'static str)> =
+            Vec::with_capacity(track.lines.len());
+        for (j, line) in track.lines.iter().enumerate() {
+            let manual_ctrl = track.line_controls.get(j).and_then(|c| c.clone());
+            let item = if let Some(ref res) = resolver {
+                let req = ProsodyRequest {
+                    raw_text: line,
+                    spoken_text: line,
+                    stream_id,
+                    sentence_index: j,
+                    thermal: ThermalLevel::None,
+                    cancel: &CancelToken::new(),
+                    timeout_ms: 1500,
+                };
+                match res.resolve(&req) {
+                    Some(d) => (
+                        if simple_controls {
+                            simplify_control_prompt(d.control_prompt)
+                        } else {
+                            d.control_prompt
+                        },
+                        d.pause_after_ms.clamp(320, 560),
+                        d.gain_db,
+                        source_label(d.source),
+                    ),
+                    None => (manual_ctrl, 360, 0.0, "fallback"),
+                }
+            } else {
+                (manual_ctrl, 360, 0.0, "manual")
+            };
+            resolved_lines.push(item);
+        }
+
+        for (j, line) in track.lines.iter().enumerate() {
+            let start_sec = track_f32.len() as f64 / sr as f64;
+            times.push((start_sec * 100.0).round() / 100.0);
+
+            let (ref ctrl, base_pause_ms, gain_db, src) = resolved_lines[j];
+            let next_shifts_mood = resolved_lines
+                .get(j + 1)
+                .is_some_and(|(next_ctrl, _, _, _)| next_ctrl != ctrl);
+            let pause_ms = if next_shifts_mood {
+                (base_pause_ms + 180).clamp(440, 680)
+            } else {
+                base_pause_ms
+            };
+
+            let t_l = Instant::now();
+            let line_cfg = VoxCpmGenerateConfig {
+                text: line.clone(),
+                inference_timesteps: steps,
+                retry_badcase: true,
+                seed: base_seed.wrapping_add(17).wrapping_add(j as u64),
+                perf_hint: PerfHint::Sustained,
+                prompt: prompt.clone(),
+                style_control: ctrl.clone(),
+                ..Default::default()
+            };
+            let out = eng
+                .synthesize_native_44k_with_patches(
+                    &profile,
+                    &line_cfg,
+                    Some(1),
+                    Some(1),
+                    &CancelToken::new(),
+                )
+                .expect("native line synth");
+            let trimmed = trim_edge_silence_f32(&out.pcm, (sr as usize * 85) / 1000);
+            let target_offset = expressive_target_offset_db(ctrl.as_deref(), gain_db);
+            let (shaped, applied_db) = apply_soft_edges_and_level(
+                trimmed,
+                BASELINE_RMS_DB,
+                target_offset,
+                (sr as usize * 18) / 1000,
+            );
+            track_f32.extend_from_slice(&shaped);
+
+            let gap_ms = if j + 1 < track.lines.len() { pause_ms } else { 360 };
+            let gap_samples = (gap_ms as usize * sr as usize) / 1000;
+            track_f32.resize(track_f32.len() + gap_samples, 0.0);
+
+            let end_sec = track_f32.len() as f64 / sr as f64;
+            println!(
+                "  [line {:02}] {:.2}s..{:.2}s ({:.1}ms wall) src={:<6} pause={}ms offset={:+.1}dB (applied={:+.1}dB) ctrl={:?} | {}",
+                j + 1,
+                start_sec,
+                end_sec,
+                t_l.elapsed().as_secs_f64() * 1000.0,
+                src,
+                pause_ms,
+                target_offset,
+                applied_db,
+                ctrl.as_deref().unwrap_or("平静"),
+                line
+            );
+            decisions.push(json!({
+                "line": line,
+                "start_sec": (start_sec * 100.0).round() / 100.0,
+                "end_sec": (end_sec * 100.0).round() / 100.0,
+                "control_prompt": ctrl,
+                "pause_after_ms": pause_ms,
+                "gain_db": target_offset,
+                "source": src,
+            }));
+        }
+
+        let duration_sec = (track_f32.len() as f64 / sr as f64 * 100.0).round() / 100.0;
+        times.push(duration_sec);
+        // Linear peak normalization to -1.0 dBTP (0.891) -> preserves 100% of whisper-vs-climax dynamics!
+        let track_i16 = normalize_linear_to_i16(&track_f32, 0.891);
+        let peaks = compute_peaks_126(&track_i16);
+
+        let wav_path = out_dir.join(format!("{}.wav", track.id));
+        write_wav_i16(&wav_path, &track_i16, sr).expect("write 48k wav");
+        let meta = json!({
+            "id": track.id,
+            "sample_rate": sr,
+            "duration_sec": duration_sec,
+            "times": times,
+            "peaks": peaks,
+            "decisions": decisions,
+        });
+        let meta_path = out_dir.join(format!("{}.meta.json", track.id));
+        std::fs::write(
+            &meta_path,
+            serde_json::to_string_pretty(&meta).expect("serialize meta"),
+        )
+        .expect("write meta json");
+        println!(
+            "  -> wrote {} ({}Hz, {:.2}s) + {}",
+            wav_path.display(),
+            sr,
+            duration_sec,
+            meta_path.display()
+        );
+    }
+
+    svc_prosody::global_prosody().unload();
+}
+
 pub fn run(args: &[String]) {
     let qtts_path = flag_str(args, "--qtts").expect("--qtts required");
     let repack_dir = flag_str(args, "--repack-dir").expect("--repack-dir required");
@@ -188,6 +575,8 @@ pub fn run(args: &[String]) {
     let out_dir = PathBuf::from(flag_str(args, "--out-dir").expect("--out-dir required"));
     let plugin_dir = flag_str(args, "--plugin-dir").map(PathBuf::from);
     let prosody_qtts = flag_str(args, "--prosody-qtts");
+    let native_48k = args.iter().any(|a| a == "--native-48k");
+    let simple_controls = args.iter().any(|a| a == "--simple-controls");
     let intensity = match flag_str(args, "--prosody-intensity")
         .unwrap_or_else(|| "dramatic".to_string())
         .as_str()
@@ -201,6 +590,20 @@ pub fn run(args: &[String]) {
     let tracks = parse_tracks_manifest(
         &std::fs::read_to_string(&manifest_path).expect("read manifest json"),
     );
+
+    if native_48k {
+        run_native_48k(
+            &qtts_path,
+            &repack_dir,
+            plugin_dir,
+            prosody_qtts,
+            intensity,
+            simple_controls,
+            &tracks,
+            &out_dir,
+        );
+        return;
+    }
 
     let profile = DeviceProfile::probe();
     let mut load_cfg = ModelLoadConfig {

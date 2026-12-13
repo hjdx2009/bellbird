@@ -28,9 +28,9 @@
 
 > **让每一本书，都娓娓道来。**
 
-Bellbird 是免费开源的安卓离线 AI 听书引擎，基于 **2.0B [VoxCPM2](https://github.com/OpenBMB/VoxCPM)（48 kHz）** 与可选 **0.6B 情感导演模型**深度打磨手机端侧 NPU 体验。无需联网、零 `INTERNET` 权限，直接接入阅读（Legado）、静读天下、微信读书等支持系统朗读的阅读器。
+Bellbird 是免费开源的安卓离线 AI 听书引擎，聚焦 **2.0B [VoxCPM2](https://github.com/OpenBMB/VoxCPM)（原生 48 kHz）** 手机端侧 NPU 极致优化。无需联网、零 `INTERNET` 权限，直接接入阅读（Legado）、静读天下、微信读书等支持系统朗读的阅读器。
 
-**[先听《秋风旧信》](https://keanji-x.github.io/bellbird/)** · **[🗺️ 设备与芯片支持地图](#设备与芯片支持地图)** · **[⬇️ 下载 Bellbird-Detect.apk (v0.2.0)](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)**
+**[先听《秋风旧信》（48 kHz 原声）](https://keanji-x.github.io/bellbird/?track=0#listen)** · **[🗺️ 设备与芯片支持地图](#设备与芯片支持地图)** · **[⬇️ 下载 Bellbird-Detect.apk (v0.2.0)](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)**
 
 零权限硬件检测工具 `Bellbird-Detect.apk` 已正式发布；VoxCPM2 2.0B NPU 主应用已在骁龙真机进入 beta 实测阶段。
 
@@ -38,7 +38,7 @@ Bellbird 是免费开源的安卓离线 AI 听书引擎，基于 **2.0B [VoxCPM2
 
 ## 核心亮点
 
-- **极致自然的声音（2.0B 朗读 + 0.6B 情感导演）。** 告别机械电子音——`2.0B` 语音大模型端侧直出 48 kHz 广播级人声，搭配可选的 `0.6B` 轻量情感导演实时读懂剧情上下文，自动拿捏旁白与对话的语气、气口和停顿，听长篇小说久听不累。
+- **极致自然的 48 kHz 广播级人声。** 告别机械电子音——`2.0B` 语音大模型原生理解语境，端侧直出 48 kHz 高解析度人声，音色稳如磐石、气口停顿自然，听长篇小说久听不累（引擎层亦保留可选情感导演开关，默认关闭零开销）。
 - **随心克隆与创建角色。** 导入几秒钟参考音频即可在手机本地克隆任意声音，也可以直接用文字描述“捏”出新声线并保存到专属角色库，给不同的书配上最贴合的播讲声音。
 - **低功耗、长时间后台稳播。** 专为手机 NPU 深度优化续航与温控——实测整机功耗低至 `2.50 W`、边播边降温；后台静默接管安卓系统朗读，息屏揣兜里也能安心连听数小时，且全程 **100% 离线、零网络权限**。
 
@@ -125,32 +125,32 @@ cargo run -p voice-cli -- verify-plugin target/plugins/host/libvoice_plugin_temp
 
 > **Give every book a voice.**
 
-Bellbird is an open-source, fully offline Android AI reading engine powered by **2.0B [VoxCPM2](https://github.com/OpenBMB/VoxCPM) (48 kHz)** and an optional **0.6B Emotion Director**, deeply tuned for on-device NPU playback. It requires **zero `INTERNET` permission** and works seamlessly with Moon+ Reader, ReadEra, Librera, and any app that supports Android system TTS.
+Bellbird is an open-source, fully offline Android AI reading engine focused on **2.0B [VoxCPM2](https://github.com/OpenBMB/VoxCPM) (native 48 kHz)** on-device NPU acceleration. It requires **zero `INTERNET` permission** and works seamlessly with Moon+ Reader, ReadEra, Librera, and any app that supports Android system TTS.
 
-**[Listen to online samples](https://keanji-x.github.io/bellbird/en.html)** · [中文导演控情试听](https://keanji-x.github.io/bellbird/?track=1#listen) · **[🗺️ Device Support Map](#device-support-map)** · **[⬇️ Download Bellbird-Detect.apk (v0.2.0)](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)**
+**[Listen to 48 kHz samples](https://keanji-x.github.io/bellbird/en.html)** · [中文 48 kHz 原声试听](https://keanji-x.github.io/bellbird/?track=0#listen) · **[🗺️ Device Support Map](#device-support-map)** · **[⬇️ Download Bellbird-Detect.apk (v0.2.0)](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)**
 
-`Bellbird-Detect.apk` (zero-permission hardware profiler) is publicly released now; the main VoxCPM2 2.0B Full-NPU + System 1 Q8 Prosody Director app is in active beta testing on real Snapdragon devices.
+`Bellbird-Detect.apk` (zero-permission hardware profiler) is publicly released now; the main VoxCPM2 2.0B Full-NPU app is in active beta testing on real Snapdragon devices.
 
 ---
 
-## Real-Device Audio Samples (Xiaomi 15 Full-NPU + Q8 Director · Click to Play)
+## Real-Device Audio Samples (Xiaomi 15 Native 48 kHz Full-NPU · Click to Play)
 
-> Every sample below was synthesized **100% offline on a real Xiaomi 15** running **VoxCPM2 2.0B (48 kHz Full-NPU)** with our **on-device 45K Q8 System 1 Prosody Director** (zero cloud, zero post-editing). On Chinese tracks, every emotion shift (**Whisper / Tense / Angry / Warm / Sad / Happy**) is triggered automatically sentence-by-sentence:
+> Every sample below was synthesized **100% offline on a real Xiaomi 15** running **pure VoxCPM2 2.0B (native 48 kHz Full-NPU, zero external director)** — no cloud, no downsampling, and no dynamic compression:
 
-| Sample | Voice Persona | On-Device Prosody / Emotion Arc | Click to Listen |
+| Sample | Voice Persona | Character & Acoustic Notes | Click to Listen |
 | :--- | :--- | :--- | :--- |
-| **《夜色青石街》 Rainy Alley** (23s, ZH) | Deep Male Suspense | `Calm → Whisper → Urgent → Tense → Angry → Somber` | [▶ Play MP3](https://keanji-x.github.io/bellbird/audio/rainy_alley.mp3) · [🎬 Synced Player](https://keanji-x.github.io/bellbird/?track=1#listen) |
-| **《秋风旧信》 Autumn Letter** (32s, ZH) | Warm Female Literary | `Calm → Warm → Sad (choked) → Happy (laugh)` | [▶ Play MP3](https://keanji-x.github.io/bellbird/audio/autumn_letter.mp3) · [🎬 Synced Player](https://keanji-x.github.io/bellbird/?track=0#listen) |
-| **《云海剑鸣》 Cloud Sword** (25s, ZH) | Crisp Young Wuxia | `Calm → Angry → Tense → Warm → Joyful` | [▶ Play MP3](https://keanji-x.github.io/bellbird/audio/cloud_sword.mp3) · [🎬 Synced Player](https://keanji-x.github.io/bellbird/?track=2#listen) |
-| **Autumn Letters** (32s, EN) | Gentle Female Studio | `Calm → Warm → Soft Melancholic → Bright` | [▶ Play MP3](https://keanji-x.github.io/bellbird/audio/en-autumn.mp3) · [🎬 Synced Player](https://keanji-x.github.io/bellbird/?lang=en&track=1#listen) |
-| **Midnight Call** (23s, EN) | Poised Female Suspense | `Calm → Suspenseful → Hushed Whisper → Eerie` | [▶ Play MP3](https://keanji-x.github.io/bellbird/audio/en-midnight.mp3) · [🎬 Synced Player](https://keanji-x.github.io/bellbird/?lang=en&track=2#listen) |
-| **Harbor Dawn** (20s, EN) | Warm Male Studio | `Calm → Reassuring → Cheerful → Steady` | [▶ Play MP3](https://keanji-x.github.io/bellbird/audio/en-harbor.mp3) · [🎬 Synced Player](https://keanji-x.github.io/bellbird/?lang=en&track=0#listen) |
+| **《秋风旧信》 Autumn Letter** (38s, ZH) | Warm Female Audiobook | Close-mic warmth, steady timbre, natural nuance | [▶ Play MP3](https://keanji-x.github.io/bellbird/audio/autumn_letter.mp3) · [🎬 Synced Player](https://keanji-x.github.io/bellbird/?track=0#listen) |
+| **《夜色青石街》 Rainy Alley** (37s, ZH) | Deep Male Suspense | Grounded baritone, rock-steady tone, zero drift | [▶ Play MP3](https://keanji-x.github.io/bellbird/audio/rainy_alley.mp3) · [🎬 Synced Player](https://keanji-x.github.io/bellbird/?track=1#listen) |
+| **《云海剑鸣》 Cloud Sword** (45s, ZH) | Crisp Young Wuxia | Clean diction, lively cadence, vivid storytelling | [▶ Play MP3](https://keanji-x.github.io/bellbird/audio/cloud_sword.mp3) · [🎬 Synced Player](https://keanji-x.github.io/bellbird/?track=2#listen) |
+| **Harbor Dawn** (30s, EN) | Warm Male Studio | Rich 48 kHz air, effortless audiobook pacing | [▶ Play MP3](https://keanji-x.github.io/bellbird/audio/en-harbor.mp3) · [🎬 Synced Player](https://keanji-x.github.io/bellbird/?lang=en&track=0#listen) |
+| **Autumn Letters** (35s, EN) | Gentle Female Memoir | Crisp close-mic intimacy, natural warmth | [▶ Play MP3](https://keanji-x.github.io/bellbird/audio/en-autumn.mp3) · [🎬 Synced Player](https://keanji-x.github.io/bellbird/?lang=en&track=1#listen) |
+| **Midnight Call** (27s, EN) | Deep Male Noir | Measured documentary tone, clean studio detail | [▶ Play MP3](https://keanji-x.github.io/bellbird/audio/en-midnight.mp3) · [🎬 Synced Player](https://keanji-x.github.io/bellbird/?lang=en&track=2#listen) |
 
 ---
 
 ## Why Bellbird
 
-- **Remarkably natural voices (2.0B Voice + 0.6B Emotion Director).** Leave robotic TTS behind — a `2.0B` speech model renders crisp 48 kHz narration right on your phone, paired with an optional `0.6B` on-device Director that reads story context in real time to shape tone, breath, pauses, and pacing across dialogue and narration.
+- **Studio-grade native 48 kHz voices.** Leave robotic TTS behind — a `2.0B` speech language model renders crisp, expressive 48 kHz narration directly on your phone with rock-steady timbre and natural breathing pauses for hours of effortless listening (with an optional prosody director switch kept off by default at zero overhead).
 - **Clone & create character voices effortlessly.** Drop in a few seconds of audio to clone a voice locally on-device, or design new character voices with plain text prompts and save them to your own voice library for every book.
 - **Low-power, all-day background reading.** Tuned for on-device NPU efficiency (`2.50 W` whole-device power — stays cool while playing) with native Android system TTS in the background, so you can lock your screen and listen for hours in Moon+ Reader, ReadEra, Librera, or any reader app — **100% offline, zero `INTERNET` permission**.
 
