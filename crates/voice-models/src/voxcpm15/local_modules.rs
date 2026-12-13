@@ -330,7 +330,7 @@ pub fn cfg_zero_star_scale(pos: &[f32], neg: &[f32]) -> f32 {
 /// `batch_size` active lanes, writing per-lane `[pos(patch_elems), neg(patch_elems)]` into
 /// `vel_out` (length `batch_size * 2 * patch_elems`).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn solve_cfm_euler_cfg<F>(
+pub fn solve_cfm_euler_cfg<F>(
     batch_size: usize,
     patch_elems: usize,
     init_noise: &[f32],
@@ -438,13 +438,15 @@ where
         if !(use_cfg_zero_star && step <= zero_init_steps) {
             step_guard(&mut || {
                 eval_velocity(t, dt, out_patches, vel_active)?;
-                if cancel.is_cancelled() {
-                    return Err(TtsError::Cancelled);
-                }
+                // Verify output integrity BEFORE checking post-call cancellation so a faulty
+                // plugin returning NaN/unwritten sentinel during concurrent cancel still poisons!
                 if !vel_active.iter().all(|v| v.is_finite()) {
                     return Err(TtsError::Internal(
                         "CFM velocity predictor produced non-finite output".into(),
                     ));
+                }
+                if cancel.is_cancelled() {
+                    return Err(TtsError::Cancelled);
                 }
 
                 // Per-lane independent CFG-Zero* scaling & Euler step.

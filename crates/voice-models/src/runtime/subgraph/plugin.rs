@@ -925,14 +925,25 @@ fn is_real_non_symlink_file(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file())
 }
 
-/// Fail-closed rules (closes Android `cpu_fallback` plugin-escape):
+fn is_valid_generation_dir_name(name: &str) -> bool {
+    let Some(hex) = name.strip_prefix("gen_") else {
+        return false;
+    };
+    hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Fail-closed rules (closes Android `cpu_fallback` plugin-escape and stale/revoked-file shadowing):
 /// - Returns `None` if `cache_dir` ends with `cpu_fallback`, is a symlink, or if
 ///   `.accel_staged_manifest` is missing, a symlink, unreadable, empty, or stamped `INCOMPLETE`.
-/// - Every listed `backend_id` must be unique, pass `is_valid_backend_id`, reside in a real
-///   non-symlink `cache_dir/accel/<backend_id>/` directory, and have a committed, non-symlink
-///   `.accel_backend_manifest` matching the top-level stamp with >= 1 unique, verified
-///   `<name>\t<size>\t<sha256>` file entry whose real non-symlink file matches `size`.
-pub fn parse_android_staged_manifest(cache_dir: &Path) -> Option<Vec<String>> {
+/// - Every listed `backend_id` must be unique, pass `is_valid_backend_id`, have a committed,
+///   non-symlink `cache_dir/accel/<backend_id>/.accel_backend_manifest` whose line 1 matches the
+///   top-level stamp and whose line 2 names a generation-isolated `gen=<gen_16hex>` directory.
+/// - The generation directory `cache_dir/accel/<backend_id>/<gen_16hex>` must be a real
+///   non-symlink directory containing ONLY the exact non-empty unique `<name>\t<size>\t<sha256>`
+///   entries listed in `.accel_backend_manifest` (zero stray/revoked files!).
+/// - For `qnn`, the staged file set MUST explicitly include `accel_bundle_manifest.json` so a
+///   lone unrelated JSON file can never authorize QNN.
+pub fn parse_android_staged_manifest(cache_dir: &Path) -> Option<Vec<(String, std::path::PathBuf)>> {
     use std::collections::HashSet;
 
     if cache_dir.file_name().and_then(|n| n.to_str()) == Some("cpu_fallback") {
@@ -981,7 +992,16 @@ pub fn parse_android_staged_manifest(cache_dir: &Path) -> Option<Vec<String>> {
         if b_stamp != stamp {
             return None;
         }
-        let mut entry_count = 0usize;
+        let gen_line = b_lines.next().map(str::trim).unwrap_or("");
+        let gen_name = gen_line.strip_prefix("gen=")?;
+        if !is_valid_generation_dir_name(gen_name) {
+            return None;
+        }
+        let gen_dir = backend_dir.join(gen_name);
+        if !is_real_non_symlink_dir(&gen_dir) {
+            return None;
+        }
+
         let mut seen_files = HashSet::new();
         for raw_entry in b_lines {
             let trimmed = raw_entry.trim();
@@ -1003,17 +1023,33 @@ pub fn parse_android_staged_manifest(cache_dir: &Path) -> Option<Vec<String>> {
             {
                 return None;
             }
-            let asset_path = backend_dir.join(name);
+            let asset_path = gen_dir.join(name);
             let meta = std::fs::symlink_metadata(&asset_path).ok()?;
             if !meta.file_type().is_file() || meta.len() != size {
                 return None;
             }
-            entry_count += 1;
         }
-        if entry_count == 0 {
+        if seen_files.is_empty() {
             return None;
         }
-        backends.push(line.to_string());
+        if line == "qnn" && !seen_files.contains("accel_bundle_manifest.json") {
+            return None;
+        }
+        // Closed-directory guarantee: generation dir must contain ONLY declared entries.
+        let mut dir_count = 0usize;
+        for entry in std::fs::read_dir(&gen_dir).ok()? {
+            let entry = entry.ok()?;
+            let fname = entry.file_name();
+            let fname_str = fname.to_str()?;
+            if !seen_files.contains(fname_str) {
+                return None;
+            }
+            dir_count += 1;
+        }
+        if dir_count != seen_files.len() {
+            return None;
+        }
+        backends.push((line.to_string(), gen_dir));
     }
     if backends.is_empty() {
         None
@@ -1038,7 +1074,7 @@ pub fn resolve_voxcpm_accel_bundle(
     is_v2: bool,
     dit_mean_mode: bool,
     config: &HtpOffloadConfig,
-    android_staged_backends: Option<&[String]>,
+    android_staged_backends: Option<&[(String, std::path::PathBuf)]>,
 ) -> VoxCpmHtpBundle {
     use voice_hal::plugin_abi::{discover_plugin_candidates, DEFAULT_PLUGIN_BACKENDS};
     use voice_hal::soc_registry::AccelAuthPolicy;
@@ -1079,11 +1115,15 @@ pub fn resolve_voxcpm_accel_bundle(
     )> = None;
 
     for (backend_id, so_path) in candidates {
-        if let Some(staged) = android_staged_backends {
-            if !staged.iter().any(|b| b == &backend_id) {
-                continue;
-            }
-        }
+        let staged_gen_dir: Option<&std::path::PathBuf> =
+            if let Some(staged) = android_staged_backends {
+                match staged.iter().find(|(b, _)| b == &backend_id) {
+                    Some((_, gdir)) => Some(gdir),
+                    None => continue,
+                }
+            } else {
+                None
+            };
 
         let requested_tag: Option<&str> = match profile.npu.auth_policy.authorize_backend(
             &backend_id,
@@ -1133,8 +1173,8 @@ pub fn resolve_voxcpm_accel_bundle(
             continue;
         }
 
-        let backend_cache_dir = if android_staged_backends.is_some() {
-            cache_dir.join("accel").join(&backend_id)
+        let backend_cache_dir = if let Some(gdir) = staged_gen_dir {
+            gdir.clone()
         } else {
             cache_dir.to_path_buf()
         };

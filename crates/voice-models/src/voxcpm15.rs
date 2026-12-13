@@ -63,10 +63,8 @@ pub use audio_vae::{AudioVaeDecoder, AudioVaeStreamState, Snake1dParams, Streami
 pub use backbone::LongRopeTable;
 pub use local_modules::{
     cfg_zero_star_scale, cfm_sway_t_span, fill_deterministic_gaussian, fsq_quantize_inplace,
-    sinusoidal_pos_emb, MAX_DIFFUSION_STEPS,
+    sinusoidal_pos_emb, solve_cfm_euler_cfg, MAX_DIFFUSION_STEPS,
 };
-#[cfg(test)]
-pub(crate) use local_modules::solve_cfm_euler_cfg;
 pub(crate) use local_modules::solve_cfm_euler_cfg_guarded;
 pub use pipeline::{VoxCpm15Pipeline, VoxCpmLoadStats};
 pub use tokenizer::VoxCpmTokenizer;

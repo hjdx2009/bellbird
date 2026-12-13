@@ -17,7 +17,14 @@ private const val CPU_FALLBACK_CACHE_DIR = "cpu_fallback"
 
 private val BACKEND_ID_REGEX = Regex("^[a-z0-9_]{1,23}$")
 private val SHA256_HEX_REGEX = Regex("^[0-9a-f]{64}$")
+private val GEN_DIR_REGEX = Regex("^gen_[0-9a-f]{16}$")
 private val stagingLock = Any()
+
+internal fun generationDirName(stamp: String): String {
+    val md = MessageDigest.getInstance("SHA-256")
+    val hash = md.digest(stamp.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+    return "gen_${hash.take(16)}"
+}
 
 /**
  * Known Bellbird HTP graph filenames that earlier manifestless releases (e.g. `f2941be`) may have
@@ -131,29 +138,32 @@ private data class StagedEntry(
 
 private data class BackendManifest(
     val stamp: String,
+    val genDir: String,
     val entries: Map<String, StagedEntry>,
     val corrupted: Boolean,
 )
 
 private fun readBackendManifest(manifestFile: File): BackendManifest {
     if (!manifestFile.exists()) {
-        return BackendManifest("", emptyMap(), corrupted = false)
+        return BackendManifest("", "", emptyMap(), corrupted = false)
     }
     if (!manifestFile.isFile || isSymlink(manifestFile)) {
-        return BackendManifest("", emptyMap(), corrupted = true)
+        return BackendManifest("", "", emptyMap(), corrupted = true)
     }
     val lines = try {
         manifestFile.readLines()
     } catch (_: IOException) {
-        return BackendManifest("", emptyMap(), corrupted = true)
+        return BackendManifest("", "", emptyMap(), corrupted = true)
     }
-    if (lines.isEmpty()) {
-        return BackendManifest("", emptyMap(), corrupted = true)
+    if (lines.size < 2) {
+        return BackendManifest("", "", emptyMap(), corrupted = true)
     }
-    val stamp = lines.first().trim()
+    val stamp = lines[0].trim()
+    val genLine = lines[1].trim()
+    val genDir = if (genLine.startsWith("gen=")) genLine.removePrefix("gen=") else ""
     val entries = linkedMapOf<String, StagedEntry>()
-    var corrupted = stamp.isEmpty()
-    for (raw in lines.drop(1)) {
+    var corrupted = stamp.isEmpty() || !GEN_DIR_REGEX.matches(genDir)
+    for (raw in lines.drop(2)) {
         if (raw.isBlank()) continue
         val parts = raw.split('\t')
         if (parts.size != 3) {
@@ -175,9 +185,9 @@ private fun readBackendManifest(manifestFile: File): BackendManifest {
     }
     if (corrupted) {
         // Never retain partial entries from a corrupted manifest for pruning or ownership.
-        return BackendManifest(stamp, emptyMap(), corrupted = true)
+        return BackendManifest(stamp, "", emptyMap(), corrupted = true)
     }
-    return BackendManifest(stamp, entries, corrupted = false)
+    return BackendManifest(stamp, genDir, entries, corrupted = false)
 }
 
 private fun writeTextAtomic(dir: File, targetFile: File, tmpName: String, content: String): Boolean {
@@ -200,10 +210,12 @@ private fun writeTextAtomic(dir: File, targetFile: File, tmpName: String, conten
 private fun writeBackendManifestAtomic(
     backendDir: File,
     stamp: String,
+    genDir: String,
     entries: Collection<StagedEntry>,
 ): Boolean {
     val lines = buildList {
         add(stamp)
+        add("gen=$genDir")
         entries.sortedBy { it.name }.forEach { e ->
             add("${e.name}\t${e.bytes}\t${e.sha256}")
         }
@@ -214,6 +226,21 @@ private fun writeBackendManifestAtomic(
         "$ACCEL_BACKEND_MANIFEST_NAME.tmp",
         lines.joinToString("\n") + "\n",
     )
+}
+
+private fun deleteManagedGenDir(genDir: File): Boolean {
+    if (!genDir.exists()) return true
+    if (isSymlink(genDir) || !genDir.isDirectory) return false
+    var ok = true
+    genDir.listFiles()?.forEach { child ->
+        if (isSymlink(child) || !child.isFile) {
+            ok = false
+        } else if (!child.delete()) {
+            ok = false
+        }
+    }
+    if (ok && !genDir.delete()) ok = false
+    return ok
 }
 
 private fun writeTopLevelManifestAtomic(
@@ -289,6 +316,8 @@ private fun deleteBackendTreeManaged(backendDir: File): Boolean {
     backendDir.listFiles()?.forEach { child ->
         if (child.name.endsWith(STAGE_TMP_SUFFIX) || child.name == "$ACCEL_BACKEND_MANIFEST_NAME.tmp") {
             if (!isSymlink(child)) child.delete()
+        } else if (GEN_DIR_REGEX.matches(child.name) && child.isDirectory && !isSymlink(child)) {
+            if (!deleteManagedGenDir(child)) ok = false
         } else if (child.name in candidates && !isSymlink(child)) {
             if (!child.delete()) ok = false
         }
@@ -372,7 +401,7 @@ internal fun syncAccelAssets(
                                 sha256Hex(f)?.let { sha -> StagedEntry(f.name, f.length().coerceAtLeast(1L), sha) }
                             }
                             .orEmpty()
-                        writeBackendManifestAtomic(bDir, INCOMPLETE_STAMP, remaining)
+                        writeBackendManifestAtomic(bDir, INCOMPLETE_STAMP, generationDirName(INCOMPLETE_STAMP), remaining)
                     }
                 }
             }
@@ -500,12 +529,16 @@ internal fun syncAccelAssets(
         val manifestFile = File(backendDir, ACCEL_BACKEND_MANIFEST_NAME)
         val prev = readBackendManifest(manifestFile)
         val activeSet = sortedAssets.toSet()
+        val genName = generationDirName(currentStamp)
+        val genDir = File(backendDir, genName)
 
-        // Fast-path cache hit: stamp matches, manifest intact, exact file set, length AND SHA-256 match!
-        val stampMatches = !prev.corrupted && prev.stamp == currentStamp
-        if (stampMatches && prev.entries.keys == activeSet) {
-            val allVerified = sortedAssets.all { name ->
-                val dst = File(backendDir, name)
+        // Fast-path cache hit: stamp + genDir match, manifest intact, closed generation dir
+        // contains ONLY activeSet, and every file's length AND SHA-256 match!
+        val stampMatches = !prev.corrupted && prev.stamp == currentStamp && prev.genDir == genName
+        if (stampMatches && prev.entries.keys == activeSet && genDir.isDirectory && !isSymlink(genDir)) {
+            val actualNames = genDir.list()?.toSet()
+            val allVerified = actualNames == activeSet && sortedAssets.all { name ->
+                val dst = File(genDir, name)
                 val rec = prev.entries[name] ?: return@all false
                 val expLen = expectedLength(backend, name)
                 dst.isFile &&
@@ -520,25 +553,35 @@ internal fun syncAccelAssets(
             }
         }
 
-        // Write INCOMPLETE ownership record before modifying active files in this backend dir.
-        val inventoryEntries = linkedMapOf<String, StagedEntry>()
-        if (!prev.corrupted) {
-            inventoryEntries.putAll(prev.entries)
-        }
-        for (name in sortedAssets) {
-            inventoryEntries.putIfAbsent(name, StagedEntry(name, 1L, "0".repeat(64)))
-        }
-        if (!writeBackendManifestAtomic(backendDir, INCOMPLETE_STAMP, inventoryEntries.values)) {
+        // Write INCOMPLETE record before mutating this backend's generation directory.
+        if (!writeBackendManifestAtomic(backendDir, INCOMPLETE_STAMP, genName, emptyList())) {
             return@synchronized failClosed(
                 "Failed to write INCOMPLETE backend manifest for '$backend'; failing closed to CPU",
                 normalized.keys,
             )
         }
 
-        // Phase 1: Stage every asset into a temp file + compute verified SHA-256.
+        // Stage into a clean generation-isolated directory so revoked/stale files or unknown user
+        // files outside `gen_<hash>` can NEVER shadow or leak into the active generation!
+        if (genDir.exists() && !deleteManagedGenDir(genDir)) {
+            return@synchronized failClosed(
+                "Failed to reset generation directory $backend/$genName; failing closed to CPU",
+                normalized.keys,
+            )
+        }
+        try {
+            Files.createDirectory(genDir.toPath())
+        } catch (e: IOException) {
+            return@synchronized failClosed(
+                "Failed to create generation directory $backend/$genName (${e.message}); failing closed to CPU",
+                normalized.keys,
+            )
+        }
+
+        // Phase 1: Stage every asset into a temp file inside `genDir` + compute verified SHA-256.
         val staged = mutableListOf<Pair<StagedEntry, File>>()
         for (name in sortedAssets) {
-            val tmp = File(backendDir, "$name$STAGE_TMP_SUFFIX")
+            val tmp = File(genDir, "$name$STAGE_TMP_SUFFIX")
             try {
                 if (isSymlink(tmp)) {
                     throw IOException("temp path is a symlink: ${tmp.name}")
@@ -565,42 +608,33 @@ internal fun syncAccelAssets(
             }
         }
 
-        // Phase 2: Atomically replace each destination file from its verified temp file.
+        // Phase 2: Atomically publish each destination file inside `genDir`.
         for ((entry, tmp) in staged) {
-            val dst = File(backendDir, entry.name)
+            val dst = File(genDir, entry.name)
             if (!atomicReplace(tmp, dst)) {
                 tmp.delete()
                 return@synchronized failClosed(
-                    "Failed to publish staged asset $backend/${entry.name}; failing closed to CPU",
+                    "Failed to publish staged asset $backend/$genName/${entry.name}; failing closed to CPU",
                     normalized.keys,
                 )
             }
             logInfo("Staged accel asset: ${dst.absolutePath} (${entry.bytes} bytes)")
         }
 
-        // Phase 3: Prune obsolete managed files inside this backend directory (ONLY from an intact manifest).
-        val pruneTargets = if (!prev.corrupted) {
-            (prev.entries.keys - activeSet).filter(::isSafeManagedAssetName)
-        } else {
-            emptyList()
-        }
-        for (stale in pruneTargets) {
-            File(backendDir, "$stale$STAGE_TMP_SUFFIX").delete()
-            val f = File(backendDir, stale)
-            if (f.exists() && !isSymlink(f) && !f.delete()) {
-                return@synchronized failClosed(
-                    "Failed to prune obsolete asset $backend/$stale; failing closed to CPU",
-                    normalized.keys,
-                )
-            }
-        }
-
-        // Phase 4: Commit verified per-backend manifest with SHA-256 inventory.
-        if (!writeBackendManifestAtomic(backendDir, currentStamp, staged.map { it.first })) {
+        // Phase 3: Commit verified per-backend manifest pointing strictly to `genDir`.
+        if (!writeBackendManifestAtomic(backendDir, currentStamp, genName, staged.map { it.first })) {
             return@synchronized failClosed(
                 "Failed to commit backend manifest for '$backend'; failing closed to CPU",
                 normalized.keys,
             )
+        }
+
+        // Phase 4: Prune obsolete `gen_*` dirs (and intact prev flat entries if migrating from pre-gen layout),
+        // strictly preserving any unknown user files in `backendDir` outside `genDir`.
+        backendDir.listFiles()?.forEach { child ->
+            if (GEN_DIR_REGEX.matches(child.name) && child.name != genName && child.isDirectory && !isSymlink(child)) {
+                deleteManagedGenDir(child)
+            }
         }
         committedBackends.add(backend)
     }

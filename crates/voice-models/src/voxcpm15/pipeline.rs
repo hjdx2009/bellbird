@@ -120,7 +120,7 @@ impl VoxCpm15Pipeline {
         let dims_preview = VoxCpm15Dims::from_qtts(&container)?;
         let vocoder_precision = config.vocoder_precision.unwrap_or(VocoderPrecision::Auto);
         let mut htp_cfg = config.htp.clone();
-        let mut staged_backends: Option<Vec<String>> = None;
+        let mut staged_backends: Option<Vec<(String, std::path::PathBuf)>> = None;
         if htp_cfg.plugin_dir.is_none() {
             if let Some(backends) = parse_android_staged_manifest(cache_dir) {
                 htp_cfg.plugin_dir = voice_hal::plugin_abi::discover_sibling_plugin_dir();

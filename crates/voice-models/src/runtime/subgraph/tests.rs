@@ -1178,11 +1178,16 @@ fn android_staged_manifest_gates_auto_discovery_and_blocks_cpu_fallback() {
     std::fs::write(dir.join("accel/qnn/.accel_backend_manifest"), "100:12345\n").unwrap();
     assert!(parse_android_staged_manifest(&dir).is_none());
 
-    // 5. Valid matching stamp with real non-symlink files & exact byte sizes -> Some(["qnn", "vulkan"]).
-    std::fs::create_dir_all(dir.join("accel/vulkan")).unwrap();
+    // 5. Valid generation-isolated directories with exact closed file sets -> Some([(qnn, gen), (vulkan, gen)]).
+    let gen_name = "gen_0123456789abcdef";
+    let qnn_gen = dir.join("accel/qnn").join(gen_name);
+    let vk_gen = dir.join("accel/vulkan").join(gen_name);
+    std::fs::create_dir_all(&qnn_gen).unwrap();
+    std::fs::create_dir_all(&vk_gen).unwrap();
     let fake_sha = "a".repeat(64);
-    std::fs::write(dir.join("accel/qnn/voxcpm2.locdit.b1.ctx.onnx"), b"qnn-ctx").unwrap();
-    std::fs::write(dir.join("accel/vulkan/voxcpm2.locdit.b1.bin"), b"vk-bin").unwrap();
+    std::fs::write(qnn_gen.join("voxcpm2.locdit.b1.ctx.onnx"), b"qnn-ctx").unwrap();
+    std::fs::write(qnn_gen.join("accel_bundle_manifest.json"), b"{}").unwrap();
+    std::fs::write(vk_gen.join("voxcpm2.locdit.b1.bin"), b"vk-bin").unwrap();
     std::fs::write(
         dir.join(ACCEL_STAGED_MANIFEST_FILENAME),
         "100:12345\nqnn\nvulkan\n",
@@ -1190,23 +1195,45 @@ fn android_staged_manifest_gates_auto_discovery_and_blocks_cpu_fallback() {
     .unwrap();
     std::fs::write(
         dir.join("accel/qnn/.accel_backend_manifest"),
-        format!("100:12345\nvoxcpm2.locdit.b1.ctx.onnx\t7\t{fake_sha}\n"),
+        format!(
+            "100:12345\ngen={gen_name}\naccel_bundle_manifest.json\t2\t{fake_sha}\nvoxcpm2.locdit.b1.ctx.onnx\t7\t{fake_sha}\n"
+        ),
     )
     .unwrap();
     std::fs::write(
         dir.join("accel/vulkan/.accel_backend_manifest"),
-        format!("100:12345\nvoxcpm2.locdit.b1.bin\t6\t{fake_sha}\n"),
+        format!("100:12345\ngen={gen_name}\nvoxcpm2.locdit.b1.bin\t6\t{fake_sha}\n"),
     )
     .unwrap();
     assert_eq!(
         parse_android_staged_manifest(&dir),
-        Some(vec!["qnn".to_string(), "vulkan".to_string()])
+        Some(vec![
+            ("qnn".to_string(), qnn_gen.clone()),
+            ("vulkan".to_string(), vk_gen.clone()),
+        ])
     );
 
-    // 6. Byte-length mismatch on a declared file -> None!
+    // 5b. Extra undeclared/revoked file inside generation dir -> MUST reject (closed directory)!
+    std::fs::write(qnn_gen.join("revoked_old.ctx.onnx"), b"stale").unwrap();
+    assert!(parse_android_staged_manifest(&dir).is_none());
+    std::fs::remove_file(qnn_gen.join("revoked_old.ctx.onnx")).unwrap();
+
+    // 5c. QNN staged with only a plain JSON (no accel_bundle_manifest.json) -> MUST reject!
+    std::fs::remove_file(qnn_gen.join("accel_bundle_manifest.json")).unwrap();
+    std::fs::write(qnn_gen.join("plain.json"), b"{}").unwrap();
     std::fs::write(
         dir.join("accel/qnn/.accel_backend_manifest"),
-        format!("100:12345\nvoxcpm2.locdit.b1.ctx.onnx\t999\t{fake_sha}\n"),
+        format!("100:12345\ngen={gen_name}\nplain.json\t2\t{fake_sha}\nvoxcpm2.locdit.b1.ctx.onnx\t7\t{fake_sha}\n"),
+    )
+    .unwrap();
+    assert!(parse_android_staged_manifest(&dir).is_none());
+
+    // 6. Byte-length mismatch on a declared file -> None!
+    std::fs::remove_file(qnn_gen.join("plain.json")).unwrap();
+    std::fs::write(qnn_gen.join("accel_bundle_manifest.json"), b"{}").unwrap();
+    std::fs::write(
+        dir.join("accel/qnn/.accel_backend_manifest"),
+        format!("100:12345\ngen={gen_name}\naccel_bundle_manifest.json\t2\t{fake_sha}\nvoxcpm2.locdit.b1.ctx.onnx\t999\t{fake_sha}\n"),
     )
     .unwrap();
     assert!(parse_android_staged_manifest(&dir).is_none());

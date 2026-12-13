@@ -1091,26 +1091,40 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
         const std::string rdir(runtime_dir);
         const std::string cdir = (cache_dir != nullptr) ? std::string(cache_dir) : std::string();
 
+        // Non-W4A16 Hexagon arches (e.g. v69 Hybrid HTP) do not support Full-NPU LM shards.
+        if (is_lm_kind(kind) && (info.flags & VOICE_ACCEL_FLAG_NATIVE_W4A16) == 0u) {
+            set_global_error("voice_accel_open_v3(" + sg + "): LM shards require native W4A16 HTP arch");
+            return VOICE_ACCEL_ERR_UNSUP;
+        }
+
         std::string adsp_err;
         if (!configure_adsp_env(rdir, &adsp_err)) {
             set_global_error("voice_accel_open_v3: " + adsp_err);
             return VOICE_ACCEL_ERR_RUNTIME;
         }
 
+        const bool isolated_cache_dir = (!cdir.empty() && cdir != rdir);
         const std::string cdir_manifest = cdir.empty() ? std::string() : join_path(cdir, "accel_bundle_manifest.json");
         const std::string rdir_manifest = join_path(rdir, "accel_bundle_manifest.json");
         const std::string cdir_ctx = cdir.empty() ? std::string() : join_path(cdir, sg + ".ctx.onnx");
         const std::string rt_ctx = join_path(rdir, sg + ".ctx.onnx");
 
-        // Manifest-verified precompiled `.ctx.onnx` ALWAYS takes strict priority so an unverified
-        // `.onnx` source graph or legacy cache can NEVER shadow or bypass `accel_bundle_manifest.json`.
+        // Manifest-verified precompiled `.ctx.onnx` ALWAYS takes strict priority.
+        // When `cache_dir` is a distinct staged directory (`isolated_cache_dir`, e.g. Android
+        // `cacheDir/accel/qnn/gen_<hash>`), NEVER fall back to scanning `runtime_dir` for stale graphs!
         std::string load_path;
         std::string pf16_path;
         const bool has_precompiled_cdir = (!cdir.empty() && (file_nonempty(cdir_manifest) || file_nonempty(cdir_ctx)));
-        const bool has_precompiled_rdir = (file_nonempty(rdir_manifest) || file_nonempty(rt_ctx));
+        const bool has_precompiled_rdir = (!isolated_cache_dir && (file_nonempty(rdir_manifest) || file_nonempty(rt_ctx)));
 
         if (has_precompiled_cdir || has_precompiled_rdir) {
             const std::string bundle_dir = has_precompiled_cdir ? cdir : rdir;
+            // For optional LM shards on Hybrid bundles whose valid manifest intentionally omits the
+            // shard, return VOICE_ACCEL_ERR_UNSUP (while missing promised shards still fail with IO/INVALID).
+            if (is_lm_kind(kind) && voice_qnn::manifest_declares_subgraph(bundle_dir, sg) == 0) {
+                set_global_error("voice_accel_open_v3(" + sg + "): LM shard not bundled in this Hybrid manifest");
+                return VOICE_ACCEL_ERR_UNSUP;
+            }
             const std::string primary_name = sg + ".ctx.onnx";
             load_path = join_path(bundle_dir, primary_name);
             if (!file_nonempty(load_path)) {

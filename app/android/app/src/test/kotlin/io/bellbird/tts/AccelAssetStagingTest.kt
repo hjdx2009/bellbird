@@ -39,15 +39,19 @@ class AccelAssetStagingTest {
             assertTrue(ok1)
             assertEquals(3, copies)
 
-            // Same filename in two backends is cleanly isolated with distinct contents.
-            val qnnFile = File(cache, "accel/qnn/voxcpm2.locdit.b1.ctx.onnx")
-            val vkFile = File(cache, "accel/vulkan/voxcpm2.locdit.b1.ctx.onnx")
+            // Same filename in two backends is cleanly isolated in generation-scoped directories.
+            val gen10 = generationDirName("10:1700000000")
+            val qnnFile = File(cache, "accel/qnn/$gen10/voxcpm2.locdit.b1.ctx.onnx")
+            val vkFile = File(cache, "accel/vulkan/$gen10/voxcpm2.locdit.b1.ctx.onnx")
             assertEquals("QNN_LOCDIT_V79_BYTES", qnnFile.readText())
             assertEquals("VULKAN_SHADER_CACHE_BYTES", vkFile.readText())
 
-            // Top-level manifest matches Rust `parse_android_staged_manifest` contract.
+            // Top-level & backend manifests match Rust `parse_android_staged_manifest` contract.
             val topLines = File(cache, ".accel_staged_manifest").readLines()
             assertEquals(listOf("10:1700000000", "qnn", "vulkan"), topLines)
+            val qnnManifestLines = File(cache, "accel/qnn/.accel_backend_manifest").readLines()
+            assertEquals("10:1700000000", qnnManifestLines[0])
+            assertEquals("gen=$gen10", qnnManifestLines[1])
 
             // Second sync with identical stamp + untouched files hits fast path (0 copies).
             val ok2 = syncAccelAssets(
@@ -113,8 +117,9 @@ class AccelAssetStagingTest {
             assertEquals("KEEP_ME", userOnnx.readText())
             assertEquals("KEEP_REPACK", repackFile.readText())
             assertEquals("KEEP_C2W", c2wFile.readText())
-            // New graph staged cleanly under accel/qnn/:
-            assertEquals("NEW_V3_CTX", File(cache, "accel/qnn/voxcpm2.locdit.b1.ctx.onnx").readText())
+            // New graph staged cleanly under generation-isolated accel/qnn/gen_<16hex>/:
+            val gen20 = generationDirName("20:1700000500")
+            assertEquals("NEW_V3_CTX", File(cache, "accel/qnn/$gen20/voxcpm2.locdit.b1.ctx.onnx").readText())
 
             // Downgrade to pure CPU APK (empty asset map): removes managed accel dirs & top manifest,
             // while still preserving user & repack files.
@@ -127,7 +132,7 @@ class AccelAssetStagingTest {
             )
             assertTrue(okCpu)
             assertFalse(File(cache, ".accel_staged_manifest").exists())
-            assertFalse(File(cache, "accel/qnn/voxcpm2.locdit.b1.ctx.onnx").exists())
+            assertFalse(File(cache, "accel/qnn/$gen20/voxcpm2.locdit.b1.ctx.onnx").exists())
             assertEquals("KEEP_ME", userOnnx.readText())
             assertEquals("KEEP_REPACK", repackFile.readText())
             assertEquals("KEEP_C2W", c2wFile.readText())
@@ -268,7 +273,10 @@ class AccelAssetStagingTest {
             assertEquals("USER_ONNX", rootUserOnnx.readText())
             assertEquals("USER_JSON", rootUserJson.readText())
             assertEquals("KEEP_IN_BACKEND", backendUserFile.readText())
-            assertEquals("EXT_DATA!", File(qnnDir, "voxcpm2.locdit.b1.onnx.data").readText())
+            val gen40 = generationDirName("40:900")
+            assertEquals("EXT_DATA!", File(qnnDir, "$gen40/voxcpm2.locdit.b1.onnx.data").readText())
+            // User/stale file in `accel/qnn/` is completely isolated OUTSIDE `gen_<16hex>/`!
+            assertFalse(File(qnnDir, "$gen40/user_keep.onnx").exists())
 
             // 3. Symlinked top-level manifest in empty-asset (CPU) mode MUST fail closed!
             val decoy = File(cache, "decoy_manifest").apply { writeText("DECOY") }

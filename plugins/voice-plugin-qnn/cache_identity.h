@@ -8,6 +8,7 @@
 #pragma once
 
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -532,10 +533,15 @@ inline bool read_regular_file_bounded(
     return true;
 }
 
-// Minimal bounds-checked protobuf wire scanner for ONNX ModelProto external file references:
+// Minimal zero-copy bounds-checked protobuf wire scanner for ONNX ModelProto external file references:
 //   1. `EPContext` nodes with `embed_mode == 0` -> string attribute `ep_cache_context` (external `.bin`)
-//   2. `TensorProto` initializers with `data_location == 1` (EXTERNAL) -> `external_data["location"]`
+//      (embedded `embed_mode == 1` payloads of 200+ MiB are skipped in O(1) without copying!)
+//   2. `TensorProto` (initializers, sparse_initializer values/indices, and node attribute `t`/`tensors`)
+//      with `data_location == 1` (EXTERNAL) -> `external_data["location"]`
+//   3. Nested `GraphProto` subgraphs in node attributes `g`/`graphs` (bounded recursion depth <= 8).
 namespace pb_detail {
+
+constexpr int kMaxProtoDepth = 8;
 
 inline bool read_varint(const uint8_t* data, size_t len, size_t* pos, uint64_t* out) {
     uint64_t val = 0;
@@ -582,6 +588,8 @@ inline bool read_bytes(const uint8_t* data, size_t len, size_t* pos, const uint8
     return true;
 }
 
+inline bool scan_graph_proto(const uint8_t* data, size_t len, std::set<std::string>* out_refs, int depth);
+
 inline bool scan_tensor_proto(const uint8_t* data, size_t len, std::set<std::string>* out_refs) {
     size_t pos = 0;
     uint64_t data_location = 0;
@@ -608,6 +616,7 @@ inline bool scan_tensor_proto(const uint8_t* data, size_t len, std::set<std::str
                     const uint8_t* sp = nullptr;
                     size_t sl = 0;
                     if (!read_bytes(entry, elen, &epos, &sp, &sl)) return false;
+                    if (sl > 512) return false;
                     if (ef == 1) k.assign(reinterpret_cast<const char*>(sp), sl);
                     else v.assign(reinterpret_cast<const char*>(sp), sl);
                 } else {
@@ -626,89 +635,14 @@ inline bool scan_tensor_proto(const uint8_t* data, size_t len, std::set<std::str
     return true;
 }
 
-inline bool scan_node_proto(const uint8_t* data, size_t len, std::set<std::string>* out_refs) {
-    size_t pos = 0;
-    std::string op_type;
-    bool has_embed_mode = false;
-    int64_t embed_mode = 0;
-    bool has_ctx_str = false;
-    std::string ctx_str;
-    while (pos < len) {
-        uint64_t tag = 0;
-        if (!read_varint(data, len, &pos, &tag)) return false;
-        const uint32_t field = static_cast<uint32_t>(tag >> 3);
-        const uint32_t wt = static_cast<uint32_t>(tag & 7u);
-        if (field == 4 && wt == 2) {
-            const uint8_t* sp = nullptr;
-            size_t sl = 0;
-            if (!read_bytes(data, len, &pos, &sp, &sl)) return false;
-            op_type.assign(reinterpret_cast<const char*>(sp), sl);
-        } else if (field == 5 && wt == 2) {
-            const uint8_t* attr = nullptr;
-            size_t alen = 0;
-            if (!read_bytes(data, len, &pos, &attr, &alen)) return false;
-            size_t apos = 0;
-            std::string aname;
-            int64_t ai = 0;
-            bool has_i = false;
-            std::string as;
-            bool has_s = false;
-            while (apos < alen) {
-                uint64_t atag = 0;
-                if (!read_varint(attr, alen, &apos, &atag)) return false;
-                const uint32_t af = static_cast<uint32_t>(atag >> 3);
-                const uint32_t awt = static_cast<uint32_t>(atag & 7u);
-                if (af == 1 && awt == 2) {
-                    const uint8_t* sp = nullptr;
-                    size_t sl = 0;
-                    if (!read_bytes(attr, alen, &apos, &sp, &sl)) return false;
-                    aname.assign(reinterpret_cast<const char*>(sp), sl);
-                } else if (af == 3 && awt == 0) {
-                    uint64_t iv = 0;
-                    if (!read_varint(attr, alen, &apos, &iv)) return false;
-                    ai = static_cast<int64_t>(iv);
-                    has_i = true;
-                } else if (af == 4 && awt == 2) {
-                    const uint8_t* sp = nullptr;
-                    size_t sl = 0;
-                    if (!read_bytes(attr, alen, &apos, &sp, &sl)) return false;
-                    as.assign(reinterpret_cast<const char*>(sp), sl);
-                    has_s = true;
-                } else {
-                    if (!skip_field(attr, alen, &apos, awt)) return false;
-                }
-            }
-            if (aname == "embed_mode" && has_i) {
-                has_embed_mode = true;
-                embed_mode = ai;
-            } else if (aname == "ep_cache_context" && has_s) {
-                has_ctx_str = true;
-                ctx_str = as;
-            }
-        } else {
-            if (!skip_field(data, len, &pos, wt)) return false;
-        }
-    }
-    if (op_type == "EPContext" && (!has_embed_mode || embed_mode == 0)) {
-        if (!has_ctx_str || ctx_str.empty()) return false;
-        out_refs->insert(ctx_str);
-    }
-    return true;
-}
-
-inline bool scan_graph_proto(const uint8_t* data, size_t len, std::set<std::string>* out_refs) {
+inline bool scan_sparse_tensor_proto(const uint8_t* data, size_t len, std::set<std::string>* out_refs) {
     size_t pos = 0;
     while (pos < len) {
         uint64_t tag = 0;
         if (!read_varint(data, len, &pos, &tag)) return false;
         const uint32_t field = static_cast<uint32_t>(tag >> 3);
         const uint32_t wt = static_cast<uint32_t>(tag & 7u);
-        if (field == 1 && wt == 2) {
-            const uint8_t* np = nullptr;
-            size_t nl = 0;
-            if (!read_bytes(data, len, &pos, &np, &nl)) return false;
-            if (!scan_node_proto(np, nl, out_refs)) return false;
-        } else if (field == 5 && wt == 2) {
+        if ((field == 1 || field == 2) && wt == 2) {
             const uint8_t* tp = nullptr;
             size_t tl = 0;
             if (!read_bytes(data, len, &pos, &tp, &tl)) return false;
@@ -720,6 +654,135 @@ inline bool scan_graph_proto(const uint8_t* data, size_t len, std::set<std::stri
     return true;
 }
 
+inline bool scan_node_proto(const uint8_t* data, size_t len, std::set<std::string>* out_refs, int depth) {
+    size_t pos = 0;
+    std::string op_type;
+    bool has_embed_mode = false;
+    int64_t embed_mode = 0;
+    bool has_ctx_str = false;
+    const uint8_t* ctx_ptr = nullptr;
+    size_t ctx_len = 0;
+    while (pos < len) {
+        uint64_t tag = 0;
+        if (!read_varint(data, len, &pos, &tag)) return false;
+        const uint32_t field = static_cast<uint32_t>(tag >> 3);
+        const uint32_t wt = static_cast<uint32_t>(tag & 7u);
+        if (field == 4 && wt == 2) {
+            const uint8_t* sp = nullptr;
+            size_t sl = 0;
+            if (!read_bytes(data, len, &pos, &sp, &sl)) return false;
+            if (sl <= 256) op_type.assign(reinterpret_cast<const char*>(sp), sl);
+        } else if (field == 5 && wt == 2) {
+            const uint8_t* attr = nullptr;
+            size_t alen = 0;
+            if (!read_bytes(data, len, &pos, &attr, &alen)) return false;
+            size_t apos = 0;
+            std::string aname;
+            int64_t ai = 0;
+            bool has_i = false;
+            const uint8_t* as_ptr = nullptr;
+            size_t as_len = 0;
+            bool has_s = false;
+            while (apos < alen) {
+                uint64_t atag = 0;
+                if (!read_varint(attr, alen, &apos, &atag)) return false;
+                const uint32_t af = static_cast<uint32_t>(atag >> 3);
+                const uint32_t awt = static_cast<uint32_t>(atag & 7u);
+                if (af == 1 && awt == 2) {
+                    const uint8_t* sp = nullptr;
+                    size_t sl = 0;
+                    if (!read_bytes(attr, alen, &apos, &sp, &sl)) return false;
+                    if (sl <= 256) aname.assign(reinterpret_cast<const char*>(sp), sl);
+                } else if (af == 3 && awt == 0) {
+                    uint64_t iv = 0;
+                    if (!read_varint(attr, alen, &apos, &iv)) return false;
+                    ai = static_cast<int64_t>(iv);
+                    has_i = true;
+                } else if (af == 4 && awt == 2) {
+                    // Zero-copy slice! Embedded 222 MiB `ep_cache_context` payloads are NEVER copied.
+                    if (!read_bytes(attr, alen, &apos, &as_ptr, &as_len)) return false;
+                    has_s = true;
+                } else if ((af == 5 || af == 10) && awt == 2) {
+                    // AttributeProto `t` (5) or `tensors` (10)
+                    const uint8_t* tp = nullptr;
+                    size_t tl = 0;
+                    if (!read_bytes(attr, alen, &apos, &tp, &tl)) return false;
+                    if (!scan_tensor_proto(tp, tl, out_refs)) return false;
+                } else if ((af == 6 || af == 11) && awt == 2) {
+                    // AttributeProto `g` (6) or `graphs` (11)
+                    const uint8_t* gp = nullptr;
+                    size_t gl = 0;
+                    if (!read_bytes(attr, alen, &apos, &gp, &gl)) return false;
+                    if (!scan_graph_proto(gp, gl, out_refs, depth + 1)) return false;
+                } else if ((af == 22 || af == 23) && awt == 2) {
+                    // AttributeProto `sparse_tensor` (22) or `sparse_tensors` (23)
+                    const uint8_t* stp = nullptr;
+                    size_t stl = 0;
+                    if (!read_bytes(attr, alen, &apos, &stp, &stl)) return false;
+                    if (!scan_sparse_tensor_proto(stp, stl, out_refs)) return false;
+                } else {
+                    if (!skip_field(attr, alen, &apos, awt)) return false;
+                }
+            }
+            if (aname == "embed_mode" && has_i) {
+                has_embed_mode = true;
+                embed_mode = ai;
+            } else if (aname == "ep_cache_context" && has_s) {
+                has_ctx_str = true;
+                ctx_ptr = as_ptr;
+                ctx_len = as_len;
+            }
+        } else {
+            if (!skip_field(data, len, &pos, wt)) return false;
+        }
+    }
+    if (op_type == "EPContext" && (!has_embed_mode || embed_mode == 0)) {
+        if (!has_ctx_str || ctx_len == 0 || ctx_len > 256) return false;
+        out_refs->insert(std::string(reinterpret_cast<const char*>(ctx_ptr), ctx_len));
+    }
+    return true;
+}
+
+inline bool scan_graph_proto(const uint8_t* data, size_t len, std::set<std::string>* out_refs, int depth) {
+    if (depth > kMaxProtoDepth) return false;
+    size_t pos = 0;
+    while (pos < len) {
+        uint64_t tag = 0;
+        if (!read_varint(data, len, &pos, &tag)) return false;
+        const uint32_t field = static_cast<uint32_t>(tag >> 3);
+        const uint32_t wt = static_cast<uint32_t>(tag & 7u);
+        if (field == 1 && wt == 2) {
+            const uint8_t* np = nullptr;
+            size_t nl = 0;
+            if (!read_bytes(data, len, &pos, &np, &nl)) return false;
+            if (!scan_node_proto(np, nl, out_refs, depth)) return false;
+        } else if (field == 5 && wt == 2) {
+            const uint8_t* tp = nullptr;
+            size_t tl = 0;
+            if (!read_bytes(data, len, &pos, &tp, &tl)) return false;
+            if (!scan_tensor_proto(tp, tl, out_refs)) return false;
+        } else if (field == 15 && wt == 2) {
+            const uint8_t* stp = nullptr;
+            size_t stl = 0;
+            if (!read_bytes(data, len, &pos, &stp, &stl)) return false;
+            if (!scan_sparse_tensor_proto(stp, stl, out_refs)) return false;
+        } else {
+            if (!skip_field(data, len, &pos, wt)) return false;
+        }
+    }
+    return true;
+}
+
+struct MmapGuard {
+    void* ptr = MAP_FAILED;
+    size_t len = 0;
+    ~MmapGuard() {
+        if (ptr != MAP_FAILED && len > 0) {
+            ::munmap(ptr, len);
+        }
+    }
+};
+
 }  // namespace pb_detail
 
 inline bool extract_onnx_external_refs(
@@ -727,12 +790,30 @@ inline bool extract_onnx_external_refs(
     std::set<std::string>* out_refs,
     std::string* err_out
 ) {
-    std::string raw;
-    if (!read_regular_file_bounded(onnx_path, 64u * 1024u * 1024u, &raw, err_out)) {
+    struct stat st {};
+    int fd = open_regular_nofollow(onnx_path, &st);
+    if (fd < 0) {
+        if (err_out) *err_out = "unreadable or symlink ONNX file: " + onnx_path;
         return false;
     }
-    const uint8_t* data = reinterpret_cast<const uint8_t*>(raw.data());
-    const size_t len = raw.size();
+    // Zero-copy read-only mmap supports large embedded QNN contexts (e.g. 222 MiB v79 LocDiT B1)
+    // without allocating or copying embedded payloads!
+    if (st.st_size <= 0 || static_cast<uint64_t>(st.st_size) > (2ULL * 1024ULL * 1024ULL * 1024ULL)) {
+        ::close(fd);
+        if (err_out) *err_out = "invalid ONNX file size: " + onnx_path;
+        return false;
+    }
+    const size_t len = static_cast<size_t>(st.st_size);
+    pb_detail::MmapGuard mapping;
+    mapping.ptr = ::mmap(nullptr, len, PROT_READ, MAP_PRIVATE, fd, 0);
+    mapping.len = len;
+    ::close(fd);
+    if (mapping.ptr == MAP_FAILED) {
+        if (err_out) *err_out = "mmap failed for ONNX file: " + onnx_path;
+        return false;
+    }
+
+    const uint8_t* data = static_cast<const uint8_t*>(mapping.ptr);
     size_t pos = 0;
     bool saw_graph = false;
     while (pos < len) {
@@ -747,7 +828,7 @@ inline bool extract_onnx_external_refs(
             const uint8_t* gp = nullptr;
             size_t gl = 0;
             if (!pb_detail::read_bytes(data, len, &pos, &gp, &gl) ||
-                !pb_detail::scan_graph_proto(gp, gl, out_refs)) {
+                !pb_detail::scan_graph_proto(gp, gl, out_refs, 0)) {
                 if (err_out) *err_out = "malformed ONNX GraphProto in " + onnx_path;
                 return false;
             }
@@ -766,11 +847,30 @@ inline bool extract_onnx_external_refs(
     return true;
 }
 
+// Query whether a valid `accel_bundle_manifest.json` in `bundle_dir` declares `subgraph_id`.
+// Returns 1 if declared, 0 if manifest is valid JSON/object and omits `subgraph_id`, -1 if missing/corrupt.
+inline int manifest_declares_subgraph(const std::string& bundle_dir, const std::string& subgraph_id) {
+    const std::string manifest_path = join_path_simple(bundle_dir, "accel_bundle_manifest.json");
+    std::string raw;
+    if (!read_regular_file_bounded(manifest_path, 1024u * 1024u, &raw, nullptr)) {
+        return -1;
+    }
+    MiniJson root;
+    if (!MiniJsonParser(raw).parse(&root) || root.kind != MiniJson::Kind::Object) {
+        return -1;
+    }
+    const MiniJson* sgs = root.get("subgraphs");
+    if (!sgs || sgs->kind != MiniJson::Kind::Object) {
+        return -1;
+    }
+    return (sgs->get(subgraph_id) != nullptr) ? 1 : 0;
+}
+
 // Verify `accel_bundle_manifest.json` in `bundle_dir` before opening any precompiled `.ctx.onnx`.
 // Enforces:
 //   - non-symlink regular files via O_NOFOLLOW for manifest, `.ctx.onnx`, `.pf16.ctx.onnx`, and all external weights;
-//   - model_fp, backend_id, target_tag, runtime_abi==3, compile_options.htp_arch, subgraph_id;
-//   - full SHA-256 of EVERY listed file AND every external reference parsed directly out of the `.ctx.onnx` / `.pf16.ctx.onnx` protobuf!
+//   - model_fp, backend_id, target_tag, runtime_abi==3, strict compile_options (htp_arch, fp16_precision==true, opt_mode in 1..3, onnx_ir_version in 1..10), runtime_compat, subgraph_id;
+//   - full SHA-256 of EVERY listed file AND every external reference parsed via zero-copy mmap out of `.ctx.onnx` / `.pf16.ctx.onnx` (including nested subgraphs, attribute tensors, and sparse initializers)!
 inline bool verify_precompiled_bundle_manifest(
     const std::string& bundle_dir,
     const uint8_t      model_fp[16],
@@ -826,12 +926,35 @@ inline bool verify_precompiled_bundle_manifest(
     }
     const MiniJson* opt_arch = copts->get("htp_arch");
     const MiniJson* opt_fp16 = copts->get("fp16_precision");
+    const MiniJson* opt_mode = copts->get("opt_mode");
+    const MiniJson* opt_ir = copts->get("onnx_ir_version");
     if (!opt_arch || opt_arch->kind != MiniJson::Kind::String ||
         (expected_backend_id + ":" + opt_arch->str_val) != expected_target_tag ||
-        !opt_fp16 || opt_fp16->kind != MiniJson::Kind::Bool) {
-        if (err_out) *err_out = "accel_bundle_manifest.json: compile_options htp_arch/fp16_precision mismatch";
+        !opt_fp16 || opt_fp16->kind != MiniJson::Kind::Bool || !opt_fp16->bool_val ||
+        !opt_mode || opt_mode->kind != MiniJson::Kind::String ||
+        (opt_mode->str_val != "1" && opt_mode->str_val != "2" && opt_mode->str_val != "3") ||
+        !opt_ir || opt_ir->kind != MiniJson::Kind::Int ||
+        opt_ir->int_val < 1 || opt_ir->int_val > 10) {
+        if (err_out) *err_out = "accel_bundle_manifest.json: invalid compile_options (require matching htp_arch, fp16_precision=true, opt_mode=1..3, onnx_ir_version=1..10)";
         return false;
     }
+    const MiniJson* rcompat = root.get("runtime_compat");
+    if (!rcompat || rcompat->kind != MiniJson::Kind::Object) {
+        if (err_out) *err_out = "accel_bundle_manifest.json: missing runtime_compat object";
+        return false;
+    }
+    const MiniJson* qnn_ver = rcompat->get("qnn_sdk_version");
+    if (!qnn_ver || qnn_ver->kind != MiniJson::Kind::String || qnn_ver->str_val.empty()) {
+        if (err_out) *err_out = "accel_bundle_manifest.json: missing runtime_compat.qnn_sdk_version";
+        return false;
+    }
+    const bool is_lm_sg = (subgraph_id.find(".base_lm.") != std::string::npos ||
+                           subgraph_id.find(".res_lm") != std::string::npos);
+    if (is_lm_sg && qnn_ver->str_val.rfind("2.53", 0) == 0) {
+        if (err_out) *err_out = "accel_bundle_manifest.json: refusing known-broken QNN 2.53.x LM bundle";
+        return false;
+    }
+
     const std::string expected_fp = hex_fingerprint16(model_fp);
     if (!mfp || mfp->kind != MiniJson::Kind::String || mfp->str_val != expected_fp) {
         if (err_out) *err_out = "accel_bundle_manifest.json: model_fp mismatch (refusing cross-model precompiled graph)";
@@ -861,9 +984,9 @@ inline bool verify_precompiled_bundle_manifest(
         return false;
     }
 
-    // 1. Inspect the actual ONNX protobuf(s) to discover EVERY external weight/context reference
-    //    (e.g., `.ctx_qnn.bin` via EPContext embed_mode=0 or `.onnx.data` via TensorProto EXTERNAL).
-    //    Every single referenced file MUST be a safe filename AND explicitly listed in `files`!
+    // 1. Inspect the actual ONNX protobuf(s) via zero-copy mmap to discover EVERY external weight/context
+    //    reference (including EPContext embed_mode=0, TensorProto EXTERNAL, sparse_initializer, attribute
+    //    tensors, and nested subgraphs). Every single ref MUST be safe AND listed in `files`!
     std::set<std::string> required_external_refs;
     if (!extract_onnx_external_refs(join_path_simple(bundle_dir, primary_ctx_filename), &required_external_refs, err_out)) {
         return false;

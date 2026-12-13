@@ -13,7 +13,7 @@
 //!   `STATIC_PASS_DYNAMIC_SKIPPED`.
 
 use std::collections::HashSet;
-use std::ffi::{c_char, c_void, CString};
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -32,7 +32,7 @@ use voice_models::runtime::subgraph::{
     select_execution_profile, AccelBackendHealth, ExecutionProfile, LmBackboneAccel,
     PatchDiffusionSolver, PatchSolveInput, PerfHint, PluginLmBackbone, PluginLocDiTSolver,
 };
-use voice_models::voxcpm15::sinusoidal_pos_emb;
+use voice_models::voxcpm15::{sinusoidal_pos_emb, solve_cfm_euler_cfg};
 
 pub const USAGE: &str = "\
 voice-cli verify-plugin <plugin.so> [--runtime-dir <dir>] [--target-tag <backend:tag>] \
@@ -68,6 +68,7 @@ const MAX_PIPE_CAPTURE_BYTES: usize = 64 * 1024;
 
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
+const PF_X: u32 = 0x1;
 const SHT_PROGBITS: u32 = 1;
 const SHT_DYNAMIC: u32 = 6;
 const SHT_DYNSYM: u32 = 11;
@@ -75,6 +76,7 @@ const SHF_EXECINSTR: u64 = 0x4;
 const DT_NULL: i64 = 0;
 const DT_NEEDED: i64 = 1;
 const DT_STRTAB: i64 = 5;
+const DT_SYMTAB: i64 = 6;
 const DT_STRSZ: i64 = 10;
 const EM_X86_64: u16 = 62;
 const EM_AARCH64: u16 = 183;
@@ -82,6 +84,63 @@ const STT_FUNC: u8 = 2;
 const STV_DEFAULT: u8 = 0;
 
 const CTRL_FD_ENV: &str = "BELLBIRD_VERIFY_CTRL_FD";
+const MAX_AUTH_JOB_BYTES: usize = 8192;
+
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+    for block in padded.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for (i, c) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*c);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g; g = f; f = e; e = d.wrapping_add(t1);
+            d = c; c = b; b = a; a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{word:08x}");
+    }
+    out
+}
 
 #[derive(Debug, Clone)]
 pub struct StaticElfAudit {
@@ -165,6 +224,7 @@ fn machine_display(m: u16) -> String {
 }
 
 /// Pure-Rust bounds-checked ELF64 static audit (zero code execution / zero `dlopen`).
+#[cfg(test)]
 pub fn audit_elf64_static(so_path: &Path) -> Result<StaticElfAudit, String> {
     let meta = std::fs::metadata(so_path)
         .map_err(|e| format!("failed to stat {}: {e}", so_path.display()))?;
@@ -228,6 +288,7 @@ fn audit_elf64_bytes(bytes: &[u8]) -> Result<StaticElfAudit, String> {
 
     #[derive(Clone, Copy)]
     struct LoadSeg {
+        p_flags: u32,
         p_offset: u64,
         p_vaddr: u64,
         p_filesz: u64,
@@ -252,6 +313,7 @@ fn audit_elf64_bytes(bytes: &[u8]) -> Result<StaticElfAudit, String> {
 
         for ph in ph_table.as_chunks::<56>().0 {
             let p_type = read_u32_le(ph, 0)?;
+            let p_flags = read_u32_le(ph, 4)?;
             let p_offset = read_u64_le(ph, 8)?;
             let p_vaddr = read_u64_le(ph, 16)?;
             let p_filesz = read_u64_le(ph, 32)?;
@@ -284,11 +346,15 @@ fn audit_elf64_bytes(bytes: &[u8]) -> Result<StaticElfAudit, String> {
                 }
                 min_load_align = min_load_align.min(p_align);
                 load_segs.push(LoadSeg {
+                    p_flags,
                     p_offset,
                     p_vaddr,
                     p_filesz,
                 });
             } else if p_type == PT_DYNAMIC {
+                if pt_dynamic_range.is_some() {
+                    errors.push("ELF contains duplicate PT_DYNAMIC program headers".to_string());
+                }
                 let start = usize::try_from(p_offset).map_err(|_| "PT_DYNAMIC offset overflow")?;
                 let sz = usize::try_from(p_filesz).map_err(|_| "PT_DYNAMIC size overflow")?;
                 let end = start.checked_add(sz).ok_or("PT_DYNAMIC range overflow")?;
@@ -386,9 +452,9 @@ fn audit_elf64_bytes(bytes: &[u8]) -> Result<StaticElfAudit, String> {
             .ok_or_else(|| "section extends past EOF".to_string())
     };
 
-    // Parse DT_NEEDED directly from PT_DYNAMIC + PT_LOAD-mapped DT_STRTAB (immune to stripped
-    // section tables); if SHT_DYNAMIC also exists, verify its file offset matches PT_DYNAMIC.
+    // Parse DT_NEEDED + DT_SYMTAB directly from PT_DYNAMIC + PT_LOAD-mapped DT_STRTAB.
     let mut dt_needed = Vec::new();
+    let mut dt_symtab_vaddr: Option<u64> = None;
     if let Some((dyn_start, dyn_end)) = pt_dynamic_range {
         let dyn_bytes = &bytes[dyn_start..dyn_end];
         if !dyn_bytes.len().is_multiple_of(16) {
@@ -411,6 +477,8 @@ fn audit_elf64_bytes(bytes: &[u8]) -> Result<StaticElfAudit, String> {
                 needed_offs.push(usize::try_from(d_val).map_err(|_| "DT_NEEDED offset overflow")?);
             } else if d_tag == DT_STRTAB {
                 strtab_vaddr = Some(d_val);
+            } else if d_tag == DT_SYMTAB {
+                dt_symtab_vaddr = Some(d_val);
             } else if d_tag == DT_STRSZ {
                 strsz = Some(d_val);
             }
@@ -438,8 +506,14 @@ fn audit_elf64_bytes(bytes: &[u8]) -> Result<StaticElfAudit, String> {
         errors.push("shared library missing PT_DYNAMIC program header".to_string());
     }
 
+    let mut dynamic_sec_count = 0usize;
     for &sh in &shdrs {
         if sh.sh_type == SHT_DYNAMIC {
+            dynamic_sec_count += 1;
+            if dynamic_sec_count > 1 {
+                errors.push("ELF contains duplicate SHT_DYNAMIC sections".to_string());
+                continue;
+            }
             if let Some((dyn_start, dyn_end)) = pt_dynamic_range {
                 if sh.sh_offset != dyn_start || sh.sh_size != (dyn_end - dyn_start) {
                     errors.push("SHT_DYNAMIC section disagrees with PT_DYNAMIC program header".to_string());
@@ -451,17 +525,37 @@ fn audit_elf64_bytes(bytes: &[u8]) -> Result<StaticElfAudit, String> {
         }
     }
 
-    // Parse `.dynsym` with strict ELF64 24-byte entry size and verify exported v3 symbols are
-    // real defined GLOBAL/WEAK STT_FUNC STV_DEFAULT symbols residing in an executable section.
+    let vaddr_in_exec_pt_load = |vaddr: u64| -> bool {
+        load_segs.iter().any(|seg| {
+            (seg.p_flags & PF_X) != 0
+                && vaddr >= seg.p_vaddr
+                && (vaddr - seg.p_vaddr) < seg.p_filesz
+        })
+    };
+
+    // Parse the unique `.dynsym` with strict ELF64 24-byte entry size, verify DT_SYMTAB agreement,
+    // and verify exported v3 symbols reside in BOTH an executable section AND a PF_X PT_LOAD!
     let mut valid_v3_funcs = HashSet::new();
     let mut all_defined_exports = HashSet::new();
-    let mut saw_dynsym = false;
+    let mut dynsym_count = 0usize;
 
     for &sh in &shdrs {
         if sh.sh_type != SHT_DYNSYM {
             continue;
         }
-        saw_dynsym = true;
+        dynsym_count += 1;
+        if dynsym_count > 1 {
+            errors.push("ELF contains duplicate SHT_DYNSYM sections".to_string());
+            break;
+        }
+        if let Some(expected_symtab) = dt_symtab_vaddr {
+            if sh.sh_addr != expected_symtab {
+                errors.push(format!(
+                    "SHT_DYNSYM sh_addr (0x{:x}) disagrees with PT_DYNAMIC DT_SYMTAB (0x{:x})",
+                    sh.sh_addr, expected_symtab
+                ));
+            }
+        }
         if sh.sh_entsize != 24 {
             errors.push(format!("invalid SHT_DYNSYM sh_entsize={} (expected 24)", sh.sh_entsize));
             continue;
@@ -502,8 +596,8 @@ fn audit_elf64_bytes(bytes: &[u8]) -> Result<StaticElfAudit, String> {
             }
             all_defined_exports.insert(name.clone());
 
-            // Verify function type, default visibility, and executable section ownership.
-            if sym_type == STT_FUNC && vis == STV_DEFAULT {
+            // Verify function type, default visibility, executable section, AND real PF_X PT_LOAD mapping.
+            if sym_type == STT_FUNC && vis == STV_DEFAULT && vaddr_in_exec_pt_load(st_value) {
                 if let Some(target_sec) = shdrs.get(st_shndx) {
                     let sec_end = target_sec.sh_addr.checked_add(target_sec.sh_size as u64);
                     let in_exec_sec = target_sec.sh_type == SHT_PROGBITS
@@ -517,7 +611,7 @@ fn audit_elf64_bytes(bytes: &[u8]) -> Result<StaticElfAudit, String> {
         }
     }
 
-    if !saw_dynsym {
+    if dynsym_count == 0 {
         errors.push("ELF missing SHT_DYNSYM dynamic symbol table".to_string());
     }
 
@@ -755,10 +849,13 @@ fn parse_verify_args(args: &[String]) -> Result<VerifyOptions, String> {
     })
 }
 
-/// Apply conservative CPU rlimit inside isolated child subprocesses and fail closed on error.
+/// Apply conservative CPU rlimit AND wall-clock SIGALRM deadline inside isolated child
+/// subprocesses, failing closed on any rlimit error.
 #[cfg(unix)]
 fn apply_child_rlimits(timeout_ms: u64) -> Result<(), String> {
-    let cpu_secs = ((timeout_ms / 1000).max(2) + 2) as libc::rlim_t;
+    let clamped_ms = timeout_ms.clamp(500, 60_000);
+    let wall_secs = clamped_ms.div_ceil(1000).saturating_add(2);
+    let cpu_secs = wall_secs as libc::rlim_t;
     let rlim_cpu = libc::rlimit {
         rlim_cur: cpu_secs,
         rlim_max: cpu_secs,
@@ -769,6 +866,10 @@ fn apply_child_rlimits(timeout_ms: u64) -> Result<(), String> {
             "setrlimit(RLIMIT_CPU={cpu_secs}) failed: {}",
             std::io::Error::last_os_error()
         ));
+    }
+    // Worker-side wall-clock safety net so blocking syscalls / sleeps also terminate deterministically.
+    unsafe {
+        libc::alarm(wall_secs.min(u32::MAX as u64) as u32);
     }
     Ok(())
 }
@@ -815,7 +916,8 @@ const DYNAMIC_CASES: &[DynamicCaseSpec] = &[
 struct ChildAuthJob {
     case_name: String,
     nonce: String,
-    canonical_so_path: String,
+    snapshot_so_path: String,
+    expected_sha256: String,
     expected_dev: u64,
     expected_ino: u64,
     expected_size: u64,
@@ -838,14 +940,15 @@ impl ChildAuthJob {
         let val = json!({
             "case_name": self.case_name,
             "nonce": self.nonce,
-            "canonical_so_path": self.canonical_so_path,
+            "snapshot_so_path": self.snapshot_so_path,
+            "expected_sha256": self.expected_sha256,
             "expected_dev": self.expected_dev,
             "expected_ino": self.expected_ino,
             "expected_size": self.expected_size,
             "runtime_dir": self.runtime_dir,
             "target_tag": self.target_tag,
             "model_fp": fp_hex,
-            "case_timeout_ms": self.case_timeout_ms,
+            "case_timeout_ms": self.case_timeout_ms.clamp(500, 60_000),
             "ref_vel": self.ref_vel,
             "min_cosine": self.min_cosine,
             "min_snr_db": self.min_snr_db,
@@ -875,18 +978,24 @@ impl ChildAuthJob {
                 .filter(|x| x.is_finite())
                 .ok_or_else(|| format!("missing finite f64 field `{k}`"))
         };
+        let expected_sha256 = str_field("expected_sha256")?;
+        if expected_sha256.len() != 64 || !expected_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid expected_sha256 in child auth job".to_string());
+        }
         let model_fp = parse_hex_fp16(&str_field("model_fp")?)?;
+        let case_timeout_ms = u64_field("case_timeout_ms")?.clamp(500, 60_000);
         Ok(Self {
             case_name: str_field("case_name")?,
             nonce: str_field("nonce")?,
-            canonical_so_path: str_field("canonical_so_path")?,
+            snapshot_so_path: str_field("snapshot_so_path")?,
+            expected_sha256,
             expected_dev: u64_field("expected_dev")?,
             expected_ino: u64_field("expected_ino")?,
             expected_size: u64_field("expected_size")?,
             runtime_dir: opt_str_field("runtime_dir"),
             target_tag: opt_str_field("target_tag"),
             model_fp,
-            case_timeout_ms: u64_field("case_timeout_ms")?,
+            case_timeout_ms,
             ref_vel: opt_str_field("ref_vel"),
             min_cosine: f64_field("min_cosine")?,
             min_snr_db: f64_field("min_snr_db")?,
@@ -916,14 +1025,196 @@ fn read_bounded<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
 }
 
 #[cfg(unix)]
+struct ImmutablePluginSnapshot {
+    dir: PathBuf,
+    so_path: PathBuf,
+    sha256: String,
+    dev: u64,
+    ino: u64,
+    size: u64,
+}
+
+#[cfg(unix)]
+impl ImmutablePluginSnapshot {
+    fn create(so_bytes: &[u8], sha256: String) -> Result<Self, String> {
+        use std::io::Write;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+        let uniq = format!(
+            "bellbird_vp_snap_{}_{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(uniq);
+        std::fs::create_dir(&dir)
+            .map_err(|e| format!("failed to create private snapshot dir: {e}"))?;
+        if let Err(e) = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(format!("failed to chmod snapshot dir 0700: {e}"));
+        }
+        let so_path = dir.join("libvoice_plugin_snap.so");
+        let write_res = (|| -> Result<(), String> {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&so_path)
+                .map_err(|e| format!("failed creating snapshot .so: {e}"))?;
+            f.write_all(so_bytes)
+                .map_err(|e| format!("failed writing snapshot .so: {e}"))?;
+            f.sync_all()
+                .map_err(|e| format!("failed syncing snapshot .so: {e}"))?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::set_permissions(&so_path, std::fs::Permissions::from_mode(0o500)) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(format!("failed to lock snapshot .so 0500: {e}"));
+        }
+        let canon = std::fs::canonicalize(&so_path).map_err(|e| {
+            let _ = std::fs::remove_dir_all(&dir);
+            format!("failed to canonicalize snapshot .so: {e}")
+        })?;
+        let meta = std::fs::metadata(&canon).map_err(|e| {
+            let _ = std::fs::remove_dir_all(&dir);
+            format!("failed to stat snapshot .so: {e}")
+        })?;
+        Ok(Self {
+            dir,
+            so_path: canon,
+            sha256,
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.len(),
+        })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ImmutablePluginSnapshot {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.so_path, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[cfg(unix)]
+fn set_nonblocking(fd: i32) -> Result<(), String> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(format!("fcntl(F_GETFL) failed: {}", std::io::Error::last_os_error()));
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } != 0 {
+        return Err(format!(
+            "fcntl(F_SETFL, O_NONBLOCK) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_all_nonblocking_with_deadline(
+    fd: i32,
+    payload: &[u8],
+    deadline: Instant,
+) -> Result<(), String> {
+    let mut written = 0usize;
+    while written < payload.len() {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err("control pipe write timed out".to_string());
+        }
+        let rem_ms = (deadline - now).as_millis().clamp(1, 200) as i32;
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let prc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+        if prc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("control pipe poll failed: {err}"));
+        }
+        if prc == 0 {
+            continue;
+        }
+        if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+            return Err("child closed control pipe before reading auth payload".to_string());
+        }
+        let rc = unsafe {
+            libc::write(
+                fd,
+                payload[written..].as_ptr() as *const c_void,
+                payload.len() - written,
+            )
+        };
+        if rc > 0 {
+            written += rc as usize;
+        } else if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock
+                || err.kind() == std::io::ErrorKind::Interrupted
+            {
+                continue;
+            }
+            return Err(format!("control pipe write failed: {err}"));
+        } else {
+            return Err("control pipe returned 0 bytes written".to_string());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn drain_nonblocking_fd(fd: &mut Option<i32>, dst: &mut Vec<u8>) {
+    let Some(raw) = *fd else { return };
+    let mut buf = [0u8; 4096];
+    loop {
+        let rc = unsafe { libc::read(raw, buf.as_mut_ptr() as *mut c_void, buf.len()) };
+        if rc > 0 {
+            let n = rc as usize;
+            if dst.len() < MAX_PIPE_CAPTURE_BYTES {
+                let take = (MAX_PIPE_CAPTURE_BYTES - dst.len()).min(n);
+                dst.extend_from_slice(&buf[..take]);
+            }
+        } else if rc == 0 {
+            unsafe { libc::close(raw) };
+            *fd = None;
+            break;
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                break;
+            }
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            unsafe { libc::close(raw) };
+            *fd = None;
+            break;
+        }
+    }
+}
+
+#[cfg(unix)]
 fn run_isolated_case_subprocess(
     opts: &VerifyOptions,
-    canonical_so: &Path,
-    expected_dev: u64,
-    expected_ino: u64,
-    expected_size: u64,
+    snapshot: &ImmutablePluginSnapshot,
+    effective_runtime_dir: &Path,
     case_spec: DynamicCaseSpec,
 ) -> CaseOutcome {
+    use std::os::unix::io::IntoRawFd;
     use std::os::unix::process::CommandExt;
 
     let Ok(exe) = std::env::current_exe() else {
@@ -941,14 +1232,15 @@ fn run_isolated_case_subprocess(
     let job = ChildAuthJob {
         case_name: case_spec.name.to_string(),
         nonce: nonce.clone(),
-        canonical_so_path: canonical_so.to_string_lossy().to_string(),
-        expected_dev,
-        expected_ino,
-        expected_size,
-        runtime_dir: opts.runtime_dir.as_ref().map(|p| p.to_string_lossy().to_string()),
+        snapshot_so_path: snapshot.so_path.to_string_lossy().to_string(),
+        expected_sha256: snapshot.sha256.clone(),
+        expected_dev: snapshot.dev,
+        expected_ino: snapshot.ino,
+        expected_size: snapshot.size,
+        runtime_dir: Some(effective_runtime_dir.to_string_lossy().to_string()),
         target_tag: opts.target_tag.clone(),
         model_fp: opts.model_fp,
-        case_timeout_ms: opts.case_timeout_ms,
+        case_timeout_ms: opts.case_timeout_ms.clamp(500, 60_000),
         ref_vel: opts.ref_vel.as_ref().map(|p| p.to_string_lossy().to_string()),
         min_cosine: opts.min_cosine,
         min_snr_db: opts.min_snr_db,
@@ -957,8 +1249,15 @@ fn run_isolated_case_subprocess(
         Ok(b) => b,
         Err(e) => return CaseOutcome::Fail(format!("failed serializing child auth job: {e}")),
     };
+    if payload.len() > MAX_AUTH_JOB_BYTES {
+        return CaseOutcome::Fail(format!(
+            "child auth job payload {} bytes exceeds cap {MAX_AUTH_JOB_BYTES}",
+            payload.len()
+        ));
+    }
 
-    // Create private parent->child control pipe; clear FD_CLOEXEC ONLY on the read end.
+    // Create private parent->child control pipe; clear FD_CLOEXEC ONLY on the read end,
+    // set O_NONBLOCK on write end, and SPAWN BEFORE WRITING so parent can never deadlock!
     let mut fds = [-1i32; 2];
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
         return CaseOutcome::Fail("libc::pipe failed".to_string());
@@ -968,33 +1267,17 @@ fn run_isolated_case_subprocess(
         libc::fcntl(wr_fd, libc::F_SETFD, libc::FD_CLOEXEC);
         libc::fcntl(rd_fd, libc::F_SETFD, 0);
     }
-
-    // Write payload before spawning (payload is tiny < 2 KiB, well under PIPE_BUF/64 KiB).
-    let mut written = 0usize;
-    while written < payload.len() {
-        let rc = unsafe {
-            libc::write(
-                wr_fd,
-                payload[written..].as_ptr() as *const c_void,
-                payload.len() - written,
-            )
-        };
-        if rc <= 0 {
-            unsafe {
-                libc::close(wr_fd);
-                libc::close(rd_fd);
-            }
-            return CaseOutcome::Fail("failed writing child control pipe".to_string());
+    if let Err(e) = set_nonblocking(wr_fd) {
+        unsafe {
+            libc::close(wr_fd);
+            libc::close(rd_fd);
         }
-        written += rc as usize;
-    }
-    unsafe {
-        libc::close(wr_fd);
+        return CaseOutcome::Fail(e);
     }
 
     let mut cmd = Command::new(&exe);
     cmd.arg("verify-plugin")
-        .arg(canonical_so)
+        .arg(&snapshot.so_path)
         .arg("--execute")
         .env(CTRL_FD_ENV, rd_fd.to_string())
         .stdin(Stdio::null())
@@ -1013,7 +1296,10 @@ fn run_isolated_case_subprocess(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            unsafe { libc::close(rd_fd) };
+            unsafe {
+                libc::close(wr_fd);
+                libc::close(rd_fd);
+            }
             return CaseOutcome::Fail(format!("failed to spawn child: {e}"));
         }
     };
@@ -1021,61 +1307,133 @@ fn run_isolated_case_subprocess(
     unsafe { libc::close(rd_fd) };
 
     let pid = child.id() as i32;
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let out_thread = std::thread::spawn(move || {
-        stdout_pipe
-            .map(|r| read_bounded(r, MAX_PIPE_CAPTURE_BYTES))
-            .unwrap_or_default()
-    });
-    let err_thread = std::thread::spawn(move || {
-        stderr_pipe
-            .map(|r| read_bounded(r, MAX_PIPE_CAPTURE_BYTES))
-            .unwrap_or_default()
-    });
+    let deadline = Instant::now() + Duration::from_millis(opts.case_timeout_ms.clamp(500, 60_000));
 
-    let deadline = Instant::now() + Duration::from_millis(opts.case_timeout_ms);
-    let mut timed_out = false;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    timed_out = true;
-                    // Kill entire process group so grandchildren cannot hold pipes open or linger.
-                    unsafe {
-                        libc::kill(-pid, libc::SIGKILL);
-                    }
-                    let _ = child.kill();
-                    match child.wait() {
-                        Ok(st) => break st,
-                        Err(e) => {
-                            return CaseOutcome::Fail(format!(
-                                "timed out after {} ms and reap failed: {e}",
-                                opts.case_timeout_ms
-                            ));
-                        }
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(e) => {
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                }
-                let _ = child.kill();
-                let _ = child.wait();
-                return CaseOutcome::Fail(format!("child wait failed: {e}"));
-            }
-        }
-    };
-    // Ensure no lingering background grandchildren survive even on normal exit.
-    unsafe {
-        libc::kill(-pid, libc::SIGKILL);
+    // Deliver control payload non-blockingly under the case deadline, then close write end (EOF).
+    let write_res = write_all_nonblocking_with_deadline(wr_fd, &payload, deadline);
+    unsafe { libc::close(wr_fd) };
+    if let Err(e) = write_res {
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+        let _ = child.kill();
+        let _ = child.wait();
+        return CaseOutcome::Fail(e);
     }
 
-    let out_bytes = out_thread.join().unwrap_or_default();
-    let err_bytes = err_thread.join().unwrap_or_default();
+    let mut out_fd = child.stdout.take().map(IntoRawFd::into_raw_fd);
+    let mut err_fd = child.stderr.take().map(IntoRawFd::into_raw_fd);
+    if let Some(fd) = out_fd {
+        let _ = set_nonblocking(fd);
+    }
+    if let Some(fd) = err_fd {
+        let _ = set_nonblocking(fd);
+    }
+
+    let mut out_bytes = Vec::new();
+    let mut err_bytes = Vec::new();
+    let mut timed_out = false;
+    let mut exit_status: Option<std::process::ExitStatus> = None;
+    let mut post_exit_deadline: Option<Instant> = None;
+
+    loop {
+        // Poll whichever pipe fds are still open with bounded timeout.
+        let mut pfds = [
+            libc::pollfd {
+                fd: out_fd.unwrap_or(-1),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: err_fd.unwrap_or(-1),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let now = Instant::now();
+        let active_deadline = match post_exit_deadline {
+            Some(pe) => deadline.min(pe),
+            None => deadline,
+        };
+        if out_fd.is_some() || err_fd.is_some() {
+            let poll_ms = if now >= active_deadline {
+                0
+            } else {
+                (active_deadline - now).as_millis().clamp(1, 25) as i32
+            };
+            let _ = unsafe { libc::poll(pfds.as_mut_ptr(), 2, poll_ms) };
+            if out_fd.is_some() {
+                drain_nonblocking_fd(&mut out_fd, &mut out_bytes);
+            }
+            if err_fd.is_some() {
+                drain_nonblocking_fd(&mut err_fd, &mut err_bytes);
+            }
+        } else if exit_status.is_none() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        if exit_status.is_none() {
+            match child.try_wait() {
+                Ok(Some(st)) => {
+                    exit_status = Some(st);
+                    // Kill any lingering grandchildren immediately and bound final drain to 100 ms.
+                    unsafe { libc::kill(-pid, libc::SIGKILL) };
+                    post_exit_deadline = Some(Instant::now() + Duration::from_millis(100));
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        timed_out = true;
+                        unsafe { libc::kill(-pid, libc::SIGKILL) };
+                        let _ = child.kill();
+                        // Close pipe fds BEFORE wait/return so detached grandchildren can NEVER hang parent.
+                        if let Some(fd) = out_fd.take() {
+                            unsafe { libc::close(fd) };
+                        }
+                        if let Some(fd) = err_fd.take() {
+                            unsafe { libc::close(fd) };
+                        }
+                        match child.wait() {
+                            Ok(st) => exit_status = Some(st),
+                            Err(e) => {
+                                return CaseOutcome::Fail(format!(
+                                    "timed out after {} ms and reap failed: {e}",
+                                    opts.case_timeout_ms
+                                ));
+                            }
+                        }
+                        break;
+                    }
+                }
+                Err(e) => {
+                    unsafe { libc::kill(-pid, libc::SIGKILL) };
+                    if let Some(fd) = out_fd.take() {
+                        unsafe { libc::close(fd) };
+                    }
+                    if let Some(fd) = err_fd.take() {
+                        unsafe { libc::close(fd) };
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return CaseOutcome::Fail(format!("child wait failed: {e}"));
+                }
+            }
+        }
+
+        if exit_status.is_some() {
+            let pipes_closed = out_fd.is_none() && err_fd.is_none();
+            let grace_expired = post_exit_deadline.is_some_and(|d| Instant::now() >= d);
+            if pipes_closed || grace_expired {
+                break;
+            }
+        }
+    }
+
+    if let Some(fd) = out_fd.take() {
+        unsafe { libc::close(fd) };
+    }
+    if let Some(fd) = err_fd.take() {
+        unsafe { libc::close(fd) };
+    }
+    unsafe { libc::kill(-pid, libc::SIGKILL) };
+
     let stdout = String::from_utf8_lossy(&out_bytes).to_string();
     let stderr = String::from_utf8_lossy(&err_bytes).trim().to_string();
 
@@ -1085,6 +1443,9 @@ fn run_isolated_case_subprocess(
             opts.case_timeout_ms
         ));
     }
+    let Some(status) = exit_status else {
+        return CaseOutcome::Fail("child exited without status".to_string());
+    };
 
     let pass_prefix = format!("BELLBIRD_CASE_PASS:{nonce}:{}:", case_spec.name);
     let skip_prefix = format!("BELLBIRD_CASE_SKIP:{nonce}:{}:", case_spec.name);
@@ -1125,16 +1486,53 @@ fn run_isolated_case_subprocess(
     }
 }
 
-#[cfg(not(unix))]
-fn run_isolated_case_subprocess(
-    _opts: &VerifyOptions,
-    _canonical_so: &Path,
-    _expected_dev: u64,
-    _expected_ino: u64,
-    _expected_size: u64,
-    _case_spec: DynamicCaseSpec,
-) -> CaseOutcome {
-    CaseOutcome::Fail("isolated subprocess execution requires Unix".to_string())
+#[cfg(unix)]
+unsafe fn resolve_raw_sym_same_dso<T: Copy>(
+    dl: *mut c_void,
+    expected_so_path: &Path,
+    expected_fbase: &mut Option<*mut c_void>,
+    sym: &CStr,
+) -> Result<T, String> {
+    let ptr = libc::dlsym(dl, sym.as_ptr());
+    if ptr.is_null() {
+        return Err(format!("missing symbol `{}`", sym.to_string_lossy()));
+    }
+    let mut dl_info: libc::Dl_info = std::mem::zeroed();
+    if libc::dladdr(ptr, &mut dl_info) == 0 || dl_info.dli_fbase.is_null() {
+        return Err(format!("dladdr failed for `{}`", sym.to_string_lossy()));
+    }
+    if let Some(base) = *expected_fbase {
+        if dl_info.dli_fbase != base {
+            return Err(format!(
+                "symbol `{}` resolved outside target DSO (interposed/shadowed)",
+                sym.to_string_lossy()
+            ));
+        }
+    } else {
+        if dl_info.dli_fname.is_null() {
+            return Err(format!(
+                "dladdr returned null dli_fname for `{}`",
+                sym.to_string_lossy()
+            ));
+        }
+        let fname = CStr::from_ptr(dl_info.dli_fname).to_string_lossy();
+        let canon_fname = std::fs::canonicalize(fname.as_ref()).map_err(|e| {
+            format!(
+                "failed to canonicalize dladdr dli_fname `{fname}` for `{}`: {e}",
+                sym.to_string_lossy()
+            )
+        })?;
+        if canon_fname != expected_so_path {
+            return Err(format!(
+                "symbol `{}` resolved in `{}` instead of pinned snapshot `{}`",
+                sym.to_string_lossy(),
+                canon_fname.display(),
+                expected_so_path.display()
+            ));
+        }
+        *expected_fbase = Some(dl_info.dli_fbase);
+    }
+    Ok(std::mem::transmute_copy(&ptr))
 }
 
 struct LocDitTestInputs {
@@ -1194,34 +1592,60 @@ fn try_read_authorized_child_job(opts: &VerifyOptions) -> Option<Result<ChildAut
         return Some(Err("control fd is not a valid Unix pipe".to_string()));
     }
     let mut pipe_file = unsafe { std::fs::File::from_raw_fd(fd) };
-    let bytes = read_bounded(&mut pipe_file, 16 * 1024);
+    let bytes = read_bounded(&mut pipe_file, MAX_AUTH_JOB_BYTES + 1);
+    if bytes.is_empty() || bytes.len() > MAX_AUTH_JOB_BYTES {
+        return Some(Err(format!(
+            "child auth payload size {} out of bounds (1..={MAX_AUTH_JOB_BYTES})",
+            bytes.len()
+        )));
+    }
     let job = match ChildAuthJob::from_json_bytes(&bytes) {
         Ok(j) => j,
         Err(e) => return Some(Err(format!("malformed child auth payload: {e}"))),
     };
 
-    // Pin exact canonical path & (dev, ino, size) + re-run static ELF audit before any dlopen!
+    // Pin exact snapshot path, (dev, ino, size), SHA-256 content hash, and re-run static ELF audit
+    // on the exact bytes read before any dlopen!
     let canon_arg = match std::fs::canonicalize(&opts.so_path) {
         Ok(p) => p,
         Err(e) => return Some(Err(format!("failed to canonicalize plugin path: {e}"))),
     };
-    if canon_arg.to_string_lossy() != job.canonical_so_path {
-        return Some(Err("plugin path mismatch against authorized control job".to_string()));
+    if canon_arg.to_string_lossy() != job.snapshot_so_path {
+        return Some(Err(
+            "plugin path mismatch against authorized snapshot job".to_string(),
+        ));
     }
     let meta = match std::fs::metadata(&canon_arg) {
         Ok(m) => m,
-        Err(e) => return Some(Err(format!("failed to stat pinned plugin: {e}"))),
+        Err(e) => return Some(Err(format!("failed to stat pinned snapshot: {e}"))),
     };
-    if meta.dev() != job.expected_dev
+    if !meta.is_file()
+        || meta.dev() != job.expected_dev
         || meta.ino() != job.expected_ino
         || meta.len() != job.expected_size
+        || meta.len() == 0
+        || meta.len() > MAX_ELF_BYTES
     {
         return Some(Err(
-            "plugin identity (dev/ino/size) changed between static audit and child execution"
+            "plugin snapshot identity (dev/ino/size) changed between static audit and child execution"
                 .to_string(),
         ));
     }
-    let reaudit = match audit_elf64_static(&canon_arg) {
+    let so_bytes = match std::fs::read(&canon_arg) {
+        Ok(b) => b,
+        Err(e) => return Some(Err(format!("failed to read pinned snapshot: {e}"))),
+    };
+    if so_bytes.len() as u64 != job.expected_size {
+        return Some(Err(
+            "plugin snapshot byte length changed during child read".to_string(),
+        ));
+    }
+    if sha256_hex(&so_bytes) != job.expected_sha256 {
+        return Some(Err(
+            "plugin snapshot SHA-256 mismatch against parent static audit".to_string(),
+        ));
+    }
+    let reaudit = match audit_elf64_bytes(&so_bytes) {
         Ok(a) => a,
         Err(e) => return Some(Err(format!("child static re-audit failed: {e}"))),
     };
@@ -1243,7 +1667,7 @@ fn run_authorized_case(job: &ChildAuthJob) -> i32 {
         eprintln!("{e}");
         return 1;
     }
-    let so_path = PathBuf::from(&job.canonical_so_path);
+    let so_path = PathBuf::from(&job.snapshot_so_path);
     let rdir = job
         .runtime_dir
         .as_deref()
@@ -1288,17 +1712,37 @@ fn run_authorized_case(job: &ChildAuthJob) -> i32 {
                     *mut *mut c_void,
                 ) -> i32;
                 type FnClose = unsafe extern "C" fn(*mut c_void);
-                let probe_ptr = unsafe { libc::dlsym(dl, c"voice_accel_probe_v3".as_ptr()) };
-                let open_ptr = unsafe { libc::dlsym(dl, c"voice_accel_open_v3".as_ptr()) };
-                let close_ptr = unsafe { libc::dlsym(dl, c"voice_accel_close_v3".as_ptr()) };
-                if probe_ptr.is_null() || open_ptr.is_null() || close_ptr.is_null() {
-                    unsafe { libc::dlclose(dl) };
-                    eprintln!("missing v3 probe/open/close symbol");
-                    return 1;
-                }
-                let fn_probe: FnProbe = unsafe { std::mem::transmute(probe_ptr) };
-                let fn_open: FnOpen = unsafe { std::mem::transmute(open_ptr) };
-                let fn_close: FnClose = unsafe { std::mem::transmute(close_ptr) };
+                let mut fbase: Option<*mut c_void> = None;
+                let fn_probe: FnProbe = match unsafe {
+                    resolve_raw_sym_same_dso(dl, &so_path, &mut fbase, c"voice_accel_probe_v3")
+                } {
+                    Ok(f) => f,
+                    Err(e) => {
+                        unsafe { libc::dlclose(dl) };
+                        eprintln!("{e}");
+                        return 1;
+                    }
+                };
+                let fn_open: FnOpen = match unsafe {
+                    resolve_raw_sym_same_dso(dl, &so_path, &mut fbase, c"voice_accel_open_v3")
+                } {
+                    Ok(f) => f,
+                    Err(e) => {
+                        unsafe { libc::dlclose(dl) };
+                        eprintln!("{e}");
+                        return 1;
+                    }
+                };
+                let fn_close: FnClose = match unsafe {
+                    resolve_raw_sym_same_dso(dl, &so_path, &mut fbase, c"voice_accel_close_v3")
+                } {
+                    Ok(f) => f,
+                    Err(e) => {
+                        unsafe { libc::dlclose(dl) };
+                        eprintln!("{e}");
+                        return 1;
+                    }
+                };
 
                 // ABI contract: close_v3(NULL) must be a safe no-op.
                 unsafe { fn_close(std::ptr::null_mut()) };
@@ -1476,14 +1920,47 @@ fn run_authorized_case(job: &ChildAuthJob) -> i32 {
                 ) -> i32;
                 type FnClose = unsafe extern "C" fn(*mut c_void);
 
-                let fn_probe: FnProbe =
-                    unsafe { std::mem::transmute(libc::dlsym(dl, c"voice_accel_probe_v3".as_ptr())) };
-                let fn_open: FnOpen =
-                    unsafe { std::mem::transmute(libc::dlsym(dl, c"voice_accel_open_v3".as_ptr())) };
-                let fn_run: FnRun =
-                    unsafe { std::mem::transmute(libc::dlsym(dl, c"voice_accel_run_v3".as_ptr())) };
-                let fn_close: FnClose =
-                    unsafe { std::mem::transmute(libc::dlsym(dl, c"voice_accel_close_v3".as_ptr())) };
+                let mut fbase: Option<*mut c_void> = None;
+                let fn_probe: FnProbe = match unsafe {
+                    resolve_raw_sym_same_dso(dl, &so_path, &mut fbase, c"voice_accel_probe_v3")
+                } {
+                    Ok(f) => f,
+                    Err(e) => {
+                        unsafe { libc::dlclose(dl) };
+                        eprintln!("{e}");
+                        return 1;
+                    }
+                };
+                let fn_open: FnOpen = match unsafe {
+                    resolve_raw_sym_same_dso(dl, &so_path, &mut fbase, c"voice_accel_open_v3")
+                } {
+                    Ok(f) => f,
+                    Err(e) => {
+                        unsafe { libc::dlclose(dl) };
+                        eprintln!("{e}");
+                        return 1;
+                    }
+                };
+                let fn_run: FnRun = match unsafe {
+                    resolve_raw_sym_same_dso(dl, &so_path, &mut fbase, c"voice_accel_run_v3")
+                } {
+                    Ok(f) => f,
+                    Err(e) => {
+                        unsafe { libc::dlclose(dl) };
+                        eprintln!("{e}");
+                        return 1;
+                    }
+                };
+                let fn_close: FnClose = match unsafe {
+                    resolve_raw_sym_same_dso(dl, &so_path, &mut fbase, c"voice_accel_close_v3")
+                } {
+                    Ok(f) => f,
+                    Err(e) => {
+                        unsafe { libc::dlclose(dl) };
+                        eprintln!("{e}");
+                        return 1;
+                    }
+                };
 
                 let mut info = RawVoiceAccelInfo::default();
                 let c_req = req_tag.and_then(|s| CString::new(s).ok());
@@ -1955,10 +2432,39 @@ fn run_authorized_case(job: &ChildAuthJob) -> i32 {
                 );
                 return 1;
             }
+            // Execute a REAL subsequent CPU diffusion solve after poisoning to prove end-to-end
+            // post-poison CPU fallback execution produces finite output without touching the plugin.
+            let mut cpu_vel = vec![0.0f32; 512];
+            let mut cpu_out = vec![f32::NAN; 256];
+            if let Err(e) = solve_cfm_euler_cfg(
+                1,
+                256,
+                &noise,
+                6,
+                2.0,
+                true,
+                &mut cpu_vel,
+                &mut cpu_out,
+                &cancel,
+                |t, _dt, x_curr, vel_out| {
+                    for i in 0..256 {
+                        vel_out[i] = 0.25 * x_curr[i] + 0.1 * t;
+                        vel_out[256 + i] = 0.15 * x_curr[i];
+                    }
+                    Ok(())
+                },
+            ) {
+                eprintln!("post-poison real CPU fallback solve_cfm_euler_cfg failed: {e}");
+                return 1;
+            }
+            if !cpu_out.iter().all(|v| v.is_finite()) {
+                eprintln!("post-poison real CPU fallback produced non-finite output");
+                return 1;
+            }
             emit_pass(
                 nonce,
                 &job.case_name,
-                "6-step Rust diffusion + cancel (no poison) + real fault poison->CpuOnly recovery ok",
+                "6-step Rust diffusion + cancel (no poison) + fault poison->CpuOnly real CPU fallback ok",
             )
         }
         "lm_kv_bounds_and_contention" => {
@@ -1983,12 +2489,37 @@ fn run_authorized_case(job: &ChildAuthJob) -> i32 {
                     *mut *mut c_void,
                 ) -> i32;
                 type FnClose = unsafe extern "C" fn(*mut c_void);
-                let fn_probe: FnProbe =
-                    unsafe { std::mem::transmute(libc::dlsym(dl, c"voice_accel_probe_v3".as_ptr())) };
-                let fn_open: FnOpen =
-                    unsafe { std::mem::transmute(libc::dlsym(dl, c"voice_accel_open_v3".as_ptr())) };
-                let fn_close: FnClose =
-                    unsafe { std::mem::transmute(libc::dlsym(dl, c"voice_accel_close_v3".as_ptr())) };
+                let mut fbase: Option<*mut c_void> = None;
+                let fn_probe: FnProbe = match unsafe {
+                    resolve_raw_sym_same_dso(dl, &so_path, &mut fbase, c"voice_accel_probe_v3")
+                } {
+                    Ok(f) => f,
+                    Err(e) => {
+                        unsafe { libc::dlclose(dl) };
+                        eprintln!("{e}");
+                        return 1;
+                    }
+                };
+                let fn_open: FnOpen = match unsafe {
+                    resolve_raw_sym_same_dso(dl, &so_path, &mut fbase, c"voice_accel_open_v3")
+                } {
+                    Ok(f) => f,
+                    Err(e) => {
+                        unsafe { libc::dlclose(dl) };
+                        eprintln!("{e}");
+                        return 1;
+                    }
+                };
+                let fn_close: FnClose = match unsafe {
+                    resolve_raw_sym_same_dso(dl, &so_path, &mut fbase, c"voice_accel_close_v3")
+                } {
+                    Ok(f) => f,
+                    Err(e) => {
+                        unsafe { libc::dlclose(dl) };
+                        eprintln!("{e}");
+                        return 1;
+                    }
+                };
 
                 let mut info = RawVoiceAccelInfo::default();
                 let c_req = req_tag.and_then(|s| CString::new(s).ok());
@@ -2117,7 +2648,7 @@ fn run_authorized_case(job: &ChildAuthJob) -> i32 {
                 return 1;
             }
 
-            // Valid pf16 tail prefill at pos=240..256 (exact max_seq boundary).
+            // Valid pf16 tail prefill at pos=240..256 (full 16-token chunk at max_seq boundary).
             let x16 = vec![0.01f32; 16 * PluginLmBackbone::HIDDEN_DIM];
             let c16 = vec![1.0f32; 16 * PluginLmBackbone::HEAD_DIM];
             let s16 = vec![0.0f32; 16 * PluginLmBackbone::HEAD_DIM];
@@ -2126,6 +2657,62 @@ fn run_authorized_case(job: &ChildAuthJob) -> i32 {
                 s1.prefill_base(&x16, 240, 16, &c16, &s16, PerfHint::Balanced, &mut o16, &cancel)
             {
                 eprintln!("valid pf16 tail prefill(pos=240, len=16) failed: {e}");
+                return 1;
+            }
+            if !o16.iter().all(|v| v.is_finite()) {
+                eprintln!("pf16 tail prefill(pos=240, len=16) returned non-finite values");
+                return 1;
+            }
+
+            // Valid non-16 partial tail prefill at pos=245..256 (len=11, exercises pf16 chunking + tail fallback).
+            let x11 = vec![0.02f32; 11 * PluginLmBackbone::HIDDEN_DIM];
+            let c11 = vec![1.0f32; 11 * PluginLmBackbone::HEAD_DIM];
+            let s11 = vec![0.0f32; 11 * PluginLmBackbone::HEAD_DIM];
+            let mut o11 = vec![f32::NAN; 11 * PluginLmBackbone::HIDDEN_DIM];
+            if let Err(e) =
+                s1.prefill_base(&x11, 245, 11, &c11, &s11, PerfHint::Balanced, &mut o11, &cancel)
+            {
+                eprintln!("valid non-16 partial tail prefill(pos=245, len=11) failed: {e}");
+                return 1;
+            }
+            if !o11.iter().all(|v| v.is_finite()) {
+                eprintln!("non-16 partial tail prefill(pos=245, len=11) returned non-finite values");
+                return 1;
+            }
+
+            // Non-16 prefill equivalence vs token-by-token step_base across pos=0..5.
+            let x5: Vec<f32> = (0..5 * PluginLmBackbone::HIDDEN_DIM)
+                .map(|i| ((i % 97) as f32 - 48.0) * 0.002)
+                .collect();
+            let c5 = vec![1.0f32; 5 * PluginLmBackbone::HEAD_DIM];
+            let s5 = vec![0.0f32; 5 * PluginLmBackbone::HEAD_DIM];
+            let mut o5_pf = vec![f32::NAN; 5 * PluginLmBackbone::HIDDEN_DIM];
+            if let Err(e) =
+                s1.prefill_base(&x5, 0, 5, &c5, &s5, PerfHint::Balanced, &mut o5_pf, &cancel)
+            {
+                eprintln!("prefill_base(pos=0, len=5) failed: {e}");
+                return 1;
+            }
+            let mut o5_step = vec![f32::NAN; 5 * PluginLmBackbone::HIDDEN_DIM];
+            for tok in 0..5 {
+                let xb = &x5[tok * PluginLmBackbone::HIDDEN_DIM..(tok + 1) * PluginLmBackbone::HIDDEN_DIM];
+                let cb = &c5[tok * PluginLmBackbone::HEAD_DIM..(tok + 1) * PluginLmBackbone::HEAD_DIM];
+                let sb = &s5[tok * PluginLmBackbone::HEAD_DIM..(tok + 1) * PluginLmBackbone::HEAD_DIM];
+                let ob = &mut o5_step[tok * PluginLmBackbone::HIDDEN_DIM..(tok + 1) * PluginLmBackbone::HIDDEN_DIM];
+                if let Err(e) = s1.step_base(xb, tok, cb, sb, PerfHint::Balanced, ob, &cancel) {
+                    eprintln!("step_base(pos={tok}) equivalence check failed: {e}");
+                    return 1;
+                }
+            }
+            let pf_step_diff = o5_pf
+                .iter()
+                .zip(o5_step.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            if !pf_step_diff.is_finite() || pf_step_diff > 1e-2 {
+                eprintln!(
+                    "prefill_base(pos=0, len=5) diverged from token-by-token step_base (max_diff={pf_step_diff})"
+                );
                 return 1;
             }
 
@@ -2156,7 +2743,7 @@ fn run_authorized_case(job: &ChildAuthJob) -> i32 {
             emit_pass(
                 nonce,
                 &job.case_name,
-                "LM KV reset determinism, pf16 tail [240..256), OOB rejection & session gate ok",
+                "LM KV reset, pf16 [240..256), partial tail [245..256), len=5 step match, OOB & session gate ok",
             )
         }
         "numerical_repeatability" => {
@@ -2362,21 +2949,30 @@ pub fn run(args: &[String]) -> i32 {
             return 1;
         }
     };
-    #[cfg(unix)]
-    let (expected_dev, expected_ino, expected_size) = {
-        use std::os::unix::fs::MetadataExt;
-        match std::fs::metadata(&canonical_so) {
-            Ok(m) => (m.dev(), m.ino(), m.len()),
-            Err(e) => {
-                eprintln!("verify-plugin stat error: {e}");
-                return 1;
-            }
+    let so_meta = match std::fs::metadata(&canonical_so) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("verify-plugin stat error: {e}");
+            return 1;
         }
     };
-    #[cfg(not(unix))]
-    let (expected_dev, expected_ino, expected_size) = (0u64, 0u64, 0u64);
+    if !so_meta.is_file() || so_meta.len() == 0 || so_meta.len() > MAX_ELF_BYTES {
+        eprintln!(
+            "verify-plugin static ELF audit error: not a regular file or size {} out of bounds (1..={MAX_ELF_BYTES})",
+            so_meta.len()
+        );
+        return 1;
+    }
+    let so_bytes = match std::fs::read(&canonical_so) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("verify-plugin failed to read {}: {e}", canonical_so.display());
+            return 1;
+        }
+    };
+    let so_sha256 = sha256_hex(&so_bytes);
 
-    let static_audit = match audit_elf64_static(&canonical_so) {
+    let static_audit = match audit_elf64_bytes(&so_bytes) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("verify-plugin static ELF audit error: {e}");
@@ -2423,31 +3019,62 @@ pub fn run(args: &[String]) -> i32 {
             }));
         }
     } else {
-        for &case in DYNAMIC_CASES {
-            match run_isolated_case_subprocess(
-                &opts,
-                &canonical_so,
-                expected_dev,
-                expected_ino,
-                expected_size,
-                case,
-            ) {
-                CaseOutcome::Pass(msg) => {
-                    dyn_passed += 1;
-                    if !case.allow_skip {
-                        mandatory_passed += 1;
+        #[cfg(unix)]
+        {
+            let effective_runtime_dir = opts
+                .runtime_dir
+                .clone()
+                .or_else(|| canonical_so.parent().map(Path::to_path_buf))
+                .unwrap_or_else(|| PathBuf::from("."));
+            match ImmutablePluginSnapshot::create(&so_bytes, so_sha256) {
+                Ok(snapshot) => {
+                    for &case in DYNAMIC_CASES {
+                        match run_isolated_case_subprocess(
+                            &opts,
+                            &snapshot,
+                            &effective_runtime_dir,
+                            case,
+                        ) {
+                            CaseOutcome::Pass(msg) => {
+                                dyn_passed += 1;
+                                if !case.allow_skip {
+                                    mandatory_passed += 1;
+                                }
+                                dyn_results
+                                    .push(json!({"case": case.name, "status": "PASS", "detail": msg}));
+                            }
+                            CaseOutcome::Skip(msg) => {
+                                dyn_skipped += 1;
+                                dyn_results
+                                    .push(json!({"case": case.name, "status": "SKIP", "detail": msg}));
+                            }
+                            CaseOutcome::Fail(msg) => {
+                                dyn_failed += 1;
+                                dyn_results
+                                    .push(json!({"case": case.name, "status": "FAIL", "detail": msg}));
+                            }
+                        }
                     }
-                    dyn_results.push(json!({"case": case.name, "status": "PASS", "detail": msg}));
                 }
-                CaseOutcome::Skip(msg) => {
-                    dyn_skipped += 1;
-                    dyn_results.push(json!({"case": case.name, "status": "SKIP", "detail": msg}));
-                }
-                CaseOutcome::Fail(msg) => {
+                Err(e) => {
                     dyn_failed += 1;
-                    dyn_results.push(json!({"case": case.name, "status": "FAIL", "detail": msg}));
+                    dyn_results.push(json!({
+                        "case": "snapshot_isolation",
+                        "status": "FAIL",
+                        "detail": e
+                    }));
                 }
             }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = &so_sha256;
+            dyn_failed += 1;
+            dyn_results.push(json!({
+                "case": "snapshot_isolation",
+                "status": "FAIL",
+                "detail": "isolated subprocess execution requires Unix"
+            }));
         }
     }
 

@@ -123,12 +123,6 @@ int main() {
         std::string graph = pb_bytes(1, node);
         return pb_bytes(7, graph);
     };
-    auto make_ext_tensor_onnx = [&](const std::string& loc_file) -> std::string {
-        std::string entry = pb_bytes(1, "location") + pb_bytes(2, loc_file);
-        std::string tensor = pb_bytes(13, entry) + pb_int(14, 1);  // EXTERNAL = 1
-        std::string graph = pb_bytes(5, tensor);
-        return pb_bytes(7, graph);
-    };
 
     const std::string ctx_name = sg + ".ctx.onnx";
     const std::string bin_name = sg + ".ctx_qnn.bin";
@@ -145,47 +139,39 @@ int main() {
 
     // 3b. Manifest omitting external `.ctx_qnn.bin` referenced by EPContext(embed_mode=0) MUST FAIL!
     const std::string fp_hex = voice_qnn::hex_fingerprint16(fp);
+    const std::string copts_ok =
+        "\"compile_options\":{\"htp_arch\":\"v79\",\"opt_mode\":\"3\",\"fp16_precision\":true,\"onnx_ir_version\":10},"
+        "\"runtime_compat\":{\"qnn_sdk_version\":\"2.48.0\"}";
     const std::string missing_bin_manifest =
-        "{\n"
-        "  \"schema_version\": 1,\n"
-        "  \"runtime_abi\": 3,\n"
-        "  \"backend_id\": \"qnn\",\n"
-        "  \"target_tag\": \"qnn:v79\",\n"
-        "  \"model_fp\": \"" + fp_hex + "\",\n"
-        "  \"compile_options\": {\"htp_arch\": \"v79\", \"fp16_precision\": true},\n"
-        "  \"subgraphs\": {\n"
-        "    \"" + sg + "\": {\n"
-        "      \"files\": {\n"
-        "        \"" + ctx_name + "\": \"" + ctx_sha + "\"\n"
-        "      }\n"
-        "    }\n"
-        "  }\n"
-        "}\n";
+        "{\"schema_version\":1,\"runtime_abi\":3,\"backend_id\":\"qnn\",\"target_tag\":\"qnn:v79\","
+        "\"model_fp\":\"" + fp_hex + "\"," + copts_ok + ","
+        "\"subgraphs\":{\"" + sg + "\":{\"files\":{\"" + ctx_name + "\":\"" + ctx_sha + "\"}}}}";
     write_file(bdir + "/accel_bundle_manifest.json", missing_bin_manifest);
     assert(!voice_qnn::verify_precompiled_bundle_manifest(
         bdir, fp, "qnn", "qnn:v79", sg, ctx_name, "", &merr));
 
     // 3c. Valid manifest with both `.ctx.onnx` AND `.ctx_qnn.bin` MUST pass.
     const std::string good_manifest =
-        "{\n"
-        "  \"schema_version\": 1,\n"
-        "  \"runtime_abi\": 3,\n"
-        "  \"backend_id\": \"qnn\",\n"
-        "  \"target_tag\": \"qnn:v79\",\n"
-        "  \"model_fp\": \"" + fp_hex + "\",\n"
-        "  \"compile_options\": {\"htp_arch\": \"v79\", \"fp16_precision\": true},\n"
-        "  \"subgraphs\": {\n"
-        "    \"" + sg + "\": {\n"
-        "      \"files\": {\n"
-        "        \"" + ctx_name + "\": \"" + ctx_sha + "\",\n"
-        "        \"" + bin_name + "\": \"" + bin_sha + "\"\n"
-        "      }\n"
-        "    }\n"
-        "  }\n"
-        "}\n";
+        "{\"schema_version\":1,\"runtime_abi\":3,\"backend_id\":\"qnn\",\"target_tag\":\"qnn:v79\","
+        "\"model_fp\":\"" + fp_hex + "\"," + copts_ok + ","
+        "\"subgraphs\":{\"" + sg + "\":{\"files\":{\"" + ctx_name + "\":\"" + ctx_sha + "\",\"" +
+        bin_name + "\":\"" + bin_sha + "\"}}}}";
     write_file(bdir + "/accel_bundle_manifest.json", good_manifest);
     assert(voice_qnn::verify_precompiled_bundle_manifest(
         bdir, fp, "qnn", "qnn:v79", sg, ctx_name, "", &merr));
+
+    // 3c2. fp16_precision=false and known-broken QNN 2.53.x on LM MUST fail!
+    const std::string bad_fp16 =
+        "{\"schema_version\":1,\"runtime_abi\":3,\"backend_id\":\"qnn\",\"target_tag\":\"qnn:v79\","
+        "\"model_fp\":\"" + fp_hex + "\","
+        "\"compile_options\":{\"htp_arch\":\"v79\",\"opt_mode\":\"3\",\"fp16_precision\":false,\"onnx_ir_version\":10},"
+        "\"runtime_compat\":{\"qnn_sdk_version\":\"2.48.0\"},"
+        "\"subgraphs\":{\"" + sg + "\":{\"files\":{\"" + ctx_name + "\":\"" + ctx_sha + "\",\"" +
+        bin_name + "\":\"" + bin_sha + "\"}}}}";
+    write_file(bdir + "/accel_bundle_manifest.json", bad_fp16);
+    assert(!voice_qnn::verify_precompiled_bundle_manifest(
+        bdir, fp, "qnn", "qnn:v79", sg, ctx_name, "", &merr));
+    write_file(bdir + "/accel_bundle_manifest.json", good_manifest);
 
     // 3d. Cross-model fingerprint mismatch, target mismatch, and tampered external `.bin` MUST fail.
     uint8_t wrong_fp[16];
@@ -209,29 +195,64 @@ int main() {
         bdir, fp, "qnn", "qnn:v79", sg, ctx_name, "", &merr));
     ::unlink((bdir + "/" + bin_name).c_str());
 
-    // 3f. TensorProto EXTERNAL `.onnx.data` reference MUST be enforced too.
+    // 3f. TensorProto EXTERNAL `.onnx.data` inside a NESTED subgraph attribute `g` MUST be caught!
     const std::string ext_data = sg + ".onnx.data";
-    write_file(bdir + "/" + ctx_name, make_ext_tensor_onnx(ext_data));
-    write_file(bdir + "/" + ext_data, "EXTERNAL_TENSOR_DATA");
+    std::string inner_entry = pb_bytes(1, "location") + pb_bytes(2, ext_data);
+    std::string inner_tensor = pb_bytes(13, inner_entry) + pb_int(14, 1);
+    std::string inner_graph = pb_bytes(5, inner_tensor);
+    std::string attr_g = pb_bytes(1, "body") + pb_bytes(6, inner_graph);
+    std::string outer_node = pb_bytes(4, "If") + pb_bytes(5, attr_g);
+    std::string outer_model = pb_bytes(7, pb_bytes(1, outer_node));
+    write_file(bdir + "/" + ctx_name, outer_model);
+    write_file(bdir + "/" + ext_data, "NESTED_EXTERNAL_DATA");
     const std::string ext_ctx_sha = voice_qnn::sha256_file_hex(bdir + "/" + ctx_name);
     const std::string ext_data_sha = voice_qnn::sha256_file_hex(bdir + "/" + ext_data);
     const std::string ext_missing =
         "{\"schema_version\":1,\"runtime_abi\":3,\"backend_id\":\"qnn\",\"target_tag\":\"qnn:v79\","
-        "\"model_fp\":\"" + fp_hex + "\",\"compile_options\":{\"htp_arch\":\"v79\",\"fp16_precision\":true},"
+        "\"model_fp\":\"" + fp_hex + "\"," + copts_ok + ","
         "\"subgraphs\":{\"" + sg + "\":{\"files\":{\"" + ctx_name + "\":\"" + ext_ctx_sha + "\"}}}}";
     write_file(bdir + "/accel_bundle_manifest.json", ext_missing);
     assert(!voice_qnn::verify_precompiled_bundle_manifest(
         bdir, fp, "qnn", "qnn:v79", sg, ctx_name, "", &merr));
     const std::string ext_ok =
         "{\"schema_version\":1,\"runtime_abi\":3,\"backend_id\":\"qnn\",\"target_tag\":\"qnn:v79\","
-        "\"model_fp\":\"" + fp_hex + "\",\"compile_options\":{\"htp_arch\":\"v79\",\"fp16_precision\":true},"
+        "\"model_fp\":\"" + fp_hex + "\"," + copts_ok + ","
         "\"subgraphs\":{\"" + sg + "\":{\"files\":{\"" + ctx_name + "\":\"" + ext_ctx_sha + "\",\"" +
         ext_data + "\":\"" + ext_data_sha + "\"}}}}";
     write_file(bdir + "/accel_bundle_manifest.json", ext_ok);
     assert(voice_qnn::verify_precompiled_bundle_manifest(
         bdir, fp, "qnn", "qnn:v79", sg, ctx_name, "", &merr));
 
-    // 3g. MiniJson strict RFC 8259 grammar: reject leading zeros (`01`) and non-RFC whitespace (`\f`, `\v`).
+    // 3g. Large (>70 MiB, simulating real 222 MiB v79 LocDiT B1) embedded EPContext(embed_mode=1)
+    //     MUST succeed via zero-copy mmap without rejecting at 64 MiB!
+    {
+        const std::string big_name = sg + ".ctx.onnx";
+        const std::string big_path = bdir + "/" + big_name;
+        const size_t payload_sz = 72u * 1024u * 1024u;
+        std::string attr_embed = pb_bytes(1, "embed_mode") + pb_int(3, 1);
+        std::string attr_ctx_hdr =
+            pb_bytes(1, "ep_cache_context") + pb_varint((4u << 3) | 2u) + pb_varint(payload_sz);
+        const size_t attr_ctx_total = attr_ctx_hdr.size() + payload_sz;
+        std::string node_prefix =
+            pb_bytes(4, "EPContext") + pb_bytes(5, attr_embed) +
+            pb_varint((5u << 3) | 2u) + pb_varint(attr_ctx_total) + attr_ctx_hdr;
+        const size_t node_total = node_prefix.size() + payload_sz;
+        std::string graph_prefix = pb_varint((1u << 3) | 2u) + pb_varint(node_total) + node_prefix;
+        const size_t graph_total = graph_prefix.size() + payload_sz;
+        std::string model_prefix = pb_varint((7u << 3) | 2u) + pb_varint(graph_total) + graph_prefix;
+        // Write sparse/zero-filled 72 MiB embedded payload cleanly without holding 72 MiB in RAM.
+        std::ofstream bf(big_path, std::ios::binary | std::ios::trunc);
+        bf.write(model_prefix.data(), static_cast<std::streamsize>(model_prefix.size()));
+        bf.seekp(static_cast<std::streamoff>(model_prefix.size() + payload_sz - 1));
+        char zero = 0;
+        bf.write(&zero, 1);
+        bf.close();
+        std::set<std::string> big_refs;
+        assert(voice_qnn::extract_onnx_external_refs(big_path, &big_refs, &merr));
+        assert(big_refs.empty());
+    }
+
+    // 3h. MiniJson strict RFC 8259 grammar: reject leading zeros (`01`) and non-RFC whitespace (`\f`, `\v`).
     voice_qnn::MiniJson j_out;
     assert(!voice_qnn::MiniJsonParser("{\"schema_version\": 01}").parse(&j_out));
     assert(!voice_qnn::MiniJsonParser("{\f\"schema_version\": 1}").parse(&j_out));

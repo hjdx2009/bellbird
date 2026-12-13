@@ -260,30 +260,55 @@ def test_build_accel_bundle_manifest_binds_external_weights_and_migrates_legacy(
     assert bundle["backend_id"] == "qnn"
     assert bundle["target_tag"] == "qnn:v79"
     assert bundle["model_fp"] == fp
-    assert bundle["compile_options"] == {"htp_arch": "v79", "opt_mode": "3", "fp16_precision": True}
+    assert bundle["compile_options"] == {
+        "htp_arch": "v79",
+        "opt_mode": "3",
+        "fp16_precision": True,
+        "onnx_ir_version": 10,
+    }
+    assert bundle["runtime_compat"] == {"qnn_sdk_version": "2.48.0"}
     files = bundle["subgraphs"]["voxcpm2.locdit.b1"]["files"]
     assert files["voxcpm2.locdit.b1.ctx.onnx"] == cho.sha256_file(ctx_path)
     assert files["voxcpm2.locdit.b1.ctx_qnn.bin"] == cho.sha256_file(bin_path)
 
-    # CLI `--emit-bundle-manifest-only` migrates existing compiled dir without needing ORT/QNN!
+    # CLI `--emit-bundle-manifest-only` on a 3-shard LM bundle with `.pf16.ctx.onnx` + `.ctx_qnn.bin`
+    # and ZERO source `.onnx` files in `in_dir` MUST discover and list all 3 `.pf16.ctx.onnx` pairs!
+    mig_dir = tmp_path / "mig_3shard"
+    mig_dir.mkdir()
+    lm_sgs = ["voxcpm2.base_lm.p0", "voxcpm2.base_lm.p1", "voxcpm2.res_lm"]
+    for sg in lm_sgs:
+        b = mig_dir / f"{sg}.ctx_qnn.bin"
+        b.write_bytes(f"BIN_{sg}".encode("utf-8"))
+        (mig_dir / f"{sg}.ctx.onnx").write_bytes(_make_epctx_onnx(0, b.name))
+        (mig_dir / f"{sg}.pf16.ctx.onnx").write_bytes(_make_epctx_onnx(0, b.name))
+
     rc = cho.main(
         [
             "--arch",
             "v79",
-            "--in-dir",
-            str(in_dir),
             "--out-dir",
-            str(out_dir),
+            str(mig_dir),
             "--subgraphs",
-            "voxcpm2.locdit.b1",
+            *lm_sgs,
             "--model-fp",
             fp,
             "--emit-bundle-manifest-only",
         ]
     )
     assert rc == 0
-    written = json.loads((out_dir / "accel_bundle_manifest.json").read_text(encoding="utf-8"))
-    assert written == bundle
+    written = json.loads((mig_dir / "accel_bundle_manifest.json").read_text(encoding="utf-8"))
+    for sg in lm_sgs:
+        sg_files = written["subgraphs"][sg]["files"]
+        assert f"{sg}.ctx.onnx" in sg_files
+        assert f"{sg}.pf16.ctx.onnx" in sg_files
+        assert f"{sg}.ctx_qnn.bin" in sg_files
+
+    # Orphan `.pf16.ctx.onnx` without primary `.ctx.onnx` MUST be rejected!
+    orphan_dir = tmp_path / "mig_orphan"
+    orphan_dir.mkdir()
+    (orphan_dir / "voxcpm2.res_lm.pf16.ctx.onnx").write_bytes(_make_epctx_onnx(1, "embedded"))
+    with pytest.raises(FileNotFoundError, match="Orphan"):
+        cho.plan_migration_jobs(orphan_dir, target, ["voxcpm2.res_lm"])
 
     # Non-dry-run without `--model-fp` MUST fail loudly instead of emitting an un-openable bundle.
     with pytest.raises(ValueError, match="--model-fp"):
@@ -291,12 +316,10 @@ def test_build_accel_bundle_manifest_binds_external_weights_and_migrates_legacy(
             [
                 "--arch",
                 "v79",
-                "--in-dir",
-                str(in_dir),
                 "--out-dir",
-                str(out_dir),
+                str(mig_dir),
                 "--subgraphs",
-                "voxcpm2.locdit.b1",
+                "voxcpm2.res_lm",
                 "--emit-bundle-manifest-only",
             ]
         )

@@ -165,11 +165,9 @@ object EngineBridge {
         } else {
             emptyList()
         }
-        val bundledBackends: List<String> = if (variantDeclaredBackends.isNotEmpty()) {
-            diskBackends.filter { it in variantDeclaredBackends }
-        } else {
-            diskBackends
-        }
+        // Union variant-declared backends with actual APK-extracted `nativeLibraryDir` plugins so
+        // AAR-contributed or generated JNI plugin libraries are never silently dropped.
+        val bundledBackends: List<String> = (diskBackends + variantDeclaredBackends).distinct().sorted()
 
         val assetPrefixByBackend = mutableMapOf<String, String>()
         val backendAssets: Map<String, List<String>>? = if (bundledBackends.isEmpty()) {

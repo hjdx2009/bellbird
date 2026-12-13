@@ -90,12 +90,20 @@ kotlin {
 
 androidComponents {
     onVariants { variant ->
-        val jniDirs = buildList {
-            add(file("src/main/jniLibs"))
-            variant.buildType?.let { add(file("src/$it/jniLibs")) }
-            add(file("src/${variant.name}/jniLibs"))
-            variant.productFlavors.forEach { (_, flavor) -> add(file("src/$flavor/jniLibs")) }
+        val sourceSetNames = buildSet {
+            add("main")
+            variant.buildType?.let(::add)
+            add(variant.name)
+            variant.productFlavors.forEach { (_, flavor) -> add(flavor) }
         }
+        val jniDirs = buildList {
+            for (name in sourceSetNames) {
+                android.sourceSets.findByName(name)?.jniLibs?.srcDirs?.let(::addAll)
+            }
+            variant.sources.jniLibs?.static?.orNull?.forEach { list ->
+                list.forEach { dir -> add(dir.asFile) }
+            }
+        }.distinct()
         val backendRegex = Regex("^libvoice_plugin_([a-z0-9_]{1,23})\\.so$")
         val variantBackends = jniDirs
             .map { File(it, "arm64-v8a") }

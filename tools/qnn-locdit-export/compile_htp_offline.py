@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import mmap
 import os
 import re
 import resource
@@ -301,123 +302,218 @@ def _pb_skip(buf: bytes, pos: int, wt: int) -> int:
     raise ValueError(f"unsupported protobuf wire type {wt}")
 
 
+def _pb_scan_tensor(buf: memoryview, start: int, end: int, refs: set[str]) -> None:
+    pos = start
+    data_loc = 0
+    locs: List[str] = []
+    while pos < end:
+        tag, pos = _pb_read_varint(buf, pos)
+        tf, twt = tag >> 3, tag & 7
+        if tf == 14 and twt == 0:
+            data_loc, pos = _pb_read_varint(buf, pos)
+        elif tf == 13 and twt == 2:
+            el, pos = _pb_read_varint(buf, pos)
+            eend = pos + el
+            epos = pos
+            pos = eend
+            ek = ""
+            ev = ""
+            while epos < eend:
+                etag, epos = _pb_read_varint(buf, epos)
+                ef, ewt = etag >> 3, etag & 7
+                if ef in (1, 2) and ewt == 2:
+                    sl, epos = _pb_read_varint(buf, epos)
+                    if sl > 512:
+                        raise ValueError("external_data entry string too long")
+                    sv = bytes(buf[epos : epos + sl]).decode("utf-8", errors="replace")
+                    epos += sl
+                    if ef == 1:
+                        ek = sv
+                    else:
+                        ev = sv
+                else:
+                    epos = _pb_skip(buf, epos, ewt)
+            if ek == "location":
+                locs.append(ev)
+        else:
+            pos = _pb_skip(buf, pos, twt)
+    if data_loc == 1:
+        if not locs:
+            raise ValueError("EXTERNAL TensorProto missing location")
+        refs.update(locs)
+
+
+def _pb_scan_sparse_tensor(buf: memoryview, start: int, end: int, refs: set[str]) -> None:
+    pos = start
+    while pos < end:
+        tag, pos = _pb_read_varint(buf, pos)
+        sf, swt = tag >> 3, tag & 7
+        if sf in (1, 2) and swt == 2:
+            tl, pos = _pb_read_varint(buf, pos)
+            _pb_scan_tensor(buf, pos, pos + tl, refs)
+            pos += tl
+        else:
+            pos = _pb_skip(buf, pos, swt)
+
+
+def _pb_scan_graph(buf: memoryview, start: int, end: int, refs: set[str], depth: int) -> None:
+    if depth > 8:
+        raise ValueError("ONNX subgraph recursion depth exceeded")
+    pos = start
+    while pos < end:
+        tag, pos = _pb_read_varint(buf, pos)
+        gf, gwt = tag >> 3, tag & 7
+        if gf == 1 and gwt == 2:
+            nl, pos = _pb_read_varint(buf, pos)
+            nend = pos + nl
+            npos = pos
+            pos = nend
+            op_type = ""
+            has_embed = False
+            embed_mode = 0
+            ctx_slice: Optional[tuple[int, int]] = None
+            while npos < nend:
+                ntag, npos = _pb_read_varint(buf, npos)
+                nf, nwt = ntag >> 3, ntag & 7
+                if nf == 4 and nwt == 2:
+                    sl, npos = _pb_read_varint(buf, npos)
+                    if sl <= 256:
+                        op_type = bytes(buf[npos : npos + sl]).decode("utf-8", errors="replace")
+                    npos += sl
+                elif nf == 5 and nwt == 2:
+                    al, npos = _pb_read_varint(buf, npos)
+                    aend = npos + al
+                    apos = npos
+                    npos = aend
+                    aname = ""
+                    ai: Optional[int] = None
+                    aslice: Optional[tuple[int, int]] = None
+                    while apos < aend:
+                        atag, apos = _pb_read_varint(buf, apos)
+                        af, awt = atag >> 3, atag & 7
+                        if af == 1 and awt == 2:
+                            sl, apos = _pb_read_varint(buf, apos)
+                            if sl <= 256:
+                                aname = bytes(buf[apos : apos + sl]).decode("utf-8", errors="replace")
+                            apos += sl
+                        elif af == 3 and awt == 0:
+                            ai, apos = _pb_read_varint(buf, apos)
+                        elif af == 4 and awt == 2:
+                            # Zero-copy slice: skip decoding 222 MiB embedded payloads!
+                            sl, apos = _pb_read_varint(buf, apos)
+                            aslice = (apos, apos + sl)
+                            apos += sl
+                        elif af in (5, 10) and awt == 2:
+                            tl, apos = _pb_read_varint(buf, apos)
+                            _pb_scan_tensor(buf, apos, apos + tl, refs)
+                            apos += tl
+                        elif af in (6, 11) and awt == 2:
+                            gl, apos = _pb_read_varint(buf, apos)
+                            _pb_scan_graph(buf, apos, apos + gl, refs, depth + 1)
+                            apos += gl
+                        elif af in (22, 23) and awt == 2:
+                            stl, apos = _pb_read_varint(buf, apos)
+                            _pb_scan_sparse_tensor(buf, apos, apos + stl, refs)
+                            apos += stl
+                        else:
+                            apos = _pb_skip(buf, apos, awt)
+                    if aname == "embed_mode" and ai is not None:
+                        has_embed = True
+                        embed_mode = ai
+                    elif aname == "ep_cache_context" and aslice is not None:
+                        ctx_slice = aslice
+                else:
+                    npos = _pb_skip(buf, npos, nwt)
+            if op_type == "EPContext" and (not has_embed or embed_mode == 0):
+                if ctx_slice is None or ctx_slice[1] <= ctx_slice[0] or (ctx_slice[1] - ctx_slice[0]) > 256:
+                    raise ValueError("EPContext(embed_mode=0) missing or invalid ep_cache_context")
+                refs.add(bytes(buf[ctx_slice[0] : ctx_slice[1]]).decode("utf-8", errors="replace"))
+        elif gf == 5 and gwt == 2:
+            tl, pos = _pb_read_varint(buf, pos)
+            _pb_scan_tensor(buf, pos, pos + tl, refs)
+            pos += tl
+        elif gf == 15 and gwt == 2:
+            stl, pos = _pb_read_varint(buf, pos)
+            _pb_scan_sparse_tensor(buf, pos, pos + stl, refs)
+            pos += stl
+        else:
+            pos = _pb_skip(buf, pos, gwt)
+
+
 def extract_onnx_external_refs(onnx_path: Path) -> List[str]:
-    """Extract all external file references (`EPContext embed_mode=0` and `TensorProto EXTERNAL`)."""
+    """Zero-copy mmap scan for all ONNX external file references (supports 200+ MiB embedded contexts)."""
     if onnx_path.is_symlink() or not onnx_path.is_file():
         raise ValueError(f"Refusing non-regular or symlink ONNX file: {onnx_path}")
-    data = onnx_path.read_bytes()
+    size = onnx_path.stat().st_size
+    if size <= 0:
+        raise ValueError(f"Empty ONNX file: {onnx_path}")
     refs: set[str] = set()
-    pos = 0
-    saw_graph = False
-    while pos < len(data):
-        tag, pos = _pb_read_varint(data, pos)
-        field, wt = tag >> 3, tag & 7
-        if field == 7 and wt == 2:
-            glen, pos = _pb_read_varint(data, pos)
-            gbuf = data[pos : pos + glen]
-            pos += glen
-            saw_graph = True
-            gpos = 0
-            while gpos < len(gbuf):
-                gtag, gpos = _pb_read_varint(gbuf, gpos)
-                gf, gwt = gtag >> 3, gtag & 7
-                if gf == 1 and gwt == 2:
-                    nlen, gpos = _pb_read_varint(gbuf, gpos)
-                    nbuf = gbuf[gpos : gpos + nlen]
-                    gpos += nlen
-                    npos = 0
-                    op_type = ""
-                    has_embed = False
-                    embed_mode = 0
-                    ctx_str: Optional[str] = None
-                    while npos < len(nbuf):
-                        ntag, npos = _pb_read_varint(nbuf, npos)
-                        nf, nwt = ntag >> 3, ntag & 7
-                        if nf == 4 and nwt == 2:
-                            sl, npos = _pb_read_varint(nbuf, npos)
-                            op_type = nbuf[npos : npos + sl].decode("utf-8", errors="replace")
-                            npos += sl
-                        elif nf == 5 and nwt == 2:
-                            al, npos = _pb_read_varint(nbuf, npos)
-                            abuf = nbuf[npos : npos + al]
-                            npos += al
-                            apos = 0
-                            aname = ""
-                            ai: Optional[int] = None
-                            astr: Optional[str] = None
-                            while apos < len(abuf):
-                                atag, apos = _pb_read_varint(abuf, apos)
-                                af, awt = atag >> 3, atag & 7
-                                if af == 1 and awt == 2:
-                                    sl, apos = _pb_read_varint(abuf, apos)
-                                    aname = abuf[apos : apos + sl].decode("utf-8", errors="replace")
-                                    apos += sl
-                                elif af == 3 and awt == 0:
-                                    ai, apos = _pb_read_varint(abuf, apos)
-                                elif af == 4 and awt == 2:
-                                    sl, apos = _pb_read_varint(abuf, apos)
-                                    astr = abuf[apos : apos + sl].decode("utf-8", errors="replace")
-                                    apos += sl
-                                else:
-                                    apos = _pb_skip(abuf, apos, awt)
-                            if aname == "embed_mode" and ai is not None:
-                                has_embed = True
-                                embed_mode = ai
-                            elif aname == "ep_cache_context" and astr is not None:
-                                ctx_str = astr
-                        else:
-                            npos = _pb_skip(nbuf, npos, nwt)
-                    if op_type == "EPContext" and (not has_embed or embed_mode == 0):
-                        if not ctx_str:
-                            raise ValueError(f"EPContext(embed_mode=0) missing ep_cache_context in {onnx_path}")
-                        refs.add(ctx_str)
-                elif gf == 5 and gwt == 2:
-                    tlen, gpos = _pb_read_varint(gbuf, gpos)
-                    tbuf = gbuf[gpos : gpos + tlen]
-                    gpos += tlen
-                    tpos = 0
-                    data_loc = 0
-                    locs: List[str] = []
-                    while tpos < len(tbuf):
-                        ttag, tpos = _pb_read_varint(tbuf, tpos)
-                        tf, twt = ttag >> 3, ttag & 7
-                        if tf == 14 and twt == 0:
-                            data_loc, tpos = _pb_read_varint(tbuf, tpos)
-                        elif tf == 13 and twt == 2:
-                            el, tpos = _pb_read_varint(tbuf, tpos)
-                            ebuf = tbuf[tpos : tpos + el]
-                            tpos += el
-                            epos = 0
-                            ek = ""
-                            ev = ""
-                            while epos < len(ebuf):
-                                etag, epos = _pb_read_varint(ebuf, epos)
-                                ef, ewt = etag >> 3, etag & 7
-                                if ef in (1, 2) and ewt == 2:
-                                    sl, epos = _pb_read_varint(ebuf, epos)
-                                    sv = ebuf[epos : epos + sl].decode("utf-8", errors="replace")
-                                    epos += sl
-                                    if ef == 1:
-                                        ek = sv
-                                    else:
-                                        ev = sv
-                                else:
-                                    epos = _pb_skip(ebuf, epos, ewt)
-                            if ek == "location":
-                                locs.append(ev)
-                        else:
-                            tpos = _pb_skip(tbuf, tpos, twt)
-                    if data_loc == 1:
-                        if not locs:
-                            raise ValueError(f"EXTERNAL TensorProto missing location in {onnx_path}")
-                        refs.update(locs)
+    with onnx_path.open("rb") as f:
+        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+            view = memoryview(mm)
+            pos = 0
+            saw_graph = False
+            while pos < size:
+                tag, pos = _pb_read_varint(view, pos)
+                field, wt = tag >> 3, tag & 7
+                if field == 7 and wt == 2:
+                    glen, pos = _pb_read_varint(view, pos)
+                    _pb_scan_graph(view, pos, pos + glen, refs, 0)
+                    pos += glen
+                    saw_graph = True
                 else:
-                    gpos = _pb_skip(gbuf, gpos, gwt)
-        else:
-            pos = _pb_skip(data, pos, wt)
+                    pos = _pb_skip(view, pos, wt)
+            view.release()
     if not saw_graph:
         raise ValueError(f"ONNX file missing GraphProto: {onnx_path}")
     return sorted(refs)
+
+
+def plan_migration_jobs(
+    out_dir: Path,
+    target: HexagonTarget,
+    subgraphs: Sequence[str],
+) -> List[CompileJob]:
+    """Plan manifest-only migration jobs directly from already-compiled `.ctx.onnx` / `.pf16.ctx.onnx` in `out_dir`."""
+    if not out_dir.is_dir():
+        raise FileNotFoundError(f"Compiled output directory not found: {out_dir}")
+    jobs: List[CompileJob] = []
+    for raw_sg in subgraphs:
+        sg = validate_subgraph_name(raw_sg)
+        lm = is_lm_subgraph(sg)
+        if lm and not target.native_w4a16:
+            raise ValueError(
+                f"Subgraph '{sg}' requires native W4A16 (unsupported on {target.name})."
+            )
+        ctx_main = out_dir / f"{sg}.ctx.onnx"
+        ctx_pf16 = out_dir / f"{sg}.pf16.ctx.onnx"
+        if ctx_pf16.exists() and not ctx_main.exists():
+            raise FileNotFoundError(
+                f"Orphan sibling prefill context {ctx_pf16.name} without primary {ctx_main.name}"
+            )
+        if not ctx_main.exists():
+            raise FileNotFoundError(f"Compiled context missing in {out_dir}: {ctx_main.name}")
+        if ctx_pf16.exists():
+            jobs.append(
+                CompileJob(
+                    subgraph=sg,
+                    kind="lm_weight_shared",
+                    inputs=(ctx_main, ctx_pf16),
+                    outputs=(ctx_main, ctx_pf16),
+                    is_lm=lm,
+                )
+            )
+        else:
+            jobs.append(
+                CompileJob(
+                    subgraph=sg,
+                    kind="standalone",
+                    inputs=(ctx_main,),
+                    outputs=(ctx_main,),
+                    is_lm=lm,
+                )
+            )
+    return jobs
 
 
 def build_accel_bundle_manifest(
@@ -426,8 +522,10 @@ def build_accel_bundle_manifest(
     jobs: Sequence[CompileJob],
     model_fp: str,
     opt_mode: str = "3",
+    ir_version: int = ANDROID_COMPAT_IR_VERSION,
+    qnn_sdk_version: str = "2.48.0",
 ) -> Dict[str, Any]:
-    """Build runtime-verified `accel_bundle_manifest.json` binding model_fp + target_tag + compile_options + SHA-256 of graphs and ALL referenced external weights."""
+    """Build runtime-verified `accel_bundle_manifest.json` binding model_fp + target_tag + compile_options + runtime_compat + SHA-256 of graphs and ALL referenced external weights."""
     subgraphs: Dict[str, Any] = {}
     for job in jobs:
         files: Dict[str, str] = {}
@@ -439,9 +537,6 @@ def build_accel_bundle_manifest(
                 raise ValueError(f"Unsafe artifact filename: {p.name}")
             files[p.name] = sha256_file(p)
 
-        # Inspect every `.ctx.onnx` / `.pf16.ctx.onnx` protobuf for external weight references
-        # (`.ctx_qnn.bin`, `.onnx.data`, etc.) and ensure every single referenced file is present,
-        # safe, non-symlink, and SHA-256 bound!
         for out_ctx in job.outputs:
             if not out_ctx.exists():
                 raise FileNotFoundError(f"Expected compiled context missing: {out_ctx}")
@@ -466,6 +561,10 @@ def build_accel_bundle_manifest(
             "htp_arch": target.name,
             "opt_mode": str(opt_mode),
             "fp16_precision": True,
+            "onnx_ir_version": int(ir_version),
+        },
+        "runtime_compat": {
+            "qnn_sdk_version": str(qnn_sdk_version or "unknown"),
         },
         "subgraphs": subgraphs,
     }
@@ -673,6 +772,8 @@ def execute_jobs(
             jobs=jobs,
             model_fp=model_fp,
             opt_mode=opt_mode,
+            ir_version=ir_version,
+            qnn_sdk_version=qnn_sdk_ver or "2.48.0",
         )
         bundle_path = out_dir / "accel_bundle_manifest.json"
         bfd, tmp_bundle = tempfile.mkstemp(
@@ -700,8 +801,18 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         choices=sorted(HEXAGON_TARGETS.keys()),
         help="Target Hexagon architecture bucket (e.g. v75, v79, v81).",
     )
-    p.add_argument("--in-dir", required=True, type=Path, help="Directory with exported .onnx graphs.")
+    p.add_argument(
+        "--in-dir",
+        default=None,
+        type=Path,
+        help="Directory with exported .onnx graphs (optional with --emit-bundle-manifest-only).",
+    )
     p.add_argument("--out-dir", required=True, type=Path, help="Output directory for .ctx.onnx/.bin.")
+    p.add_argument(
+        "--qnn-sdk-version",
+        default="2.48.0",
+        help="QNN SDK version recorded in accel_bundle_manifest.json during --emit-bundle-manifest-only (default: 2.48.0).",
+    )
     p.add_argument(
         "--subgraphs",
         nargs="+",
@@ -752,7 +863,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
     target = HEXAGON_TARGETS[args.arch]
-    jobs = plan_compile_jobs(args.in_dir, args.out_dir, target, args.subgraphs)
+    if args.emit_bundle_manifest_only:
+        jobs = plan_migration_jobs(args.out_dir, target, args.subgraphs)
+    else:
+        if args.in_dir is None:
+            raise ValueError("--in-dir is required unless --emit-bundle-manifest-only is passed")
+        jobs = plan_compile_jobs(args.in_dir, args.out_dir, target, args.subgraphs)
 
     print(
         f"Target: {target.name} (htp_arch={target.htp_arch}, soc_model={target.soc_model}, "
@@ -779,6 +895,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             jobs=jobs,
             model_fp=model_fp,
             opt_mode=args.opt_mode,
+            ir_version=args.ir_version,
+            qnn_sdk_version=args.qnn_sdk_version,
         )
         bundle_path = args.out_dir / "accel_bundle_manifest.json"
         bfd, tmp_bundle = tempfile.mkstemp(

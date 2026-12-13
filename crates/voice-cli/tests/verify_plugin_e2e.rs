@@ -5,7 +5,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 use serde_json::Value;
-use voice_contract::CancelToken;
+use voice_contract::{CancelToken, TtsError};
 use voice_hal::plugin_abi::{
     discover_plugin_candidates, AccelPluginLibrary, AccelSubgraphHandle,
 };
@@ -14,6 +14,7 @@ use voice_models::runtime::subgraph::{
     select_execution_profile, AccelBackendHealth, ExecutionProfile, PatchDiffusionSolver,
     PatchSolveInput, PerfHint, PluginLocDiTSolver,
 };
+use voice_models::voxcpm15::solve_cfm_euler_cfg;
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -392,6 +393,425 @@ EXPORT void voice_accel_close_v3(void* h) { delete static_cast<H*>(h); }
         assert_eq!(rep_arm["static_audit"]["host_compatible"], false);
         assert_eq!(rep_arm["dynamic_checks"]["executed"], false);
     }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn verify_plugin_e2e_midstep_cancel_cpu_fallback_lm_pf16_and_timeout_grandchild() {
+    use std::time::Instant;
+
+    let dir = std::env::temp_dir().join(format!(
+        "voice_cli_verify_e2e_ext_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Mid-step cancel (exact step counter = 2 of 6, no poison) AND
+    //    step-2 runtime fault -> auto-poison -> real subsequent CPU `solve_cfm_euler_cfg` execution!
+    let step_log = dir.join("step_count.txt");
+    let reached_step2 = dir.join("reached_step2.flag");
+    let allow_continue = dir.join("allow_continue.flag");
+    let midstep_src = dir.join("midstep_plugin.cpp");
+    std::fs::write(
+        &midstep_src,
+        format!(
+            r#"
+#include "voice_accel_plugin.h"
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <new>
+#include <thread>
+#include <chrono>
+#define EXPORT __attribute__((visibility("default")))
+struct H {{ int mode; std::atomic<int> calls{{0}}; }};
+static void record_calls(int n) {{
+  FILE* f = std::fopen("{}", "w");
+  if (f) {{ std::fprintf(f, "%d\n", n); std::fclose(f); }}
+}}
+extern "C" {{
+EXPORT int32_t voice_accel_probe_v3(const char* d, const char* req, VoiceAccelInfo* out) {{
+  if (!d || !out) return VOICE_ACCEL_ERR_INVALID;
+  if (req && req[0] != '\0' && std::strcmp(req, "mockstep:v1") != 0) return VOICE_ACCEL_ERR_UNSUP;
+  std::memset(out, 0, sizeof(*out));
+  out->abi_version = VOICE_ACCEL_ABI_VERSION;
+  std::strncpy(out->backend_id, "mockstep", sizeof(out->backend_id) - 1);
+  std::strncpy(out->target_tag, "mockstep:v1", sizeof(out->target_tag) - 1);
+  std::strncpy(out->backend_name, "mock-step-plugin", sizeof(out->backend_name) - 1);
+  out->max_batch = 1;
+  return VOICE_ACCEL_OK;
+}}
+EXPORT int32_t voice_accel_open_v3(
+    const char* r, const char* c, const uint8_t* fp, const char* sg,
+    const VoiceAccelOpenConfig* cfg, void** out) {{
+  if (!out) return VOICE_ACCEL_ERR_INVALID;
+  *out = nullptr;
+  if (!r || !c || !fp || !sg || !cfg || cfg->abi_version != VOICE_ACCEL_ABI_VERSION) return VOICE_ACCEL_ERR_INVALID;
+  int mode = 0;
+  if (std::strcmp(sg, "voxcpm2.locdit.b1") == 0) {{
+    mode = (fp[0] == 0xF2) ? 2 : 1; // 1 = midstep-cancel handshake, 2 = fail on step 2
+  }} else {{
+    return VOICE_ACCEL_ERR_UNSUP;
+  }}
+  *out = new (std::nothrow) H{{mode, {{0}}}};
+  return *out ? VOICE_ACCEL_OK : VOICE_ACCEL_ERR_RUNTIME;
+}}
+EXPORT int32_t voice_accel_run_v3(
+    void* raw, const VoiceAccelRunParams* p,
+    const VoiceTensorIn* ins, uint32_t n_in, const VoiceTensorOut* outs, uint32_t n_out) {{
+  if (!raw || !p || !ins || !outs || n_in != 5 || n_out != 1) return VOICE_ACCEL_ERR_INVALID;
+  auto* h = static_cast<H*>(raw);
+  int step = h->calls.fetch_add(1) + 1;
+  if (h->mode == 1) {{
+    record_calls(step);
+    for (size_t i = 0; i < 512; ++i) outs[0].data[i] = 0.05f * static_cast<float>(step);
+    if (step == 2) {{
+      FILE* rf = std::fopen("{}", "w");
+      if (rf) {{ std::fputs("2\n", rf); std::fclose(rf); }}
+      // Wait deterministically for test thread to flip CancelToken & touch allow_continue.flag.
+      for (int k = 0; k < 200; ++k) {{
+        FILE* cf = std::fopen("{}", "r");
+        if (cf) {{ std::fclose(cf); break; }}
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }}
+    }}
+    return VOICE_ACCEL_OK;
+  }}
+  if (h->mode == 2 && step == 2) {{
+    return VOICE_ACCEL_ERR_RUNTIME;
+  }}
+  for (size_t i = 0; i < 512; ++i) outs[0].data[i] = 0.1f;
+  return VOICE_ACCEL_OK;
+}}
+EXPORT const char* voice_accel_last_error_v3(void*) {{ return "mock step runtime fault"; }}
+EXPORT void voice_accel_close_v3(void* raw) {{ delete static_cast<H*>(raw); }}
+}}
+"#,
+            step_log.display(),
+            reached_step2.display(),
+            allow_continue.display()
+        ),
+    )
+    .unwrap();
+    let midstep_so = dir.join("libvoice_plugin_mockstep.so");
+    compile_cpp_plugin(&midstep_src, &midstep_so, 16384);
+
+    let mock_lib = Arc::new(
+        AccelPluginLibrary::load_plugin_file(&midstep_so, &dir, None, None).expect("load mockstep"),
+    );
+    let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0]);
+
+    // 1a. Mid-step cancel after step 2 of 6: MUST stop at call_count == 2, return Cancelled, NOT poison!
+    let cancel_fp = [0xC1u8; 16];
+    let h_cancel = AccelSubgraphHandle::open(
+        Arc::clone(&mock_lib),
+        &dir,
+        &dir,
+        cancel_fp,
+        "voxcpm2.locdit.b1",
+    )
+    .expect("open midstep cancel handle");
+    let health_cancel = Arc::new(AccelBackendHealth::new());
+    let solver_cancel = PluginLocDiTSolver::with_max_batch_and_health(
+        h_cancel,
+        cancel_fp,
+        1,
+        Arc::clone(&health_cancel),
+    );
+    let cancel_tok = CancelToken::new();
+    let cancel_tok_bg = cancel_tok.clone();
+    let reached_bg = reached_step2.clone();
+    let allow_bg = allow_continue.clone();
+    let trigger = std::thread::spawn(move || {
+        for _ in 0..400 {
+            if reached_bg.exists() {
+                cancel_tok_bg.cancel();
+                let _ = std::fs::write(&allow_bg, b"go\n");
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    });
+    let mut out_cancel = vec![0.0f32; 256];
+    let res_cancel = solver_cancel.solve_patches(
+        &PatchSolveInput {
+            batch_size: 1,
+            patch_size: 4,
+            feat_dim: 64,
+            mu: &vec![0.1f32; 2048],
+            prefix_cond: &vec![0.1f32; 256],
+            init_noise: &vec![0.1f32; 256],
+            steps: 6,
+            cfg_scale: 2.0,
+            use_cfg_zero_star: false,
+            perf_hint: PerfHint::Sustained,
+        },
+        &mut out_cancel,
+        &pool,
+        &cancel_tok,
+    );
+    trigger.join().unwrap();
+    assert_eq!(res_cancel, Err(TtsError::Cancelled));
+    assert!(
+        !health_cancel.is_poisoned(),
+        "mid-step cancellation must NOT poison AccelBackendHealth"
+    );
+    let recorded_steps: usize = std::fs::read_to_string(&step_log)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        recorded_steps, 2,
+        "mid-step cancellation must stop immediately after step 2 of 6"
+    );
+
+    // 1b. Real runtime fault on step 2 -> auto-poison -> CpuOnly -> real subsequent CPU diffusion succeeds!
+    let fault_fp = [0xF2u8; 16];
+    let h_fault = AccelSubgraphHandle::open(
+        Arc::clone(&mock_lib),
+        &dir,
+        &dir,
+        fault_fp,
+        "voxcpm2.locdit.b1",
+    )
+    .expect("open step2 fault handle");
+    let health_fault = Arc::new(AccelBackendHealth::new());
+    let solver_fault = PluginLocDiTSolver::with_max_batch_and_health(
+        h_fault,
+        fault_fp,
+        1,
+        Arc::clone(&health_fault),
+    );
+    let noise = vec![0.15f32; 256];
+    let mut out_fault = vec![0.0f32; 256];
+    let res_fault = solver_fault.solve_patches(
+        &PatchSolveInput {
+            batch_size: 1,
+            patch_size: 4,
+            feat_dim: 64,
+            mu: &vec![0.1f32; 2048],
+            prefix_cond: &vec![0.1f32; 256],
+            init_noise: &noise,
+            steps: 6,
+            cfg_scale: 2.0,
+            use_cfg_zero_star: false,
+            perf_hint: PerfHint::Sustained,
+        },
+        &mut out_fault,
+        &pool,
+        &CancelToken::new(),
+    );
+    assert!(matches!(res_fault, Err(TtsError::Internal(_))));
+    assert!(health_fault.is_poisoned());
+    let (ep, reason) = select_execution_profile(
+        NpuCapability::allow_self_probe("test"),
+        Ok(("mockstep", "mockstep:v1")),
+        true,
+        health_fault.is_poisoned(),
+    );
+    assert_eq!(ep, ExecutionProfile::CpuOnly);
+    assert_eq!(reason, "backend_poisoned");
+
+    // Execute a real subsequent CPU diffusion solve after poisoning.
+    let mut cpu_vel = vec![0.0f32; 512];
+    let mut cpu_out = vec![f32::NAN; 256];
+    solve_cfm_euler_cfg(
+        1,
+        256,
+        &noise,
+        6,
+        2.0,
+        true,
+        &mut cpu_vel,
+        &mut cpu_out,
+        &CancelToken::new(),
+        |t, _dt, x_curr, vel_out| {
+            for i in 0..256 {
+                vel_out[i] = 0.2 * x_curr[i] + 0.05 * t;
+                vel_out[256 + i] = 0.1 * x_curr[i];
+            }
+            Ok(())
+        },
+    )
+    .expect("real post-poison CPU fallback diffusion solve must succeed");
+    assert!(cpu_out.iter().all(|v| v.is_finite()));
+
+    // 2. Full 3-shard LM + LocDiT mock plugin verified through `verify-plugin --execute`:
+    //    exercises KV reset, pf16 [240..256), non-16 partial tail [245..256), len=5 step match & OOB!
+    let lm_src = dir.join("full_lm_mock.cpp");
+    std::fs::write(
+        &lm_src,
+        r#"
+#include "voice_accel_plugin.h"
+#include <cmath>
+#include <cstring>
+#include <new>
+#include <vector>
+#define EXPORT __attribute__((visibility("default")))
+enum Kind { K_LOCDIT, K_BASE_P0, K_BASE_P1, K_RES };
+struct H {
+  Kind kind;
+  std::vector<float> kv_acc; // [256] deterministic causal summary per position
+  H(Kind k) : kind(k), kv_acc(256, 0.0f) {}
+};
+static bool valid_cstr(const char* s, size_t max_len) {
+  if (!s) return false;
+  for (size_t i = 0; i < max_len; ++i) if (s[i] == '\0') return true;
+  return false;
+}
+extern "C" {
+EXPORT int32_t voice_accel_probe_v3(const char* d, const char* req, VoiceAccelInfo* out) {
+  if (!d || d[0] == '\0' || !out) return VOICE_ACCEL_ERR_INVALID;
+  if (req && req[0] != '\0' && std::strcmp(req, "mocklm:v1") != 0) return VOICE_ACCEL_ERR_UNSUP;
+  std::memset(out, 0, sizeof(*out));
+  out->abi_version = VOICE_ACCEL_ABI_VERSION;
+  std::strncpy(out->backend_id, "mocklm", sizeof(out->backend_id) - 1);
+  std::strncpy(out->target_tag, "mocklm:v1", sizeof(out->target_tag) - 1);
+  std::strncpy(out->backend_name, "mock-full-lm-v3", sizeof(out->backend_name) - 1);
+  out->max_batch = 1;
+  out->flags = VOICE_ACCEL_FLAG_NATIVE_W4A16;
+  return VOICE_ACCEL_OK;
+}
+EXPORT int32_t voice_accel_open_v3(
+    const char* r, const char* c, const uint8_t* fp, const char* sg,
+    const VoiceAccelOpenConfig* cfg, void** out) {
+  if (!out) return VOICE_ACCEL_ERR_INVALID;
+  *out = nullptr;
+  if (!r || !c || !fp || !sg || !cfg) return VOICE_ACCEL_ERR_INVALID;
+  if (cfg->abi_version != VOICE_ACCEL_ABI_VERSION || cfg->flags != 0 || cfg->reserved != 0) return VOICE_ACCEL_ERR_INVALID;
+  if (cfg->initial_perf_hint > 2) return VOICE_ACCEL_ERR_INVALID;
+  if (!valid_cstr(cfg->target_tag, sizeof(cfg->target_tag))) return VOICE_ACCEL_ERR_INVALID;
+  if (cfg->target_tag[0] != '\0' && std::strcmp(cfg->target_tag, "mocklm:v1") != 0) return VOICE_ACCEL_ERR_UNSUP;
+  Kind k;
+  if (std::strcmp(sg, "voxcpm2.locdit.b1") == 0) k = K_LOCDIT;
+  else if (std::strcmp(sg, "voxcpm2.base_lm.p0") == 0) k = K_BASE_P0;
+  else if (std::strcmp(sg, "voxcpm2.base_lm.p1") == 0) k = K_BASE_P1;
+  else if (std::strcmp(sg, "voxcpm2.res_lm") == 0) k = K_RES;
+  else return VOICE_ACCEL_ERR_UNSUP;
+  *out = new (std::nothrow) H(k);
+  return *out ? VOICE_ACCEL_OK : VOICE_ACCEL_ERR_RUNTIME;
+}
+EXPORT int32_t voice_accel_run_v3(
+    void* raw, const VoiceAccelRunParams* p,
+    const VoiceTensorIn* ins, uint32_t n_in, const VoiceTensorOut* outs, uint32_t n_out) {
+  if (!raw || !p || !ins || !outs) return VOICE_ACCEL_ERR_INVALID;
+  if (p->flags != 0 || p->reserved[0] || p->reserved[1] || p->reserved[2] || p->reserved[3]) return VOICE_ACCEL_ERR_INVALID;
+  auto* h = static_cast<H*>(raw);
+  if (h->kind == K_LOCDIT) {
+    if (p->seq_pos != 0 || p->batch_size != 1 || n_in != 5 || n_out != 1) return VOICE_ACCEL_ERR_INVALID;
+    const uint32_t exp_r[5] = {2, 2, 2, 2, 2};
+    const uint32_t exp_d0[5] = {4, 2, 4, 1, 1};
+    const uint32_t exp_d1[5] = {64, 1024, 64, 1024, 1024};
+    for (uint32_t i = 0; i < 5; ++i) {
+      if (!ins[i].name || !ins[i].data || ins[i].rank != exp_r[i] || ins[i].dims[0] != exp_d0[i] || ins[i].dims[1] != exp_d1[i])
+        return VOICE_ACCEL_ERR_INVALID;
+      size_t n = static_cast<size_t>(exp_d0[i]) * exp_d1[i];
+      for (size_t j = 0; j < n; ++j) if (!std::isfinite(ins[i].data[j])) return VOICE_ACCEL_ERR_INVALID;
+    }
+    if (!outs[0].name || !outs[0].data || outs[0].rank != 2 || outs[0].dims[0] != 8 || outs[0].dims[1] != 64)
+      return VOICE_ACCEL_ERR_INVALID;
+    for (size_t i = 0; i < 256; ++i) {
+      float v = std::tanh(ins[0].data[i] * 0.5f + ins[2].data[i] * 0.25f + 0.05f * ins[3].data[i]);
+      outs[0].data[i] = v;
+      outs[0].data[256 + i] = -0.5f * v;
+    }
+    return VOICE_ACCEL_OK;
+  }
+  const uint32_t need_in = (h->kind == K_RES) ? 1u : 3u;
+  if (n_in != need_in || n_out != 1 || !ins[0].name || !ins[0].data || !outs[0].name || !outs[0].data)
+    return VOICE_ACCEL_ERR_INVALID;
+  if (ins[0].rank != 3 || outs[0].rank != 3 || ins[0].dims[0] != 1 || ins[0].dims[2] != 2048 ||
+      outs[0].dims[0] != 1 || outs[0].dims[1] != ins[0].dims[1] || outs[0].dims[2] != 2048)
+    return VOICE_ACCEL_ERR_INVALID;
+  uint32_t t_len = ins[0].dims[1];
+  if (t_len == 0 || t_len > 16 || p->seq_pos > 256 || p->seq_pos + t_len > 256)
+    return VOICE_ACCEL_ERR_INVALID;
+  if (p->seq_pos == 0) std::fill(h->kv_acc.begin(), h->kv_acc.end(), 0.0f);
+  for (uint32_t t = 0; t < t_len; ++t) {
+    uint32_t pos = p->seq_pos + t;
+    float prev = (pos > 0) ? h->kv_acc[pos - 1] : 0.0f;
+    const float* xin = ins[0].data + static_cast<size_t>(t) * 2048;
+    float* xout = outs[0].data + static_cast<size_t>(t) * 2048;
+    float cur = prev * 0.5f + xin[0] * 0.25f;
+    h->kv_acc[pos] = cur;
+    for (size_t d = 0; d < 2048; ++d) {
+      xout[d] = xin[d] * 0.8f + cur * 0.1f;
+    }
+  }
+  return VOICE_ACCEL_OK;
+}
+EXPORT const char* voice_accel_last_error_v3(void*) { return ""; }
+EXPORT void voice_accel_close_v3(void* raw) { delete static_cast<H*>(raw); }
+}
+"#,
+    )
+    .unwrap();
+    let lm_so = dir.join("libvoice_plugin_mocklm.so");
+    compile_cpp_plugin(&lm_src, &lm_so, 16384);
+
+    let (code_lm, rep_lm) = run_verify_cli(&[lm_so.to_str().unwrap(), "--execute"]);
+    assert_eq!(code_lm, 0, "LM mock verify-plugin failed: {rep_lm}");
+    assert_eq!(rep_lm["overall"], "PASS");
+    let lm_cases = rep_lm["dynamic_checks"]["cases"].as_array().unwrap();
+    let lm_case = lm_cases
+        .iter()
+        .find(|c| c["case"] == "lm_kv_bounds_and_contention")
+        .expect("missing lm_kv_bounds_and_contention case");
+    assert_eq!(
+        lm_case["status"], "PASS",
+        "expected lm_kv_bounds_and_contention PASS, got: {lm_case}"
+    );
+
+    // 3. Timeout + grandchild holding stdout open: verifier MUST kill subtree & finish promptly!
+    let hang_src = dir.join("hang_grandchild.cpp");
+    std::fs::write(
+        &hang_src,
+        r#"
+#include "voice_accel_plugin.h"
+#include <cstring>
+#include <unistd.h>
+#define EXPORT __attribute__((visibility("default")))
+extern "C" {
+EXPORT int32_t voice_accel_probe_v3(const char* d, const char*, VoiceAccelInfo* out) {
+  if (!d || !out) return VOICE_ACCEL_ERR_INVALID;
+  pid_t p = fork();
+  if (p == 0) {
+    // Detached sleeper grandchild holding stdout fd open!
+    sleep(30);
+    _exit(0);
+  }
+  sleep(30);
+  return VOICE_ACCEL_ERR_RUNTIME;
+}
+EXPORT int32_t voice_accel_open_v3(const char*, const char*, const uint8_t*, const char*, const VoiceAccelOpenConfig*, void** o) { if (o) *o = nullptr; return VOICE_ACCEL_ERR_UNSUP; }
+EXPORT int32_t voice_accel_run_v3(void*, const VoiceAccelRunParams*, const VoiceTensorIn*, uint32_t, const VoiceTensorOut*, uint32_t) { return VOICE_ACCEL_ERR_UNSUP; }
+EXPORT const char* voice_accel_last_error_v3(void*) { return ""; }
+EXPORT void voice_accel_close_v3(void*) {}
+}
+"#,
+    )
+    .unwrap();
+    let hang_so = dir.join("libvoice_plugin_hang.so");
+    compile_cpp_plugin(&hang_src, &hang_so, 16384);
+
+    let t0 = Instant::now();
+    let (code_hang, rep_hang) = run_verify_cli(&[
+        hang_so.to_str().unwrap(),
+        "--execute",
+        "--case-timeout-ms",
+        "500",
+    ]);
+    let elapsed = t0.elapsed();
+    assert_eq!(code_hang, 1);
+    assert_eq!(rep_hang["overall"], "FAIL");
+    assert!(
+        elapsed.as_secs() < 12,
+        "hanging grandchild plugin took too long ({elapsed:?}), parent pipe drain likely stalled!"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

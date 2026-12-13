@@ -1077,22 +1077,18 @@ fn read_last_error(fn_last_error: FnLastErrorV3, handle: *mut c_void) -> String 
         return "no diagnostic message".to_string();
     }
     const MAX_ERR_BYTES: usize = 512;
-    // Bounded scan: never walk unbounded memory if a faulty plugin returns an unterminated string.
+    // Bounded scan strictly within `0..MAX_ERR_BYTES`: never read byte index 512 if unterminated.
     let mut scan_len = 0usize;
-    let mut truncated = false;
+    let mut found_nul = false;
     while scan_len < MAX_ERR_BYTES {
         let byte = unsafe { *(ptr as *const u8).add(scan_len) };
         if byte == 0 {
+            found_nul = true;
             break;
         }
         scan_len += 1;
     }
-    if scan_len == MAX_ERR_BYTES {
-        let next_byte = unsafe { *(ptr as *const u8).add(MAX_ERR_BYTES) };
-        if next_byte != 0 {
-            truncated = true;
-        }
-    }
+    let truncated = !found_nul;
     let slice = unsafe { std::slice::from_raw_parts(ptr as *const u8, scan_len) };
     let raw = String::from_utf8_lossy(slice);
     let trimmed = raw.trim();
