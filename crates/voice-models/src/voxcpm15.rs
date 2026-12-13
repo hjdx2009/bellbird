@@ -508,6 +508,43 @@ fn hash_ref_audio_prefix(patches: &[Vec<f32>], control_tokens: &[u32]) -> u64 {
     h
 }
 
+/// Delimiter used to isolate text-only Voice Design anchor caches per sanitized style control
+/// prompt without colliding with built-in base keys (e.g. `"voxcpm_default"`) or custom `.bbvoice`
+/// IDs (`"custom_*"`).
+pub(crate) const STYLE_PROMPT_KEY_SEP: &str = "\u{1f}style\u{1f}";
+
+/// Maximum number of dynamic style-keyed Voice Design anchor entries retained in
+/// `VoxCpmSharedCache`. Eviction only ever targets style-keyed entries, never base built-in
+/// voice keys or enrolled custom voice prompts.
+pub(crate) const MAX_STYLE_PROMPT_CACHE_ENTRIES: usize = 16;
+
+/// Derive a deterministic prompt cache key for a synthesis request.
+///
+/// - Enrolled `.bbvoice` custom voices (`is_custom_voice == true`) ALWAYS key by `voice_id`
+///   because the reference audio defines the speaker and `style_control` only modulates delivery.
+/// - Built-in voices with no explicit style control key by `voice_id`.
+/// - Built-in voices with an explicit style control (text-only Voice Design roles) derive an
+///   isolated style-scoped key so distinct Voice Design personas never collide or pollute the
+///   neutral base voice anchor.
+pub(crate) fn prompt_cache_key(
+    voice_id: &str,
+    is_custom_voice: bool,
+    explicit_style_control: Option<&str>,
+) -> String {
+    if is_custom_voice {
+        return voice_id.to_owned();
+    }
+    match explicit_style_control.and_then(crate::style::sanitize_control_prompt) {
+        Some(ctrl) => format!("{voice_id}{STYLE_PROMPT_KEY_SEP}{ctrl}"),
+        None => voice_id.to_owned(),
+    }
+}
+
+#[inline]
+pub(crate) fn is_style_prompt_cache_key(key: &str) -> bool {
+    key.contains(STYLE_PROMPT_KEY_SEP)
+}
+
 #[derive(Debug, Clone)]
 struct CachedVoicePrompt {
     version: u64,
@@ -528,41 +565,72 @@ impl VoxCpmSharedCache {
         self.next_prompt_version.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    pub(crate) fn get_prompt(&self, voice_id: &str) -> Option<VoxCpmVoicePrompt> {
+    pub(crate) fn get_prompt(&self, cache_key: &str) -> Option<VoxCpmVoicePrompt> {
         self.prompts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(voice_id)
+            .get(cache_key)
             .map(|entry| entry.prompt.clone())
     }
 
-    pub(crate) fn get_prompt_snapshot(&self, voice_id: &str) -> Option<(u64, VoxCpmVoicePrompt)> {
+    pub(crate) fn get_prompt_snapshot(&self, cache_key: &str) -> Option<(u64, VoxCpmVoicePrompt)> {
         self.prompts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(voice_id)
+            .get(cache_key)
             .map(|entry| (entry.version, entry.prompt.clone()))
     }
 
     pub(crate) fn publish_prompt(
         &self,
-        voice_id: &str,
+        cache_key: &str,
         candidate: VoxCpmVoicePrompt,
     ) -> Option<(u64, VoxCpmVoicePrompt)> {
         // Custom voices MUST only get their enrolled prompt from `set_voices_dir` /
         // `create_voice_from_pcm`, never from cold-start locking (otherwise a concurrent
         // `delete_custom_voice` could be resurrected as an orphaned ghost prompt).
-        if crate::voice_store::is_valid_custom_voice_id(voice_id) {
+        let base_voice_id = cache_key
+            .split(STYLE_PROMPT_KEY_SEP)
+            .next()
+            .unwrap_or(cache_key);
+        if crate::voice_store::is_valid_custom_voice_id(base_voice_id) {
             return None;
         }
         let mut prompts = self.prompts.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = prompts.entry(voice_id.to_owned()).or_insert_with(|| {
-            CachedVoicePrompt {
-                version: self.next_version(),
-                prompt: candidate,
+        if let Some(existing) = prompts.get(cache_key) {
+            return Some((existing.version, existing.prompt.clone()));
+        }
+        if is_style_prompt_cache_key(cache_key) {
+            // Bound dynamic style-keyed entries by evicting only the oldest style-keyed entry.
+            // Never evict custom voice prompts or base built-in voice keys.
+            loop {
+                let style_count = prompts
+                    .keys()
+                    .filter(|k| is_style_prompt_cache_key(k))
+                    .count();
+                if style_count < MAX_STYLE_PROMPT_CACHE_ENTRIES {
+                    break;
+                }
+                let oldest_key = prompts
+                    .iter()
+                    .filter(|(k, _)| is_style_prompt_cache_key(k))
+                    .min_by_key(|(_, entry)| entry.version)
+                    .map(|(k, _)| k.clone());
+                let Some(evict_key) = oldest_key else {
+                    break;
+                };
+                prompts.remove(&evict_key);
             }
-        });
-        Some((entry.version, entry.prompt.clone()))
+        }
+        let version = self.next_version();
+        prompts.insert(
+            cache_key.to_owned(),
+            CachedVoicePrompt {
+                version,
+                prompt: candidate.clone(),
+            },
+        );
+        Some((version, candidate))
     }
 
     pub(crate) fn set_prompt(&self, voice_id: &str, prompt: VoxCpmVoicePrompt) {
@@ -636,9 +704,13 @@ pub struct VoxCpmGenerateConfig {
     /// combined with in-place persistent HTP LM KV prefix caching across utterances.
     pub use_ref_audio_prefix_cache: bool,
     /// Optional semantic style/pace control instruction (e.g. `"语速很快，紧凑利落"`).
-    /// Sanitized and formatted as `({control})` inside the cached KV prefix
-    /// `[103, ref_audio, 104, control_tokens...]` on VoxCPM2 for 0 extra warm prefill latency.
-    /// Ignored on VoxCPM 1.5 and when `prompt` is `None`.
+    /// On VoxCPM2:
+    /// - With a locked `prompt`: sanitized and formatted as `({control})` inside the cached KV
+    ///   prefix `[103, ref_audio, 104, control_tokens...]` for 0 extra warm prefill latency.
+    /// - Without a `prompt` (cold-start Voice Design): formatted as `({control})text` so the
+    ///   opening anchor sentence synthesizes the requested persona directly.
+    ///
+    /// Ignored on VoxCPM 1.5.
     pub style_control: Option<String>,
 }
 
@@ -1246,22 +1318,13 @@ impl<'a> VoxCpm15Engine<'a> {
         let prefix_len = ref_len + 2 + control_tokens.len(); // 103 + ref_len + 104 + control_tokens
         let prefill_len = prefix_len + target_tokens.len();
 
-        let effective_max_len = {
-            let cap = ((target_text_len.max(1) as f32) * cfg.retry_badcase_ratio_threshold + 10.0)
-                as usize;
-            let base = cap.min(cfg.max_len).max(cfg.min_len + 1);
-            if let Some(ext_lm) = ext_lm.as_deref() {
-                if prefill_len + 1 >= ext_lm.max_seq() {
-                    return Err(TtsError::InvalidArgument(format!(
-                        "VoxCPM HTP LM prefill_len={prefill_len} exceeds static KV max_seq={}",
-                        ext_lm.max_seq()
-                    )));
-                }
-                base.min(ext_lm.max_seq() - prefill_len)
-            } else {
-                base
-            }
-        };
+        let effective_max_len = compute_prefill_effective_max_len(
+            prefill_len,
+            target_text_len,
+            cfg,
+            self.rope.max_seq,
+            ext_lm.as_deref().map(|lm| lm.max_seq()),
+        )?;
         let total_max_seq = (prefill_len + effective_max_len + 2).min(self.rope.max_seq);
         let (mut base_kv, mut res_kv) = if ext_lm.is_some() {
             (
@@ -1588,7 +1651,12 @@ impl<'a> VoxCpm15Engine<'a> {
             let (_, tgt_len) = self.tokenizer.encode_tts_prompt(sentence);
             (full_tokens, tgt_len)
         } else {
-            self.tokenizer.encode_tts_prompt(sentence)
+            encode_cold_start_prompt_tokens(
+                &self.tokenizer,
+                self.dims.is_v2,
+                sentence,
+                cfg.style_control.as_deref(),
+            )
         };
         let text_prefill_len = prompt_tokens.len();
         let audio_prompt_len = active_prompt.map_or(0, |pr| pr.prompt_patches.len());
@@ -1597,22 +1665,13 @@ impl<'a> VoxCpm15Engine<'a> {
             return Ok(None);
         }
 
-        let effective_max_len = {
-            let cap = ((target_text_len.max(1) as f32) * cfg.retry_badcase_ratio_threshold + 10.0)
-                as usize;
-            let base = cap.min(cfg.max_len).max(cfg.min_len + 1);
-            if let Some(ext_lm) = ext_lm.as_deref() {
-                if prefill_len + 1 >= ext_lm.max_seq() {
-                    return Err(TtsError::InvalidArgument(format!(
-                        "VoxCPM HTP LM prefill_len={prefill_len} exceeds static KV max_seq={}",
-                        ext_lm.max_seq()
-                    )));
-                }
-                base.min(ext_lm.max_seq() - prefill_len)
-            } else {
-                base
-            }
-        };
+        let effective_max_len = compute_prefill_effective_max_len(
+            prefill_len,
+            target_text_len,
+            cfg,
+            self.rope.max_seq,
+            ext_lm.as_deref().map(|lm| lm.max_seq()),
+        )?;
         let total_max_seq = (prefill_len + effective_max_len + 2).min(self.rope.max_seq);
 
         let (mut base_kv, mut res_kv) = if ext_lm.is_some() {
@@ -3097,6 +3156,64 @@ impl<'a> VoxCpm15Engine<'a> {
 
         Ok((prefill_ms, lm_ms, locdit_ms, locenc_ms, per_sentence_patches))
     }
+}
+
+/// Encode cold-start (no `active_prompt`) text tokens for VoxCPM.
+///
+/// On VoxCPM2 (`is_v2 == true`), when `style_control` sanitizes and tokenizes to non-empty
+/// control tokens, formats VoxCPM2's native Voice Design sequence `[({control}), text..., 101]`
+/// while returning only the spoken `target_text_len` so `effective_max_len` and badcase ratios
+/// are never inflated by control tokens.
+pub(crate) fn encode_cold_start_prompt_tokens(
+    tokenizer: &VoxCpmTokenizer,
+    is_v2: bool,
+    sentence: &str,
+    style_control: Option<&str>,
+) -> (Vec<u32>, usize) {
+    if is_v2 {
+        if let Some(raw) = style_control {
+            let control_tokens = tokenizer.encode_control_tag(raw);
+            if !control_tokens.is_empty() {
+                let (target_tokens, target_text_len) =
+                    tokenizer.encode_tts_prompt_after_control(sentence);
+                let mut prompt_tokens =
+                    Vec::with_capacity(control_tokens.len() + target_tokens.len());
+                prompt_tokens.extend_from_slice(&control_tokens);
+                prompt_tokens.extend_from_slice(&target_tokens);
+                return (prompt_tokens, target_text_len);
+            }
+        }
+    }
+    tokenizer.encode_tts_prompt(sentence)
+}
+
+/// Validate `prefill_len` against both CPU RoPE (`rope_max_seq`) and optional HTP static KV
+/// (`ext_lm_max_seq`), guaranteeing `prefill_len + 1 < max_seq`, and compute `effective_max_len`
+/// from `target_text_len` (excluding control/ref prefix tokens).
+pub(crate) fn compute_prefill_effective_max_len(
+    prefill_len: usize,
+    target_text_len: usize,
+    cfg: &VoxCpmGenerateConfig,
+    rope_max_seq: usize,
+    ext_lm_max_seq: Option<usize>,
+) -> Result<usize, TtsError> {
+    let cap =
+        ((target_text_len.max(1) as f32) * cfg.retry_badcase_ratio_threshold + 10.0) as usize;
+    let base = cap.min(cfg.max_len).max(cfg.min_len + 1);
+    if let Some(max_seq) = ext_lm_max_seq {
+        if prefill_len + 1 >= max_seq {
+            return Err(TtsError::InvalidArgument(format!(
+                "VoxCPM HTP LM prefill_len={prefill_len} exceeds static KV max_seq={max_seq}"
+            )));
+        }
+        return Ok(base.min(max_seq - prefill_len));
+    }
+    if prefill_len + 1 >= rope_max_seq {
+        return Err(TtsError::InvalidArgument(format!(
+            "VoxCPM prefill_len={prefill_len} exceeds RoPE max_seq={rope_max_seq}"
+        )));
+    }
+    Ok(base.min(rope_max_seq - prefill_len))
 }
 
 /// Guard against empty target text where `encode_tts_prompt` still appends `VOXCPM15_AUDIO_START_TOKEN`.
