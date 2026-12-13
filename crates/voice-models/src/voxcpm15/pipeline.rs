@@ -224,14 +224,14 @@ impl VoxCpm15Pipeline {
 
 fn has_ascii_word(lower: &str, word: &str) -> bool {
     lower
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '\'')
         .any(|tok| tok == word)
 }
 
 fn has_ascii_phrase(lower: &str, w1: &str, w2: &str) -> bool {
     let mut prev: Option<&str> = None;
     for tok in lower
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '\'')
         .filter(|t| !t.is_empty())
     {
         if prev == Some(w1) && tok == w2 {
@@ -247,9 +247,10 @@ fn has_ascii_phrase(lower: &str, w1: &str, w2: &str) -> bool {
 /// - Only infers pause tightening from `control_prompt` on VoxCPM2 when `speech_rate` is near
 ///   native `1.0x` (`(speech_rate - 1.0).abs() < 0.05`) so explicit slow (`0.8x`) or fast
 ///   (`1.5x`) rates are never overridden.
-/// - Skips inference when negation or slow cues (`不快`, `不要快`, `慢`, `舒缓`, `slow`, `not fast`)
-///   appear, checks mild/brisk cues (`slightly faster`, `语速偏快`, `轻快`, `brisk`) BEFORE strong
-///   fast cues (`语速很快`, `语速极快`, `紧凑`, `fast`), and matches ASCII words/phrases cleanly.
+/// - Skips inference when negation or slow cues (`不快`, `不要加快`, `别加快`, `慢`, `缓`,
+///   `not`, `don't`, `never`, `no`, `without`, `slow`, etc.) appear, checks mild/brisk cues
+///   (`slightly faster`, `语速偏快`, `轻快`, `brisk`) BEFORE strong fast cues (`语速很快`,
+///   `语速极快`, `紧凑`, `fast`), and matches ASCII words/phrases cleanly.
 pub(crate) fn effective_pause_scale_rate(
     speech_rate: f32,
     is_v2: bool,
@@ -267,15 +268,26 @@ pub(crate) fn effective_pause_scale_rate(
     if ctrl.contains("不快")
         || ctrl.contains("不要快")
         || ctrl.contains("别快")
+        || ctrl.contains("不要加快")
+        || ctrl.contains("别加快")
+        || ctrl.contains("别太快")
+        || ctrl.contains("不太快")
         || ctrl.contains("不要太快")
+        || ctrl.contains("不急")
         || ctrl.contains("慢")
+        || ctrl.contains("缓")
         || ctrl.contains("舒缓")
+        || ctrl.contains("轻柔")
         || ctrl.contains("柔和")
+        || has_ascii_word(&lower, "not")
+        || has_ascii_word(&lower, "don't")
+        || has_ascii_word(&lower, "dont")
+        || has_ascii_word(&lower, "never")
+        || has_ascii_word(&lower, "no")
+        || has_ascii_word(&lower, "without")
         || has_ascii_word(&lower, "slow")
         || has_ascii_word(&lower, "slower")
         || has_ascii_word(&lower, "slowly")
-        || has_ascii_phrase(&lower, "not", "fast")
-        || has_ascii_phrase(&lower, "no", "rush")
     {
         return speech_rate;
     }
@@ -2618,9 +2630,19 @@ mod tests {
         for no_boost in [
             "语速不快，自然清晰",
             "不要快，慢慢讲",
+            "不要加快",
+            "别加快语速",
+            "别太快",
+            "不太快，平稳读",
+            "不急不躁",
             "语速慢一些",
             "温柔舒缓，娓娓道来",
             "not fast, steady",
+            "not too fast",
+            "don't speak fast",
+            "never rush",
+            "no fast pace",
+            "without fast reading",
             "slow and warm",
             "breakfast narration",
             "steadfast voice",

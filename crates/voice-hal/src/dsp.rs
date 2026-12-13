@@ -245,6 +245,16 @@ impl StreamingSilenceTrimmer {
         if consumed > 0 {
             self.in_buf.drain(0..consumed);
         }
+        // Strictly cap total undelivered samples (`trailing_buf + in_buf`) to `max_holdback_len`
+        // (180 ms) after trigger, accounting for partial `< 10 ms` residual samples in `in_buf`.
+        if self.triggered && self.trailing_buf.len() + self.in_buf.len() > self.max_holdback_len {
+            let excess = (self.trailing_buf.len() + self.in_buf.len() - self.max_holdback_len)
+                .min(self.trailing_buf.len());
+            if excess > 0 {
+                out.extend_from_slice(&self.trailing_buf[..excess]);
+                self.trailing_buf.drain(0..excess);
+            }
+        }
         out
     }
 
@@ -383,6 +393,37 @@ impl SonicStreamScaler {
             .max(self.overlap_len as f32) as usize
     }
 
+    #[inline]
+    fn silence_ana_hop(&self, speed: f32) -> f64 {
+        let silence_speed = (speed * 2.2).clamp(2.5, 5.5) as f64;
+        (self.syn_hop as f64) * silence_speed
+    }
+
+    /// Verify every 10 ms sub-frame (plus any final partial tail) in `[scan_start .. scan_end)`
+    /// before allowing an accelerated silence hop. If any non-silent audio is found at `onset_idx`,
+    /// clamp the hop so the next analysis window lands cleanly on the onset instead of jumping
+    /// past it (guaranteeing zero lost onsets/tails and chunk-invariant stepping).
+    fn verified_silence_hop(&self, best_off: usize, target_hop: f64) -> f64 {
+        let sub_frame = (self.sample_rate / 100).max(1); // 10 ms
+        let target_next = (self.ana_pos + target_hop).round() as usize;
+        let scan_start = (best_off + self.window_len).min(self.pending_in.len());
+        let scan_end = (target_next + self.window_len).min(self.pending_in.len());
+
+        let mut pos = scan_start;
+        while pos < scan_end {
+            let end = (pos + sub_frame).min(scan_end);
+            if !is_smart_speed_silence(&self.pending_in[pos..end]) {
+                // Land the next window slightly before `pos` so the Hann crossfade blends cleanly
+                // into the onset without skipping a single sample of active speech.
+                let desired_next = pos.saturating_sub(self.overlap_len / 2) as f64;
+                let min_step = self.overlap_len as f64;
+                return (desired_next - self.ana_pos).clamp(min_step, target_hop);
+            }
+            pos = end;
+        }
+        target_hop
+    }
+
     fn process_one_frame(&mut self, speed: f32, normal_hop: f64, out: &mut Vec<f32>) {
         let nominal = self.ana_pos.round() as usize;
         let search_start = nominal.saturating_sub(self.half_search);
@@ -436,10 +477,12 @@ impl SonicStreamScaler {
             .silent_emitted_samples
             .saturating_add(self.overlap_len);
 
-        // Deterministic chunk-invariant silence hop (never inspects `pending_in.len()`).
+        // Verified, chunk-invariant silence hop: `push()` holds fixed deterministic lookahead
+        // >= `silence_ana_hop + half_search + window_len`, so `verified_silence_hop` never jumps
+        // past unchecked audio and produces identical stepping across arbitrary chunk sizes.
         let chosen_hop = if self.silent_input_samples >= self.silence_grace_samples {
-            let silence_speed = (speed * 2.2).clamp(2.5, 5.5) as f64;
-            (self.syn_hop as f64) * silence_speed
+            let target_hop = self.silence_ana_hop(speed);
+            self.verified_silence_hop(best_off, target_hop)
         } else {
             normal_hop
         };
@@ -461,6 +504,11 @@ impl SonicStreamScaler {
         }
 
         let ana_hop = (self.syn_hop as f64) * (speed as f64);
+        let lookahead_extra = if speed > 1.05 {
+            self.silence_ana_hop(speed).ceil() as usize
+        } else {
+            0
+        };
         let mut out = Vec::new();
 
         if !self.initialized {
@@ -479,7 +527,7 @@ impl SonicStreamScaler {
 
         loop {
             let nominal = self.ana_pos.round() as usize;
-            let needed_end = nominal + self.half_search + self.window_len;
+            let needed_end = nominal + lookahead_extra + self.half_search + self.window_len;
             if needed_end > self.pending_in.len() {
                 break;
             }
@@ -967,6 +1015,20 @@ mod tests {
         assert!(q1.is_empty());
         assert_eq!(q2.len(), ms(140), "chunk 2 should drain excess over 180ms holdback");
         assert_eq!(q3.len(), ms(160), "chunk 3 should drain excess over 180ms holdback");
+
+        // 3. N2 strict 180ms (4320 samples) total undelivered holdback including `in_buf` residue!
+        for silent_len in [4321usize, 4559usize] {
+            let mut tr_n2 = StreamingSilenceTrimmer::new(sr);
+            let pushed_active = tr_n2.push(&active);
+            assert_eq!(pushed_active.len(), active.len());
+            let emitted_silent = tr_n2.push(&vec![0.0f32; silent_len]);
+            let undelivered = silent_len - emitted_silent.len();
+            assert!(
+                undelivered <= ms(180),
+                "total undelivered ({undelivered}) exceeded 180ms (4320) for silent_len={silent_len}"
+            );
+            assert_eq!(undelivered, ms(180));
+        }
     }
 
     #[test]
@@ -1147,6 +1209,86 @@ mod tests {
         assert!(
             max_seam_delta < 0.0006,
             "detected step glitch across Smart Speed silence-cap seam: max_seam_delta={max_seam_delta}"
+        );
+    }
+
+    #[test]
+    fn smart_speed_never_jumps_over_short_trailing_speech_or_onset_and_stays_chunk_invariant() {
+        let sr = 24_000usize;
+        let ms = |n: usize| (sr * n) / 1000;
+
+        // 1. N1 exact Astra repro at 24 kHz, 2.0x:
+        //    10ms 200Hz sine (peak 0.2) + 110ms zero + 30ms 200Hz sine (peak 0.0092 and peak 0.3).
+        for tail_peak in [0.0092f32, 0.3f32] {
+            let mut input = Vec::with_capacity(ms(150));
+            for i in 0..ms(10) {
+                input.push(0.2 * (TAU * 200.0 * i as f32 / sr as f32).sin());
+            }
+            input.extend(std::iter::repeat_n(0.0f32, ms(110)));
+            for i in 0..ms(30) {
+                input.push(tail_peak * (TAU * 200.0 * i as f32 / sr as f32).sin());
+            }
+
+            let run = |chunk_size: usize| {
+                let mut st = SonicStreamScaler::new(sr);
+                let mut out = Vec::new();
+                for ch in input.chunks(chunk_size) {
+                    out.extend_from_slice(&st.push(ch, 2.0));
+                }
+                out.extend_from_slice(&st.flush(2.0));
+                out
+            };
+            let oneshot = run(input.len());
+            let chunk_3060 = run(3060);
+            let chunk_480 = run(480);
+            assert_eq!(
+                oneshot, chunk_3060,
+                "N1 repro drifted on 3060-sample chunks (tail_peak={tail_peak})"
+            );
+            assert_eq!(
+                oneshot, chunk_480,
+                "N1 repro drifted on 480-sample chunks (tail_peak={tail_peak})"
+            );
+
+            // Tail energy in the second half of output MUST clearly preserve the 30 ms sine!
+            let tail_slice = &oneshot[oneshot.len() / 2..];
+            let (tail_rms, tail_obs_peak) = slice_rms_and_peak(tail_slice);
+            assert!(
+                tail_obs_peak >= tail_peak * 0.75 && tail_rms > tail_peak * 0.25,
+                "Smart Speed jumped over 30ms tail (tail_peak={tail_peak}): obs_peak={tail_obs_peak}, rms={tail_rms}, out_len={}",
+                oneshot.len()
+            );
+        }
+
+        // 2. Short 15 ms onset right after 200 ms silence at 2.0x must be preserved & chunk-invariant.
+        let mut onset_case = Vec::new();
+        for i in 0..ms(100) {
+            onset_case.push(0.35 * (TAU * 220.0 * i as f32 / sr as f32).sin());
+        }
+        onset_case.extend(std::iter::repeat_n(0.0f32, ms(200)));
+        for i in 0..ms(15) {
+            onset_case.push(0.28 * (TAU * 440.0 * i as f32 / sr as f32).sin());
+        }
+        onset_case.extend(std::iter::repeat_n(0.0f32, ms(80)));
+
+        let run_onset = |chunk_size: usize| {
+            let mut st = SonicStreamScaler::new(sr);
+            let mut out = Vec::new();
+            for ch in onset_case.chunks(chunk_size) {
+                out.extend_from_slice(&st.push(ch, 2.0));
+            }
+            out.extend_from_slice(&st.flush(2.0));
+            out
+        };
+        let oneshot = run_onset(onset_case.len());
+        assert_eq!(oneshot, run_onset(3060));
+        assert_eq!(oneshot, run_onset(480));
+        // Skip first 55 ms (speech1) and confirm the 15 ms onset burst survived intact!
+        let after_speech1 = &oneshot[ms(60).min(oneshot.len())..];
+        let onset_peak = slice_rms_and_peak(after_speech1).1;
+        assert!(
+            onset_peak >= 0.20,
+            "Smart Speed skipped 15ms onset after 200ms silence: onset_peak={onset_peak}"
         );
     }
 }
