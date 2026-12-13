@@ -620,9 +620,29 @@ object EngineBridge {
             }
         }
 
+        val fallbackStamp = appInstallStamp(appCtx)
+        val effectiveStamp = if (backendAssets != null) {
+            computeAccelContentStamp(
+                backendAssets = backendAssets,
+                readManifestBytes = { backend ->
+                    val prefix = assetPrefixByBackend[backend] ?: return@computeAccelContentStamp null
+                    try {
+                        appCtx.assets.open("$prefix/$ACCEL_BUNDLE_MANIFEST_NAME").use { input ->
+                            readBoundedBytes(input, MAX_BUNDLE_MANIFEST_BYTES)
+                        }
+                    } catch (_: IOException) {
+                        null
+                    }
+                },
+                fallbackStamp = fallbackStamp,
+            )
+        } else {
+            fallbackStamp
+        }
+
         val ok = syncAccelAssets(
             cacheDir = appCtx.cacheDir,
-            currentStamp = appInstallStamp(appCtx),
+            currentStamp = effectiveStamp,
             backendAssets = backendAssets,
             expectedLength = { backend, name ->
                 val prefix = assetPrefixByBackend[backend] ?: return@syncAccelAssets -1L

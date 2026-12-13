@@ -2,11 +2,13 @@ package io.bellbird.tts
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import java.security.MessageDigest
 
 class AccelAssetStagingTest {
 
@@ -505,5 +507,205 @@ class AccelAssetStagingTest {
         } finally {
             cache.deleteRecursively()
         }
+    }
+
+    private fun sha256(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
+    private fun buildValidBundleManifestJson(
+        backend: String = "qnn",
+        filesBySubgraph: Map<String, Map<String, String>>,
+    ): ByteArray {
+        val sgJson = filesBySubgraph.entries.joinToString(",") { (sg, files) ->
+            val filesJson = files.entries.joinToString(",") { (name, sha) -> "\"$name\":\"$sha\"" }
+            "\"$sg\":{\"onnx_ir_version\":10,\"qnn_sdk_version\":\"2.48.0\",\"files\":{$filesJson}}"
+        }
+        return (
+            "{\"schema_version\":1,\"runtime_abi\":3,\"backend_id\":\"$backend\"," +
+                "\"target_tag\":\"$backend:v79\",\"model_fp\":\"${"a".repeat(32)}\"," +
+                "\"subgraphs\":{$sgJson}}"
+            ).toByteArray(Charsets.UTF_8)
+    }
+
+    @Test
+    fun contentAddressedStampSkipsRecopyAcrossAppVersionUpgradesAndRestagesOnMutation() {
+        val cache = newTempDir("bellbird_accel_content_stamp_")
+        try {
+            val ctxBytesV1 = "LOCDIT_V79_GRAPH_BYTES_V1".toByteArray()
+            val binBytesV1 = "SHARED_WEIGHT_BIN_BYTES_V1".toByteArray()
+            val manifestV1 = buildValidBundleManifestJson(
+                backend = "qnn",
+                filesBySubgraph = mapOf(
+                    "voxcpm2.locdit.b1" to mapOf(
+                        "voxcpm2.locdit.b1.ctx.onnx" to sha256(ctxBytesV1),
+                        "voxcpm2.locdit.b1.ctx_qnn.bin" to sha256(binBytesV1),
+                    ),
+                ),
+            )
+            val assetsV1 = mapOf(
+                "qnn" to listOf(
+                    "voxcpm2.locdit.b1.ctx.onnx",
+                    "voxcpm2.locdit.b1.ctx_qnn.bin",
+                    ACCEL_BUNDLE_MANIFEST_NAME,
+                ),
+            )
+            val payloadsV1 = mapOf(
+                ("qnn" to "voxcpm2.locdit.b1.ctx.onnx") to ctxBytesV1,
+                ("qnn" to "voxcpm2.locdit.b1.ctx_qnn.bin") to binBytesV1,
+                ("qnn" to ACCEL_BUNDLE_MANIFEST_NAME) to manifestV1,
+            )
+
+            // App v4 -> v5 -> v6 code-only upgrade: fallbackStamp changes, manifest unchanged.
+            val stampV4 = computeAccelContentStamp(assetsV1, { manifestV1 }, fallbackStamp = "4:1700000001")
+            val stampV5 = computeAccelContentStamp(assetsV1, { manifestV1 }, fallbackStamp = "5:1700009999")
+            assertTrue("expected content:<sha256> prefix, got $stampV4", stampV4.startsWith("content:"))
+            assertEquals("content:<64hex> expected", "content:".length + 64, stampV4.length)
+            assertEquals("code-only app upgrade must produce identical content stamp", stampV4, stampV5)
+
+            // Initial staging (v4) copies 3 files.
+            var copies = 0
+            assertTrue(
+                syncAccelAssets(
+                    cacheDir = cache,
+                    currentStamp = stampV4,
+                    backendAssets = assetsV1,
+                    expectedLength = { b, n -> payloadsV1.getValue(b to n).size.toLong() },
+                    copyAsset = { b, n, tmp ->
+                        copies += 1
+                        tmp.writeBytes(payloadsV1.getValue(b to n))
+                    },
+                ),
+            )
+            assertEquals(3, copies)
+            val genV1 = generationDirName(stampV4)
+            assertTrue(File(cache, "accel/qnn/$genV1/voxcpm2.locdit.b1.ctx.onnx").isFile)
+
+            // Code-only App upgrade (v5) with same content stamp triggers ZERO copies!
+            assertTrue(
+                syncAccelAssets(
+                    cacheDir = cache,
+                    currentStamp = stampV5,
+                    backendAssets = assetsV1,
+                    expectedLength = { b, n -> payloadsV1.getValue(b to n).size.toLong() },
+                    copyAsset = { _, _, _ -> throw AssertionError("unexpected recopy on code-only upgrade") },
+                ),
+            )
+            assertEquals(3, copies)
+
+            // Mutate 1 byte in NPU graph sha256 inside manifest -> stamp MUST change & re-stage cleanly!
+            val mutatedSha = sha256(ctxBytesV1).let { s ->
+                (if (s[0] == '0') '1' else '0') + s.substring(1)
+            }
+            val manifestV2 = buildValidBundleManifestJson(
+                backend = "qnn",
+                filesBySubgraph = mapOf(
+                    "voxcpm2.locdit.b1" to mapOf(
+                        "voxcpm2.locdit.b1.ctx.onnx" to mutatedSha,
+                        "voxcpm2.locdit.b1.ctx_qnn.bin" to sha256(binBytesV1),
+                    ),
+                ),
+            )
+            val stampV6 = computeAccelContentStamp(assetsV1, { manifestV2 }, fallbackStamp = "6:1700015000")
+            assertTrue(stampV6.startsWith("content:"))
+            assertNotEquals("1-byte manifest mutation must produce a different content stamp", stampV4, stampV6)
+
+            val payloadsV2 = payloadsV1 + (("qnn" to ACCEL_BUNDLE_MANIFEST_NAME) to manifestV2)
+            var restaged = 0
+            assertTrue(
+                syncAccelAssets(
+                    cacheDir = cache,
+                    currentStamp = stampV6,
+                    backendAssets = assetsV1,
+                    expectedLength = { b, n -> payloadsV2.getValue(b to n).size.toLong() },
+                    copyAsset = { b, n, tmp ->
+                        restaged += 1
+                        tmp.writeBytes(payloadsV2.getValue(b to n))
+                    },
+                ),
+            )
+            assertEquals(3, restaged)
+            val genV2 = generationDirName(stampV6)
+            assertFalse("old generation dir must be pruned after content update", File(cache, "accel/qnn/$genV1").exists())
+            assertTrue(File(cache, "accel/qnn/$genV2/voxcpm2.locdit.b1.ctx.onnx").isFile)
+
+            // Upgrading to a CPU-only build (empty backendAssets) returns fallbackStamp and cleans up staged dir.
+            val cpuStamp = computeAccelContentStamp(emptyMap(), { manifestV2 }, fallbackStamp = "7:1700020000")
+            assertEquals("7:1700020000", cpuStamp)
+            assertTrue(
+                syncAccelAssets(
+                    cacheDir = cache,
+                    currentStamp = cpuStamp,
+                    backendAssets = emptyMap(),
+                    expectedLength = { _, _ -> -1L },
+                    copyAsset = { _, _, _ -> throw AssertionError("CPU build should not copy") },
+                ),
+            )
+            assertFalse(File(cache, ".accel_staged_manifest").exists())
+            assertFalse(File(cache, "accel/qnn/$genV2").exists())
+        } finally {
+            cache.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun contentAddressedStampFallsBackCleanlyOnMissingMalformedOrIncompleteManifest() {
+        val fallback = "12:1700000123"
+        val validSha = "b".repeat(64)
+        val assets = mapOf(
+            "qnn" to listOf("voxcpm2.locdit.b1.ctx.onnx", ACCEL_BUNDLE_MANIFEST_NAME),
+        )
+
+        // 1. Missing manifest bytes (`null`) -> fallback
+        assertEquals(fallback, computeAccelContentStamp(assets, { null }, fallback))
+
+        // 2. Malformed JSON -> fallback
+        assertEquals(fallback, computeAccelContentStamp(assets, { "{not json".toByteArray() }, fallback))
+
+        // 3. Oversized manifest (> 256 KiB) -> fallback
+        val oversized = ByteArray(MAX_BUNDLE_MANIFEST_BYTES + 1) { ' '.code.toByte() }
+        assertEquals(fallback, computeAccelContentStamp(assets, { oversized }, fallback))
+
+        // 4. Manifest missing a listed non-manifest asset -> fallback
+        val incomplete = buildValidBundleManifestJson(
+            backend = "qnn",
+            filesBySubgraph = mapOf("other" to mapOf("other.ctx.onnx" to validSha)),
+        )
+        assertEquals(fallback, computeAccelContentStamp(assets, { incomplete }, fallback))
+
+        // 5. Invalid non-64-hex sha256 inside manifest -> fallback
+        val badShaManifest = buildValidBundleManifestJson(
+            backend = "qnn",
+            filesBySubgraph = mapOf("voxcpm2.locdit.b1" to mapOf("voxcpm2.locdit.b1.ctx.onnx" to "not_a_sha")),
+        )
+        assertEquals(fallback, computeAccelContentStamp(assets, { badShaManifest }, fallback))
+
+        // 6. Mismatched `backend_id` inside manifest -> fallback
+        val wrongBackend = buildValidBundleManifestJson(
+            backend = "vulkan",
+            filesBySubgraph = mapOf("voxcpm2.locdit.b1" to mapOf("voxcpm2.locdit.b1.ctx.onnx" to validSha)),
+        )
+        assertEquals(fallback, computeAccelContentStamp(assets, { wrongBackend }, fallback))
+
+        // 7. Backend assets omitting `accel_bundle_manifest.json` from listed files -> fallback
+        val noManifestListed = mapOf("qnn" to listOf("voxcpm2.locdit.b1.ctx.onnx"))
+        val goodManifest = buildValidBundleManifestJson(
+            backend = "qnn",
+            filesBySubgraph = mapOf("voxcpm2.locdit.b1" to mapOf("voxcpm2.locdit.b1.ctx.onnx" to validSha)),
+        )
+        assertEquals(fallback, computeAccelContentStamp(noManifestListed, { goodManifest }, fallback))
+
+        // 8. One valid backend + one invalid backend -> fallback (all-or-nothing)
+        val multiAssets = mapOf(
+            "qnn" to listOf("voxcpm2.locdit.b1.ctx.onnx", ACCEL_BUNDLE_MANIFEST_NAME),
+            "vulkan" to listOf("shader.bin", ACCEL_BUNDLE_MANIFEST_NAME),
+        )
+        assertEquals(
+            fallback,
+            computeAccelContentStamp(
+                multiAssets,
+                { b -> if (b == "qnn") goodManifest else null },
+                fallback,
+            ),
+        )
     }
 }

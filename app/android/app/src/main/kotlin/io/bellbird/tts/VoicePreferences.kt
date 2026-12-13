@@ -236,8 +236,20 @@ object VoicePreferences {
         sb.append('"')
     }
 
+    internal fun parseJsonObject(src: String): Map<String, Any?> =
+        SimpleJsonParser(src).parseRootObject()
+
     private class SimpleJsonParser(private val src: String) {
         private var pos = 0
+        private var depth = 0
+
+        fun parseRootObject(): Map<String, Any?> {
+            skipWs()
+            val obj = parseObject()
+            skipWs()
+            if (pos != src.length) throw IllegalArgumentException("trailing garbage")
+            return obj
+        }
 
         fun parseArrayOfObjects(): List<Map<String, Any?>> {
             skipWs()
@@ -296,51 +308,61 @@ object VoicePreferences {
         }
 
         private fun parseObject(): Map<String, Any?> {
-            expect('{')
-            skipWs()
-            val map = LinkedHashMap<String, Any?>()
-            if (peek() == '}') {
-                pos++
-                return map
-            }
-            while (true) {
+            if (++depth > 32) throw IllegalArgumentException("json nesting too deep")
+            try {
+                expect('{')
                 skipWs()
-                val key = parseString()
-                skipWs()
-                expect(':')
-                val value = parseValue()
-                map[key] = value
-                skipWs()
-                when (peek()) {
-                    ',' -> pos++
-                    '}' -> {
-                        pos++
-                        return map
-                    }
-                    else -> throw IllegalArgumentException("expected ',' or '}'")
+                val map = LinkedHashMap<String, Any?>()
+                if (peek() == '}') {
+                    pos++
+                    return map
                 }
+                while (true) {
+                    skipWs()
+                    val key = parseString()
+                    skipWs()
+                    expect(':')
+                    val value = parseValue()
+                    map[key] = value
+                    skipWs()
+                    when (peek()) {
+                        ',' -> pos++
+                        '}' -> {
+                            pos++
+                            return map
+                        }
+                        else -> throw IllegalArgumentException("expected ',' or '}'")
+                    }
+                }
+            } finally {
+                depth--
             }
         }
 
         private fun parseArray(): List<Any?> {
-            expect('[')
-            skipWs()
-            val list = mutableListOf<Any?>()
-            if (peek() == ']') {
-                pos++
-                return list
-            }
-            while (true) {
-                list.add(parseValue())
+            if (++depth > 32) throw IllegalArgumentException("json nesting too deep")
+            try {
+                expect('[')
                 skipWs()
-                when (peek()) {
-                    ',' -> pos++
-                    ']' -> {
-                        pos++
-                        return list
-                    }
-                    else -> throw IllegalArgumentException("expected ',' or ']'")
+                val list = mutableListOf<Any?>()
+                if (peek() == ']') {
+                    pos++
+                    return list
                 }
+                while (true) {
+                    list.add(parseValue())
+                    skipWs()
+                    when (peek()) {
+                        ',' -> pos++
+                        ']' -> {
+                            pos++
+                            return list
+                        }
+                        else -> throw IllegalArgumentException("expected ',' or ']'")
+                    }
+                }
+            } finally {
+                depth--
             }
         }
 

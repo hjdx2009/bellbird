@@ -1,12 +1,19 @@
 package io.bellbird.tts
 
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 
+internal const val ACCEL_BUNDLE_MANIFEST_NAME = "accel_bundle_manifest.json"
+internal const val MAX_BUNDLE_MANIFEST_BYTES = 256 * 1024
+private const val CONTENT_STAMP_PREFIX = "content:"
 private const val LEGACY_HTP_MANIFEST_NAME = ".htp_staged_manifest"
 private const val ACCEL_STAGED_MANIFEST_NAME = ".accel_staged_manifest"
 private const val ACCEL_BACKEND_MANIFEST_NAME = ".accel_backend_manifest"
@@ -113,6 +120,171 @@ private fun atomicReplace(src: File, dst: File): Boolean {
     } catch (_: IOException) {
         false
     }
+}
+
+private fun sha256HexBytes(bytes: ByteArray): String {
+    val md = MessageDigest.getInstance("SHA-256")
+    return md.digest(bytes).joinToString("") { "%02x".format(it) }
+}
+
+internal fun readBoundedBytes(input: InputStream, maxBytes: Int): ByteArray? {
+    if (maxBytes <= 0) return null
+    val out = ByteArrayOutputStream(maxBytes.coerceAtMost(8 * 1024))
+    val buf = ByteArray(8 * 1024)
+    var total = 0
+    while (true) {
+        val n = input.read(buf)
+        if (n <= 0) break
+        total += n
+        if (total > maxBytes) {
+            return null
+        }
+        out.write(buf, 0, n)
+    }
+    return out.toByteArray()
+}
+
+private fun extractManifestFileDigests(
+    filesMap: Map<*, *>,
+    out: MutableMap<String, String>,
+): Boolean {
+    if (filesMap.isEmpty()) return false
+    for ((k, v) in filesMap) {
+        val name = k as? String ?: return false
+        val sha = v as? String ?: return false
+        if (!isSafeManagedAssetName(name) ||
+            name == ACCEL_BUNDLE_MANIFEST_NAME ||
+            !SHA256_HEX_REGEX.matches(sha)
+        ) {
+            return false
+        }
+        val prev = out[name]
+        if (prev != null && prev != sha) {
+            return false
+        }
+        out[name] = sha
+    }
+    return true
+}
+
+private fun parseAndValidateBundleManifestFiles(
+    backend: String,
+    rawBytes: ByteArray,
+): Map<String, String>? {
+    if (rawBytes.isEmpty() || rawBytes.size > MAX_BUNDLE_MANIFEST_BYTES) {
+        return null
+    }
+    val text = try {
+        Charsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+            .decode(ByteBuffer.wrap(rawBytes))
+            .toString()
+    } catch (_: Exception) {
+        return null
+    }
+    val root = try {
+        VoicePreferences.parseJsonObject(text)
+    } catch (_: Exception) {
+        return null
+    }
+    if (root.containsKey("backend_id")) {
+        val declaredBackend = root["backend_id"] as? String ?: return null
+        if (declaredBackend != backend) {
+            return null
+        }
+    }
+    val declared = linkedMapOf<String, String>()
+    if (root.containsKey("subgraphs")) {
+        val subgraphs = root["subgraphs"] as? Map<*, *> ?: return null
+        if (subgraphs.isEmpty()) return null
+        for ((_, sgVal) in subgraphs) {
+            val sgObj = sgVal as? Map<*, *> ?: return null
+            val filesMap = sgObj["files"] as? Map<*, *> ?: return null
+            if (!extractManifestFileDigests(filesMap, declared)) {
+                return null
+            }
+        }
+    } else if (root.containsKey("files")) {
+        val filesMap = root["files"] as? Map<*, *> ?: return null
+        if (!extractManifestFileDigests(filesMap, declared)) {
+            return null
+        }
+    } else {
+        return null
+    }
+    return declared.takeIf { it.isNotEmpty() }
+}
+
+/**
+ * Compute a deterministic content-addressed staging stamp (`content:<sha256_hex>`) from per-backend
+ * `accel_bundle_manifest.json` files so code-only App upgrades (`versionCode` changes where NPU
+ * graphs are unchanged) hit the existing staged `gen_<16hex>` cache with ZERO file recopying.
+ *
+ * Fail-closed fallback rules:
+ * - Empty [backendAssets] returns [fallbackStamp] (preserving stale accel cleanup for CPU-only APKs).
+ * - If ANY non-empty backend lacks a valid `accel_bundle_manifest.json` (readable, `<= 256 KiB`,
+ *   valid UTF-8/JSON, matching optional `backend_id`, and covering every listed non-manifest file
+ *   with a valid 64-char lowercase hex SHA-256), returns [fallbackStamp].
+ */
+internal fun computeAccelContentStamp(
+    backendAssets: Map<String, List<String>>,
+    readManifestBytes: (backend: String) -> ByteArray?,
+    fallbackStamp: String,
+): String {
+    val nonEmptyBackends = backendAssets.filterValues { it.isNotEmpty() }
+    if (nonEmptyBackends.isEmpty()) {
+        return fallbackStamp
+    }
+    val outer = MessageDigest.getInstance("SHA-256")
+    outer.update("bellbird-accel-content-v1\u0000".toByteArray(Charsets.UTF_8))
+
+    for (backend in nonEmptyBackends.keys.sorted()) {
+        if (!isValidBackendId(backend)) {
+            return fallbackStamp
+        }
+        val rawFiles = nonEmptyBackends.getValue(backend)
+        val sortedFiles = rawFiles.distinct().sorted()
+        if (sortedFiles.any { !isSafeManagedAssetName(it) }) {
+            return fallbackStamp
+        }
+        if (ACCEL_BUNDLE_MANIFEST_NAME !in sortedFiles) {
+            return fallbackStamp
+        }
+        val nonManifestFiles = sortedFiles.filter { it != ACCEL_BUNDLE_MANIFEST_NAME }
+        if (nonManifestFiles.isEmpty()) {
+            return fallbackStamp
+        }
+
+        val manifestBytes = try {
+            readManifestBytes(backend)
+        } catch (_: Exception) {
+            null
+        } ?: return fallbackStamp
+
+        val declaredDigests = parseAndValidateBundleManifestFiles(backend, manifestBytes)
+            ?: return fallbackStamp
+
+        if (!nonManifestFiles.all { it in declaredDigests }) {
+            return fallbackStamp
+        }
+
+        val manifestSha = sha256HexBytes(manifestBytes)
+        outer.update("backend\u0000".toByteArray(Charsets.UTF_8))
+        outer.update(backend.toByteArray(Charsets.UTF_8))
+        outer.update(0)
+        outer.update("manifest\u0000".toByteArray(Charsets.UTF_8))
+        outer.update(manifestSha.toByteArray(Charsets.UTF_8))
+        outer.update(0)
+        for (fileName in sortedFiles) {
+            outer.update("file\u0000".toByteArray(Charsets.UTF_8))
+            outer.update(fileName.toByteArray(Charsets.UTF_8))
+            outer.update(0)
+        }
+    }
+
+    val digestHex = outer.digest().joinToString("") { "%02x".format(it) }
+    return "$CONTENT_STAMP_PREFIX$digestHex"
 }
 
 private fun sha256Hex(file: File): String? {
