@@ -22,6 +22,12 @@ class MorandiPalette {
 
   Color get surfaceFlat => Color.lerp(surfaceTop, surfaceBottom, 0.36)!;
 
+  LinearGradient get editorGradient => LinearGradient(
+    begin: const Alignment(-.2, -1),
+    end: const Alignment(.2, 1),
+    colors: [Color.lerp(surfaceTop, surfaceBottom, .56)!, surfaceBottom],
+  );
+
   static const MorandiPalette dustyRose = MorandiPalette(
     name: '暮玫瑰',
     surfaceTop: Color(0xFF895F67),

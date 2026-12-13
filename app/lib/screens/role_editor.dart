@@ -8,6 +8,8 @@ import '../services/role_api.dart';
 import '../services/tts_platform_channel.dart';
 import '../theme/morandi_palettes.dart';
 import '../widgets/voice_ribbon.dart';
+import '../widgets/role_menu.dart';
+import '../widgets/sheet_container.dart';
 import 'role_trim.dart';
 
 class RoleEditor extends StatefulWidget {
@@ -128,6 +130,9 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
   }
 
   String? get _validation {
+    if (_prompt.text.trim().isNotEmpty && _description.isEmpty) {
+      return '请用文字描述说话风格';
+    }
     if (_title.runes.length > 24) return '名称最多 24 个字';
     if (_prompt.text.runes.length > 32) return '说话风格最多 32 个字';
     if (widget.catalog.voices.any(
@@ -161,7 +166,7 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
     try {
       await widget.bridge.startPreview(
         requestId: id,
-        voiceId: _source.isEmpty ? 'voxcpm_default' : _source,
+        voiceId: _source.isEmpty ? VoiceStyle.baseSpeaker : _source,
         text: _sentence,
         speechRate: 1,
         controlPrompt: _description,
@@ -176,26 +181,14 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
     }
   }
 
-  Future<bool> _confirm(String title, String detail, String action) async {
-    return await showDialog<bool>(
-          context: context,
-          builder: (ctx) => AlertDialog(
-            title: Text(title),
-            content: Text(detail),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(ctx, false),
-                child: const Text('取消'),
-              ),
-              TextButton(
-                onPressed: () => Navigator.pop(ctx, true),
-                child: Text(action),
-              ),
-            ],
-          ),
-        ) ??
-        false;
-  }
+  Future<bool> _confirm(String title, String detail, String action) =>
+      confirmRoleChange(
+        context,
+        widget.palette.surfaceFlat,
+        title,
+        detail,
+        action,
+      );
 
   Future<void> _close() async {
     if (_saving) return;
@@ -245,15 +238,13 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
     final value = await showModalBottomSheet<String>(
       context: context,
       isScrollControlled: true,
-      backgroundColor: widget.palette.surfaceFlat,
-      builder: (ctx) => SafeArea(
-        child: SingleChildScrollView(
-          padding: EdgeInsets.fromLTRB(
-            24,
-            24,
-            24,
-            MediaQuery.viewInsetsOf(ctx).bottom + 24,
-          ),
+      backgroundColor: Colors.transparent,
+      useSafeArea: true,
+      builder: (ctx) => Padding(
+        padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(ctx).bottom),
+        child: SheetContainer(
+          tint: widget.palette.surfaceFlat,
+          title: '换一句',
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -264,13 +255,16 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
                 maxLines: 3,
                 onChanged: (v) => text = v,
                 decoration: const InputDecoration(
-                  labelText: '换一句',
+                  hintText: '输入朗读句子',
                   border: InputBorder.none,
                 ),
               ),
               Align(
                 alignment: Alignment.centerRight,
                 child: TextButton(
+                  style: TextButton.styleFrom(
+                    foregroundColor: widget.palette.accent,
+                  ),
                   onPressed: () {
                     if (text.trim().isNotEmpty) Navigator.pop(ctx, text.trim());
                   },
@@ -285,7 +279,42 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
     if (value != null && mounted) setState(() => _sentence = value);
   }
 
-  Future<void> _import() async {
+  Future<void> _attachmentOptions() async {
+    if (_region == null) return _import();
+    await _stop();
+    if (!mounted) return;
+    setState(() {});
+    final replace = await showModalBottomSheet<bool>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => SheetContainer(
+        title: '参考声音',
+        tint: widget.palette.surfaceFlat,
+        child: Material(
+          color: Colors.transparent,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (final (label, icon, replace) in [
+                ('重新截取', Icons.content_cut_rounded, false),
+                ('更换文件', Icons.folder_open_rounded, true),
+              ])
+                ListTile(
+                  leading: Icon(icon, color: widget.palette.accent),
+                  title: Text(label, style: const TextStyle(color: sheetInk)),
+                  onTap: () => Navigator.pop(ctx, replace),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (mounted && replace != null) await _import(replace: replace);
+  }
+
+  Future<void> _import({bool replace = false}) async {
     if (_picking) return;
     FocusScope.of(context).unfocus();
     setState(() {
@@ -296,7 +325,9 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
     ReferenceClip? clip;
     try {
       await _stop();
-      clip = old?.clip ?? await widget.api.pick();
+      clip = replace
+          ? await widget.api.pick()
+          : old?.clip ?? await widget.api.pick();
       if (!mounted ||
           clip == null ||
           ModalRoute.of(context)?.isCurrent != true) {
@@ -309,7 +340,7 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
             api: widget.api,
             palette: widget.palette,
             clip: clip!,
-            initial: old,
+            initial: replace ? null : old,
             name: _title,
           ),
         ),
@@ -320,6 +351,7 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
         _source = result.source;
         _dirty = true;
       });
+      if (replace && old != null) await widget.api.release(old.clip);
     } on PlatformException catch (e) {
       if (mounted && e.code != 'CANCELLED') {
         setState(() {
@@ -372,15 +404,17 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
         const SizedBox(width: 7),
         Flexible(
           child: TextButton(
+            key: const Key('role_attachment'),
             onPressed: widget.catalog.canImport && !_picking && !_saving
-                ? _import
+                ? _attachmentOptions
                 : null,
             style: TextButton.styleFrom(
               padding: EdgeInsets.zero,
               foregroundColor: color,
             ),
             child: Text(
-              clip?.clip.name ?? '已保存的声音',
+              clip?.clip.name ??
+                  (widget.catalog.canImport ? '更换参考声音' : '已保存的声音'),
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
             ),
@@ -410,11 +444,6 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
         !_saving &&
         !_picking &&
         (_source.isNotEmpty || _description.isNotEmpty);
-    final background = Color.lerp(
-      palette.surfaceTop,
-      const Color(0xff102535),
-      .56,
-    )!;
     final hint = palette.ink.withValues(alpha: .59);
     return PopScope<bool>(
       canPop: !_dirty && !_saving,
@@ -424,13 +453,7 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
       child: Scaffold(
         backgroundColor: palette.surfaceBottom,
         body: DecoratedBox(
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              begin: const Alignment(-.2, -1),
-              end: const Alignment(.2, 1),
-              colors: [background, palette.surfaceBottom],
-            ),
-          ),
+          decoration: BoxDecoration(gradient: palette.editorGradient),
           child: SafeArea(
             child: Column(
               children: [
@@ -472,10 +495,19 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
                             padding: EdgeInsets.zero,
                             foregroundColor: palette.accent,
                           ),
-                          child: Text(
-                            _saving ? '保存中' : '保存',
-                            style: const TextStyle(fontSize: 16),
-                          ),
+                          child: _saving
+                              ? SizedBox.square(
+                                  dimension: 18,
+                                  child: CircularProgressIndicator(
+                                    color: palette.accent,
+                                    strokeWidth: 2,
+                                    semanticsLabel: '保存中',
+                                  ),
+                                )
+                              : const Text(
+                                  '保存',
+                                  style: TextStyle(fontSize: 16),
+                                ),
                         ),
                       ),
                     ],
@@ -610,7 +642,12 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
                                     palette: palette,
                                     phase: _phase,
                                     amplitude: _amplitude,
-                                    onTap: _saving || _picking || length > 32
+                                    onTap:
+                                        _saving ||
+                                            _picking ||
+                                            length > 32 ||
+                                            (_prompt.text.trim().isNotEmpty &&
+                                                _description.isEmpty)
                                         ? null
                                         : _listen,
                                   ),

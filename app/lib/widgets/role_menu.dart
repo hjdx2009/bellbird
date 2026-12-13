@@ -17,6 +17,23 @@ Future<RoleAction?> showRoleMenu(BuildContext context, VoiceItem voice) =>
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            if (voice.style!.source.isNotEmpty) ...[
+              Row(
+                children: [
+                  Icon(
+                    Icons.graphic_eq_rounded,
+                    size: 17,
+                    color: voice.palette.accent,
+                  ),
+                  const SizedBox(width: 6),
+                  Text(
+                    '已绑定参考声音',
+                    style: TextStyle(color: voice.palette.accent, fontSize: 13),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+            ],
             Text(
               voice.style!.prompt.isEmpty ? '沿用原声' : voice.style!.prompt,
               style: const TextStyle(color: sheetMuted),
@@ -53,22 +70,55 @@ Future<bool> confirmRoleDeletion(
   BuildContext context,
   VoiceItem item,
   bool active,
+) async => confirmRoleChange(
+  context,
+  item.palette.surfaceFlat,
+  '删除「${item.title}」？',
+  active ? '将切回「标准自然」。删除后无法恢复。' : '删除后无法恢复。',
+  '删除',
+);
+
+Future<bool> confirmRoleChange(
+  BuildContext context,
+  Color tint,
+  String title,
+  String detail,
+  String action,
 ) async =>
-    await showDialog<bool>(
+    await showModalBottomSheet<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text('删除「${item.title}」？'),
-        content: Text(active ? '将切回「标准自然」。删除后无法恢复。' : '删除后无法恢复。'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('删除'),
-          ),
-        ],
+      isScrollControlled: true,
+      useSafeArea: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => SheetContainer(
+        tint: tint,
+        title: title,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(detail, style: const TextStyle(color: sheetMuted)),
+            const SizedBox(height: 22),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              style: FilledButton.styleFrom(
+                backgroundColor: const Color(0xfff5b9ad),
+                foregroundColor: const Color(0xff43221f),
+                minimumSize: const Size.fromHeight(48),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(16),
+                ),
+              ),
+              child: Text(action),
+            ),
+            const SizedBox(height: 6),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              style: TextButton.styleFrom(foregroundColor: sheetInk),
+              child: const Text('取消'),
+            ),
+          ],
+        ),
       ),
     ) ??
     false;

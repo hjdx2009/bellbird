@@ -18,6 +18,7 @@ Future<void> showVoiceListSheet({
     context: context,
     backgroundColor: Colors.transparent,
     isScrollControlled: true,
+    useSafeArea: true,
     builder: (_) => ValueListenableBuilder<VoicePlayback>(
       valueListenable: playback,
       builder: (context, state, _) => SheetContainer(
@@ -115,9 +116,7 @@ class _VoiceSheetRow extends StatelessWidget {
         _ => selected ? '播放' : '切换并播放',
       },
       child: Material(
-        color: selected && voice.style == null
-            ? accent.withValues(alpha: 0.09)
-            : Colors.transparent,
+        color: selected ? accent.withValues(alpha: 0.09) : Colors.transparent,
         borderRadius: BorderRadius.circular(18),
         child: InkWell(
           key: ValueKey('voice_row_${voice.voiceId}'),
@@ -126,7 +125,7 @@ class _VoiceSheetRow extends StatelessWidget {
           child: Padding(
             padding: voice.style == null
                 ? const EdgeInsets.symmetric(horizontal: 10, vertical: 16)
-                : const EdgeInsets.symmetric(horizontal: 4, vertical: 13),
+                : const EdgeInsets.symmetric(horizontal: 8, vertical: 13),
             child: Row(
               children: [
                 if (voice.style != null)

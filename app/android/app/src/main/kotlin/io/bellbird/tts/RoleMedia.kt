@@ -27,7 +27,6 @@ class RoleMedia(private val activity: Activity) {
     @Volatile private var closed = false
     @Volatile private var revision = 0
     private var pending: MethodChannel.Result? = null
-    private var playing: AudioTrack? = null
     private data class Window(val uri: Uri, val pcm: DecodedPcm)
     private val clips = mutableMapOf<Int, Window>()
 
@@ -169,37 +168,43 @@ class RoleMedia(private val activity: Activity) {
     }
 
     private fun play(pcm: DecodedPcm, first: Int, last: Int, rev: Int, reply: MethodChannel.Result) {
+        // The worker owns the track throughout. stop() only invalidates its revision.
+        fun cancelled() = closed || revision != rev
         var track: AudioTrack? = null
         try {
-            val count = last - first
-            val ready = AudioTrack.Builder()
+            val minBytes = AudioTrack.getMinBufferSize(
+                pcm.sampleRate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT,
+            )
+            check(minBytes > 0)
+            val output = AudioTrack.Builder()
                 .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
                 .setAudioFormat(AudioFormat.Builder().setSampleRate(pcm.sampleRate)
                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
-                .setTransferMode(AudioTrack.MODE_STATIC).setBufferSizeInBytes(count * 2).build()
-            track = ready
-            check(ready.write(pcm.samples, first, count) == count)
-            main.post {
-                if (closed || revision != rev) {
-                    ready.release()
-                    reply.success(false)
-                } else {
-                    try {
-                        playing = ready
-                        ready.play()
-                        reply.success(true)
-                        main.postDelayed({ if (playing === ready) stop() }, count * 1000L / pcm.sampleRate + 100)
-                    } catch (_: Exception) {
-                        stop()
-                        reply.error("PLAY", null, null)
-                    }
-                }
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .setBufferSizeInBytes(maxOf(minBytes * 2, 16384))
+                .build()
+            track = output
+            if (!cancelled()) output.play()
+            val written = streamPreviewSamples(first, last, ::cancelled) { offset, count ->
+                output.write(pcm.samples, offset, count, AudioTrack.WRITE_NON_BLOCKING)
             }
+            // Keep the tail audible, but remain cancellable during drain.
+            val drainMs = output.bufferSizeInFrames * 1000L / pcm.sampleRate + 2000L
+            val deadline = android.os.SystemClock.elapsedRealtime() + drainMs
+            while (written && !cancelled() && output.playbackHeadPosition < last - first) {
+                check(android.os.SystemClock.elapsedRealtime() < deadline)
+                Thread.sleep(8)
+            }
+            main.post { reply.success(written && !cancelled()) }
         } catch (_: Exception) {
-            track?.release()
             main.post { reply.error("PLAY", null, null) }
+        } finally {
+            track?.let {
+                runCatching { it.pause(); it.flush() }
+                it.release()
+            }
         }
     }
 
@@ -234,11 +239,6 @@ class RoleMedia(private val activity: Activity) {
 
     fun stop() {
         revision++
-        playing?.let {
-            runCatching { it.pause() }
-            it.release()
-        }
-        playing = null
     }
 
     private fun cancel() {

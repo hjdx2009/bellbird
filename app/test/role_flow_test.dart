@@ -99,7 +99,77 @@ class _SlowImport extends FakeRoles {
   Future<String> enroll(VoiceRegion region, String name) => finish.future;
 }
 
+class _Replacing extends FakeRoles {
+  int picks = 0;
+  final releasedIds = <int>[];
+  @override
+  Future<ReferenceClip> pick() async {
+    picks++;
+    return ReferenceClip(picks, '$picks.mp4', 12000, List.filled(112, .7));
+  }
+
+  @override
+  Future<void> release(ReferenceClip clip) async {
+    releasedIds.add(clip.id);
+  }
+}
+
 void main() {
+  testWidgets('Replacing a file keeps the prior selection until confirmation', (
+    tester,
+  ) async {
+    final roles = _Replacing();
+    await open(tester, roles);
+    await tap(tester, 'create_role');
+    await tap(tester, 'role_import');
+    await tap(tester, 'voice_consent');
+    await tap(tester, 'use_clip');
+    await tap(tester, 'role_attachment');
+    expect(find.text('重新截取'), findsOneWidget);
+    await tester.tap(find.text('更换文件'));
+    await tester.pumpAndSettle();
+    expect(find.text('2.mp4'), findsOneWidget);
+    expect(
+      tester.widget<FilledButton>(find.byKey(const Key('use_clip'))).onPressed,
+      isNull,
+    );
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('1.mp4'), findsOneWidget);
+    expect(roles.releasedIds, [2]);
+    await tap(tester, 'role_attachment');
+    await tester.tap(find.text('更换文件'));
+    await tester.pumpAndSettle();
+    await tap(tester, 'voice_consent');
+    await tap(tester, 'use_clip');
+    expect(find.text('3.mp4'), findsOneWidget);
+    expect(roles.releasedIds, [2, 1]);
+  });
+
+  testWidgets(
+    'A full role catalog scrolls below the pinned action on narrow phones',
+    (tester) async {
+      final roles = FakeRoles();
+      for (int i = 0; i < 22; i++) {
+        roles.items.add({
+          'id': 'test$i',
+          'displayName': '角色$i',
+          'controlPrompt': '轻快',
+          'isCustom': true,
+        });
+      }
+      await open(tester, roles, narrow: true);
+      final create = find.byKey(const Key('create_role'));
+      final before = tester.getCenter(create);
+      expect(before.dy, greaterThan(60));
+      await tester.ensureVisible(find.text('温暖舒缓'));
+      await tester.pumpAndSettle();
+      expect(tester.getCenter(create), before);
+      expect(find.text('温暖舒缓').hitTestable(), findsOneWidget);
+      expect(create.hitTestable(), findsOneWidget);
+    },
+  );
+
   testWidgets('Failed save keeps input and retry does not duplicate the role', (
     tester,
   ) async {

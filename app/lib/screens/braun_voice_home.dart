@@ -532,7 +532,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
             builder: (_) => RoleEditor(
               api: api,
               bridge: _bridge,
-              palette: _currentVoice.palette,
+              palette: voice?.palette ?? _currentVoice.palette,
               catalog: catalog,
               initial: voice,
               copy: action == RoleAction.duplicate,

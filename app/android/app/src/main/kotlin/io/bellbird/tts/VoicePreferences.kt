@@ -17,6 +17,7 @@ object VoicePreferences {
     private const val KEY_CUSTOM_STYLE_PRESETS_JSON = "custom_style_presets_json"
     private const val FALLBACK_VOICE_ID = "zh_story_warm"
 
+    private const val BASE_VOX_VOICE = "voxcpm_default"
     const val DEFAULT_STYLE_PRESET_ID = "natural"
     const val MAX_CONTROL_PROMPT_CHARS = 32
     const val MAX_CUSTOM_PRESETS = 24
@@ -146,7 +147,7 @@ object VoicePreferences {
     // Commit the source and its delivery together for background TTS.
     private fun android.content.SharedPreferences.Editor.select(item: StylePresetEntry) =
         putString(KEY_DEFAULT_STYLE_PRESET_ID, item.id)
-            .putString(KEY_DEFAULT_VOICE_ID, item.sourceId.ifEmpty { "voxcpm_default" })
+            .putString(KEY_DEFAULT_VOICE_ID, item.sourceId.ifEmpty { BASE_VOX_VOICE })
 
     fun parseCustomStylePresetsJson(raw: String?): List<StylePresetEntry> {
         if (raw.isNullOrBlank()) return emptyList()
@@ -259,7 +260,7 @@ object VoicePreferences {
                 .putString(KEY_CUSTOM_STYLE_PRESETS_JSON, serializeCustomStylePresetsJson(updated))
             if (getDefaultStylePresetIdLocked(context) == presetId) {
                 editor.putString(KEY_DEFAULT_STYLE_PRESET_ID, DEFAULT_STYLE_PRESET_ID)
-                    .putString(KEY_DEFAULT_VOICE_ID, "voxcpm_default")
+                    .putString(KEY_DEFAULT_VOICE_ID, BASE_VOX_VOICE)
             }
             editor.apply()
             true

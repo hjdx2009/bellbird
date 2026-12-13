@@ -31,47 +31,52 @@ class VoiceRibbon extends StatelessWidget {
       label: label,
       button: true,
       enabled: onTap != null,
-      child: GestureDetector(
-        key: const Key('role_wave'),
-        behavior: HitTestBehavior.opaque,
-        onTap: onTap,
-        child: SizedBox(
-          height: 86,
-          width: double.infinity,
-          child: Stack(
-            alignment: Alignment.center,
-            children: [
-              Positioned.fill(
-                child: RepaintBoundary(
-                  child: TweenAnimationBuilder<double>(
-                    tween: Tween(
-                      end: playing ? 0.74 + amplitude.clamp(0, 1) * 0.56 : 1,
+      child: Opacity(
+        opacity: onTap == null ? .4 : 1,
+        child: GestureDetector(
+          key: const Key('role_wave'),
+          behavior: HitTestBehavior.opaque,
+          onTap: onTap,
+          child: SizedBox(
+            height: 86,
+            width: double.infinity,
+            child: Stack(
+              alignment: Alignment.center,
+              children: [
+                Positioned.fill(
+                  child: RepaintBoundary(
+                    child: TweenAnimationBuilder<double>(
+                      tween: Tween(
+                        end: playing ? 0.74 + amplitude.clamp(0, 1) * 0.56 : 1,
+                      ),
+                      duration: const Duration(milliseconds: 140),
+                      builder: (_, scale, child) =>
+                          Transform.scale(scaleY: scale, child: child),
+                      child: CustomPaint(
+                        painter: _RibbonPainter(palette.accent),
+                      ),
                     ),
-                    duration: const Duration(milliseconds: 140),
-                    builder: (_, scale, child) =>
-                        Transform.scale(scaleY: scale, child: child),
-                    child: CustomPaint(painter: _RibbonPainter(palette.accent)),
                   ),
                 ),
-              ),
-              if (phase.waiting)
-                SizedBox.square(
-                  dimension: 32,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 1.5,
-                    color: palette.accent,
+                if (phase.waiting)
+                  SizedBox.square(
+                    dimension: 32,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 1.5,
+                      color: palette.accent,
+                    ),
                   ),
+                Icon(
+                  phase.waiting
+                      ? Icons.stop_rounded
+                      : playing
+                      ? Icons.pause_rounded
+                      : Icons.play_arrow_rounded,
+                  color: palette.ink,
+                  size: phase.waiting ? 20 : 34,
                 ),
-              Icon(
-                phase.waiting
-                    ? Icons.stop_rounded
-                    : playing
-                    ? Icons.pause_rounded
-                    : Icons.play_arrow_rounded,
-                color: palette.ink,
-                size: phase.waiting ? 20 : 34,
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
