@@ -23,6 +23,7 @@ abstract class VoicePlatformBridge {
   Future<void> startPreview({
     required int requestId,
     String? controlPrompt,
+    bool voiceDesign = false,
     required String voiceId,
     required String text,
     required double speechRate,
@@ -191,6 +192,7 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
   Future<void> startPreview({
     required int requestId,
     String? controlPrompt,
+    bool voiceDesign = false,
     required String voiceId,
     required String text,
     required double speechRate,
@@ -199,6 +201,7 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
     await _channel.invokeMethod<void>('startPreview', {
       'requestId': requestId,
       'controlPrompt': ?controlPrompt,
+      if (voiceDesign) 'voiceDesign': true,
       'voiceId': voiceId,
       'text': text,
       'speechRate': speechRate,

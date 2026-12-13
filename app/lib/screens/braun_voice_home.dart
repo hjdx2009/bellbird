@@ -389,10 +389,14 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       _setPreview(PreviewPhase.generating);
     });
     try {
+      final isSavedDesigned =
+          _currentVoice.style?.designed == true &&
+          _currentVoice.speakerId.startsWith('custom_');
       await _bridge.startPreview(
         requestId: id,
         voiceId: _currentVoice.speakerId,
-        controlPrompt: _currentVoice.style?.prompt,
+        controlPrompt: isSavedDesigned ? '' : _currentVoice.style?.prompt,
+        voiceDesign: false,
         text: _timeline.text,
         speechRate: 1.0,
         startProgress: _progress,

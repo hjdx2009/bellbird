@@ -572,7 +572,20 @@ object VoicePreferences {
     }
 
     /**
-     * Resolve a preset ID to its sanitized semantic control prompt, or `null` for neutral/unknown.
+     * Effective delivery control prompt for a saved preset.
+     *
+     * Saved Voice-Designed `.bbvoice` roles (`sourceIsDesigned && sourceId.isNotEmpty()`) ALREADY
+     * have their design prompt baked into their acoustic anchor; re-applying it on top of
+     * `[103, ref_patches, 104]` causes double-application buzz and timbre drift.
+     */
+    internal fun effectiveDeliveryPrompt(entry: StylePresetEntry): String? {
+        if (entry.sourceIsDesigned && entry.sourceId.isNotEmpty()) return null
+        return sanitizeControlPrompt(entry.controlPrompt).takeIf { it.isNotEmpty() }
+    }
+
+    /**
+     * Resolve a preset ID to its sanitized semantic control prompt, or `null` for neutral/unknown
+     * or a saved Voice-Designed role whose prompt is already baked into its `.bbvoice` anchor.
      */
     fun resolveControlPromptById(
         context: Context,
@@ -580,20 +593,33 @@ object VoicePreferences {
         builtins: List<StylePresetEntry>,
     ): String? {
         val match = findStylePresetById(context, presetId, builtins) ?: return null
-        return sanitizeControlPrompt(match.controlPrompt).takeIf { it.isNotEmpty() }
+        return effectiveDeliveryPrompt(match)
     }
 
     /**
-     * Resolve the currently selected default style preset to its control prompt (`null` = neutral).
+     * Resolve the currently selected default style preset to its control prompt (`null` = neutral
+     * or saved Voice-Designed role whose prompt is already baked into its `.bbvoice` anchor).
      */
     fun resolveActiveControlPrompt(
         context: Context,
         builtins: List<StylePresetEntry>,
     ): String? = synchronized(stylePrefsLock) {
-        val activeId = getDefaultStylePresetIdLocked(context)
-        val match = listAllStylePresetsLocked(context, builtins).firstOrNull { it.id == activeId }
-            ?: return@synchronized null
-        sanitizeControlPrompt(match.controlPrompt).takeIf { it.isNotEmpty() }
+        resolveActiveControlPrompt(prefs(context), builtins)
+    }
+
+    internal fun resolveActiveControlPrompt(
+        sharedPrefs: android.content.SharedPreferences,
+        builtins: List<StylePresetEntry>,
+    ): String? {
+        val activeId = sharedPrefs.getString(KEY_DEFAULT_STYLE_PRESET_ID, DEFAULT_STYLE_PRESET_ID)
+            ?.takeIf { it.isNotBlank() }
+            ?: DEFAULT_STYLE_PRESET_ID
+        val builtinIds = builtins.mapTo(HashSet()) { it.id }
+        val customs = parseCustomStylePresetsJson(
+            sharedPrefs.getString(KEY_CUSTOM_STYLE_PRESETS_JSON, null),
+        ).filterNot { it.id in builtinIds }
+        val match = (builtins + customs).firstOrNull { it.id == activeId } ?: return null
+        return effectiveDeliveryPrompt(match)
     }
 
     fun hasOpenedSetup(context: Context): Boolean =

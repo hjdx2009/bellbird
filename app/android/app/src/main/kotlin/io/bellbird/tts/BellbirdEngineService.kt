@@ -274,7 +274,9 @@ class BellbirdEngineService : Service() {
                 return null
             }
 
-            val presetPrompts = listStylePresetsSafe().associate { it.id to it.controlPrompt }
+            val presetPrompts = listStylePresetsSafe().associate {
+                it.id to (VoicePreferences.effectiveDeliveryPrompt(it) ?: "")
+            }
             val validated = when (
                 val res = BatchStreamValidator.validate(
                     raw = rawRequest,

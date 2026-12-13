@@ -1,11 +1,37 @@
 package io.bellbird.tts
 
+import android.content.SharedPreferences
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class VoicePreferencesTest {
+
+    private class InMemorySharedPreferences(
+        private val values: MutableMap<String, Any?> = mutableMapOf(),
+    ) : SharedPreferences {
+        override fun getAll(): MutableMap<String, *> = values.toMutableMap()
+        override fun getString(key: String?, defValue: String?): String? =
+            (values[key] as? String) ?: defValue
+        @Suppress("UNCHECKED_CAST")
+        override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? =
+            (values[key] as? MutableSet<String>) ?: defValues
+        override fun getInt(key: String?, defValue: Int): Int = (values[key] as? Int) ?: defValue
+        override fun getLong(key: String?, defValue: Long): Long = (values[key] as? Long) ?: defValue
+        override fun getFloat(key: String?, defValue: Float): Float = (values[key] as? Float) ?: defValue
+        override fun getBoolean(key: String?, defValue: Boolean): Boolean =
+            (values[key] as? Boolean) ?: defValue
+        override fun contains(key: String?): Boolean = values.containsKey(key)
+        override fun edit(): SharedPreferences.Editor = throw UnsupportedOperationException()
+        override fun registerOnSharedPreferenceChangeListener(
+            listener: SharedPreferences.OnSharedPreferenceChangeListener?,
+        ) {}
+        override fun unregisterOnSharedPreferenceChangeListener(
+            listener: SharedPreferences.OnSharedPreferenceChangeListener?,
+        ) {}
+    }
 
     @Test
     fun customStylePresetsJson_roundTripsSourceIsDesignedAndHandlesBackwardCompat() {
@@ -83,5 +109,111 @@ class VoicePreferencesTest {
 
         assertTrue(VoicePreferences.parseCustomStylePresetsJson("not json").isEmpty())
         assertTrue(VoicePreferences.parseCustomStylePresetsJson("[]").isEmpty())
+    }
+
+    @Test
+    fun resolveActiveControlPrompt_suppressesSavedDesignedRoleAndPreservesBuiltinsAndClones() {
+        val builtins = listOf(
+            StylePresetEntry(
+                id = "natural",
+                displayName = "标准自然",
+                controlPrompt = "",
+                description = "",
+                isCustom = false,
+            ),
+            StylePresetEntry(
+                id = "calm_low",
+                displayName = "沉稳低声",
+                controlPrompt = "沉稳克制，语调低沉舒缓",
+                description = "",
+                isCustom = false,
+            ),
+        )
+        val savedDesigned = StylePresetEntry(
+            id = "custom_designed_role",
+            displayName = "清甜旁白",
+            controlPrompt = "年轻甜美少女，嗓音清脆软萌",
+            description = "",
+            isCustom = true,
+            sourceId = "custom_18f01234_00",
+            sourceIsDesigned = true,
+        )
+        val clonedWithDelivery = StylePresetEntry(
+            id = "custom_cloned_role",
+            displayName = "克隆主播",
+            controlPrompt = " (语速偏快，自然流畅) ",
+            description = "",
+            isCustom = true,
+            sourceId = "custom_18f05678_01",
+            sourceIsDesigned = false,
+        )
+        val unanchoredTextRole = StylePresetEntry(
+            id = "custom_text_only",
+            displayName = "无锚点角色",
+            controlPrompt = "温柔舒缓，娓娓道来",
+            description = "",
+            isCustom = true,
+            sourceId = "",
+            sourceIsDesigned = true, // Empty sourceId normalizes to false
+        )
+        val customJson = VoicePreferences.serializeCustomStylePresetsJson(
+            listOf(savedDesigned, clonedWithDelivery, unanchoredTextRole),
+        )
+
+        // 1. Saved Voice-Designed role (sourceIsDesigned=true && sourceId non-empty) -> MUST return null
+        //    so its baked-in design prompt is NEVER double-applied.
+        val designedPrefs = InMemorySharedPreferences(
+            mutableMapOf(
+                "default_style_preset_id" to "custom_designed_role",
+                "custom_style_presets_json" to customJson,
+            ),
+        )
+        assertNull(VoicePreferences.resolveActiveControlPrompt(designedPrefs, builtins))
+        assertNull(VoicePreferences.effectiveDeliveryPrompt(savedDesigned))
+
+        // 2. Built-in preset -> returns sanitized controlPrompt cleanly.
+        val builtinPrefs = InMemorySharedPreferences(
+            mutableMapOf(
+                "default_style_preset_id" to "calm_low",
+                "custom_style_presets_json" to customJson,
+            ),
+        )
+        assertEquals(
+            "沉稳克制，语调低沉舒缓",
+            VoicePreferences.resolveActiveControlPrompt(builtinPrefs, builtins),
+        )
+
+        // 3. Built-in neutral ("natural") -> null.
+        val naturalPrefs = InMemorySharedPreferences(
+            mutableMapOf(
+                "default_style_preset_id" to "natural",
+                "custom_style_presets_json" to customJson,
+            ),
+        )
+        assertNull(VoicePreferences.resolveActiveControlPrompt(naturalPrefs, builtins))
+
+        // 4. Cloned reference role (sourceIsDesigned=false) -> preserves sanitized delivery prompt.
+        val clonedPrefs = InMemorySharedPreferences(
+            mutableMapOf(
+                "default_style_preset_id" to "custom_cloned_role",
+                "custom_style_presets_json" to customJson,
+            ),
+        )
+        assertEquals(
+            "语速偏快，自然流畅",
+            VoicePreferences.resolveActiveControlPrompt(clonedPrefs, builtins),
+        )
+
+        // 5. Text-only role without saved sourceId -> still resolves sanitized prompt.
+        val unanchoredPrefs = InMemorySharedPreferences(
+            mutableMapOf(
+                "default_style_preset_id" to "custom_text_only",
+                "custom_style_presets_json" to customJson,
+            ),
+        )
+        assertEquals(
+            "温柔舒缓，娓娓道来",
+            VoicePreferences.resolveActiveControlPrompt(unanchoredPrefs, builtins),
+        )
     }
 }

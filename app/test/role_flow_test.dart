@@ -253,6 +253,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(bridge.lastPreviewVoiceId, 'voxcpm_default');
       expect(bridge.lastPrompt, '语气温柔，速度慢一些');
+      expect(bridge.lastVoiceDesign, isTrue);
       expect(bridge.lastPreviewRate, 1.0);
       expect(roles.active, 'night0');
       await tester.tapAt(tester.getCenter(wave) + const Offset(90, 0));
@@ -391,7 +392,7 @@ void main() {
     'Attaching a reference clip switches blank-state guide to cloned-voice style guidance',
     (tester) async {
       final roles = FakeRoles();
-      await open(tester, roles, narrow: true);
+      final bridge = await open(tester, roles, narrow: true);
       await tap(tester, 'create_role');
       expect(find.textContaining('性别年龄 · 音色质感'), findsOneWidget);
 
@@ -415,6 +416,15 @@ void main() {
       );
       expect(field.controller?.text, cloneChip);
       expect(find.byKey(const Key('role_prompt_guide')), findsNothing);
+
+      // Previewing a cloned reference role keeps delivery prompt with voiceDesign=false.
+      final wave = find.byKey(const Key('role_wave'));
+      await tester.ensureVisible(wave);
+      await tester.tap(wave);
+      await tester.pumpAndSettle();
+      expect(bridge.lastPreviewVoiceId, 'clone123');
+      expect(bridge.lastPrompt, cloneChip);
+      expect(bridge.lastVoiceDesign, isFalse);
       expect(tester.takeException(), isNull);
     },
   );
@@ -439,6 +449,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(bridge.lastPreviewVoiceId, 'voxcpm_default');
       expect(bridge.lastPrompt, '年轻甜美少女，嗓音清脆软萌');
+      expect(bridge.lastVoiceDesign, isTrue);
 
       await tap(tester, 'role_save');
       expect(roles.designedCalls, [('年轻甜美少女，嗓音清脆软萌', '清甜旁白')]);
@@ -466,12 +477,14 @@ void main() {
       expect(find.byKey(const Key('role_import')), findsOneWidget);
       expect(find.byKey(const Key('role_attachment')), findsNothing);
 
-      // Preview before changing prompt uses the exact locked designed anchor.
+      // Preview before changing prompt uses the exact locked designed anchor with ZERO double-application.
       final wave = find.byKey(const Key('role_wave'));
       await tester.ensureVisible(wave);
       await tester.tap(wave);
       await tester.pumpAndSettle();
       expect(bridge.lastPreviewVoiceId, 'custom_anchor_42');
+      expect(bridge.lastPrompt, '');
+      expect(bridge.lastVoiceDesign, isFalse);
 
       // Rename only -> must reuse existing source without calling design().
       await tester.enterText(find.byKey(const Key('role_name')), '深夜电台');
@@ -510,6 +523,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(bridge.lastPreviewVoiceId, 'voxcpm_default');
       expect(bridge.lastPrompt, '沉稳中年男声，低沉磁性');
+      expect(bridge.lastVoiceDesign, isTrue);
 
       await tap(tester, 'role_save');
       expect(roles.designedCalls, [('沉稳中年男声，低沉磁性', '夜航')]);
@@ -567,6 +581,75 @@ void main() {
       expect(roles.items.last['sourceId'], '');
       expect(roles.items.last['sourceIsDesigned'], isFalse);
       expect(roles.active, 'role1');
+    },
+  );
+
+  testWidgets(
+    'Home preview uses voiceDesign=false for built-in presets, suppresses double-apply on saved designed roles, and preserves delivery prompt on cloned roles',
+    (tester) async {
+      final roles = FakeRoles();
+      roles.items.addAll([
+        {
+          'id': 'designed_home',
+          'displayName': '清甜旁白',
+          'controlPrompt': '年轻甜美少女，嗓音清脆软萌',
+          'sourceId': 'custom_designed_42',
+          'sourceIsDesigned': true,
+          'isCustom': true,
+        },
+        {
+          'id': 'cloned_home',
+          'displayName': '克隆主播',
+          'controlPrompt': '语速偏快，自然流畅',
+          'sourceId': 'custom_clone_77',
+          'sourceIsDesigned': false,
+          'isCustom': true,
+        },
+      ]);
+      roles.active = 'calm_low';
+      final bridge = FakeVoicePlatformBridge(systemDefaultTts: true);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: BraunVoiceHome(bridge: bridge, roleApi: roles),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 1. Built-in preset on Home: passes baseSpeaker + delivery prompt, voiceDesign=false.
+      await tester.tap(find.byKey(const Key('play_pause_btn')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(bridge.lastPreviewVoiceId, 'voxcpm_default');
+      expect(bridge.lastPrompt, '沉稳克制，语调低沉舒缓');
+      expect(bridge.lastVoiceDesign, isFalse);
+
+      // Pause before opening picker so the play animation settles cleanly.
+      await tester.tap(find.byKey(const Key('play_pause_btn')));
+      await tester.pumpAndSettle();
+
+      // 2. Saved designed role on Home: passes custom anchor + empty prompt (NO double-application), voiceDesign=false.
+      await tap(tester, 'voice_title_picker_trigger');
+      await tester.ensureVisible(find.text('清甜旁白'));
+      await tester.tap(find.text('清甜旁白'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(bridge.lastPreviewVoiceId, 'custom_designed_42');
+      expect(bridge.lastPrompt, '');
+      expect(bridge.lastVoiceDesign, isFalse);
+
+      // 3. Cloned reference role on Home: passes custom anchor + delivery prompt, voiceDesign=false.
+      await tester.ensureVisible(find.text('克隆主播'));
+      await tester.tap(find.text('克隆主播'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(bridge.lastPreviewVoiceId, 'custom_clone_77');
+      expect(bridge.lastPrompt, '语速偏快，自然流畅');
+      expect(bridge.lastVoiceDesign, isFalse);
+
+      // Pause cleanly before teardown (tapping the active row in the sheet stops playback).
+      await tester.tap(find.text('克隆主播').last);
+      await tester.pumpAndSettle();
     },
   );
 }

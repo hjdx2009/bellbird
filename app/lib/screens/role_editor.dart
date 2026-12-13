@@ -195,6 +195,8 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
       _error = null;
     });
     try {
+      final isUnsavedDesign =
+          !_hasReferenceMedia && !_hasMatchingDesignedAnchor;
       await widget.bridge.startPreview(
         requestId: id,
         voiceId: _hasReferenceMedia || _hasMatchingDesignedAnchor
@@ -202,7 +204,8 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
             : VoiceStyle.baseSpeaker,
         text: _sentence,
         speechRate: 1,
-        controlPrompt: _description,
+        controlPrompt: _hasMatchingDesignedAnchor ? '' : _description,
+        voiceDesign: isUnsavedDesign && _description.isNotEmpty,
       );
     } on Exception {
       if (mounted && _request == id) {

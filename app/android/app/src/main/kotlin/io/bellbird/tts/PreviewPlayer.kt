@@ -43,6 +43,7 @@ class PreviewPlayer(
         startProgress: Double = 0.0,
         requestId: Long = 0L,
         controlPromptOverride: String? = null,
+        voiceDesign: Boolean = false,
     ) {
         stop(emitIdle = false)
         val myGen = generation.incrementAndGet()
@@ -128,10 +129,11 @@ class PreviewPlayer(
                             EngineBridge.listBuiltinStylePresets(),
                         )
                     }
-                    val intentMode = if (isExplicitOverride) {
-                        EngineBridge.INTENT_MANUAL_OVERRIDE
-                    } else {
-                        EngineBridge.INTENT_FOLLOW_SETTINGS
+                    val intentMode = when {
+                        voiceDesign && effectivePrompt != null ->
+                            EngineBridge.INTENT_VOICE_DESIGN_PREVIEW
+                        isExplicitOverride -> EngineBridge.INTENT_MANUAL_OVERRIDE
+                        else -> EngineBridge.INTENT_FOLLOW_SETTINGS
                     }
                     EngineBridge.nativeSynthesizeStreamWithIntent(
                         sliceText,

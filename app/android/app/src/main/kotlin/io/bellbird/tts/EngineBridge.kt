@@ -458,6 +458,7 @@ object EngineBridge {
 
     const val INTENT_MANUAL_OVERRIDE = 0
     const val INTENT_FOLLOW_SETTINGS = 1
+    const val INTENT_VOICE_DESIGN_PREVIEW = 2
 
     @JvmStatic
     external fun nativeSynthesizeStreamWithControl(

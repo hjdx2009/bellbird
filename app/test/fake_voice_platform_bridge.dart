@@ -35,6 +35,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
 
   String? lastPreviewVoiceId;
   String? lastPrompt;
+  bool lastVoiceDesign = false;
   String? lastPreviewText;
   double? lastPreviewRate;
   double lastStart = 0;
@@ -107,6 +108,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   Future<void> startPreview({
     required int requestId,
     String? controlPrompt,
+    bool voiceDesign = false,
     required String voiceId,
     required String text,
     required double speechRate,
@@ -115,6 +117,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
     lastStart = startProgress;
     lastPreviewVoiceId = voiceId;
     lastPrompt = controlPrompt;
+    lastVoiceDesign = voiceDesign;
     lastPreviewText = text;
     lastPreviewRate = speechRate;
     starts++;

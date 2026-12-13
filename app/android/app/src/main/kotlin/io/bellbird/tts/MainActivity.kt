@@ -229,6 +229,7 @@ class MainActivity : FlutterActivity() {
                         val requestId = call.argument<Number>("requestId")?.toLong() ?: 0L
                         val explicitPrompt = call.argument<String>("controlPrompt")
                         val presetId = call.argument<String>("stylePresetId")?.trim()
+                        val voiceDesign = call.argument<Boolean>("voiceDesign") == true
                         if (explicitPrompt != null || presetId.isNullOrEmpty()) {
                             previewPlayer.start(
                                 voiceId = voiceId,
@@ -237,6 +238,7 @@ class MainActivity : FlutterActivity() {
                                 startProgress = startProgress,
                                 requestId = requestId,
                                 controlPromptOverride = explicitPrompt,
+                                voiceDesign = voiceDesign,
                             )
                             result.success(null)
                         } else {
@@ -254,7 +256,9 @@ class MainActivity : FlutterActivity() {
                                     speechRate = rate,
                                     startProgress = startProgress,
                                     requestId = requestId,
-                                    controlPromptOverride = match.controlPrompt,
+                                    controlPromptOverride =
+                                        VoicePreferences.effectiveDeliveryPrompt(match) ?: "",
+                                    voiceDesign = false,
                                 )
                                 result.success(null)
                             }

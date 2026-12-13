@@ -873,15 +873,19 @@ static jlong synthesize_stream_impl(
     VoiceStreamHandle* handle = NULL;
     VoiceStatus status;
     if (use_control_entry == 2) {
-        status = bellbird_synthesize_stream_with_intent(
-            text,
-            voice_id,
-            (float)speech_rate,
-            (uint8_t)(intent_mode == 1 ? 1 : 0),
-            control_prompt,
-            (const VoiceCancelToken*)(uintptr_t)cancel_token_ptr,
-            &handle
-        );
+        if (intent_mode < 0 || intent_mode > 255) {
+            status = VOICE_ERR_INVALID_ARG;
+        } else {
+            status = bellbird_synthesize_stream_with_intent(
+                text,
+                voice_id,
+                (float)speech_rate,
+                (uint8_t)intent_mode,
+                control_prompt,
+                (const VoiceCancelToken*)(uintptr_t)cancel_token_ptr,
+                &handle
+            );
+        }
     } else if (use_control_entry == 1) {
         status = bellbird_synthesize_stream_with_control(
             text,
