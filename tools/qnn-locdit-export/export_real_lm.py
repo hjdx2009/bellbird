@@ -329,6 +329,9 @@ def export_lm_shard_w4a16(
     cfg: dict,
     out_path: str,
     seq_len: int = 1,
+    down_bits: int = 8,
+    v_bits: int = 8,
+    w8_down_layers: Set[int] | None = None,
 ) -> None:
     """Export a static-KV-cache opset-21 IR-10 W4/W8A16 per-channel ONNX shard (seq_len=1 decode or seq_len=16 prefill).
     Weight initializer names are 100% identical across seq_len values to enable QNN HTP weight sharing!"""
@@ -503,7 +506,7 @@ def export_lm_shard_w4a16(
 
         q = qlinear_pc(hn, f"{p}.self_attn.q_proj.weight", f"l{l}.q", f"l{l}_q", bits=4)
         k = qlinear_pc(hn, f"{p}.self_attn.k_proj.weight", f"l{l}.k", f"l{l}_k", bits=4)
-        v = qlinear_pc(hn, f"{p}.self_attn.v_proj.weight", f"l{l}.v", f"l{l}_v", bits=8)
+        v = qlinear_pc(hn, f"{p}.self_attn.v_proj.weight", f"l{l}.v", f"l{l}_v", bits=v_bits)
 
         nodes.append(helper.make_node("Reshape", [q, shape_q_4d], [f"l{l}_q4"]))
         nodes.append(helper.make_node("Transpose", [f"l{l}_q4"], [f"l{l}_qt"], perm=[0, 2, 1, 3]))
@@ -597,7 +600,8 @@ def export_lm_shard_w4a16(
                 cur = qdq_u16(cur, "", f"l{l}_r2q", fixed_range=(min(lo, 0.0) * ws * 1.08, max(hi, 0.0) * ws * 1.08))
         else:
             ffm_dq = qdq_u16(f"l{l}_ffm", f"l{l}.ffm", f"l{l}_ffmq")
-            d = qlinear_pc(ffm_dq, f"{p}.mlp.down_proj.weight", f"l{l}.down", f"l{l}_d", bits=8)
+            d_bits = 8 if (w8_down_layers is not None and l in w8_down_layers) else down_bits
+            d = qlinear_pc(ffm_dq, f"{p}.mlp.down_proj.weight", f"l{l}.down", f"l{l}_d", bits=d_bits)
             nodes.append(helper.make_node("Add", [r1_dq, d], [f"l{l}_r2"]))
             cur = qdq_u16(f"l{l}_r2", f"l{l}.r2", f"l{l}_r2q")
 
@@ -750,12 +754,21 @@ def main():
     ap.add_argument("--only", choices=["all", "p0", "p1", "res", "verify"], default="all")
     ap.add_argument("--seq-len", type=int, default=1)
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--out-dir", default="/tmp/mi15-lm-exp/onnx")
+    ap.add_argument("--calib-npz", default="/tmp/cache-exp-a-onnx/calib.npz")
+    ap.add_argument("--cache-path", default="/tmp/cache-exp-a-onnx/_lm_calib_cache.npz")
+    ap.add_argument("--down-bits", type=int, choices=[4, 8], default=8)
+    ap.add_argument("--v-bits", type=int, choices=[4, 8], default=8)
+    ap.add_argument("--w8-base-down", default="", help="Comma-separated base_lm layers kept in W8 down_proj")
+    ap.add_argument("--w8-res-down", default="", help="Comma-separated res_lm layers kept in W8 down_proj")
     args = ap.parse_args()
 
     hf_dir = "/tmp/voxcpm2-hf"
-    out_dir = "/tmp/mi15-lm-exp/onnx"
-    calib_npz = "/tmp/mi15-w4-real/_calib_v2_cache.npz"
+    out_dir = args.out_dir
+    calib_npz = args.calib_npz
     sf_path = os.path.join(hf_dir, "model.safetensors")
+    w8_base = {int(x) for x in args.w8_base_down.split(",") if x.strip()}
+    w8_res = {int(x) for x in args.w8_res_down.split(",") if x.strip()}
 
     with open(os.path.join(hf_dir, "config.json")) as f:
         cfg = json.load(f)
@@ -775,7 +788,7 @@ def main():
     ]
     eval_prompt = "清晨的阳光穿过树叶洒在湖面上，远处的山峦被薄雾轻轻笼罩。"
 
-    cache_path = "/tmp/mi15-lm-exp/_lm_calib_cache.npz"
+    cache_path = args.cache_path
     if os.path.exists(cache_path):
         base_trace, res_trace, eval_steps = load_lm_calib_cache(cache_path)
     else:
@@ -807,6 +820,7 @@ def main():
         export_lm_shard_w4a16(
             sd_lazy, base_trace, "base_lm", 0, 14, has_rope=True, apply_final_norm=False,
             fp16_down_layers={2}, cfg=cfg, out_path=p0_path, seq_len=args.seq_len,
+            down_bits=args.down_bits, v_bits=args.v_bits, w8_down_layers=w8_base,
         )
         gc.collect()
         print(f"[mem] peak RSS after p0(s={args.seq_len}): {rss_mb():.1f} MiB", flush=True)
@@ -814,6 +828,7 @@ def main():
         export_lm_shard_w4a16(
             sd_lazy, base_trace, "base_lm", 14, 28, has_rope=True, apply_final_norm=True,
             fp16_down_layers={27}, cfg=cfg, out_path=p1_path, seq_len=args.seq_len,
+            down_bits=args.down_bits, v_bits=args.v_bits, w8_down_layers=w8_base,
         )
         gc.collect()
         print(f"[mem] peak RSS after p1(s={args.seq_len}): {rss_mb():.1f} MiB", flush=True)
@@ -821,6 +836,7 @@ def main():
         export_lm_shard_w4a16(
             sd_lazy, res_trace, "residual_lm", 0, 8, has_rope=False, apply_final_norm=True,
             fp16_down_layers=set(), cfg=cfg, out_path=res_path, seq_len=args.seq_len,
+            down_bits=args.down_bits, v_bits=args.v_bits, w8_down_layers=w8_res,
         )
         gc.collect()
         print(f"[mem] peak RSS after res(s={args.seq_len}): {rss_mb():.1f} MiB", flush=True)
