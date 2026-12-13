@@ -1,0 +1,126 @@
+# 配置化打包 Bellbird Android APK 指南
+
+**简体中文** · [English](BUILD_APK.md)
+
+Bellbird 提供统一的**配置驱动打包工具 `scripts/build-apk.py`** 与声明式 TOML 配置（`build/profiles/*.toml`），支持人类开发者和 AI Agent 一条命令完成编译、ABI v3 插件审计、清单绑定、签名、16 KB 校验与推机。
+
+---
+
+## 打包全链路总览
+
+```text
+build/profiles/<profile>.toml   （+ 可选本机 build/local.toml [gitignored] + CLI 覆盖）
+              │
+              ▼  python3 scripts/build-apk.py --profile <id> ...
+  [0] 体检 --doctor             零副作用检查 SDK/NDK/Flutter/JDK、签名、.qtts 指纹/克隆能力、HTP IR、ADB
+  [1] 核心原生引擎              libvoice_engine.so + libvoice_jni.so（16 KB 对齐、冻结 C-ABI）
+  [2] ABI v3 NPU 插件           自动编译 plugins/voice-plugin-qnn/build.sh + voice-cli verify-plugin 审计
+  [3] HTP 身份清单绑定          自动读取 .qtts 指纹 -> 生成 accel_bundle_manifest.json（可选自动降 IR<=10）
+  [4] 原子化临时暂存            暂存 assets/voxcpm2.qtts + assets/accel/qnn/* + jniLibs（finally 必清理）
+  [5] Flutter Release 打包      flutter build apk --release --target-platform android-arm64
+  [6] 硬发布门禁                zipalign -P 16 · apksigner（拒 debug 签名）· aapt2（零 INTERNET）· SHA256
+  [7] 可选 --push               安全推送 APK（及可选 --with-prosody 韵律模型）到手机 /sdcard/Download/
+```
+
+---
+
+## 内置打包配置（`build/profiles/`）
+
+| Profile ID | 目标芯片档位 | 加速策略 | 打包内容 |
+| :--- | :--- | :--- | :--- |
+| `voxcpm2-npu-v79`（**默认**） | 骁龙 8 Elite（`SM8750` / Hexagon `v79`） | Full-NPU 精简（`slim_npu=true`，5 子图全上 NPU） | 精简 `voxcpm2.qtts`（`~490 MiB`，保留克隆，裁 1.41 GiB 冗余 CPU 权重）+ 压缩 `v79` 图 + ABI v3 QNN 插件（约 `1.72 GiB`） |
+| `voxcpm2-npu-v75` | 骁龙 8 Gen 3（`SM8650` / Hexagon `v75`） | Full-NPU 精简（`slim_npu=true`） | 精简 `voxcpm2.qtts` + 压缩 `v75` 图 + ABI v3 QNN 插件 |
+| `voxcpm2-npu-v81` | 骁龙 8 Elite Gen 5（`SM8850` / Hexagon `v81`） | Full-NPU 精简（`slim_npu=true`） | 精简 `voxcpm2.qtts` + 压缩 `v81` 图 + ABI v3 QNN 插件 |
+| `voxcpm2-npu-v69` | 骁龙 8+ Gen 1（`SM8475` / Hexagon `v69`） | Hybrid W8A16（`LocDiT`+`LocEnc`） | 完整 `voxcpm2.qtts`（LM 走 CPU）+ 压缩 `v69` 图 + ABI v3 QNN 插件 |
+| `shell` | 任意 arm64-v8a（UI/壳快速调试） | 无（约 19 MB 轻壳） | 不含模型，从应用外部目录加载 `.qtts` |
+
+> **导演模型（System 1 Prosody）与体积选项**：
+> - 默认 Full-NPU 精简 APK 仅约 **`1.72 GiB`**（`< 2 GiB`），可通过 `--push --with-prosody` 把 `Q8` 导演模型（`616 MiB`）作为伴随文件推送导入；
+> - 如需开箱即用一体化 APK，传 **`--bundle-prosody`** 即可将压缩后的导演模型（`assets/prosody/*.qtts.bin`）直接打入 APK（约 **`2.28 GiB`**），首次启动自动校验释放并启用；
+> - 如需在 Full-NPU 包中保留完整 CPU 回退权重，传 `--no-slim-npu`。
+
+随时查看全部可用配置：
+
+```bash
+python3 scripts/build-apk.py --list-profiles
+```
+
+---
+
+## 人类开发者 3 步上手
+
+### 1. 一次性配置本机路径
+
+复制 [`build/local.toml.example`](../build/local.toml.example) 为 `build/local.toml`（已加入 `.gitignore`，绝不泄露个人目录或设备序列号）：
+
+```bash
+cp build/local.toml.example build/local.toml
+# 在 build/local.toml 中填入本机 Android SDK / NDK / Flutter / JDK / 模型 / HTP 图 / QNN 库路径
+```
+
+如果尚未配置正式签名密钥（`app/android/key.properties`），运行一次：
+
+```bash
+./scripts/gen-release-keystore.sh
+```
+
+### 2. 先跑体检（零副作用，缺什么直接给修复命令）
+
+```bash
+python3 scripts/build-apk.py --profile voxcpm2-npu-v79 --doctor
+```
+
+- 如果旧版 `.ctx.onnx` 头部 `ir_version > 10`（例如 `ir=13`），加 `--auto-cap-ir` 即可只对临时副本降级到 `10`（不改原文件）；
+- 如果本机还没有 ONNX Runtime Android C/C++ 头文件，加 `--fetch-ort-headers` 自动从 Maven Central 拉取对应版本头文件。
+
+### 3. 一条命令完成编译、门禁校验并推送到手机
+
+```bash
+python3 scripts/build-apk.py \
+  --profile voxcpm2-npu-v79 \
+  --version v1.0.0-beta.7 \
+  --build-number 7 \
+  --auto-cap-ir \
+  --push --with-prosody
+```
+
+产物输出在 `dist/release/<version>-<profile>/`：
+- `Bellbird-<version>-<stem>-arm64.apk`（16 KB 对齐、正式签名、零 `INTERNET` 权限）
+- `SHA256SUMS.txt`
+- `build-receipt.json`（含 git commit、`model_fp`、证书 SHA-256、权限列表、打包子图清单与推送路径）
+
+---
+
+## AI Agent 协作模式（结构化零猜测）
+
+直接把下面这段话发给任意编程 AI（**Claude Code、Codex、Cursor、Antigravity** 等）：
+
+```text
+请使用 `scripts/build-apk.py` 为我的手机构建并推送最新版 Bellbird NPU APK：
+1. 先运行 `python3 scripts/build-apk.py --list-profiles --json` 选定匹配的芯片 profile；
+2. 运行 `python3 scripts/build-apk.py --profile <id> --doctor --json` 检查所有依赖，按返回 JSON 里的 `fix` 逐项补齐（写入 gitignored 的 `build/local.toml` 或传命令行参数）；
+3. 待 `--doctor --json` 返回 `"ready": true` 后，执行构建并带 `--push`（如需韵律再加 `--with-prosody`）；
+4. 完成后汇报 `build-receipt.json` 中的版本、SHA-256、签名与推送路径。
+```
+
+### 工具内置的安全防呆机制
+
+- **强制工作区洁净**：所有临时暂存的 `.qtts`、`assets/accel/` 与加速库 `.so` 都在 `finally:` 中无条件清理，构建中断也不会弄脏 git。
+- **拒绝覆盖已有资产**：若 `app/android/app/src/main/assets/` 下已存在手动放置的 `.qtts` 或 `accel/`，工具直接报错拒绝覆盖。
+- **多设备绝不盲推**：检测到 2 台及以上在线 ADB 设备时拒绝自动猜测，必须通过 `--device <serial>` 或 `build/local.toml` 显式指定目标手机。
+- **防降级保护**：推机前自动查询目标手机当前已安装的 `io.bellbird.tts` `versionCode`，低于现有版本时提前报错拦截（除非显式 `--allow-downgrade`）。
+- **硬发布门禁**：强制验证 `zipalign -c -P 16 4`、拒绝 `CN=Android Debug`（除非 `--allow-debug-sign`）、强制校验无 `android.permission.INTERNET` 权限。
+
+---
+
+## 自定义 Profile 配置
+
+复制 `build/profiles/` 下任意模板（如 `voxcpm2-npu-v79.toml`），按需修改 `[profile]`、`[model]`、`[accel]` 后即可直接运行：
+
+```bash
+python3 scripts/build-apk.py --config path/to/my-profile.toml --plan
+python3 scripts/build-apk.py --config path/to/my-profile.toml --doctor
+python3 scripts/build-apk.py --config path/to/my-profile.toml
+```
+
+参数优先级：**命令行参数** > **`build/local.toml`** > **Profile TOML**。

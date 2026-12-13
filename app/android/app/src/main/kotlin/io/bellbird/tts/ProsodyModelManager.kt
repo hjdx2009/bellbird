@@ -231,7 +231,108 @@ object ProsodyModelManager {
         }
     }
 
+    private fun bundledProsodyInstallStamp(context: Context): String {
+        return try {
+            val pi = context.packageManager.getPackageInfo(context.packageName, 0)
+            val versionCode = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                pi.longVersionCode
+            } else {
+                @Suppress("DEPRECATION")
+                pi.versionCode.toLong()
+            }
+            "${versionCode}_${pi.lastUpdateTime}"
+        } catch (_: Throwable) {
+            "unknown"
+        }
+    }
+
+    /**
+     * One-time per-install seeding of an optional bundled director model under `assets/prosody/`.
+     * Uses the exact same streaming copy + native SHA-256/schema validator + atomic rename path as
+     * SAF user import, and respects any prior explicit user configuration (including OFF/delete).
+     */
+    private fun seedBundledProsodyAssetLocked(context: Context, capturedVersion: Long) {
+        val bundledName = try {
+            context.assets.list("prosody")
+                ?.sorted()
+                ?.firstOrNull { it.endsWith(".qtts.bin") || it.endsWith(".qtts") }
+        } catch (_: Throwable) {
+            null
+        } ?: return
+
+        val stamp = "${bundledProsodyInstallStamp(context)}:$bundledName"
+        if (VoicePreferences.getBundledProsodySeededStamp(context) == stamp) {
+            return
+        }
+
+        val dir = internalModelsDir(context)
+        if (dir.usableSpace < MIN_FREE_SPACE_BYTES) {
+            Log.w(TAG, "Insufficient storage to unpack bundled prosody model $bundledName")
+            return
+        }
+
+        val tmpFile = File(dir, ".tmp_bundled_${UUID.randomUUID()}.qtts")
+        try {
+            var totalBytes = 0L
+            context.assets.open("prosody/$bundledName").use { src ->
+                FileOutputStream(tmpFile).use { dst ->
+                    val buf = ByteArray(256 * 1024)
+                    while (true) {
+                        val n = src.read(buf)
+                        if (n <= 0) break
+                        totalBytes += n
+                        if (totalBytes > MAX_IMPORT_BYTES) {
+                            tmpFile.delete()
+                            Log.w(TAG, "Bundled prosody model $bundledName exceeds MAX_IMPORT_BYTES")
+                            return
+                        }
+                        dst.write(buf, 0, n)
+                    }
+                    dst.fd.sync()
+                }
+            }
+
+            val valRaw = EngineBridge.nativeProsodyValidateFileJson(tmpFile.absolutePath)
+            val valObj = JSONObject(valRaw)
+            if (!valObj.optBoolean("ok", false)) {
+                tmpFile.delete()
+                Log.w(TAG, "Bundled prosody model $bundledName failed validation: ${valObj.optString("error")}")
+                return
+            }
+            val modelObj = valObj.getJSONObject("model")
+            val fpHex = modelObj.optString("fingerprint", "").filter { it.isLetterOrDigit() }.take(32)
+                .ifEmpty { UUID.randomUUID().toString().replace("-", "") }
+            val destFile = File(dir, "prosody_${fpHex}.qtts")
+            if (destFile.exists()) {
+                tmpFile.delete()
+            } else if (!tmpFile.renameTo(destFile)) {
+                tmpFile.delete()
+                Log.w(TAG, "Failed to publish bundled prosody model $bundledName")
+                return
+            }
+
+            val finalPath = resolveTrustedInternalModelPath(context, destFile.path) ?: return
+            VoicePreferences.setBundledProsodySeededStamp(context, stamp)
+            if (!VoicePreferences.hasExplicitProsodyConfig(context) && configVersion.get() == capturedVersion) {
+                VoicePreferences.setProsodySettings(
+                    context,
+                    VoicePreferences.PROSODY_MODE_AUTO_MODEL,
+                    VoicePreferences.PROSODY_INTENSITY_STANDARD,
+                    finalPath,
+                )
+            }
+            Log.i(TAG, "Seeded bundled prosody director $bundledName -> $finalPath")
+        } catch (t: Throwable) {
+            tmpFile.delete()
+            Log.w(TAG, "Failed to seed bundled prosody model $bundledName: ${t.message}")
+        }
+    }
+
     private fun syncFromPreferencesLocked(context: Context, capturedVersion: Long): Map<String, Any?> {
+        if (configVersion.get() != capturedVersion) {
+            return buildStatusPayload(context)
+        }
+        seedBundledProsodyAssetLocked(context, capturedVersion)
         if (configVersion.get() != capturedVersion) {
             return buildStatusPayload(context)
         }

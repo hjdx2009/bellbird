@@ -11,6 +11,7 @@
 | 排查听书卡顿 | [常驻运行时与真机诊断](RESIDENT_RUNTIME.md) · [播放评测](BENCHMARK_DESIGN.md) | 分别检查离线音频、模拟消费、真实阅读器回调和播放日志 |
 | 复核数据 | [M9/M10 对照](M10_EVALUATION.md) · [逐轮数据](benchmarks/m10-mi15.csv) · [七阶段样本](benchmarks/m10-stage-smoke.json) | 固定模型、语料、倍率、缓存与唤醒状态，记录实际每批句数 |
 | 生成模型包 | [打包器](../tools/qtts-packer/README.md) · [容器格式](QTTS_FORMAT.md) · [VoxCPM 笔记](VOXCPM15_NOTES.md) | 先用合成夹具验证打包、映射与重排，再测真实权重 |
+| 打包与推机 APK（默认 Full-NPU 精简） | [APK 打包指南 (中文)](BUILD_APK.zh-CN.md) · [Build Guide (EN)](BUILD_APK.md) · [`scripts/build-apk.py`](../scripts/build-apk.py) · [`build/profiles/`](../build/profiles/) | 默认走 Full-NPU 精简包（`slim_npu=true`），支持 `--bundle-prosody` 内嵌导演或 `--with-prosody` 伴随推送 |
 | 接入 Android | [应用说明](../app/README.md) · [C 头文件](../crates/voice-contract/include/voice_engine.h) | 检查 ABI 符号、16 KB 对齐和停止/释放交错 |
 | 手机硬件探测与 NPU 适配 | [AI 领航手册（有手就行）](AI_ONBOARDING.zh-CN.md) · [AI Playbook (EN)](AI_ONBOARDING.md) · [NPU 贡献指南](CONTRIBUTING_NPU.zh-CN.md) | 跑 `Bellbird-Detect.apk` 或 `gen_soc_arches_header.py --check`、`voice-cli verify-plugin` |
 | 查阅设计目标 | [初始规格](SPEC.md) | 以当前源码与实测记录核对目标完成度 |

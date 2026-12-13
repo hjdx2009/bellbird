@@ -14,3 +14,4 @@ dist/
 *.jks
 *.keystore
 key.properties
+build/local.toml

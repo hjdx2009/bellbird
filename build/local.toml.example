@@ -1,0 +1,32 @@
+# Copy this file to `build/local.toml` (gitignored) to save your local toolchains,
+# model paths, HTP graph directories, and preferred ADB device serial once.
+#
+# CLI flags always override `build/local.toml`, which overrides `build/profiles/<id>.toml`.
+
+[toolchains]
+android_sdk = "/path/to/android-sdk"
+android_ndk = "/opt/android-ndk-r29"
+flutter_bin = "/path/to/flutter/bin"
+java_home = "/path/to/jdk-17"
+cargo_target_dir = "/tmp/bellbird-android-target"
+cargo_build_jobs = 2
+# Optional: pre-extracted ONNX Runtime Android C/C++ headers (`onnxruntime_cxx_api.h`).
+# If omitted, `build-apk.py --fetch-ort-headers` can download them from Maven Central.
+ort_headers_dir = ""
+# Optional: Python interpreter with `onnx` installed (only needed if `--auto-cap-ir` is used).
+python_onnx = ""
+
+[paths]
+# Global fallback paths shared across profiles
+qtts = "target/models/voxcpm2_with_enc.qtts"
+prosody_qtts = "target/models/qwen3_0.6b_prosody_q8_prod.qtts"
+
+# Per-profile overrides (key matches `[profile].id`)
+[paths.by_profile.voxcpm2-npu-v79]
+qtts = "/path/to/voxcpm2_with_enc.qtts"
+graph_dirs = ["/path/to/v79-lm-ctx", "/path/to/v79-loc-ctx"]
+runtime_libs_dir = "/path/to/qnn-2.48-v79-libs"
+
+[device]
+# Optional default ADB serial for `--push` (never auto-guesses when multiple devices are attached)
+adb_serial = ""

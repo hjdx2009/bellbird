@@ -1,0 +1,56 @@
+# Bellbird APK Build Profile — Snapdragon 8 Gen 3 (SM8650 / Hexagon v75) Full-NPU 2.0B
+schema_version = 1
+
+[profile]
+id = "voxcpm2-npu-v75"
+name = "VoxCPM2 2.0B Full-NPU (Hexagon v75 · Snapdragon 8 Gen 3)"
+description = "Full 5-subgraph Hexagon v75 W4A16 NPU offload with zero-shot voice cloning."
+version_suffix = "voxcpm2-fullnpu-v75"
+artifact_stem = "VoxCPM2-FullNPU-v75"
+default_version = "v1.0.0-beta.7"
+default_build_number = 7
+
+[native]
+voice_backend = "kleidiai-backend"
+android_api = 31
+
+[model]
+qtts = "target/models/voxcpm2_with_enc.qtts"
+asset_name = "voxcpm2.qtts"
+require_voice_cloning = true
+slim_npu = true
+
+[accel]
+backend = "qnn"
+target_tag = "qnn:v75"
+hexagon_arch = "v75"
+graph_dirs = ["target/htp/v75"]
+subgraphs = [
+    "voxcpm2.base_lm.p0",
+    "voxcpm2.base_lm.p1",
+    "voxcpm2.res_lm",
+    "voxcpm2.locdit.b1",
+    "voxcpm2.locenc.b1",
+]
+runtime_libs_dir = "target/qnn-runtime/v75"
+required_runtime_libs = [
+    "libonnxruntime.so",
+    "libQnnHtp.so",
+    "libQnnHtpV75Skel.so",
+    "libQnnHtpV75Stub.so",
+    "libQnnSystem.so",
+]
+plugin_mode = "auto"
+ort_aar_version = "1.29.0"
+opt_mode = "3"
+max_ir_version = 10
+
+[signing]
+require_release_keystore = true
+
+[audit]
+require_16kb_align = true
+forbid_permissions = ["android.permission.INTERNET"]
+
+[companion]
+prosody_qtts = "target/models/qwen3_0.6b_prosody_q8_prod.qtts"
