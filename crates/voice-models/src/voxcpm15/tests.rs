@@ -1,4 +1,5 @@
 use super::*;
+use crate::nn::FloatWeightView;
 use voice_hal::quant::QuantDType;
 
 #[test]

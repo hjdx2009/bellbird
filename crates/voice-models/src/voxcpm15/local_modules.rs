@@ -1,0 +1,665 @@
+//! VoxCPM local acoustic submodules: FSQ, Stop Predictor, LocEnc, and LocDiT Euler CFM.
+
+use std::f32::consts::PI;
+
+use voice_contract::{CancelToken, TtsError};
+use voice_hal::{ClusterRole, ClusterThreadPool, KleidiCpuBackend, RepackCache, StaticArena};
+
+use crate::nn::{LinearWeight, SplitMix64, SPLITMIX64_GAMMA};
+use crate::qtts_format::QttsContainer;
+
+use super::backbone::{BiasedLinear, LongRopeTable, MiniCpmBackbone, MiniCpmScratch};
+use super::VoxCpm15Dims;
+
+// ============================================================================
+// 5. Submodules: FSQ, Stop Predictor, LocEnc, LocDiT + CFG-Zero* Euler CFM
+// ============================================================================
+
+/// Finite Scalar Quantization (`ScalarQuantizationLayer`):
+/// `out_proj(round_ties_even(tanh(in_proj(x)) * scale) / scale)`.
+pub fn fsq_quantize_inplace(vec: &mut [f32], scale: f32) {
+    let inv_scale = 1.0f32 / scale;
+    for v in vec.iter_mut() {
+        let t = v.tanh();
+        *v = (t * scale).round_ties_even() * inv_scale;
+    }
+}
+
+pub(super) struct FsqLayer<'a> {
+    pub(super) in_proj: BiasedLinear<'a>,
+    pub(super) out_proj: BiasedLinear<'a>,
+    pub(super) scale: f32,
+}
+
+impl<'a> FsqLayer<'a> {
+    pub(super) fn load(
+        container: &'a QttsContainer,
+        repack: &'a RepackCache,
+        scale: f32,
+    ) -> Result<Self, TtsError> {
+        Ok(Self {
+            in_proj: BiasedLinear::load(container, repack, "fsq_layer.in_proj")?,
+            out_proj: BiasedLinear::load(container, repack, "fsq_layer.out_proj")?,
+            scale,
+        })
+    }
+
+    pub(super) fn forward_one(
+        &self,
+        backend: &KleidiCpuBackend,
+        pool: &ClusterThreadPool,
+        arena: &StaticArena,
+        input: &[f32],
+        latent_buf: &mut [f32],
+        out: &mut [f32],
+    ) {
+        self.forward_batch(backend, pool, arena, 1, input, latent_buf, out);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn forward_batch(
+        &self,
+        backend: &KleidiCpuBackend,
+        pool: &ClusterThreadPool,
+        arena: &StaticArena,
+        m: usize,
+        input: &[f32],
+        latent_buf: &mut [f32],
+        out: &mut [f32],
+    ) {
+        let ld = self.in_proj.weight.n();
+        let h = self.out_proj.weight.n();
+        self.in_proj
+            .forward(backend, pool, arena, m, input, &mut latent_buf[..m * ld]);
+        fsq_quantize_inplace(&mut latent_buf[..m * ld], self.scale);
+        self.out_proj
+            .forward(backend, pool, arena, m, &latent_buf[..m * ld], &mut out[..m * h]);
+    }
+}
+
+pub(super) struct StopPredictor<'a> {
+    pub(super) stop_proj: BiasedLinear<'a>,
+    pub(super) stop_head: LinearWeight<'a>, // [2, H], no bias
+}
+
+impl<'a> StopPredictor<'a> {
+    pub(super) fn load(container: &'a QttsContainer, repack: &'a RepackCache) -> Result<Self, TtsError> {
+        Ok(Self {
+            stop_proj: BiasedLinear::load(container, repack, "stop_proj")?,
+            stop_head: LinearWeight::load(container, repack, "stop_head.weight")?,
+        })
+    }
+
+    pub(super) fn should_stop(
+        &self,
+        backend: &KleidiCpuBackend,
+        pool: &ClusterThreadPool,
+        arena: &StaticArena,
+        lm_hidden: &[f32],
+        tmp: &mut [f32],
+    ) -> bool {
+        let mut flags = [false; 1];
+        self.should_stop_batch(backend, pool, arena, 1, lm_hidden, tmp, &mut flags);
+        flags[0]
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn should_stop_batch(
+        &self,
+        backend: &KleidiCpuBackend,
+        pool: &ClusterThreadPool,
+        arena: &StaticArena,
+        m: usize,
+        lm_hidden: &[f32],
+        tmp: &mut [f32],
+        out_flags: &mut [bool],
+    ) {
+        let h = self.stop_proj.weight.n();
+        let tmp_slice = &mut tmp[..m * h];
+        self.stop_proj
+            .forward(backend, pool, arena, m, lm_hidden, tmp_slice);
+        for v in tmp_slice.iter_mut() {
+            let x = *v;
+            *v = x / (1.0f32 + (-x).exp());
+        }
+        let mut logits = [0.0f32; 8]; // supports m <= 4
+        debug_assert!(m <= 4 && out_flags.len() >= m);
+        self.stop_head
+            .matmul(backend, pool, arena, m, tmp_slice, &mut logits[..m * 2]);
+        for a in 0..m {
+            out_flags[a] = logits[a * 2 + 1] > logits[a * 2];
+        }
+    }
+}
+
+pub(super) struct VoxCpmLocEnc<'a> {
+    pub(super) special_token: Vec<f32>, // [H]
+    pub(super) in_proj: BiasedLinear<'a>,
+    pub(super) encoder: MiniCpmBackbone<'a>,
+    pub(super) enc_to_lm_proj: BiasedLinear<'a>,
+    pub(super) patch_size: usize,
+    pub(super) feat_dim: usize,
+}
+
+impl<'a> VoxCpmLocEnc<'a> {
+    pub(super) fn load(
+        container: &'a QttsContainer,
+        repack: &'a RepackCache,
+        dims: &VoxCpm15Dims,
+    ) -> Result<Self, TtsError> {
+        let special_token = container.tensor_f32_vec("feat_encoder.special_token")?;
+        if special_token.len() != dims.enc_hidden_size {
+            return Err(TtsError::InvalidModel(format!(
+                "feat_encoder.special_token len {} != {}",
+                special_token.len(),
+                dims.enc_hidden_size
+            )));
+        }
+        Ok(Self {
+            special_token,
+            in_proj: BiasedLinear::load(container, repack, "feat_encoder.in_proj")?,
+            encoder: MiniCpmBackbone::load(
+                container,
+                repack,
+                "feat_encoder.encoder",
+                dims.encoder_layers,
+                dims.enc_hidden_size,
+                dims.enc_intermediate_size,
+                dims.enc_num_heads,
+                dims.num_kv_heads,
+                dims.enc_head_dim,
+                true,
+                dims,
+            )?,
+            enc_to_lm_proj: BiasedLinear::load(container, repack, "enc_to_lm_proj")?,
+            patch_size: dims.patch_size,
+            feat_dim: dims.feat_dim,
+        })
+    }
+
+    /// Encode one patch `[P, D]` -> `curr_embed [H]`. Strict `B = 1` delegation to
+    /// [`encode_patches_batch`].
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn encode_patch(
+        &self,
+        backend: &KleidiCpuBackend,
+        pool: &ClusterThreadPool,
+        arena: &StaticArena,
+        rope: &LongRopeTable,
+        patch: &[f32],
+        seq_buf: &mut [f32],
+        scratch: &mut MiniCpmScratch,
+        out: &mut [f32],
+        cancel: &CancelToken,
+    ) -> Result<(), TtsError> {
+        self.encode_patches_batch(
+            backend,
+            pool,
+            arena,
+            rope,
+            1,
+            patch,
+            seq_buf,
+            &mut [],
+            scratch,
+            out,
+            cancel,
+        )
+    }
+
+    /// Encode `batch_size` patches `[B, P, D]` -> `curr_embeds [B, H_lm]` in one batched
+    /// bidirectional pass (`m = B * (1 + P)`, e.g. `m = 20` for `B = 4`!).
+    /// For `batch_size == 1`, `cls_buf` may be empty (CLS is read directly from `seq_buf[..H]`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn encode_patches_batch(
+        &self,
+        backend: &KleidiCpuBackend,
+        pool: &ClusterThreadPool,
+        arena: &StaticArena,
+        rope: &LongRopeTable,
+        batch_size: usize,
+        patches: &[f32],
+        seq_buf: &mut [f32],
+        cls_buf: &mut [f32],
+        scratch: &mut MiniCpmScratch,
+        out: &mut [f32],
+        cancel: &CancelToken,
+    ) -> Result<(), TtsError> {
+        let h = self.encoder.hidden_size;
+        let lm_h = self.enc_to_lm_proj.weight.n();
+        let p = self.patch_size;
+        let pd = p * self.feat_dim;
+        let seq_len = 1 + p;
+        if batch_size == 0
+            || patches.len() != batch_size * pd
+            || seq_buf.len() < batch_size * seq_len * h
+            || (batch_size > 1 && cls_buf.len() < batch_size * h)
+            || out.len() != batch_size * lm_h
+        {
+            return Err(TtsError::InvalidArgument(
+                "VoxCpmLocEnc::encode_patches_batch shape mismatch".into(),
+            ));
+        }
+        let seq_active = &mut seq_buf[..batch_size * seq_len * h];
+        for b in 0..batch_size {
+            let base = b * seq_len * h;
+            seq_active[base..base + h].copy_from_slice(&self.special_token);
+            self.in_proj.forward(
+                backend,
+                pool,
+                arena,
+                p,
+                &patches[b * pd..(b + 1) * pd],
+                &mut seq_active[base + h..base + seq_len * h],
+            );
+        }
+        self.encoder.forward_bidirectional(
+            backend,
+            pool,
+            arena,
+            rope,
+            seq_active,
+            batch_size,
+            seq_len,
+            scratch,
+            cancel,
+        )?;
+        if batch_size == 1 {
+            self.enc_to_lm_proj
+                .forward(backend, pool, arena, 1, &seq_active[..h], out);
+        } else {
+            let cls_active = &mut cls_buf[..batch_size * h];
+            for b in 0..batch_size {
+                let base = b * seq_len * h;
+                cls_active[b * h..(b + 1) * h].copy_from_slice(&seq_active[base..base + h]);
+            }
+            self.enc_to_lm_proj
+                .forward(backend, pool, arena, batch_size, cls_active, out);
+        }
+        Ok(())
+    }
+}
+
+/// Official `SinusoidalPosEmb(dim=1024, scale=1000.0)` matching `local_dit.py`.
+pub fn sinusoidal_pos_emb(t: f32, dim: usize, scale: f32, out: &mut [f32]) {
+    let half = dim / 2;
+    debug_assert_eq!(out.len(), dim);
+    debug_assert!(dim.is_multiple_of(2) && half >= 2);
+    let step = (10_000.0f64).ln() / ((half - 1) as f64);
+    let st = (scale as f64) * (t as f64);
+    for i in 0..half {
+        let arg = st * (-(i as f64) * step).exp();
+        out[i] = arg.sin() as f32;
+        out[half + i] = arg.cos() as f32;
+    }
+}
+
+/// Official sway time schedule (`sway_sampling_coef = 1.0`):
+/// `u[k] = 1 - k / n`, `t[k] = u[k] + coef * (cos(pi/2 * u[k]) - 1 + u[k])`.
+pub fn cfm_sway_t_span(n_timesteps: usize, sway_coef: f32) -> Vec<f32> {
+    let n = n_timesteps.max(1);
+    (0..=n)
+        .map(|k| {
+            let u = 1.0f32 - (k as f32) / (n as f32);
+            u + sway_coef * ((PI * 0.5 * u).cos() - 1.0 + u)
+        })
+        .collect()
+}
+
+/// Official CFG-Zero* optimized scale `st_star = dot(pos, neg) / (dot(neg, neg) + 1e-8)`.
+#[inline]
+pub fn cfg_zero_star_scale(pos: &[f32], neg: &[f32]) -> f32 {
+    debug_assert_eq!(pos.len(), neg.len());
+    let mut dot = 0.0f64;
+    let mut norm2 = 0.0f64;
+    for (&p, &n) in pos.iter().zip(neg.iter()) {
+        dot += (p as f64) * (n as f64);
+        norm2 += (n as f64) * (n as f64);
+    }
+    (dot / (norm2 + 1e-8)) as f32
+}
+
+pub(super) struct TimestepMlp<'a> {
+    pub(super) linear_1: BiasedLinear<'a>,
+    pub(super) linear_2: BiasedLinear<'a>,
+}
+
+impl<'a> TimestepMlp<'a> {
+    pub(super) fn load(
+        container: &'a QttsContainer,
+        repack: &'a RepackCache,
+        prefix: &str,
+    ) -> Result<Self, TtsError> {
+        Ok(Self {
+            linear_1: BiasedLinear::load(container, repack, &format!("{prefix}.linear_1"))?,
+            linear_2: BiasedLinear::load(container, repack, &format!("{prefix}.linear_2"))?,
+        })
+    }
+
+    pub(super) fn forward_one(
+        &self,
+        backend: &KleidiCpuBackend,
+        pool: &ClusterThreadPool,
+        arena: &StaticArena,
+        input: &[f32],
+        tmp: &mut [f32],
+        out: &mut [f32],
+    ) {
+        self.linear_1.forward(backend, pool, arena, 1, input, tmp);
+        for v in tmp.iter_mut() {
+            let x = *v;
+            *v = x / (1.0f32 + (-x).exp());
+        }
+        self.linear_2.forward(backend, pool, arena, 1, tmp, out);
+    }
+}
+
+pub(super) struct VoxCpmLocDiT<'a> {
+    pub(super) in_proj: BiasedLinear<'a>,
+    pub(super) cond_proj: BiasedLinear<'a>,
+    pub(super) out_proj: BiasedLinear<'a>,
+    pub(super) time_mlp: TimestepMlp<'a>,
+    pub(super) delta_time_mlp: TimestepMlp<'a>,
+    pub(super) decoder: MiniCpmBackbone<'a>,
+    pub(super) dt0_emb: Vec<f32>, // Precomputed `delta_time_mlp(sin_emb(0.0))` (non-zero!)
+    pub(super) patch_size: usize,
+    pub(super) feat_dim: usize,
+    pub(super) dit_mean_mode: bool,
+    pub(super) is_v2: bool,
+}
+
+impl<'a> VoxCpmLocDiT<'a> {
+    pub(super) fn load(
+        container: &'a QttsContainer,
+        repack: &'a RepackCache,
+        dims: &VoxCpm15Dims,
+        backend: &KleidiCpuBackend,
+    ) -> Result<Self, TtsError> {
+        let p = "feat_decoder.estimator";
+        let in_proj = BiasedLinear::load(container, repack, &format!("{p}.in_proj"))?;
+        let cond_proj = BiasedLinear::load(container, repack, &format!("{p}.cond_proj"))?;
+        let out_proj = BiasedLinear::load(container, repack, &format!("{p}.out_proj"))?;
+        let time_mlp = TimestepMlp::load(container, repack, &format!("{p}.time_mlp"))?;
+        let delta_time_mlp = TimestepMlp::load(container, repack, &format!("{p}.delta_time_mlp"))?;
+        let decoder = MiniCpmBackbone::load(
+            container,
+            repack,
+            &format!("{p}.decoder"),
+            dims.dit_layers,
+            dims.dit_hidden_size,
+            dims.dit_intermediate_size,
+            dims.dit_num_heads,
+            dims.num_kv_heads,
+            dims.dit_head_dim,
+            true,
+            dims,
+        )?;
+
+        // Precompute `delta_time_mlp(sinusoidal_pos_emb(0.0))` on a 1-thread dummy call
+        let h = dims.dit_hidden_size;
+        if !in_proj.weight.matches(h, dims.feat_dim)
+            || !cond_proj.weight.matches(h, dims.feat_dim)
+            || !out_proj.weight.matches(dims.feat_dim, h)
+            || [&time_mlp, &delta_time_mlp]
+                .iter()
+                .any(|mlp| !mlp.linear_1.weight.matches(h, h) || !mlp.linear_2.weight.matches(h, h))
+        {
+            return Err(TtsError::InvalidModel(
+                "invalid LocDiT projection or timestep MLP".into(),
+            ));
+        }
+        let mut sin0 = vec![0.0f32; h];
+        sinusoidal_pos_emb(0.0, h, 1000.0, &mut sin0);
+        let mut tmp = vec![0.0f32; h];
+        let mut dt0_emb = vec![0.0f32; h];
+        let single_pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0]);
+        let arena = StaticArena::new(1024 * 1024);
+        delta_time_mlp.forward_one(backend, &single_pool, &arena, &sin0, &mut tmp, &mut dt0_emb);
+
+        Ok(Self {
+            in_proj,
+            cond_proj,
+            out_proj,
+            time_mlp,
+            delta_time_mlp,
+            decoder,
+            dt0_emb,
+            patch_size: dims.patch_size,
+            feat_dim: dims.feat_dim,
+            dit_mean_mode: dims.dit_mean_mode,
+            is_v2: dims.is_v2,
+        })
+    }
+
+    /// Solve one patch `[P, D]` using Euler CFG-Zero* with batched `CFG=2`
+    /// (`m = 18` for VoxCPM 1.5, `m = 22` for VoxCPM2), starting from deterministic host `init_noise`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sample_patch_with_noise(
+        &self,
+        backend: &KleidiCpuBackend,
+        pool: &ClusterThreadPool,
+        arena: &StaticArena,
+        rope: &LongRopeTable,
+        mu: &[f32],
+        prefix_cond: &[f32], // [P, D]
+        init_noise: &[f32],  // [P, D]
+        n_timesteps: usize,
+        cfg_value: f32,
+        use_cfg_zero_star: bool,
+        dit_bufs: &mut LocDiTBuffers,
+        scratch: &mut MiniCpmScratch,
+        out_patch: &mut [f32], // [P, D]
+        cancel: &CancelToken,
+    ) -> Result<(), TtsError> {
+        let h = self.decoder.hidden_size;
+        let p = self.patch_size;
+        let d = self.feat_dim;
+        let pd = p * d;
+        let prefix_tokens = if self.is_v2 { 3 } else { 1 }; // v2: [mu_lm, mu_res, t]; v1.5: [mu + t]
+        let seq_len = prefix_tokens + p + p; // 11 (v2) or 9 (v1.5)
+        let expected_mu = if self.is_v2 { 2 * h } else { h };
+        if mu.len() != expected_mu || prefix_cond.len() != pd || init_noise.len() != pd || out_patch.len() != pd {
+            return Err(TtsError::InvalidArgument(
+                "VoxCPM LocDiT input/output shape mismatch".into(),
+            ));
+        }
+
+        // 1. Copy deterministic host-generated initial Gaussian noise into `out_patch`
+        out_patch.copy_from_slice(init_noise);
+
+        // 2. Precompute `cond_emb = cond_proj(prefix_cond)` ONCE for all Euler steps!
+        self.cond_proj
+            .forward(backend, pool, arena, p, prefix_cond, &mut dit_bufs.cond_emb);
+
+        // 3. Sway time schedule
+        let t_span = cfm_sway_t_span(n_timesteps, 1.0);
+        let zero_init_steps = (((t_span.len() as f32) * 0.04) as usize).max(1);
+
+        let mut t = t_span[0];
+        let mut dt = t_span[0] - t_span[1];
+
+        for step in 1..t_span.len() {
+            if cancel.is_cancelled() {
+                return Err(TtsError::Cancelled);
+            }
+
+            if !(use_cfg_zero_star && step <= zero_init_steps) {
+                // Time embedding `t_e = time_mlp(sin(t)) + delta_time_mlp(sin(dt_in))`
+                sinusoidal_pos_emb(t, h, 1000.0, &mut dit_bufs.sin_buf);
+                self.time_mlp.forward_one(
+                    backend,
+                    pool,
+                    arena,
+                    &dit_bufs.sin_buf,
+                    &mut dit_bufs.time_tmp,
+                    &mut dit_bufs.t_emb,
+                );
+                if self.dit_mean_mode {
+                    sinusoidal_pos_emb(dt, h, 1000.0, &mut dit_bufs.sin_buf);
+                    self.delta_time_mlp.forward_one(
+                        backend,
+                        pool,
+                        arena,
+                        &dit_bufs.sin_buf,
+                        &mut dit_bufs.time_tmp,
+                        &mut dit_bufs.dt_emb,
+                    );
+                    for i in 0..h {
+                        dit_bufs.t_emb[i] += dit_bufs.dt_emb[i];
+                    }
+                } else {
+                    for i in 0..h {
+                        dit_bufs.t_emb[i] += self.dt0_emb[i];
+                    }
+                }
+
+                // Project noisy patch ONCE (shared across cond & uncond branches!)
+                self.in_proj
+                    .forward(backend, pool, arena, p, out_patch, &mut dit_bufs.x_emb);
+
+                let b0 = 0;
+                let b1 = seq_len * h;
+                if self.is_v2 {
+                    // VoxCPM2 local_dit_v2.py:
+                    // Branch 0 (cond):   [mu_0(H), mu_1(H), t_e(H), cond_emb(P*H), x_emb(P*H)]
+                    // Branch 1 (uncond): [0(2*H),           t_e(H), cond_emb(P*H), x_emb(P*H)]
+                    dit_bufs.seq[b0..b0 + 2 * h].copy_from_slice(&mu[..2 * h]);
+                    dit_bufs.seq[b0 + 2 * h..b0 + 3 * h].copy_from_slice(&dit_bufs.t_emb);
+                    dit_bufs.seq[b1..b1 + 2 * h].fill(0.0);
+                    dit_bufs.seq[b1 + 2 * h..b1 + 3 * h].copy_from_slice(&dit_bufs.t_emb);
+                } else {
+                    // VoxCPM 1.5:
+                    // Branch 0 (cond):   [mu + t_e, cond_emb(4), x_emb(4)]
+                    // Branch 1 (uncond): [0  + t_e, cond_emb(4), x_emb(4)]
+                    for i in 0..h {
+                        dit_bufs.seq[b0 + i] = mu[i] + dit_bufs.t_emb[i];
+                        dit_bufs.seq[b1 + i] = dit_bufs.t_emb[i];
+                    }
+                }
+                let cond_off = prefix_tokens * h;
+                let x_off = (prefix_tokens + p) * h;
+                dit_bufs.seq[b0 + cond_off..b0 + x_off].copy_from_slice(&dit_bufs.cond_emb);
+                dit_bufs.seq[b0 + x_off..b0 + seq_len * h].copy_from_slice(&dit_bufs.x_emb);
+                dit_bufs.seq[b1 + cond_off..b1 + x_off].copy_from_slice(&dit_bufs.cond_emb);
+                dit_bufs.seq[b1 + x_off..b1 + seq_len * h].copy_from_slice(&dit_bufs.x_emb);
+
+                // Run bidirectional MiniCPM-4 DiT with m = 2 * seq_len (18 or 22)!
+                self.decoder.forward_bidirectional(
+                    backend,
+                    pool,
+                    arena,
+                    rope,
+                    &mut dit_bufs.seq,
+                    2,
+                    seq_len,
+                    scratch,
+                    cancel,
+                )?;
+
+                let tail_off = x_off;
+                dit_bufs.tail_hidden[..p * h]
+                    .copy_from_slice(&dit_bufs.seq[b0 + tail_off..b0 + seq_len * h]);
+                dit_bufs.tail_hidden[p * h..2 * p * h]
+                    .copy_from_slice(&dit_bufs.seq[b1 + tail_off..b1 + seq_len * h]);
+
+                self.out_proj.forward(
+                    backend,
+                    pool,
+                    arena,
+                    2 * p,
+                    &dit_bufs.tail_hidden,
+                    &mut dit_bufs.vel,
+                );
+
+                let pos = &dit_bufs.vel[..pd];
+                let neg = &dit_bufs.vel[pd..2 * pd];
+                let st_star = if use_cfg_zero_star {
+                    cfg_zero_star_scale(pos, neg)
+                } else {
+                    1.0f32
+                };
+
+                for j in 0..pd {
+                    let neg_s = neg[j] * st_star;
+                    let dphi = neg_s + cfg_value * (pos[j] - neg_s);
+                    out_patch[j] -= dt * dphi;
+                }
+            }
+
+            t -= dt;
+            if step < t_span.len() - 1 {
+                dt = t - t_span[step + 1];
+            }
+        }
+
+        Ok(())
+    }
+}
+
+pub(super) struct LocDiTBuffers {
+    pub(super) sin_buf: Vec<f32>,
+    pub(super) time_tmp: Vec<f32>,
+    pub(super) t_emb: Vec<f32>,
+    pub(super) dt_emb: Vec<f32>,
+    pub(super) cond_emb: Vec<f32>,
+    pub(super) x_emb: Vec<f32>,
+    pub(super) seq: Vec<f32>,
+    pub(super) tail_hidden: Vec<f32>,
+    pub(super) vel: Vec<f32>,
+}
+
+impl LocDiTBuffers {
+    pub(super) fn new(h: usize, p: usize, d: usize, is_v2: bool) -> Self {
+        let seq_len = (if is_v2 { 3 } else { 1 }) + p + p;
+        Self {
+            sin_buf: vec![0.0f32; h],
+            time_tmp: vec![0.0f32; h],
+            t_emb: vec![0.0f32; h],
+            dt_emb: vec![0.0f32; h],
+            cond_emb: vec![0.0f32; p * h],
+            x_emb: vec![0.0f32; p * h],
+            seq: vec![0.0f32; 2 * seq_len * h],
+            tail_hidden: vec![0.0f32; 2 * p * h],
+            vel: vec![0.0f32; 2 * p * d],
+        }
+    }
+}
+
+/// Fill `out` with deterministic SplitMix64 + Box-Muller Gaussian samples `N(0, scale^2)`.
+pub fn fill_deterministic_gaussian(seed: u64, scale: f32, out: &mut [f32]) {
+    let mut rng = RngState::new(seed);
+    for v in out.iter_mut() {
+        *v = rng.next_normal() * scale;
+    }
+}
+
+/// Deterministic SplitMix64 + Box-Muller Gaussian PRNG (reproducible per seed).
+pub(super) struct RngState {
+    pub(super) rng: SplitMix64,
+    pub(super) spare: Option<f32>,
+}
+
+impl RngState {
+    pub(super) fn new(seed: u64) -> Self {
+        Self {
+            // Preserve the historical initial advance before the first draw.
+            rng: SplitMix64::new(seed.wrapping_add(SPLITMIX64_GAMMA)),
+            spare: None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn next_normal(&mut self) -> f32 {
+        if let Some(s) = self.spare.take() {
+            return s;
+        }
+        let u1 = self.rng.next_uniform_open();
+        let u2 = self.rng.next_uniform_open();
+        let r = (-2.0 * u1.ln()).sqrt();
+        let theta = 2.0 * std::f64::consts::PI * u2;
+        self.spare = Some((r * theta.sin()) as f32);
+        (r * theta.cos()) as f32
+    }
+}
+
