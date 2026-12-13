@@ -1,4 +1,4 @@
-//! Safe Rust FFI bindings and lazy `dlopen` loader for `voice_accel_plugin.h` (`v1`).
+//! Safe Rust FFI bindings and lazy `dlopen` loader for `voice_accel_plugin.h` (`v2`).
 //!
 //! Core `libvoice_engine.so` never links vendor NPU SDKs directly; optional accelerator
 //! plugins (e.g. `libvoice_plugin_qnn.so`) are loaded lazily at runtime via this 6-function
@@ -8,7 +8,7 @@ use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-pub const VOICE_ACCEL_ABI_VERSION: u32 = 1;
+pub const VOICE_ACCEL_ABI_VERSION: u32 = 2;
 
 pub const VOICE_ACCEL_OK: i32 = 0;
 pub const VOICE_ACCEL_ERR_INVALID: i32 = -1;
@@ -26,8 +26,7 @@ pub const QNN_PLUGIN_FILENAME: &str = "libvoice_plugin_qnn.so";
 /// `nativeLibraryDir`) when a sibling `libvoice_plugin_qnn.so` is packaged alongside it.
 ///
 /// Avoids mutating process-global environment variables (`Os.setenv`) from multithreaded Android
-/// apps. Returns `None` on non-Android targets (CLI and tests opt in via explicit `plugin_dir` or
-/// `VOICE_ACCEL_PLUGIN_DIR`).
+/// apps. Returns `None` on non-Android targets (CLI and tests pass an explicit `plugin_dir`).
 #[cfg(target_os = "android")]
 pub fn discover_sibling_plugin_dir() -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
@@ -55,8 +54,7 @@ pub fn discover_sibling_plugin_dir() -> Option<PathBuf> {
     }
 }
 
-/// Non-Android stub: returns `None` so CLI and tests use explicit `plugin_dir` or
-/// `VOICE_ACCEL_PLUGIN_DIR`.
+/// Non-Android stub: returns `None` so CLI and tests pass an explicit `plugin_dir`.
 #[cfg(not(target_os = "android"))]
 pub fn discover_sibling_plugin_dir() -> Option<PathBuf> {
     None
@@ -220,6 +218,27 @@ pub struct AccelTensorOut {
     pub dims: [u32; 4],
 }
 
+/// Raw C-ABI struct matching `VoiceAccelOpenConfig` in `voice_accel_plugin.h`.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct AccelOpenConfig {
+    pub abi_version: u32,
+    pub target_arch: u16,
+    pub reserved: u16,
+    pub initial_perf_hint: u32,
+}
+
+impl AccelOpenConfig {
+    pub const fn new(target_arch: u16, initial_perf_hint: AccelPerfHint) -> Self {
+        Self {
+            abi_version: VOICE_ACCEL_ABI_VERSION,
+            target_arch,
+            reserved: 0,
+            initial_perf_hint: initial_perf_hint.as_u32(),
+        }
+    }
+}
+
 /// Raw C-ABI struct matching `VoiceAccelRunParams` in `voice_accel_plugin.h`.
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
@@ -229,7 +248,8 @@ pub struct AccelRunParams {
     pub cfg_scale: f32,
     pub use_cfg_zero_star: u32,
     pub perf_hint: u32,
-    pub reserved: [u32; 3],
+    pub seq_pos: u32,
+    pub reserved: [u32; 2],
 }
 
 impl AccelRunParams {
@@ -246,17 +266,31 @@ impl AccelRunParams {
             cfg_scale,
             use_cfg_zero_star: if use_cfg_zero_star { 1 } else { 0 },
             perf_hint: perf_hint.as_u32(),
-            reserved: [0; 3],
+            seq_pos: 0,
+            reserved: [0; 2],
+        }
+    }
+
+    pub const fn for_lm_step(seq_pos: u32, perf_hint: AccelPerfHint) -> Self {
+        Self {
+            batch_size: 1,
+            steps: 0,
+            cfg_scale: 1.0,
+            use_cfg_zero_star: 0,
+            perf_hint: perf_hint.as_u32(),
+            seq_pos,
+            reserved: [0; 2],
         }
     }
 }
 
-type FnProbe = unsafe extern "C" fn(*const c_char, *mut RawVoiceAccelInfo) -> i32;
+type FnProbe = unsafe extern "C" fn(*const c_char, u16, *mut RawVoiceAccelInfo) -> i32;
 type FnOpen = unsafe extern "C" fn(
     *const c_char,
     *const c_char,
     *const u8,
     *const c_char,
+    *const AccelOpenConfig,
     *mut *mut c_void,
 ) -> i32;
 type FnRun = unsafe extern "C" fn(
@@ -310,9 +344,9 @@ impl AccelPluginLibrary {
 
     /// Load `libvoice_plugin_qnn.so` targeting a HAL-authoritative Hexagon `expected_arch`.
     ///
-    /// When `expected_arch` is `Some(arch)`, exports `VOICE_QNN_TARGET_ARCH=<arch>` before
-    /// probing so the plugin only validates that exact runtime pair (never guessing a newer chip
-    /// from packaged stub libraries) and rejects any conflicting arch reported by the plugin.
+    /// Passes `expected_arch` directly into `voice_accel_probe` via ABI v2 (zero process-global
+    /// `setenv` mutation) so the plugin only validates that exact runtime pair and rejects any
+    /// conflicting arch reported by the plugin.
     pub fn load_for_arch(plugin_dir: &Path, expected_arch: Option<u16>) -> Result<Self, String> {
         let so_path = plugin_dir.join(QNN_PLUGIN_FILENAME);
         if !so_path.is_file() {
@@ -328,16 +362,7 @@ impl AccelPluginLibrary {
         }
         #[cfg(unix)]
         {
-            if let Some(arch) = expected_arch {
-                // Communicate HAL-authoritative target arch to the plugin probe without altering
-                // the frozen 6-function C-ABI signature.
-                let arch_str = arch.to_string();
-                if let (Ok(k), Ok(v)) = (CString::new("VOICE_QNN_TARGET_ARCH"), CString::new(arch_str)) {
-                    unsafe {
-                        libc::setenv(k.as_ptr(), v.as_ptr(), 1);
-                    }
-                }
-            }
+            let target_arch = expected_arch.unwrap_or(0);
             let c_so = path_to_cstring(&so_path)?;
             let c_runtime_dir = path_to_cstring(plugin_dir)?;
             // Safety: `c_so` is a NUL-terminated path to an existing shared object.
@@ -352,7 +377,7 @@ impl AccelPluginLibrary {
             let mut dl_guard = DlGuard(raw_dl);
 
             // Safety: `dl_guard.0` is a valid `dlopen` handle and every `Fn*` type matches the
-            // frozen C-ABI signature in `voice_accel_plugin.h`.
+            // ABI v2 signature in `voice_accel_plugin.h`.
             let (fn_probe, fn_open, fn_run, fn_close, fn_last_error, fn_prepare_cache) = unsafe {
                 (
                     resolve_symbol::<FnProbe>(dl_guard.0, &so_path, "voice_accel_probe")?,
@@ -368,7 +393,7 @@ impl AccelPluginLibrary {
             };
 
             let mut raw_info = RawVoiceAccelInfo::default();
-            let rc = unsafe { fn_probe(c_runtime_dir.as_ptr(), &mut raw_info) };
+            let rc = unsafe { fn_probe(c_runtime_dir.as_ptr(), target_arch, &mut raw_info) };
             if rc != VOICE_ACCEL_OK {
                 let detail = read_last_error(fn_last_error, std::ptr::null_mut());
                 return Err(format!("voice_accel_probe failed (rc={rc}): {detail}"));
@@ -461,13 +486,33 @@ impl Drop for AccelSubgraphHandle {
 }
 
 impl AccelSubgraphHandle {
-    /// Open a static subgraph bound to `model_fp` + `subgraph_id`.
+    /// Open a static subgraph bound to `model_fp` + `subgraph_id` using `AccelPerfHint::Balanced`.
     pub fn open(
         lib: Arc<AccelPluginLibrary>,
         runtime_dir: &Path,
         cache_dir: &Path,
         model_fp: [u8; 16],
         subgraph_id: &str,
+    ) -> Result<Self, String> {
+        Self::open_with_perf(
+            lib,
+            runtime_dir,
+            cache_dir,
+            model_fp,
+            subgraph_id,
+            AccelPerfHint::Balanced,
+        )
+    }
+
+    /// Open a static subgraph bound to `model_fp` + `subgraph_id` with an explicit initial
+    /// performance hint and HAL-verified target arch.
+    pub fn open_with_perf(
+        lib: Arc<AccelPluginLibrary>,
+        runtime_dir: &Path,
+        cache_dir: &Path,
+        model_fp: [u8; 16],
+        subgraph_id: &str,
+        initial_perf_hint: AccelPerfHint,
     ) -> Result<Self, String> {
         if subgraph_id.is_empty() {
             return Err("subgraph_id must not be empty".to_string());
@@ -476,6 +521,7 @@ impl AccelSubgraphHandle {
         let c_cache = path_to_cstring(cache_dir)?;
         let c_subgraph = CString::new(subgraph_id)
             .map_err(|_| format!("subgraph_id contains interior NUL: {subgraph_id}"))?;
+        let open_cfg = AccelOpenConfig::new(lib.info().hexagon_arch, initial_perf_hint);
         let mut raw: *mut c_void = std::ptr::null_mut();
         let rc = unsafe {
             (lib.fn_open)(
@@ -483,6 +529,7 @@ impl AccelSubgraphHandle {
                 c_cache.as_ptr(),
                 model_fp.as_ptr(),
                 c_subgraph.as_ptr(),
+                &open_cfg,
                 &mut raw,
             )
         };
@@ -793,6 +840,7 @@ mod tests {
     #[test]
     fn c_abi_struct_sizes_match_header_contract() {
         assert_eq!(std::mem::size_of::<RawVoiceAccelInfo>(), 48);
+        assert_eq!(std::mem::size_of::<AccelOpenConfig>(), 12);
         assert_eq!(std::mem::size_of::<AccelRunParams>(), 32);
         assert_eq!(AccelPerfHint::Burst.as_u32(), 0);
         assert_eq!(AccelPerfHint::Sustained.as_u32(), 1);
@@ -800,6 +848,11 @@ mod tests {
         assert_eq!(AccelPerfHint::Eco.as_u32(), 3);
         assert_eq!(AccelPerfHint::from_str_name("Balanced"), Some(AccelPerfHint::Balanced));
         assert_eq!(AccelPerfHint::from_str_name("unknown"), None);
+        let lm_params = AccelRunParams::for_lm_step(42, AccelPerfHint::Balanced);
+        assert_eq!(lm_params.batch_size, 1);
+        assert_eq!(lm_params.steps, 0);
+        assert_eq!(lm_params.seq_pos, 42);
+        assert_eq!(lm_params.perf_hint, AccelPerfHint::Balanced.as_u32());
     }
 
     #[test]
@@ -815,7 +868,7 @@ mod tests {
     #[test]
     fn rejects_invalid_abi_and_null_descriptors() {
         let mut raw = RawVoiceAccelInfo {
-            abi_version: 2,
+            abi_version: 1,
             max_batch: 4,
             flags: VOICE_ACCEL_FLAG_BALANCED,
             hexagon_arch: 69,

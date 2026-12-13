@@ -174,10 +174,20 @@ std::string join_path(const std::string& dir, const std::string& name) {
     return dir + "/" + name;
 }
 
+// Qualcomm's closed-source FastRPC stub (`libcdsprpc.so`) requires `ADSP_LIBRARY_PATH` to locate
+// remote Hexagon Skel libraries. Guard with a mutex and set at most once per distinct runtime_dir
+// to avoid repeated `setenv` calls when opening multiple subgraphs.
 void configure_adsp_env(const std::string& runtime_dir) {
+    static std::mutex mu;
+    static std::string configured_dir;
+    std::lock_guard<std::mutex> lock(mu);
+    if (configured_dir == runtime_dir) {
+        return;
+    }
     std::string adsp = runtime_dir;
     adsp += ";/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp;/dsp";
     ::setenv("ADSP_LIBRARY_PATH", adsp.c_str(), 1);
+    configured_dir = runtime_dir;
 }
 
 bool is_known_hexagon_arch(uint16_t arch) {
@@ -193,39 +203,33 @@ bool has_htp_arch_libs(const std::string& runtime_dir, uint16_t arch) {
 }
 
 // Hardware identification is owned exclusively by Rust HAL (`voice-hal`), which passes the
-// authoritative Hexagon arch via `VOICE_QNN_TARGET_ARCH`. Never infer or upgrade to a newer
-// chip from packaged Stub/Skel filenames.
-uint16_t resolve_requested_htp_arch(const std::string& runtime_dir, std::string* err_out) {
-    const char* target_env = std::getenv("VOICE_QNN_TARGET_ARCH");
-    if (target_env == nullptr || target_env[0] == '\0') {
+// authoritative Hexagon arch explicitly via ABI v2 (`target_arch`). Never infer or upgrade
+// to a newer chip from packaged Stub/Skel filenames or environment variables.
+uint16_t validate_requested_htp_arch(
+    const std::string& runtime_dir,
+    uint16_t target_arch,
+    std::string* err_out
+) {
+    if (target_arch == 0) {
         if (err_out) {
-            *err_out = "VOICE_QNN_TARGET_ARCH is not set by HAL; refusing to guess Hexagon arch from bundled libraries";
+            *err_out = "target_arch=0 is not allowed; refusing to guess Hexagon arch from bundled libraries";
         }
         return 0;
     }
-    char* endp = nullptr;
-    const unsigned long parsed = std::strtoul(target_env, &endp, 10);
-    if (endp == target_env || *endp != '\0' || parsed > 65535ul) {
+    if (!is_known_hexagon_arch(target_arch)) {
         if (err_out) {
-            *err_out = std::string("invalid VOICE_QNN_TARGET_ARCH: ") + target_env;
+            *err_out = "unsupported Hexagon arch v" + std::to_string(static_cast<unsigned>(target_arch));
         }
         return 0;
     }
-    const uint16_t arch = static_cast<uint16_t>(parsed);
-    if (!is_known_hexagon_arch(arch)) {
+    if (!has_htp_arch_libs(runtime_dir, target_arch)) {
         if (err_out) {
-            *err_out = "unsupported Hexagon arch v" + std::to_string(static_cast<unsigned>(arch));
-        }
-        return 0;
-    }
-    if (!has_htp_arch_libs(runtime_dir, arch)) {
-        if (err_out) {
-            *err_out = "missing libQnnHtpV" + std::to_string(static_cast<unsigned>(arch)) +
+            *err_out = "missing libQnnHtpV" + std::to_string(static_cast<unsigned>(target_arch)) +
                        "{Stub,Skel}.so in runtime_dir: " + runtime_dir;
         }
         return 0;
     }
-    return arch;
+    return target_arch;
 }
 
 std::string hex_fingerprint(const uint8_t fp[16]) {
@@ -238,18 +242,8 @@ std::string hex_fingerprint(const uint8_t fp[16]) {
     return out;
 }
 
-// Resolves QNN HTP performance mode string.
-// Priority: VOICE_QNN_PERF env var > params->perf_hint > "sustained_high_performance".
-const char* resolve_perf_mode(uint32_t perf_hint, std::string* env_storage) {
-    if (const char* env = std::getenv("VOICE_QNN_PERF")) {
-        if (env[0] != '\0') {
-            if (env_storage != nullptr) {
-                *env_storage = env;
-                return env_storage->c_str();
-            }
-            return env;
-        }
-    }
+// Resolves QNN HTP performance mode string strictly from the caller-provided `perf_hint`.
+const char* resolve_perf_mode(uint32_t perf_hint) {
     switch (perf_hint) {
         case VOICE_PERF_BURST:
             return "burst";
@@ -260,7 +254,7 @@ const char* resolve_perf_mode(uint32_t perf_hint, std::string* env_storage) {
         case VOICE_PERF_ECO:
             return "low_balanced";
         default:
-            return "sustained_high_performance";
+            return "balanced";
     }
 }
 
@@ -364,7 +358,12 @@ int32_t set_handle_error(QnnPluginHandle* h, int32_t code, const std::string& ms
     return code;
 }
 
-int32_t probe_internal(const char* runtime_dir, VoiceAccelInfo* out_info, std::string* err_out) {
+int32_t probe_internal(
+    const char*     runtime_dir,
+    uint16_t        target_arch,
+    VoiceAccelInfo* out_info,
+    std::string*    err_out
+) {
     if (runtime_dir == nullptr || runtime_dir[0] == '\0' || out_info == nullptr) {
         if (err_out) *err_out = "voice_accel_probe: invalid NULL/empty argument";
         return VOICE_ACCEL_ERR_INVALID;
@@ -382,7 +381,7 @@ int32_t probe_internal(const char* runtime_dir, VoiceAccelInfo* out_info, std::s
         return VOICE_ACCEL_ERR_UNSUP;
     }
 
-    const uint16_t arch = resolve_requested_htp_arch(rdir, err_out);
+    const uint16_t arch = validate_requested_htp_arch(rdir, target_arch, err_out);
     if (arch == 0) {
         return VOICE_ACCEL_ERR_UNSUP;
     }
@@ -497,11 +496,8 @@ int32_t run_locdit(
 
     try {
         Ort::RunOptions run_opts;
-        std::string perf_env;
-        const char* perf_mode = resolve_perf_mode(params->perf_hint, &perf_env);
-        if (perf_mode != nullptr && perf_mode[0] != '\0') {
-            run_opts.AddConfigEntry(kOrtRunOptionsConfigQnnPerfMode, perf_mode);
-        }
+        const char* perf_mode = resolve_perf_mode(params->perf_hint);
+        run_opts.AddConfigEntry(kOrtRunOptionsConfigQnnPerfMode, perf_mode);
 
         float t = t_span[0];
         float dt = t_span[0] - t_span[1];
@@ -614,11 +610,8 @@ int32_t run_locenc(
 
     try {
         Ort::RunOptions run_opts;
-        std::string perf_env;
-        const char* perf_mode = resolve_perf_mode(params->perf_hint, &perf_env);
-        if (perf_mode != nullptr && perf_mode[0] != '\0') {
-            run_opts.AddConfigEntry(kOrtRunOptionsConfigQnnPerfMode, perf_mode);
-        }
+        const char* perf_mode = resolve_perf_mode(params->perf_hint);
+        run_opts.AddConfigEntry(kOrtRunOptionsConfigQnnPerfMode, perf_mode);
 
         h->session->Run(
             run_opts,
@@ -649,7 +642,7 @@ int32_t run_lm_shard(
             h, VOICE_ACCEL_ERR_UNSUP,
             "voice_accel_run(" + h->subgraph_id + "): LM shard requires batch_size=1");
     }
-    const uint32_t pos = params->steps;
+    const uint32_t pos = params->seq_pos;
     if (pos >= kLmMaxSeq) {
         return set_handle_error(
             h, VOICE_ACCEL_ERR_INVALID,
@@ -724,11 +717,8 @@ int32_t run_lm_shard(
 
     try {
         Ort::RunOptions run_opts;
-        std::string perf_env;
-        const char* perf_mode = resolve_perf_mode(params->perf_hint, &perf_env);
-        if (perf_mode != nullptr && perf_mode[0] != '\0') {
-            run_opts.AddConfigEntry(kOrtRunOptionsConfigQnnPerfMode, perf_mode);
-        }
+        const char* perf_mode = resolve_perf_mode(params->perf_hint);
+        run_opts.AddConfigEntry(kOrtRunOptionsConfigQnnPerfMode, perf_mode);
 
         h->session->Run(
             run_opts,
@@ -768,9 +758,13 @@ int32_t run_lm_shard(
 
 extern "C" {
 
-VOICE_PLUGIN_EXPORT int32_t voice_accel_probe(const char* runtime_dir, VoiceAccelInfo* out_info) {
+VOICE_PLUGIN_EXPORT int32_t voice_accel_probe(
+    const char*     runtime_dir,
+    uint16_t        target_arch,
+    VoiceAccelInfo* out_info
+) {
     std::string err;
-    int32_t rc = probe_internal(runtime_dir, out_info, &err);
+    int32_t rc = probe_internal(runtime_dir, target_arch, out_info, &err);
     if (rc != VOICE_ACCEL_OK) {
         VOICE_QNN_LOGW("probe failed: %s", err.c_str());
         set_global_error(err);
@@ -859,20 +853,29 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_prepare_cache(
 }
 
 VOICE_PLUGIN_EXPORT int32_t voice_accel_open(
-    const char*   runtime_dir,
-    const char*   cache_dir,
-    const uint8_t model_fp[16],
-    const char*   subgraph_id,
-    void**        out_handle
+    const char*                 runtime_dir,
+    const char*                 cache_dir,
+    const uint8_t               model_fp[16],
+    const char*                 subgraph_id,
+    const VoiceAccelOpenConfig* config,
+    void**                      out_handle
 ) {
     if (runtime_dir == nullptr || runtime_dir[0] == '\0' ||
         model_fp == nullptr ||
         subgraph_id == nullptr || subgraph_id[0] == '\0' ||
+        config == nullptr ||
         out_handle == nullptr) {
         set_global_error("voice_accel_open: invalid NULL/empty argument");
         return VOICE_ACCEL_ERR_INVALID;
     }
     *out_handle = nullptr;
+
+    if (config->abi_version != VOICE_ACCEL_ABI_VERSION) {
+        set_global_error("voice_accel_open: unsupported config abi_version=" +
+                         std::to_string(config->abi_version) + " (expected " +
+                         std::to_string(VOICE_ACCEL_ABI_VERSION) + ")");
+        return VOICE_ACCEL_ERR_UNSUP;
+    }
 
     const std::string sg(subgraph_id);
     SubgraphKind kind = SubgraphKind::LocDiTB1;
@@ -883,7 +886,7 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open(
 
     VoiceAccelInfo info{};
     std::string probe_err;
-    int32_t prc = probe_internal(runtime_dir, &info, &probe_err);
+    int32_t prc = probe_internal(runtime_dir, config->target_arch, &info, &probe_err);
     if (prc != VOICE_ACCEL_OK) {
         set_global_error(probe_err);
         return prc;
@@ -969,8 +972,7 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open(
         opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
         opts.AddConfigEntry("session.disable_cpu_ep_fallback", "1");
 
-        std::string perf_env;
-        const char* init_perf = resolve_perf_mode(VOICE_PERF_SUSTAINED, &perf_env);
+        const char* init_perf = resolve_perf_mode(config->initial_perf_hint);
 
         std::unordered_map<std::string, std::string> qnn_opts;
         qnn_opts["backend_path"] = join_path(rdir, "libQnnHtp.so");

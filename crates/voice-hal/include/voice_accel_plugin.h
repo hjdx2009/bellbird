@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define VOICE_ACCEL_ABI_VERSION 1u
+#define VOICE_ACCEL_ABI_VERSION 2u
 
 #define VOICE_ACCEL_OK            0
 #define VOICE_ACCEL_ERR_INVALID  -1
@@ -49,24 +49,37 @@ typedef struct {
 } VoiceTensorOut;
 
 typedef struct {
+    uint32_t abi_version;       /* must equal VOICE_ACCEL_ABI_VERSION */
+    uint16_t target_arch;       /* HAL-authoritative Hexagon arch (e.g. 69, 73, 75, 79, 81) */
+    uint16_t reserved;
+    uint32_t initial_perf_hint; /* VOICE_PERF_* used when creating the runtime session */
+} VoiceAccelOpenConfig;
+
+typedef struct {
     uint32_t batch_size;
-    uint32_t steps;
+    uint32_t steps;             /* diffusion steps (LocDiT); 0 for non-diffusion subgraphs */
     float    cfg_scale;
     uint32_t use_cfg_zero_star; /* 0 or 1 */
     uint32_t perf_hint;         /* VOICE_PERF_* */
-    uint32_t reserved[3];
+    uint32_t seq_pos;           /* autoregressive KV sequence position (LM shards) */
+    uint32_t reserved[2];
 } VoiceAccelRunParams;
 
-/* 1. Probe hardware/runtime capability without side effects. */
-int32_t voice_accel_probe(const char* runtime_dir, VoiceAccelInfo* out_info);
+/* 1. Probe hardware/runtime capability for HAL-authoritative target_arch without side effects. */
+int32_t voice_accel_probe(
+    const char*     runtime_dir,
+    uint16_t        target_arch,
+    VoiceAccelInfo* out_info
+);
 
-/* 2. Open a compiled/cached static subgraph bound to model_fp + subgraph_id. */
+/* 2. Open a compiled/cached static subgraph bound to model_fp + subgraph_id + explicit config. */
 int32_t voice_accel_open(
-    const char*   runtime_dir,
-    const char*   cache_dir,
-    const uint8_t model_fp[16],
-    const char*   subgraph_id,
-    void**        out_handle
+    const char*                 runtime_dir,
+    const char*                 cache_dir,
+    const uint8_t               model_fp[16],
+    const char*                 subgraph_id,
+    const VoiceAccelOpenConfig* config,
+    void**                      out_handle
 );
 
 /* 3. Execute the subgraph synchronously; outputs must be populated before return. */
