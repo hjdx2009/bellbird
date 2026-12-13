@@ -41,6 +41,8 @@ internal object NativeProbe {
         nnapiMd: String,
         vulkanJson: String,
         vulkanMd: String,
+        audioSampleRateHz: Int,
+        audioFramesPerBuffer: Int,
     ): String?
 
     fun unpackStage(raw: String?): StagePayload {
