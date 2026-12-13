@@ -10,6 +10,7 @@
 
 mod bench_stage;
 mod code_predictor_bench;
+mod render_demo;
 mod verify_plugin;
 
 use std::fs::File;
@@ -72,6 +73,7 @@ fn main() {
         "stream-sim" => run_stream_sim(&args[2..]),
         "profile" => print_profile(&DeviceProfile::probe()),
         "probe-device" => run_probe_device(&args[2..]),
+        "render-demo" => render_demo::run(&args[2..]),
         "verify-plugin" => std::process::exit(verify_plugin::run(&args[2..])),
         other => {
             eprintln!("Unknown subcommand: {other}");

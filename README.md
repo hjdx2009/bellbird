@@ -127,9 +127,24 @@ cargo run -p voice-cli -- verify-plugin target/plugins/host/libvoice_plugin_temp
 
 Bellbird is an open-source, fully offline Android AI reading engine powered by **2.0B [VoxCPM2](https://github.com/OpenBMB/VoxCPM) (48 kHz)** and an optional **0.6B Emotion Director**, deeply tuned for on-device NPU playback. It requires **zero `INTERNET` permission** and works seamlessly with Moon+ Reader, ReadEra, Librera, and any app that supports Android system TTS.
 
-**[Listen to online samples](https://keanji-x.github.io/bellbird/en.html)** · [中文试听](https://keanji-x.github.io/bellbird/) · **[🗺️ Device Support Map](#device-support-map)** · **[⬇️ Download Bellbird-Detect.apk (v0.2.0)](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)**
+**[Listen to online samples](https://keanji-x.github.io/bellbird/en.html)** · [中文导演控情试听](https://keanji-x.github.io/bellbird/?track=1#listen) · **[🗺️ Device Support Map](#device-support-map)** · **[⬇️ Download Bellbird-Detect.apk (v0.2.0)](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)**
 
-`Bellbird-Detect.apk` (zero-permission hardware profiler) is publicly released now; the main VoxCPM2 2.0B NPU Android TTS app is in active beta testing on real Snapdragon devices.
+`Bellbird-Detect.apk` (zero-permission hardware profiler) is publicly released now; the main VoxCPM2 2.0B Full-NPU + System 1 Q8 Prosody Director app is in active beta testing on real Snapdragon devices.
+
+---
+
+## Real-Device Audio Samples (Xiaomi 15 Full-NPU + Q8 Director · Click to Play)
+
+> Every sample below was synthesized **100% offline on a real Xiaomi 15** running **VoxCPM2 2.0B (48 kHz Full-NPU)** with our **on-device 45K Q8 System 1 Prosody Director** (zero cloud, zero post-editing). On Chinese tracks, every emotion shift (**Whisper / Tense / Angry / Warm / Sad / Happy**) is triggered automatically sentence-by-sentence:
+
+| Sample | Voice Persona | On-Device Prosody / Emotion Arc | Click to Listen |
+| :--- | :--- | :--- | :--- |
+| **《夜色青石街》 Rainy Alley** (23s, ZH) | Deep Male Suspense | `Calm → Whisper → Urgent → Tense → Angry → Somber` | [▶ Play MP3](https://keanji-x.github.io/bellbird/audio/rainy_alley.mp3) · [🎬 Synced Player](https://keanji-x.github.io/bellbird/?track=1#listen) |
+| **《秋风旧信》 Autumn Letter** (32s, ZH) | Warm Female Literary | `Calm → Warm → Sad (choked) → Happy (laugh)` | [▶ Play MP3](https://keanji-x.github.io/bellbird/audio/autumn_letter.mp3) · [🎬 Synced Player](https://keanji-x.github.io/bellbird/?track=0#listen) |
+| **《云海剑鸣》 Cloud Sword** (25s, ZH) | Crisp Young Wuxia | `Calm → Angry → Tense → Warm → Joyful` | [▶ Play MP3](https://keanji-x.github.io/bellbird/audio/cloud_sword.mp3) · [🎬 Synced Player](https://keanji-x.github.io/bellbird/?track=2#listen) |
+| **Autumn Letters** (32s, EN) | Gentle Female Studio | `Calm → Warm → Soft Melancholic → Bright` | [▶ Play MP3](https://keanji-x.github.io/bellbird/audio/en-autumn.mp3) · [🎬 Synced Player](https://keanji-x.github.io/bellbird/?lang=en&track=1#listen) |
+| **Midnight Call** (23s, EN) | Poised Female Suspense | `Calm → Suspenseful → Hushed Whisper → Eerie` | [▶ Play MP3](https://keanji-x.github.io/bellbird/audio/en-midnight.mp3) · [🎬 Synced Player](https://keanji-x.github.io/bellbird/?lang=en&track=2#listen) |
+| **Harbor Dawn** (20s, EN) | Warm Male Studio | `Calm → Reassuring → Cheerful → Steady` | [▶ Play MP3](https://keanji-x.github.io/bellbird/audio/en-harbor.mp3) · [🎬 Synced Player](https://keanji-x.github.io/bellbird/?lang=en&track=0#listen) |
 
 ---
 

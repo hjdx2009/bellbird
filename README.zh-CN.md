@@ -23,9 +23,22 @@
 
 Bellbird 是免费开源的安卓离线 AI 听书引擎，基于 **2.0B [VoxCPM2](https://github.com/OpenBMB/VoxCPM)（48 kHz）** 与可选 **0.6B 情感导演模型**深度打磨手机端侧 NPU 体验。无需联网、零 `INTERNET` 权限，直接接入阅读（Legado）、静读天下、微信读书等支持系统朗读的阅读器。
 
-**[先听《秋风旧信》](https://keanji-x.github.io/bellbird/)** · [English samples](https://keanji-x.github.io/bellbird/en.html) · **[🗺️ 设备与芯片支持地图](#设备与芯片支持地图)** · **[⬇️ 下载 Bellbird-Detect.apk (v0.2.0)](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)**
+**[先听《夜色青石街》（导演控情）](https://keanji-x.github.io/bellbird/?track=1#listen)** · [English samples](https://keanji-x.github.io/bellbird/en.html) · **[🗺️ 设备与芯片支持地图](#设备与芯片支持地图)** · **[⬇️ 下载 Bellbird-Detect.apk (v0.2.0)](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)**
 
-零权限硬件检测工具 `Bellbird-Detect.apk` 已正式发布；VoxCPM2 2.0B NPU 主应用已在骁龙真机进入 beta 实测阶段。
+零权限硬件检测工具 `Bellbird-Detect.apk` 已正式发布；VoxCPM2 2.0B Full-NPU + System 1 Q8 导演版主应用已在骁龙真机进入 beta 实测阶段。
+
+---
+
+## 真机试听（小米 15 Full-NPU + Q8 导演直出 · 点击即听）
+
+> 以下全部试听音频均在 **小米 15（VoxCPM2 2.0B 48 kHz Full-NPU + 45K Q8 语气导演）** 离线直出，零云端、零后期修音；每一句的**耳语 / 紧张 / 愤怒 / 温柔 / 悲伤 / 开心**均由端侧 Q8 导演自动判定并实时控情：
+
+| 试听片段 | 音色与风格 | 端侧 Q8 导演自动情绪弧线 | 点击即听 |
+| :--- | :--- | :--- | :--- |
+| **《秋风旧信》**（32s） | 温润女播音 · 情感散文 | `平静 → 温柔 → 悲伤（哽咽） → 开心（带笑）` | [▶ 浏览器直听](https://keanji-x.github.io/bellbird/audio/autumn_letter.mp3) · [🎬 同步字幕](https://keanji-x.github.io/bellbird/?track=0#listen) |
+| **《夜色青石街》**（23s） | 沉稳男旁白 · 悬疑剧场 | `平静 → 耳语 → 急迫 → 紧张 → 愤怒 → 低沉` | [▶ 浏览器直听](https://keanji-x.github.io/bellbird/audio/rainy_alley.mp3) · [🎬 同步字幕](https://keanji-x.github.io/bellbird/?track=1#listen) |
+| **《云海剑鸣》**（25s） | 清朗青年音 · 仙侠热血 | `平静 → 愤怒 → 紧张 → 温柔 → 开心（大笑）` | [▶ 浏览器直听](https://keanji-x.github.io/bellbird/audio/cloud_sword.mp3) · [🎬 同步字幕](https://keanji-x.github.io/bellbird/?track=2#listen) |
+| **Autumn Letters / Midnight Call** | 英文原声 · 零样本音色 | `Warm → Melancholic Whisper → Suspense` | [▶ Autumn](https://keanji-x.github.io/bellbird/audio/en-autumn.mp3) · [▶ Midnight](https://keanji-x.github.io/bellbird/audio/en-midnight.mp3) · [🎬 EN](https://keanji-x.github.io/bellbird/?lang=en&track=1#listen) |
 
 ---
 
