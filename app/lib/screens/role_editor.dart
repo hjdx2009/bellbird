@@ -230,6 +230,15 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
     }
   }
 
+  Widget _selectionTheme(Widget child) => TextSelectionTheme(
+    data: TextSelectionThemeData(
+      cursorColor: widget.palette.accent,
+      selectionColor: widget.palette.accent.withValues(alpha: .24),
+      selectionHandleColor: widget.palette.accent,
+    ),
+    child: child,
+  );
+
   Future<void> _editSentence() async {
     await _stop();
     if (!mounted) return;
@@ -248,15 +257,17 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              TextFormField(
-                key: const Key('role_sentence_field'),
-                initialValue: text,
-                autofocus: true,
-                maxLines: 3,
-                onChanged: (v) => text = v,
-                decoration: const InputDecoration(
-                  hintText: '输入朗读句子',
-                  border: InputBorder.none,
+              _selectionTheme(
+                TextFormField(
+                  key: const Key('role_sentence_field'),
+                  initialValue: text,
+                  autofocus: true,
+                  maxLines: 3,
+                  onChanged: (v) => text = v,
+                  decoration: const InputDecoration(
+                    hintText: '输入朗读句子',
+                    border: InputBorder.none,
+                  ),
                 ),
               ),
               Align(
@@ -450,224 +461,226 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
       onPopInvokedWithResult: (popped, _) {
         if (!popped) unawaited(_close());
       },
-      child: Scaffold(
-        backgroundColor: palette.surfaceBottom,
-        body: DecoratedBox(
-          decoration: BoxDecoration(gradient: palette.editorGradient),
-          child: SafeArea(
-            child: Column(
-              children: [
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 14),
-                  child: Row(
-                    children: [
-                      SizedBox(
-                        width: 56,
-                        child: Align(
-                          alignment: Alignment.centerLeft,
-                          child: IconButton(
-                            tooltip: '返回',
-                            onPressed: _close,
-                            icon: const Icon(
-                              Icons.arrow_back_ios_new_rounded,
-                              size: 19,
-                            ),
-                          ),
-                        ),
-                      ),
-                      Expanded(
-                        child: Text(
-                          _editing ? '编辑角色' : '新建角色',
-                          textAlign: TextAlign.center,
-                          style: TextStyle(
-                            fontSize: 15,
-                            color: palette.ink.withValues(alpha: .86),
-                            letterSpacing: .5,
-                          ),
-                        ),
-                      ),
-                      SizedBox(
-                        width: 56,
-                        child: TextButton(
-                          key: const Key('role_save'),
-                          onPressed: canSave ? _save : null,
-                          style: TextButton.styleFrom(
-                            padding: EdgeInsets.zero,
-                            foregroundColor: palette.accent,
-                          ),
-                          child: _saving
-                              ? SizedBox.square(
-                                  dimension: 18,
-                                  child: CircularProgressIndicator(
-                                    color: palette.accent,
-                                    strokeWidth: 2,
-                                    semanticsLabel: '保存中',
-                                  ),
-                                )
-                              : const Text(
-                                  '保存',
-                                  style: TextStyle(fontSize: 16),
-                                ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                Expanded(
-                  child: LayoutBuilder(
-                    builder: (ctx, bounds) => SingleChildScrollView(
-                      keyboardDismissBehavior:
-                          ScrollViewKeyboardDismissBehavior.onDrag,
-                      padding: const EdgeInsets.symmetric(horizontal: 29),
-                      child: ConstrainedBox(
-                        constraints: BoxConstraints(
-                          minHeight: bounds.maxHeight,
-                        ),
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                SizedBox(
-                                  height: bounds.maxHeight > 500 ? 54 : 20,
-                                ),
-                                TextField(
-                                  key: const Key('role_name'),
-                                  controller: _name,
-                                  onChanged: _changed,
-                                  readOnly: _saving,
-                                  textInputAction: TextInputAction.next,
-                                  cursorColor: palette.accent,
-                                  style: TextStyle(
-                                    fontSize: 28,
-                                    fontWeight: FontWeight.w500,
-                                    color: palette.ink,
-                                  ),
-                                  decoration: InputDecoration(
-                                    hintText: '名称',
-                                    hintStyle: TextStyle(color: hint),
-                                    border: InputBorder.none,
-                                    contentPadding: EdgeInsets.zero,
-                                  ),
-                                ),
-                                const SizedBox(height: 15),
-                                TextField(
-                                  key: const Key('role_prompt'),
-                                  controller: _prompt,
-                                  onChanged: _changed,
-                                  readOnly: _saving,
-                                  maxLines: null,
-                                  minLines: 2,
-                                  cursorColor: palette.accent,
-                                  style: TextStyle(
-                                    fontSize: 18,
-                                    height: 1.9,
-                                    color: palette.ink,
-                                    letterSpacing: .5,
-                                  ),
-                                  decoration: InputDecoration(
-                                    hintText: _source.isEmpty
-                                        ? '描述你想要的声音…'
-                                        : '想让这个声音怎么说？（可选）',
-                                    hintStyle: TextStyle(color: hint),
-                                    border: InputBorder.none,
-                                    contentPadding: EdgeInsets.zero,
-                                  ),
-                                ),
-                                if (length >= 25)
-                                  Align(
-                                    alignment: Alignment.centerRight,
-                                    child: Text(
-                                      '$length / 32',
-                                      style: TextStyle(
-                                        fontSize: 12,
-                                        color: hint,
-                                      ),
-                                    ),
-                                  ),
-                                const SizedBox(height: 16),
-                                _attachment(),
-                                if (message != null)
-                                  Text(
-                                    message,
-                                    style: const TextStyle(
-                                      color: Color(0xffffbcaa),
-                                    ),
-                                  ),
-                              ],
-                            ),
-                            Padding(
-                              padding: EdgeInsets.only(
-                                top: 32,
-                                bottom: bounds.maxHeight > 500 ? 70 : 16,
+      child: _selectionTheme(
+        Scaffold(
+          backgroundColor: palette.surfaceBottom,
+          body: DecoratedBox(
+            decoration: BoxDecoration(gradient: palette.editorGradient),
+            child: SafeArea(
+              child: Column(
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 14),
+                    child: Row(
+                      children: [
+                        SizedBox(
+                          width: 56,
+                          child: Align(
+                            alignment: Alignment.centerLeft,
+                            child: IconButton(
+                              tooltip: '返回',
+                              onPressed: _close,
+                              icon: const Icon(
+                                Icons.arrow_back_ios_new_rounded,
+                                size: 19,
                               ),
-                              child: Column(
-                                children: [
-                                  TextButton(
-                                    key: const Key('role_sentence'),
-                                    onPressed: _editSentence,
-                                    style: TextButton.styleFrom(
-                                      foregroundColor: palette.ink,
-                                      padding: EdgeInsets.zero,
+                            ),
+                          ),
+                        ),
+                        Expanded(
+                          child: Text(
+                            _editing ? '编辑角色' : '新建角色',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: 15,
+                              color: palette.ink.withValues(alpha: .86),
+                              letterSpacing: .5,
+                            ),
+                          ),
+                        ),
+                        SizedBox(
+                          width: 56,
+                          child: TextButton(
+                            key: const Key('role_save'),
+                            onPressed: canSave ? _save : null,
+                            style: TextButton.styleFrom(
+                              padding: EdgeInsets.zero,
+                              foregroundColor: palette.accent,
+                            ),
+                            child: _saving
+                                ? SizedBox.square(
+                                    dimension: 18,
+                                    child: CircularProgressIndicator(
+                                      color: palette.accent,
+                                      strokeWidth: 2,
+                                      semanticsLabel: '保存中',
                                     ),
-                                    child: Row(
-                                      mainAxisAlignment:
-                                          MainAxisAlignment.center,
-                                      children: [
-                                        Flexible(
-                                          child: Text(
-                                            _sentence,
-                                            maxLines: 2,
-                                            overflow: TextOverflow.ellipsis,
-                                            textAlign: TextAlign.center,
-                                            style: const TextStyle(
-                                              fontSize: 16,
-                                              fontWeight: FontWeight.w400,
-                                              letterSpacing: .4,
-                                            ),
-                                          ),
-                                        ),
-                                        const SizedBox(width: 7),
-                                        Icon(
-                                          Icons.edit_outlined,
-                                          size: 14,
+                                  )
+                                : const Text(
+                                    '保存',
+                                    style: TextStyle(fontSize: 16),
+                                  ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Expanded(
+                    child: LayoutBuilder(
+                      builder: (ctx, bounds) => SingleChildScrollView(
+                        keyboardDismissBehavior:
+                            ScrollViewKeyboardDismissBehavior.onDrag,
+                        padding: const EdgeInsets.symmetric(horizontal: 29),
+                        child: ConstrainedBox(
+                          constraints: BoxConstraints(
+                            minHeight: bounds.maxHeight,
+                          ),
+                          child: Column(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  SizedBox(
+                                    height: bounds.maxHeight > 500 ? 54 : 20,
+                                  ),
+                                  TextField(
+                                    key: const Key('role_name'),
+                                    controller: _name,
+                                    onChanged: _changed,
+                                    readOnly: _saving,
+                                    textInputAction: TextInputAction.next,
+                                    cursorColor: palette.accent,
+                                    style: TextStyle(
+                                      fontSize: 28,
+                                      fontWeight: FontWeight.w500,
+                                      color: palette.ink,
+                                    ),
+                                    decoration: InputDecoration(
+                                      hintText: '名称',
+                                      hintStyle: TextStyle(color: hint),
+                                      border: InputBorder.none,
+                                      contentPadding: EdgeInsets.zero,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 15),
+                                  TextField(
+                                    key: const Key('role_prompt'),
+                                    controller: _prompt,
+                                    onChanged: _changed,
+                                    readOnly: _saving,
+                                    maxLines: null,
+                                    minLines: 2,
+                                    cursorColor: palette.accent,
+                                    style: TextStyle(
+                                      fontSize: 18,
+                                      height: 1.9,
+                                      color: palette.ink,
+                                      letterSpacing: .5,
+                                    ),
+                                    decoration: InputDecoration(
+                                      hintText: _source.isEmpty
+                                          ? '描述你想要的声音…'
+                                          : '想让这个声音怎么说？（可选）',
+                                      hintStyle: TextStyle(color: hint),
+                                      border: InputBorder.none,
+                                      contentPadding: EdgeInsets.zero,
+                                    ),
+                                  ),
+                                  if (length >= 25)
+                                    Align(
+                                      alignment: Alignment.centerRight,
+                                      child: Text(
+                                        '$length / 32',
+                                        style: TextStyle(
+                                          fontSize: 12,
                                           color: hint,
                                         ),
-                                      ],
+                                      ),
                                     ),
-                                  ),
-                                  VoiceRibbon(
-                                    palette: palette,
-                                    phase: _phase,
-                                    amplitude: _amplitude,
-                                    onTap:
-                                        _saving ||
-                                            _picking ||
-                                            length > 32 ||
-                                            (_prompt.text.trim().isNotEmpty &&
-                                                _description.isEmpty)
-                                        ? null
-                                        : _listen,
-                                  ),
-                                  if (_phase == PreviewPhase.failed)
+                                  const SizedBox(height: 16),
+                                  _attachment(),
+                                  if (message != null)
                                     Text(
-                                      '暂时无法播放，轻点波形重试',
-                                      style: TextStyle(
-                                        color: palette.inkSecondary,
+                                      message,
+                                      style: const TextStyle(
+                                        color: Color(0xffffbcaa),
                                       ),
                                     ),
                                 ],
                               ),
-                            ),
-                          ],
+                              Padding(
+                                padding: EdgeInsets.only(
+                                  top: 32,
+                                  bottom: bounds.maxHeight > 500 ? 70 : 16,
+                                ),
+                                child: Column(
+                                  children: [
+                                    TextButton(
+                                      key: const Key('role_sentence'),
+                                      onPressed: _editSentence,
+                                      style: TextButton.styleFrom(
+                                        foregroundColor: palette.ink,
+                                        padding: EdgeInsets.zero,
+                                      ),
+                                      child: Row(
+                                        mainAxisAlignment:
+                                            MainAxisAlignment.center,
+                                        children: [
+                                          Flexible(
+                                            child: Text(
+                                              _sentence,
+                                              maxLines: 2,
+                                              overflow: TextOverflow.ellipsis,
+                                              textAlign: TextAlign.center,
+                                              style: const TextStyle(
+                                                fontSize: 16,
+                                                fontWeight: FontWeight.w400,
+                                                letterSpacing: .4,
+                                              ),
+                                            ),
+                                          ),
+                                          const SizedBox(width: 7),
+                                          Icon(
+                                            Icons.edit_outlined,
+                                            size: 14,
+                                            color: hint,
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    VoiceRibbon(
+                                      palette: palette,
+                                      phase: _phase,
+                                      amplitude: _amplitude,
+                                      onTap:
+                                          _saving ||
+                                              _picking ||
+                                              length > 32 ||
+                                              (_prompt.text.trim().isNotEmpty &&
+                                                  _description.isEmpty)
+                                          ? null
+                                          : _listen,
+                                    ),
+                                    if (_phase == PreviewPhase.failed)
+                                      Text(
+                                        '暂时无法播放，轻点波形重试',
+                                        style: TextStyle(
+                                          color: palette.inkSecondary,
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                     ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),
