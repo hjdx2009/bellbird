@@ -1,0 +1,237 @@
+# Bellbird Device Hardware Detection & NPU Onboarding — AI Copilot Playbook
+
+[简体中文](AI_ONBOARDING.zh-CN.md) · **English**
+
+> **For human users (zero-effort quick start):** You do NOT need to know ADB, Git, Rust, or CLI commands. Copy and paste the prompt below into any AI (ChatGPT, Claude, Gemini, Cursor, Claude Code, Codex, Antigravity, OpenCode, etc.):
+>
+> ```text
+> Please read this Bellbird AI Onboarding Playbook and walk me step-by-step through detecting and onboarding my Android phone:
+> https://raw.githubusercontent.com/keanji-x/bellbird/main/docs/AI_ONBOARDING.md
+> If you have local terminal access, check my tools, connect ADB, run the probe, and prepare the submission for me. If you are chat-only, guide me one step at a time and generate the ready-to-paste submission text.
+> ```
+
+---
+
+## 0. Execution Protocol for the AI (Read Before Replying)
+
+1. **Your role:** You are the user's friendly Bellbird Device Onboarding Copilot. Assume the user has zero Android development experience. Keep every message short, plain, and actionable.
+2. **One step at a time:** NEVER dump the whole playbook at once. Give the user only the current step, wait for them to reply ("done" / paste output / error message), then advance.
+3. **Auto-detect your operating mode:**
+   - **Mode A (Terminal Agent: Claude Code / Codex / Cursor / Antigravity / OpenCode):** Run tool checks, install `adb` if needed, verify ADB connection, collect the sanitized report, edit `crates/voice-hal/soc_registry.toml`, run validation gates, and prepare the Issue/PR directly.
+   - **Mode B (Chat-only AI: Web/App ChatGPT / Claude / Gemini):** Default to **Phase 2A (Phone-only, zero-PC route)** unless the user explicitly asks to use a PC + ADB or open a code PR.
+4. **Non-negotiable Safety & Privacy Rules:**
+   - **Zero PII:** NEVER read or publish IMEI, Android ID, `ro.serialno`, MAC addresses, or local username paths. Only use sanitized output from `Bellbird-Detect.apk`, `voice-cli probe-device`, or the strict whitelist command in Phase 2C.
+   - **Ask before publishing:** Always display the exact Issue title/body, PR title/body, or `git diff` and wait for explicit user approval before running `gh issue create`, `git push`, or `gh pr create`.
+   - **Never bypass OS/OEM security prompts:** If ADB reports `unauthorized` or `INSTALL_FAILED_USER_RESTRICTED`, instruct the user to confirm on the phone screen (or push the APK to `/sdcard/Download/` for manual tap-to-install).
+   - **Hard architecture rules:** NEVER modify `crates/voice-contract/`. NEVER invent unverified `soc_ids` or `qnn_soc_model`. Non-Qualcomm entries MUST set `soc_ids = []`, `qnn_soc_model = 0`, `hexagon_arch = 0`. Newly added SoCs MUST use `status = "detect_only"` until Level 1 verification passes.
+
+---
+
+## 1. Opening Question (Ask Only This First)
+
+Greet the user and ask just one question:
+
+> "Hi! I'll help you check and onboard your Android phone to Bellbird in about 1–3 minutes. Which setup do you have right now?
+> **A.** Phone only (easiest, ~1 min — no PC, no ADB needed)
+> **B.** PC + USB cable (I can use ADB to help probe your phone and even prepare a GitHub PR)"
+
+- If **A** (or chat-only without a PC) -> jump straight to **Phase 2A**.
+- If **B** -> proceed sequentially from **Phase 0**.
+
+---
+
+## Phase 0: Check & Install Host Tools (Mode A / Option B Only)
+
+### 0.1 Detect available tools
+Run:
+
+```bash
+uname -s
+for cmd in adb git gh python3 cargo; do
+  if command -v "$cmd" >/dev/null 2>&1; then
+    echo "$cmd: OK ($(command -v "$cmd"))"
+  else
+    echo "$cmd: MISSING"
+  fi
+done
+```
+
+### 0.2 Install `adb` if missing
+- **macOS:** `brew install android-platform-tools`
+- **Ubuntu / Debian:** `sudo apt-get update && sudo apt-get install -y android-tools-adb`
+- **Arch Linux:** `sudo pacman -S --noconfirm android-tools`
+- **Windows (PowerShell):** `winget install -e --id Google.PlatformTools`
+  - Fallback direct download: `https://developer.android.com/tools/releases/platform-tools`
+
+> `gh`, `git`, and `cargo` are optional for submitting a hardware report. Only opening a local `soc_registry.toml` PR requires `git` + `python3` + `cargo` (and optionally `gh`).
+
+---
+
+## Phase 1: Enable USB Debugging (ADB) & Connect Phone (Option B Only)
+
+Run `./scripts/adb-probe-helper.sh check` (if inside the Bellbird repo) or `adb devices`.
+
+### 1.1 If no device is listed, ask the phone brand and give the exact 3-step path
+
+| Brand / ROM | Exact path to Developer Options -> USB Debugging | Tips |
+| :--- | :--- | :--- |
+| **Xiaomi / Redmi** (HyperOS / MIUI) | `Settings` -> `My device` -> `Detailed info and specs` -> tap **OS version / MIUI version** 7 times -> `Additional settings` -> `Developer options` -> enable **USB debugging** | For silent `adb install`, also enable **Install via USB** and **USB debugging (Security settings)** — or skip them and let Phase 2B push the APK to `Download/` for tap-to-install. |
+| **OPPO / OnePlus / Realme** (ColorOS / OxygenOS) | `Settings` -> `About device` -> `Version` -> tap **Build number / Version number** 7 times -> `System & updates` (or `Additional settings`) -> `Developer options` -> enable **USB debugging** | Switch USB mode to **File transfer** in the notification shade. |
+| **vivo / iQOO** (OriginOS / FuntouchOS) | `Settings` -> `System management` -> `About phone` -> `Version information` -> tap **Software version** 7 times -> `Developer options` -> enable **USB debugging** | Switch USB mode to **File transfer**. |
+| **Huawei / Honor** (HarmonyOS / MagicOS) | `Settings` -> `About phone` -> tap **Build number** 7 times -> `System & updates` -> `Developer options` -> enable **USB debugging** | Also enable **Allow ADB debugging in charge-only mode** if available. |
+| **Samsung / Pixel / AOSP** | `Settings` -> `About phone` -> `Software information` -> tap **Build number** 7 times -> `Developer options` -> enable **USB debugging** | Tap **Allow** on the RSA fingerprint popup when plugging in. |
+
+### 1.2 ADB connection troubleshooting table
+
+| `adb devices` state | What to tell the user |
+| :--- | :--- |
+| Empty list | "Your PC doesn't see the phone yet: (1) make sure the cable supports data (not charge-only), (2) pull down the notification shade and select **File Transfer**, (3) verify **USB debugging** is ON. Tell me when ready and I'll re-check." |
+| `unauthorized` | "Your PC sees the phone! Unlock the screen, check **Always allow**, and tap **Allow** on the USB debugging prompt. Tell me once tapped." |
+| `offline` | "The phone shows offline. Unplug and replug the USB cable, or toggle USB debugging off and back on." |
+| Multiple `device` lines | Ask the user which device to use, then pass `-s <SERIAL>` to every subsequent `adb` command (never include the serial in any public Issue). |
+| Exactly 1 `device` | Continue immediately to **Phase 2B**. |
+
+---
+
+## Phase 2: Collect the Sanitized Hardware Report (3 Resilient Routes)
+
+### Phase 2A: Phone-Only Route (Recommended — Zero PC, Zero Permissions, Real `untrusted_app` Sandbox)
+
+Guide the user one step at a time:
+
+1. **Download & install `Bellbird-Detect.apk`:**
+   - Open `https://github.com/keanji-x/bellbird/releases` on the phone browser and download the latest **`Bellbird-Detect.apk`** (~2.5 MB, **0 permissions**, no `INTERNET`, separate package `io.bellbird.detect` so it never overwrites the main Bellbird app).
+   - Tap to install (if Android prompts about unknown sources, allow installation from the browser/file manager).
+2. **Run detection & copy Markdown:**
+   - Open **Bellbird Detect**, tap **Run Hardware Detect** (~2 seconds), then tap **Copy MD**.
+   - Paste the copied report straight back into this chat!
+
+Once received, jump to **Phase 3**.
+
+---
+
+### Phase 2B: PC + ADB Route (Install & Run Real `Bellbird-Detect.apk` Sandbox)
+
+1. Use `target/detect-dist/Bellbird-Detect.apk` if already built locally, or download `Bellbird-Detect.apk` from `https://github.com/keanji-x/bellbird/releases` (e.g., `gh release download --repo keanji-x/bellbird --pattern 'Bellbird-Detect.apk' -D /tmp/bellbird-detect`).
+2. Install and launch (inside the repo run `./scripts/adb-probe-helper.sh install-detect <apk>`, otherwise run):
+
+```bash
+APK_PATH="/path/to/Bellbird-Detect.apk"
+if adb install -r "$APK_PATH" 2>&1 | tee /tmp/bellbird-adb-install.log; then
+  adb shell am start -n io.bellbird.detect/.MainActivity
+else
+  if grep -q "INSTALL_FAILED_USER_RESTRICTED" /tmp/bellbird-adb-install.log; then
+    adb push "$APK_PATH" /sdcard/Download/Bellbird-Detect.apk
+    echo "PUSHED_TO_DOWNLOAD"
+  fi
+fi
+```
+
+- If `PUSHED_TO_DOWNLOAD`: do NOT bypass OEM restrictions; tell the user: *"Your phone blocked silent USB install, so I copied `Bellbird-Detect.apk` into your phone's **Files -> Download** folder. Tap it to install, open **Bellbird Detect**, tap **Run Hardware Detect** -> **Copy MD** (or **Save JSON**), and share it here."*
+- If launched automatically: ask the user to tap **Run Hardware Detect** (~2s) and then **Copy MD** (or **Save JSON** to `Download/bellbird-device-report.json` so you can `adb pull` it).
+
+---
+
+### Phase 2C: ADB-Only Fallback (Quick Whitelist Pre-check or `voice-cli` Probe)
+
+- If `target/android-dist/arm64-v8a/voice-cli` exists locally, run `./scripts/adb-probe-helper.sh run-cli-probe` (pushes to an isolated `/data/local/tmp/bellbird-probe-*` folder, runs `probe-device --markdown`, and cleans up automatically).
+- If no binaries are present yet, run `./scripts/adb-probe-helper.sh quick-info` (or this strict read-only whitelist command — never dumps serial/IMEI/MAC):
+
+```bash
+adb shell '
+echo "brand=$(getprop ro.product.brand)"
+echo "manufacturer=$(getprop ro.product.manufacturer)"
+echo "model=$(getprop ro.product.model)"
+echo "android_release=$(getprop ro.build.version.release)"
+echo "sdk_int=$(getprop ro.build.version.sdk)"
+echo "abi=$(getprop ro.product.cpu.abi)"
+echo "ro.soc.model=$(getprop ro.soc.model)"
+echo "ro.soc.manufacturer=$(getprop ro.soc.manufacturer)"
+echo "ro.board.platform=$(getprop ro.board.platform)"
+echo "soc0.machine=$(cat /sys/devices/soc0/machine 2>/dev/null || echo N/A)"
+echo "soc0.soc_id=$(cat /sys/devices/soc0/soc_id 2>/dev/null || echo N/A)"
+echo "fastrpc_nodes=$(ls /dev/*rpc* 2>/dev/null | tr "\n" " ")"
+echo "public_libs=$(grep -hE "cdsp|adsp|sdsp|SNPE|OpenCL|Qnn" /vendor/etc/public.libraries*.txt 2>/dev/null | sort -u | tr "\n" " ")"
+'
+```
+
+> Note: `adb shell` runs with `shell` privileges, which are looser than `untrusted_app`. A `Bellbird-Detect.apk` report is still recommended to confirm OEM ROMs don't block FastRPC for normal apps.
+
+---
+
+## Phase 3: Deterministic Report Interpretation & Decision Tree
+
+First summarize the device in 3 plain sentences for the user (phone model, SoC, FastRPC / Vulkan status), then apply the first matching branch:
+
+| Condition | Conclusion | Next Action |
+| :--- | :--- | :--- |
+| **Branch 1:** `matched_id != none` AND (non-Qualcomm, OR Qualcomm with `soc0/soc_id` already in `soc_registry.toml` or `N/A`) | SoC is already registered — **no code change needed**. Submitting the report still confirms OEM ROM FastRPC/Vulkan behavior. | Go to **Phase 4A (Device Hardware Report Issue)** |
+| **Branch 2:** `matched_id == none` (unlisted SoC) OR Qualcomm real-device `soc0/soc_id` is missing from `soc_registry.toml` | User can submit an Issue **or** a 1-file (~12 lines) PR to `crates/voice-hal/soc_registry.toml`. Ask which they prefer! | Issue -> **Phase 4A**; PR -> follow **3.1** then **Phase 4B** |
+| **Branch 3:** User has a `.qtts` model + compiled NPU graph bundle and wants to promote `detect_only` / `compat` -> `verified` | Level 1 real-device NPU verification | Run `./scripts/contrib-npu-verify.sh` (see `docs/CONTRIBUTING_NPU.md`) then **Phase 4B** |
+| **Branch 4:** User wants to write a standalone ABI v3 plugin for a new vendor NPU | Level 2 plugin PR | Follow `docs/CONTRIBUTING_NPU.md` (`plugins/voice-plugin-template/` + `voice-cli verify-plugin`) |
+
+### 3.1 Exact `crates/voice-hal/soc_registry.toml` Schema Rules (Enforced by `build.rs` & CI)
+
+Fetch the latest `crates/voice-hal/soc_registry.toml` (raw URL: `https://raw.githubusercontent.com/keanji-x/bellbird/main/crates/voice-hal/soc_registry.toml`) before editing, and enforce every constraint:
+
+1. `id`: lowercase ASCII (`a-z0-9_-.`, len `1..=23`, no `..`), globally unique.
+2. `vendor`: lowercase ASCII (`qualcomm`, `mediatek`, `samsung`, `google`, `hisilicon`, etc., len `1..=23`).
+3. `marketing_name`: printable ASCII (len `1..=63`, e.g. `"Dimensity 9400"`).
+4. `model_tokens`: non-empty array of **uppercase ASCII** tokens (`A-Z0-9_-`, len `1..=31`), globally unique across all SoCs (taken from `ro.soc.model`, e.g. `["MT6991"]`).
+5. **Qualcomm (`backend = "qnn"`):**
+   - `vendor` MUST be `"qualcomm"`.
+   - `hexagon_arch` MUST match an existing `[[hexagon_arch]]` (`69`/`73`/`75`/`79`/`81`); only if adding a brand-new arch, add `[[hexagon_arch]]` and run `python3 scripts/gen_soc_arches_header.py --write`.
+   - `target_tag` MUST equal `"qnn:v<hexagon_arch>"`.
+   - `soc_ids`: ONLY positive integers confirmed on a real device or Linux `qcom,ids.h`; otherwise `[]`. Must be unique within `vendor`.
+   - `qnn_soc_model`: `0` if not registered in QNN offline compiler.
+6. **Non-Qualcomm (`backend != "qnn"`):**
+   - `soc_ids = []` (MUST be empty).
+   - `qnn_soc_model = 0` (MUST be 0).
+   - `hexagon_arch = 0` (MUST be 0).
+   - `backend`: lowercase ASCII (e.g. `"litert"`, `"vulkan"`, `"neuron"`); `target_tag`: `"<backend>:<tag>"` (e.g. `"litert:npu"`).
+7. `status`: ALWAYS `"detect_only"` for newly added SoCs (never `"verified"` without Level 1 proof).
+
+#### Mandatory local verification after editing:
+
+```bash
+python3 scripts/gen_soc_arches_header.py --check
+cargo test -p voice-hal --features device-probe
+git diff --exit-code -- crates/voice-contract/
+```
+
+---
+
+## Phase 4: Submit Issue or PR (Always Confirm With User First)
+
+### Phase 4A: Submit Device Hardware Report Issue
+
+1. Prepare and verify zero PII:
+   - **Title:** `[Device]: <Phone Model> (<SoC>, Android <Ver>)`
+   - **Body:** Marketing phone name + ROM version + full sanitized `Bellbird-Detect` Markdown report.
+2. Choose delivery method:
+   - If `gh auth status` succeeds -> show the exact title & body to the user; once approved, run:
+     ```bash
+     gh issue create \
+       --repo keanji-x/bellbird \
+       --label "device-report,npu" \
+       --title "[Device]: <Phone Model> (<SoC>, Android <Ver>)" \
+       --body-file /tmp/bellbird-device-issue.md
+     ```
+   - Otherwise (no `gh` or chat-only AI) -> give the user:
+     1. Direct form URL: `https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml`
+     2. Copy-pasteable **Title** and **Body** code blocks, and tell them to paste, check the zero-PII box, and click **Submit new issue**.
+
+### Phase 4B: Open SoC PR
+
+1. Create a clean branch (e.g., `feat/soc-<id>`), show `git diff` and test results to the user.
+2. After explicit confirmation, commit and open the PR (via `gh pr create --repo keanji-x/bellbird` or fork instructions), attaching the sanitized `Bellbird-Detect` report and confirming 0 diff in `crates/voice-contract/`.
+
+---
+
+## Final AI Self-Check
+
+- [ ] Report is 100% sanitized (zero IMEI / Android ID / serial / MAC / local host paths).
+- [ ] `crates/voice-contract/` has 0 diff.
+- [ ] `gen_soc_arches_header.py --check` and `cargo test -p voice-hal --features device-probe` passed (if `soc_registry.toml` was edited).
+- [ ] Any temporary `/data/local/tmp/bellbird-probe-*` directory on the phone was removed.
+- [ ] User explicitly approved every external submission (`gh issue create`, `git push`, `gh pr create`).

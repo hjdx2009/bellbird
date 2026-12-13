@@ -11,6 +11,7 @@ body:
         1. **`matched_id` already hit & `dlopen(libcdsprpc.so)=ok`?** Your chip is already known — submitting this Issue still helps us confirm your OEM ROM did not block FastRPC!
         2. **`matched_id=none` or `soc0/soc_id` missing from registry?** Paste your report below (or open a 12-line PR to `crates/voice-hal/soc_registry.toml` following [`docs/CONTRIBUTING_NPU.md`](../blob/main/docs/CONTRIBUTING_NPU.md) / [`中文指南`](../blob/main/docs/CONTRIBUTING_NPU.zh-CN.md)).
         3. **Zero PII:** `Bellbird-Detect.apk` requests **0 permissions** (no `INTERNET`) and never collects IMEI, Android ID, serial numbers, or MAC addresses.
+        4. **Want an AI to do everything for you?** Hand [`docs/AI_ONBOARDING.zh-CN.md`](../blob/main/docs/AI_ONBOARDING.zh-CN.md) or [`docs/AI_ONBOARDING.md`](../blob/main/docs/AI_ONBOARDING.md) to any AI (ChatGPT / Claude / 豆包 / Cursor / Claude Code / Codex).
 
   - type: input
     id: phone_model

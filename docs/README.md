@@ -12,6 +12,7 @@
 | 复核数据 | [M9/M10 对照](M10_EVALUATION.md) · [逐轮数据](benchmarks/m10-mi15.csv) · [七阶段样本](benchmarks/m10-stage-smoke.json) | 固定模型、语料、倍率、缓存与唤醒状态，记录实际每批句数 |
 | 生成模型包 | [打包器](../tools/qtts-packer/README.md) · [容器格式](QTTS_FORMAT.md) · [VoxCPM 笔记](VOXCPM15_NOTES.md) | 先用合成夹具验证打包、映射与重排，再测真实权重 |
 | 接入 Android | [应用说明](../app/README.md) · [C 头文件](../crates/voice-contract/include/voice_engine.h) | 检查 ABI 符号、16 KB 对齐和停止/释放交错 |
+| 手机硬件探测与 NPU 适配 | [AI 领航手册（有手就行）](AI_ONBOARDING.zh-CN.md) · [AI Playbook (EN)](AI_ONBOARDING.md) · [NPU 贡献指南](CONTRIBUTING_NPU.zh-CN.md) | 跑 `Bellbird-Detect.apk` 或 `gen_soc_arches_header.py --check`、`voice-cli verify-plugin` |
 | 查阅设计目标 | [初始规格](SPEC.md) | 以当前源码与实测记录核对目标完成度 |
 
 ## 不下载模型也能做的检查

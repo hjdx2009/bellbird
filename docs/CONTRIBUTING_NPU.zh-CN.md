@@ -4,6 +4,8 @@
 
 Bellbird 核心引擎 `libvoice_engine.so`（`~1.7 MB`）严守**零厂商 NPU SDK 污染**原则，将多设备与跨厂商加速支持拆分为**三级渐进式贡献通道**——即使没有电脑或 ADB，只要有一台安卓手机就能参与贡献。
 
+> **🤖 懒人模式（直接扔给 AI 帮你做）：** 如果你不想自己翻教程、装 ADB 或研究 TOML 格式，直接把 [`docs/AI_ONBOARDING.zh-CN.md`](AI_ONBOARDING.zh-CN.md)（raw 链接：`https://raw.githubusercontent.com/keanji-x/bellbird/main/docs/AI_ONBOARDING.zh-CN.md`）扔给任意 AI（ChatGPT / Claude / 豆包 / DeepSeek / Cursor / Claude Code / Codex / Antigravity），AI 会全程带你一步步完成，或直接在你的终端里帮你跑完！
+
 ---
 
 ## 30 秒判断：我的手机需要提 Issue 还是提 PR？

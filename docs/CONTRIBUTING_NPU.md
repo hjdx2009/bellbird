@@ -5,6 +5,8 @@
 Bellbird keeps its core engine `libvoice_engine.so` (`~1.7 MB`) strictly free of vendor NPU SDKs.
 Community hardware support is organized into **three progressive contribution levels** so anyone can help—even without a PC or ADB.
 
+> **🤖 AI Copilot Mode (Zero Guesswork):** Prefer to let an AI walk you through downloading tools, enabling ADB, running `Bellbird-Detect.apk`, or drafting the Issue/PR? Hand [`docs/AI_ONBOARDING.md`](AI_ONBOARDING.md) (raw URL: `https://raw.githubusercontent.com/keanji-x/bellbird/main/docs/AI_ONBOARDING.md`) to any AI (ChatGPT, Claude, Cursor, Claude Code, Codex, Antigravity, etc.).
+
 ---
 
 ## Quick Decision Guide: Issue or PR?
