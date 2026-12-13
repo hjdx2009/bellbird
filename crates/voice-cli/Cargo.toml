@@ -10,3 +10,6 @@ voice-hal = { path = "../voice-hal", features = ["device-probe"] }
 voice-models = { path = "../voice-models" }
 voice-service = { path = "../voice-service" }
 serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -10,6 +10,7 @@
 
 mod bench_stage;
 mod code_predictor_bench;
+mod verify_plugin;
 
 use std::fs::File;
 use std::io::Write;
@@ -71,12 +72,14 @@ fn main() {
         "stream-sim" => run_stream_sim(&args[2..]),
         "profile" => print_profile(&DeviceProfile::probe()),
         "probe-device" => run_probe_device(&args[2..]),
+        "verify-plugin" => std::process::exit(verify_plugin::run(&args[2..])),
         other => {
             eprintln!("Unknown subcommand: {other}");
             eprintln!("Usage:");
             eprintln!("  voice-cli smoke");
             eprintln!("  voice-cli profile");
             eprintln!("  voice-cli probe-device [--json] [--markdown] [--skip-bench] [--bench-ms <ms>] [--out-json <file>] [--out-md <file>]");
+            eprintln!("  {}", verify_plugin::USAGE);
             eprintln!("  {}", bench_stage::USAGE);
             eprintln!("  voice-cli bench-cp [--batch 1|4] [--threads N] [--frames F] [--warmup W]");
             eprintln!("  voice-cli inspect-qtts <file.qtts> [--repack-dir <dir>]");

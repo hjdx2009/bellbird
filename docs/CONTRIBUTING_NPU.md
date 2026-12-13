@@ -57,19 +57,25 @@ export JAVA_HOME=/path/to/jdk-17
 
 ---
 
-## Level 2 · Standalone Accelerator Backend Plugin PR *(Stage 2–4 Roadmap)*
+## Level 2 · Standalone Accelerator Backend Plugin PR (ABI v3)
 
-> **Roadmap note:** Stage 1 delivers the declarative SoC registry, `Bellbird-Detect.apk`, and Level 1 verification tooling. The vendor-agnostic single-step **ABI v3** (`*_v3` symbols), minimal plugin template (`plugins/voice-plugin-template/`), and automated `voice-cli verify-plugin` suite are scheduled in Stages 2–4 of this track.
+**Status:** Available now.
+**Best for:** Contributors implementing a new vendor/runtime accelerator backend (`libvoice_plugin_<backend>.so`) in a single self-contained directory without touching core engine code.
 
 ### Hard Architectural Rules
 1. **Frozen Core Contract:** `crates/voice-contract/` (6-API, 11 `voice_*` C-ABI symbols + `bellbird_stream_enable_audiobook`) MUST NOT be modified.
-2. **Zero Vendor SDK Pollution:** Core `libvoice_engine.so` MUST only depend on Bionic system libraries (`DT_NEEDED`), stay 16 KB page-aligned (`0x4000`), and lazily `dlopen` plugins via `crates/voice-hal/include/voice_accel_plugin.h`.
-3. **Pure Single-Step Static Graph Executor *(Stage 2)*:** Diffusion scheduling (`Sway / CFG-Zero* / Euler`) lives exclusively in Rust (`voice-models`). Plugins execute one static tensor graph call synchronously.
-4. **Fail-Closed Always:** Unknown/conflicting hardware signals, mismatched `target_tag`, invalid tensors, or runtime faults MUST cleanly fail and let the host fall back to CPU.
+2. **Zero Vendor SDK Pollution:** Core `libvoice_engine.so` MUST only depend on Bionic system libraries (`DT_NEEDED`), stay 16 KB page-aligned (`0x4000`), and lazily `dlopen` plugins via `crates/voice-hal/include/voice_accel_plugin.h` (ABI v3, all 5+1 entry points versioned `*_v3` with same-DSO `dladdr` provenance checks).
+3. **Pure Single-Step Static Graph Executor:** Diffusion scheduling (`Sway / CFG-Zero* / Euler`) lives exclusively in Rust (`voice-models`). Plugins execute one static tensor graph call synchronously (`x_in`, `mu_in`, `cond_in`, `sin_t`, `sin_dt` -> `vel_out`).
+4. **Fail-Closed Always:** Unknown/conflicting hardware signals, mismatched `target_tag`, invalid tensors, missing/mismatched `accel_bundle_manifest.json` on precompiled contexts, or runtime faults MUST cleanly fail and let the host fall back to CPU.
 
-### Planned Compliance Workflow *(Stage 4)*
-- Copy `plugins/voice-plugin-template/` into `plugins/voice-plugin-<backend>/` (`-Wall -Wextra -Werror`, `-fvisibility=hidden`, 16 KB `PT_LOAD` alignment).
-- Run static ELF / 16 KB / ABI v3 symbol audit first (zero code execution):
-  `voice-cli verify-plugin /path/to/libvoice_plugin_<backend>.so`
-- Run dynamic & numerical verification (`--execute`) **only** inside a trusted or credential-free, network-isolated environment (or target device).
-- Pass all workspace gates (`cargo clippy --workspace --all-targets -- -D warnings`, `kleidiai-backend`, `cargo test`, `scripts/build-android.sh`, and `python3 scripts/gen_soc_arches_header.py --check`).
+### Compliance Workflow
+1. Copy `plugins/voice-plugin-template/` (`<= 200` lines C++17) into `plugins/voice-plugin-<backend>/` (`-Wall -Wextra -Werror`, `-fvisibility=hidden`, 16 KB `PT_LOAD` alignment).
+2. Run static ELF64 / 16 KB / ABI v3 symbol audit first (zero code execution):
+   ```bash
+   cargo run -p voice-cli -- verify-plugin /path/to/libvoice_plugin_<backend>.so
+   ```
+3. Run isolated per-case dynamic & numerical verification (`--execute`) **only** inside a credential-free, network-isolated environment (or target device):
+   ```bash
+   cargo run -p voice-cli -- verify-plugin /path/to/libvoice_plugin_<backend>.so --execute
+   ```
+4. Pass all workspace gates (`cargo clippy --workspace --all-targets -- -D warnings`, `kleidiai-backend`, `device-probe`, `cargo test`, `scripts/build-android.sh`, Android Kotlin unit tests, and `python3 scripts/gen_soc_arches_header.py --check`).
