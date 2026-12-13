@@ -7,8 +7,8 @@ Community hardware support is organized into **three progressive contribution le
 
 ## Level 0 · Zero-PC Device Profile Contribution (`Bellbird-Detect.apk`)
 
-**Status:** Available now.  
-**Best for:** Anyone with an Android phone (Snapdragon 8/8s/7, Dimensity, Exynos, Tensor, Kirin, etc.).  
+**Status:** Available now.
+**Best for:** Anyone with an Android phone (Snapdragon 8/8s/7, Dimensity, Exynos, Tensor, Kirin, etc.).
 **Requirements:** Phone only (no PC, no ADB, no model weights, **0 network permissions**).
 
 1. Install **`Bellbird-Detect.apk`** (`io.bellbird.detect` — completely separate from the main `io.bellbird.tts` app, will not overwrite your Bellbird installation).
@@ -34,7 +34,7 @@ export JAVA_HOME=/path/to/jdk-17
 
 ## Level 1 · Full Device NPU Verification (`scripts/contrib-npu-verify.sh`)
 
-**Status:** Available now.  
+**Status:** Available now.
 **Best for:** Contributors with a PC + ADB + compiled subgraph bundle who want to verify a `compat` SoC or test a candidate branch promoting a `detect_only` SoC to `status = "verified"`.
 
 > **Promotion discipline:** On main, `detect_only` SoCs stay on `CpuOnly`. To verify a new SoC on a candidate PR branch, temporarily set its status to `compat` / `verified` in your local branch, build `voice-cli`, and run `scripts/contrib-npu-verify.sh`. The script strictly rejects silent `CpuOnly` fallbacks and refuses to emit a promotion summary unless an accelerated profile actually executed.

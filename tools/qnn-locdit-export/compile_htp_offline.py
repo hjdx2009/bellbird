@@ -48,13 +48,16 @@ def _load_hexagon_targets_from_registry() -> Dict[str, HexagonTarget]:
     """Load Hexagon HTP target buckets from the single source of truth `soc_registry.toml`."""
     registry_path = Path(__file__).resolve().parents[2] / "crates" / "voice-hal" / "soc_registry.toml"
     data = tomllib.loads(registry_path.read_text(encoding="utf-8"))
-    if data.get("schema_version") != 1:
-        raise RuntimeError(f"Unsupported soc_registry.toml schema_version: {data.get('schema_version')!r}")
+    schema_version = data.get("schema_version")
+    if type(schema_version) is not int or schema_version != 1:
+        raise RuntimeError(f"Unsupported soc_registry.toml schema_version: {schema_version!r}")
+    socs = data.get("soc", ())
     targets: Dict[str, HexagonTarget] = {}
     for entry in data.get("hexagon_arch", ()):
         arch = entry["arch"]
         soc_model = entry["default_qnn_soc_model"]
         native_w4a16 = entry["native_w4a16"]
+        pref_bits = entry["preferred_weight_bits"]
         example_socs = entry["example_socs"]
         if type(arch) is not int or not (68 <= arch <= 99):
             raise RuntimeError(f"Invalid Hexagon arch in soc_registry.toml: {arch!r}")
@@ -62,8 +65,21 @@ def _load_hexagon_targets_from_registry() -> Dict[str, HexagonTarget]:
             raise RuntimeError(f"Invalid default_qnn_soc_model for v{arch}: {soc_model!r}")
         if type(native_w4a16) is not bool:
             raise RuntimeError(f"native_w4a16 must be bool for v{arch}: {native_w4a16!r}")
+        if type(pref_bits) is not int or pref_bits != (4 if native_w4a16 else 8):
+            raise RuntimeError(f"Inconsistent preferred_weight_bits={pref_bits!r} for v{arch}")
         if type(example_socs) is not str or not example_socs:
             raise RuntimeError(f"example_socs must be non-empty str for v{arch}")
+        if not any(
+            s.get("vendor") == "qualcomm"
+            and type(s.get("hexagon_arch")) is int
+            and s.get("hexagon_arch") == arch
+            and type(s.get("qnn_soc_model")) is int
+            and s.get("qnn_soc_model") == soc_model
+            for s in socs
+        ):
+            raise RuntimeError(
+                f"default_qnn_soc_model={soc_model} for v{arch} matches no [[soc]] entry"
+            )
         name = f"v{arch}"
         if name in targets:
             raise RuntimeError(f"Duplicate hexagon_arch {name} in soc_registry.toml")

@@ -51,10 +51,14 @@ if [[ "${BUILD_PROFILE}" == "release" ]]; then
     PROFILE_DIR="release"
 fi
 
+CARGO_HOME_DIR="${CARGO_HOME:-${HOME}/.cargo}"
+REMAP_FLAGS="--remap-path-prefix=${ROOT_DIR}=/src --remap-path-prefix=${CARGO_HOME_DIR}=/cargo --remap-path-prefix=${HOME}=/home"
+export CFLAGS_aarch64_linux_android="-ffile-prefix-map=${ROOT_DIR}=/src -ffile-prefix-map=${HOME}=/home"
+
 echo "==> Building libvoice_engine.so (${TARGET}, API ${ANDROID_API}, backend=${VOICE_BACKEND}, profile=${BUILD_PROFILE})"
 (
     cd "${ROOT_DIR}"
-    RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-soname,libvoice_engine.so -C link-arg=-Wl,-z,max-page-size=16384" \
+    RUSTFLAGS="${RUSTFLAGS:-} ${REMAP_FLAGS} -C link-arg=-Wl,-soname,libvoice_engine.so -C link-arg=-Wl,-z,max-page-size=16384" \
     cargo build \
         --target "${TARGET}" \
         "${PROFILE_FLAG[@]}" \
@@ -66,7 +70,7 @@ echo "==> Building libvoice_engine.so (${TARGET}, API ${ANDROID_API}, backend=${
 echo "==> Building voice-cli (${TARGET}, API ${ANDROID_API}, profile=${BUILD_PROFILE})"
 (
     cd "${ROOT_DIR}"
-    RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-z,max-page-size=16384" \
+    RUSTFLAGS="${RUSTFLAGS:-} ${REMAP_FLAGS} -C link-arg=-Wl,-z,max-page-size=16384" \
     cargo build \
         --target "${TARGET}" \
         "${PROFILE_FLAG[@]}" \

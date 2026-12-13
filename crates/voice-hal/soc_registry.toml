@@ -109,7 +109,7 @@ status = "compat"
 id = "sm8550"
 vendor = "qualcomm"
 marketing_name = "Snapdragon 8 Gen 2"
-# Linux qcom,ids.h: 519=SM8550, 536=SM8550P (QRD/variant).
+# Linux qcom,ids.h: 519=SM8550; 536 preserved from origin/main 27b74f2 (downstream variant, pending real-device confirm).
 model_tokens = ["SM8550"]
 soc_ids = [519, 536]
 qnn_soc_model = 43
@@ -122,7 +122,7 @@ status = "compat"
 id = "sm8650"
 vendor = "qualcomm"
 marketing_name = "Snapdragon 8 Gen 3"
-# Linux qcom,ids.h: 557=SM8650, 577=SM8650P.
+# Linux qcom,ids.h: 557=SM8650; 577 preserved from origin/main 27b74f2 (downstream variant, pending real-device confirm).
 model_tokens = ["SM8650"]
 soc_ids = [557, 577]
 qnn_soc_model = 57

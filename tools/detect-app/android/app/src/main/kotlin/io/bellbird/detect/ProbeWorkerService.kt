@@ -11,6 +11,7 @@ import android.os.Message
 import android.os.Messenger
 import android.os.Process
 import android.os.RemoteException
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Same-UID, non-exported worker service running in `android:process=":probe"`.
@@ -36,6 +37,7 @@ class ProbeWorkerService : Service() {
     private lateinit var watchdogThread: HandlerThread
     private lateinit var watchdogHandler: Handler
     private lateinit var messenger: Messenger
+    private val inFlightJni = AtomicBoolean(false)
 
     override fun onCreate() {
         super.onCreate()
@@ -57,6 +59,7 @@ class ProbeWorkerService : Service() {
                     // Terminate only this isolated `:probe` process if JNI hung past watchdog.
                     Process.killProcess(Process.myPid())
                 }
+                inFlightJni.set(true)
                 watchdogHandler.postDelayed(killer, watchdogMs)
 
                 val payload = try {
@@ -70,6 +73,7 @@ class ProbeWorkerService : Service() {
                 } catch (_: Throwable) {
                     NativeProbe.fallbackStage(stageId, "exception")
                 } finally {
+                    inFlightJni.set(false)
                     watchdogHandler.removeCallbacks(killer)
                 }
 
@@ -93,8 +97,12 @@ class ProbeWorkerService : Service() {
     override fun onBind(intent: Intent?): IBinder = messenger.binder
 
     override fun onDestroy() {
-        watchdogHandler.removeCallbacksAndMessages(null)
-        watchdogThread.quitSafely()
+        // If a native JNI call is still hung in-flight when the UI unbinds (e.g. rotation or
+        // client timeout), keep the watchdog killer armed so `:probe` still terminates cleanly!
+        if (!inFlightJni.get()) {
+            watchdogHandler.removeCallbacksAndMessages(null)
+            watchdogThread.quitSafely()
+        }
         workerThread.quitSafely()
         super.onDestroy()
     }

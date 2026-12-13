@@ -21,12 +21,15 @@ HEADER_PATH = REPO_ROOT / "crates" / "voice-hal" / "include" / "voice_soc_arches
 def render_header(registry_path: Path) -> str:
     data = tomllib.loads(registry_path.read_text(encoding="utf-8"))
     schema_version = data.get("schema_version")
-    if schema_version != 1:
+    if type(schema_version) is not int or schema_version != 1:
         raise ValueError(f"Unsupported soc_registry.toml schema_version: {schema_version!r}")
 
     arches = data.get("hexagon_arch")
+    socs = data.get("soc")
     if not isinstance(arches, list) or not arches:
         raise ValueError("soc_registry.toml must define a non-empty [[hexagon_arch]] list")
+    if not isinstance(socs, list) or not socs:
+        raise ValueError("soc_registry.toml must define a non-empty [[soc]] list")
 
     seen: set[int] = set()
     entries: list[tuple[int, str, int, int]] = []
@@ -48,6 +51,17 @@ def render_header(registry_path: Path) -> str:
             raise ValueError(f"Duplicate Hexagon arch: {arch}")
         if type(target_tag) is not str or target_tag != f"qnn:v{arch}":
             raise ValueError(f"Mismatched target_tag {target_tag!r} for arch {arch}")
+        if not any(
+            s.get("vendor") == "qualcomm"
+            and type(s.get("hexagon_arch")) is int
+            and s.get("hexagon_arch") == arch
+            and type(s.get("qnn_soc_model")) is int
+            and s.get("qnn_soc_model") == default_model
+            for s in socs
+        ):
+            raise ValueError(
+                f"default_qnn_soc_model={default_model} for v{arch} matches no [[soc]] entry"
+            )
         native_w4a16 = 1 if raw_w4 else 0
         seen.add(arch)
         entries.append((arch, target_tag, native_w4a16, pref_bits))

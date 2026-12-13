@@ -22,8 +22,9 @@ NATIVE_TARGET_DIR="${NATIVE_DIR}/target"
 
 HARD_MAX_APK_BYTES=5242880
 MAX_APK_BYTES="${MAX_APK_BYTES:-${HARD_MAX_APK_BYTES}}"
-if ! [[ "${MAX_APK_BYTES}" =~ ^[0-9]+$ ]] || (( MAX_APK_BYTES == 0 || MAX_APK_BYTES > HARD_MAX_APK_BYTES )); then
-    echo "ERROR: MAX_APK_BYTES must be a positive integer <= ${HARD_MAX_APK_BYTES}, got '${MAX_APK_BYTES}'" >&2
+# Strict base-10 positive integer without leading zeros (prevents Bash octal errors like `08`).
+if ! [[ "${MAX_APK_BYTES}" =~ ^[1-9][0-9]{0,7}$ ]] || (( 10#${MAX_APK_BYTES} > 5242880 )); then
+    echo "ERROR: MAX_APK_BYTES must be a positive decimal integer <= 5242880, got '${MAX_APK_BYTES}'" >&2
     exit 1
 fi
 
@@ -126,8 +127,8 @@ fi
 
 echo "==> [3/4] Auditing staged APK BEFORE publish (size, package, 0 permissions, embedded .so, signature, 16KB zipalign)"
 APK_SIZE=$(stat -c%s "${APK_STAGE}")
-echo "  Staged APK size: ${APK_SIZE} bytes (limit ${MAX_APK_BYTES})"
-if (( APK_SIZE == 0 || APK_SIZE > MAX_APK_BYTES )); then
+echo "  Staged APK size: ${APK_SIZE} bytes (limit ${MAX_APK_BYTES}, hard ceiling 5242880)"
+if ! [[ "${APK_SIZE}" =~ ^[1-9][0-9]*$ ]] || (( 10#${APK_SIZE} > 10#${MAX_APK_BYTES} )) || (( 10#${APK_SIZE} > 5242880 )); then
     echo "ERROR: Bellbird-Detect.apk size ${APK_SIZE} out of bounds (1..${MAX_APK_BYTES})" >&2
     exit 1
 fi
@@ -151,7 +152,7 @@ if grep -qE 'uses-permission|permission:' <<< "${AAPT_OUT}"; then
 fi
 echo "  Package io.bellbird.detect + 0 permissions: PASS"
 
-# Audit EVERY native library actually packaged inside the APK.
+# Audit EVERY native library actually packaged inside the APK (preserving relative paths).
 AUDIT_TMP="$(mktemp -d)"
 trap 'rm -rf "${AUDIT_TMP}"' EXIT
 python3 - "${APK_STAGE}" "${AUDIT_TMP}" <<'PY'
@@ -159,19 +160,23 @@ import sys, zipfile
 from pathlib import Path
 
 apk_path, out_dir = Path(sys.argv[1]), Path(sys.argv[2])
-so_count = 0
+so_entries = []
 with zipfile.ZipFile(apk_path, "r") as zf:
     for info in zf.infolist():
         if info.filename.endswith(".so"):
-            dest = out_dir / Path(info.filename).name
+            if info.filename.startswith("/") or ".." in Path(info.filename).parts:
+                raise SystemExit(f"ERROR: Unsafe .so entry path in APK: {info.filename!r}")
+            dest = out_dir / info.filename
+            dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(zf.read(info))
-            so_count += 1
-if so_count == 0:
-    raise SystemExit("ERROR: APK contains zero .so libraries")
+            so_entries.append(info.filename)
+expected = ["lib/arm64-v8a/libbellbird_detect.so"]
+if sorted(so_entries) != expected:
+    raise SystemExit(f"ERROR: Unexpected .so set in APK: got {so_entries!r}, expected {expected!r}")
 PY
 
-for so_file in "${AUDIT_TMP}"/*.so; do
-    echo "  Auditing packaged $(basename "${so_file}"):"
+while IFS= read -r -d '' so_file; do
+    echo "  Auditing packaged ${so_file#"${AUDIT_TMP}/"}:"
     NEEDED=$("${LLVM_READELF}" -d "${so_file}" | awk '/\(NEEDED\)/ {gsub(/[\[\]]/, "", $NF); print $NF}')
     echo "    DT_NEEDED: $(echo "${NEEDED}" | tr '\n' ' ')"
     while read -r dep; do
@@ -179,7 +184,7 @@ for so_file in "${AUDIT_TMP}"/*.so; do
         case "${dep}" in
             libc.so|libdl.so|libm.so|liblog.so) ;;
             *)
-                echo "ERROR: Disallowed DT_NEEDED in $(basename "${so_file}"): ${dep}" >&2
+                echo "ERROR: Disallowed DT_NEEDED in ${so_file#"${AUDIT_TMP}/"}: ${dep}" >&2
                 exit 1
                 ;;
         esac
@@ -187,31 +192,33 @@ for so_file in "${AUDIT_TMP}"/*.so; do
 
     LOAD_LINES=$("${LLVM_READELF}" -l -W "${so_file}" | awk '$1 == "LOAD"')
     if [[ -z "${LOAD_LINES}" ]]; then
-        echo "ERROR: No PT_LOAD segments found in $(basename "${so_file}")" >&2
+        echo "ERROR: No PT_LOAD segments found in ${so_file#"${AUDIT_TMP}/"}" >&2
         exit 1
     fi
     while read -r align; do
         [[ -z "${align}" ]] && continue
         if (( align < 0x4000 )); then
-            echo "ERROR: $(basename "${so_file}") LOAD alignment ${align} < 0x4000 (16 KB)" >&2
+            echo "ERROR: ${so_file#"${AUDIT_TMP}/"} LOAD alignment ${align} < 0x4000 (16 KB)" >&2
             exit 1
         fi
     done < <(echo "${LOAD_LINES}" | awk '{print $NF}')
 
     if grep -a -F -q "${REPO_ROOT}" "${so_file}" || grep -a -F -q "${HOME}" "${so_file}"; then
-        echo "ERROR: Host build path leaked into packaged $(basename "${so_file}")" >&2
+        echo "ERROR: Host build path leaked into packaged ${so_file#"${AUDIT_TMP}/"}" >&2
         exit 1
     fi
-done
+done < <(find "${AUDIT_TMP}" -type f -name '*.so' -print0)
 echo "  Packaged .so DT_NEEDED + 16KB PT_LOAD + zero host-path leakage: PASS"
 
 "${ZIPALIGN}" -c -P 16 4 "${APK_STAGE}"
 echo "  16KB zipalign: PASS"
 
-if [[ -x "${APKSIGNER}" ]]; then
-    "${APKSIGNER}" verify --print-certs "${APK_STAGE}" >/dev/null
-    echo "  apksigner verify: PASS"
+if [[ ! -x "${APKSIGNER}" ]]; then
+    echo "ERROR: apksigner not found or not executable at ${APKSIGNER}" >&2
+    exit 1
 fi
+"${APKSIGNER}" verify --print-certs "${APK_STAGE}" >/dev/null
+echo "  apksigner verify: PASS"
 
 echo "==> [4/4] Atomically publishing audited APK"
 OUT_DIR="${REPO_ROOT}/target/detect-dist"

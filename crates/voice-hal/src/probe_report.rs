@@ -947,7 +947,7 @@ fn probe_device_os_info() -> DeviceOsInfo {
     let page_size_bytes = query_page_size_bytes();
     let total_ram_mb = read_total_ram_mb();
     let abi = read_android_sysprop("ro.product.cpu.abi")
-        .map(|s| sanitize_token(&s, 32))
+        .and_then(|s| sanitize_strict_ident(&s, 24))
         .unwrap_or_else(|| std::env::consts::ARCH.to_string());
     let sdk_int = read_android_sysprop("ro.build.version.sdk").and_then(|s| s.parse::<u32>().ok());
     DeviceOsInfo {
@@ -957,7 +957,7 @@ fn probe_device_os_info() -> DeviceOsInfo {
         model: read_android_sysprop("ro.product.model").map(|s| sanitize_display(&s, 64)),
         device: read_android_sysprop("ro.product.device").map(|s| sanitize_display(&s, 48)),
         android_release: read_android_sysprop("ro.build.version.release")
-            .map(|s| sanitize_token(&s, 24)),
+            .and_then(|s| sanitize_strict_ident(&s, 16)),
         sdk_int,
         abi,
         total_ram_mb,
@@ -1018,7 +1018,11 @@ fn probe_soc_info() -> SocProbeInfo {
         ro_hardware: owned.hardware.map(|s| sanitize_display(&s, 48)),
         ro_board_platform: owned.board_platform.map(|s| sanitize_display(&s, 48)),
         soc0_machine: owned.soc_machine.map(|s| sanitize_display(&s, 48)),
-        soc0_id: owned.soc_id.map(|s| sanitize_token(&s, 24)),
+        soc0_id: owned
+            .soc_id
+            .as_deref()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .map(|n| n.to_string()),
         soc0_family: owned.soc_family.map(|s| sanitize_display(&s, 48)),
         matched_id,
         marketing_name,
@@ -1124,14 +1128,16 @@ pub fn probe_kleidiai_microbench(budget_ms: u64) -> KleidiBenchReport {
         (m1, m4)
     };
 
+    let elapsed_ms = t_start.elapsed().as_millis() as u64;
+    let within_budget = Instant::now() <= deadline;
     let flops_m1 = 2.0 * (N as f64) * (K as f64);
     let flops_m4 = 2.0 * 4.0 * (N as f64) * (K as f64);
     let m1_gflops = m1_ms.filter(|&ms| ms > 0.0).map(|ms| flops_m1 / (ms * 1e6));
     let m4_gflops = m4_ms.filter(|&ms| ms > 0.0).map(|ms| flops_m4 / (ms * 1e6));
-    let status = match (m1_ms.is_some(), m4_ms.is_some()) {
-        (true, true) => "ok",
-        (true, false) | (false, true) => "partial",
-        (false, false) => "timeout",
+    let status = match (m1_ms.is_some(), m4_ms.is_some(), within_budget) {
+        (true, true, true) => "ok",
+        (true, _, _) | (_, true, _) => "partial",
+        (false, false, _) => "timeout",
     }
     .to_string();
 
@@ -1142,7 +1148,7 @@ pub fn probe_kleidiai_microbench(budget_ms: u64) -> KleidiBenchReport {
         threads,
         n: N,
         k: K,
-        duration_ms: t_start.elapsed().as_millis() as u64,
+        duration_ms: elapsed_ms,
         m1_ms,
         m4_ms,
         m1_gflops,
@@ -1155,18 +1161,25 @@ fn run_timed_until<F: FnMut()>(deadline: Instant, max_iters: usize, mut f: F) ->
     if t0 >= deadline {
         return None;
     }
-    let mut iters = 0usize;
-    while iters < max_iters {
+    let mut completed_iters = 0usize;
+    let mut completed_elapsed = Duration::ZERO;
+    for _ in 0..max_iters {
         f();
-        iters += 1;
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now > deadline {
+            // Do not accept a sample whose iteration overran the deadline.
+            break;
+        }
+        completed_iters += 1;
+        completed_elapsed = now.saturating_duration_since(t0);
+        if now == deadline {
             break;
         }
     }
-    if iters == 0 {
+    if completed_iters == 0 {
         return None;
     }
-    let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+    let avg_ms = completed_elapsed.as_secs_f64() * 1000.0 / (completed_iters as f64);
     avg_ms.is_finite().then_some(avg_ms)
 }
 
@@ -1950,6 +1963,9 @@ fn probe_vulkan_compute_unix() -> VulkanProbeInfo {
         // Compute queue families
         let mut q_count: u32 = 0;
         unsafe { fn_queues(pdev, &mut q_count, std::ptr::null_mut()) };
+        if q_count > 16 {
+            partial = true;
+        }
         let q_cap = q_count.min(16) as usize;
         let mut q_props: Vec<VkQueueFamilyProperties> =
             (0..q_cap).map(|_| unsafe { std::mem::zeroed() }).collect();
@@ -2058,7 +2074,13 @@ fn probe_vulkan_compute_unix() -> VulkanProbeInfo {
                         let erc = unsafe {
                             enum_ext(pdev, std::ptr::null(), &mut ext_count, std::ptr::null_mut())
                         };
+                        if erc != VK_SUCCESS {
+                            partial = true;
+                        }
                         if (erc == VK_SUCCESS || erc == VK_INCOMPLETE) && ext_count > 0 {
+                            if ext_count > 512 {
+                                partial = true;
+                            }
                             let mut cap_e = ext_count.min(512);
                             let mut exts: Vec<VkExtensionProperties> = (0..cap_e)
                                 .map(|_| unsafe { std::mem::zeroed() })
@@ -2066,6 +2088,9 @@ fn probe_vulkan_compute_unix() -> VulkanProbeInfo {
                             let erc2 = unsafe {
                                 enum_ext(pdev, std::ptr::null(), &mut cap_e, exts.as_mut_ptr())
                             };
+                            if erc2 != VK_SUCCESS {
+                                partial = true;
+                            }
                             if erc2 == VK_SUCCESS || erc2 == VK_INCOMPLETE {
                                 let n = (cap_e as usize).min(exts.len());
                                 for e in &exts[..n] {
@@ -2084,6 +2109,8 @@ fn probe_vulkan_compute_unix() -> VulkanProbeInfo {
                                 }
                             }
                         }
+                    } else {
+                        partial = true;
                     }
 
                     // 16-bit storage is core in Vulkan 1.1; chain KHR structs only if advertised.
@@ -2242,6 +2269,22 @@ pub fn sanitize_display(raw: &str, max_chars: usize) -> String {
         return "[redacted]".to_string();
     }
     cleaned.chars().take(max_chars).collect()
+}
+
+/// Sanitize a strict external identifier (e.g. `abi`, `android_release`): alphanumeric/dot/dash/underscore only,
+/// no colons/paths/MACs/serials.
+fn sanitize_strict_ident(raw: &str, max_len: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > max_len || looks_like_path_or_serial(trimmed) {
+        return None;
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
 /// Sanitize a strict identifier/token string (ASCII safe, no path separators, bounded length).
