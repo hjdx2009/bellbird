@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'package:qwen_voice/models/model_guide_info.dart';
 import 'package:qwen_voice/models/reading_setup.dart';
 import 'package:qwen_voice/models/voice_models.dart';
 import 'package:qwen_voice/screens/braun_voice_home.dart';
@@ -553,5 +554,83 @@ void main() {
     await tester.tap(find.byKey(const Key('create_role')));
     await tester.pumpAndSettle();
     await _saveRepaintBoundary(tester, boundary, 'en/04_role_editor.png');
+
+    // Render Model Pack Setup Card snapshots in English and Chinese for visual audit.
+    final missingEnBridge = FakeVoicePlatformBridge(
+      systemDefaultTts: false,
+      voices: const [],
+      engineStatus: const EngineStatus(
+        ready: false,
+        error: '未找到内置模型文件（.qtts）',
+      ),
+      deviceModelGuideInfo: const DeviceModelGuideInfo(
+        socModel: 'SM8650Q',
+        hardware: 'qcom',
+        board: 'pineapple',
+        displaySocCode: 'SM8650Q',
+        chipNameZh: '骁龙 8 Gen 3',
+        chipNameEn: 'Snapdragon 8 Gen 3',
+        targetTag: 'qnn:v75',
+        hexagonArch: 'v75',
+        supportTier: 'compat',
+        recommendedPackFilename: 'Bellbird-ModelPack-voxcpm2-npu-v75.apk',
+        downloadUrl: DeviceModelGuideInfo.defaultDownloadUrl,
+      ),
+    );
+    await tester.pumpWidget(
+      RepaintBoundary(
+        key: boundary,
+        child: MaterialApp(
+          key: const ValueKey('missing_model_en_app'),
+          debugShowCheckedModeBanner: false,
+          theme: ThemeData(
+            useMaterial3: true,
+            brightness: Brightness.dark,
+            fontFamily: 'NotoSansCJK',
+          ),
+          builder: _phone,
+          home: BraunVoiceHome(
+            key: const ValueKey('missing_model_en'),
+            bridge: missingEnBridge,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('model_pack_setup_card')), findsOneWidget);
+    await _saveRepaintBoundary(tester, boundary, 'en/05_model_pack_guide.png');
+
+    tester.platformDispatcher.localesTestValue = const [Locale('zh', 'CN')];
+    tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
+    final missingZhBridge = FakeVoicePlatformBridge(
+      systemDefaultTts: false,
+      voices: const [],
+      engineStatus: const EngineStatus(
+        ready: false,
+        error: '未找到内置模型文件（.qtts）',
+      ),
+    );
+    await tester.pumpWidget(
+      RepaintBoundary(
+        key: boundary,
+        child: MaterialApp(
+          key: const ValueKey('missing_model_zh_app'),
+          debugShowCheckedModeBanner: false,
+          theme: ThemeData(
+            useMaterial3: true,
+            brightness: Brightness.dark,
+            fontFamily: 'NotoSansCJK',
+          ),
+          builder: _phone,
+          home: BraunVoiceHome(
+            key: const ValueKey('missing_model_zh'),
+            bridge: missingZhBridge,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('model_pack_setup_card')), findsOneWidget);
+    await _saveRepaintBoundary(tester, boundary, '05_model_pack_guide_zh.png');
   });
 }

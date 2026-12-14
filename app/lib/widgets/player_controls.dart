@@ -24,6 +24,7 @@ class PlayerControls extends StatelessWidget {
     required this.onSkip,
     required this.onPlay,
     required this.onVoices,
+    this.hideMissingModelNotice = false,
   });
 
   final MorandiPalette palette;
@@ -41,25 +42,30 @@ class PlayerControls extends StatelessWidget {
   final ValueChanged<int> onSkip;
   final VoidCallback onPlay;
   final VoidCallback onVoices;
+  final bool hideMissingModelNotice;
 
   @override
   Widget build(BuildContext context) {
     final s = AppStrings.of(context);
+    final showCardLayout = !engineStatus.ready && !_busy && hideMissingModelNotice;
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        if (!engineStatus.ready && !_busy) _modelNotice(s),
+        if (!engineStatus.ready && !_busy && !hideMissingModelNotice)
+          _modelNotice(s),
         SizedBox(
-          height: compact ? 66 : 110,
-          child: Center(
-            child: FractionallySizedBox(
-              widthFactor: 0.78,
-              child: AnimatedSwitcher(
-                duration: const Duration(milliseconds: 240),
-                child: _setupPrompt(s),
-              ),
-            ),
-          ),
+          height: showCardLayout ? (compact ? 6 : 12) : (compact ? 66 : 110),
+          child: showCardLayout
+              ? const SizedBox.shrink()
+              : Center(
+                  child: FractionallySizedBox(
+                    widthFactor: 0.78,
+                    child: AnimatedSwitcher(
+                      duration: const Duration(milliseconds: 240),
+                      child: _setupPrompt(s),
+                    ),
+                  ),
+                ),
         ),
         _buildBottomControlDeck(palette, s),
       ],

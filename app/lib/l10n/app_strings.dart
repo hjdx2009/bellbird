@@ -202,6 +202,44 @@ class AppStrings {
         : '$msg · Install a model build or place .qtts in models/';
   }
 
+  // --- Model Pack Setup Card ---
+  String get modelGuideTitle => isZh ? '需要安装模型包' : 'Model Pack Required';
+  String get modelGuideIncompatibleHint => isZh
+      ? '检测到未匹配的模型包，请安装与本机芯片一致的版本'
+      : 'Installed pack does not match this chip — install the pack below';
+  String get modelGuideChipLabel => isZh ? '本机芯片' : 'Detected SoC';
+  String get modelGuideUnknownChip => isZh ? '未识别芯片' : 'Unrecognized SoC';
+  String get modelGuideRecommendedPackLabel =>
+      isZh ? '推荐模型包' : 'Recommended Pack';
+  String get modelGuideRecommendedDetectLabel =>
+      isZh ? '建议先检测' : 'Recommended Tool';
+  String get modelGuideStep1Supported => isZh
+      ? '前往下载引导页，下载并安装上方对应模型包'
+      : 'Open the download guide and install the matching pack above';
+  String get modelGuideStep2Supported => isZh
+      ? '装完无桌面图标，回到这里点击「重新检测」即可自动识别'
+      : 'No launcher icon after install — return here and tap Recheck';
+  String get modelGuideStep1Detect => isZh
+      ? '暂未匹配到 NPU 模型包，请先安装 Bellbird-Detect.apk 检测硬件'
+      : 'No verified NPU pack for this chip yet — install Bellbird-Detect.apk';
+  String get modelGuideStep2Detect => isZh
+      ? '安装完可用模型包（无桌面图标）后，回到这里点击「重新检测」'
+      : 'After installing a model pack (no launcher icon), tap Recheck here';
+  String get modelGuideOpenDownloadBtn =>
+      isZh ? '打开下载引导页' : 'Open Download Guide';
+  String get modelGuideCopyLinkBtn => isZh ? '复制链接' : 'Copy Link';
+  String get modelGuideRecheckBtn =>
+      isZh ? '我已安装，重新检测' : 'Installed · Recheck';
+  String get modelGuideRecheckingBtn => isZh ? '正在检测…' : 'Checking…';
+  String get modelGuideLinkCopiedSnack =>
+      isZh ? '已复制下载引导页链接' : 'Download guide link copied';
+  String get modelGuideBrowserFallbackSnack => isZh
+      ? '未能打开系统浏览器，已复制下载链接'
+      : "Couldn't open browser — download link copied";
+  String get modelGuideStillMissingSnack => isZh
+      ? '仍未检测到可用模型包，请确认已完成安装'
+      : 'No compatible model pack found yet. Check your installation.';
+
   String get preparingVoice => isZh ? '正在准备声音' : 'Preparing voice';
   String get playbackFailed => isZh ? '暂时无法播放' : 'Playback failed';
   String get retry => isZh ? '重试' : 'Retry';
