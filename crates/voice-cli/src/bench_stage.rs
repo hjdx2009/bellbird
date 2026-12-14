@@ -12,7 +12,7 @@ use voice_models::qwen3_ar::{ArGenerateConfig, Qwen3ArEngine};
 use voice_models::qwen3_tts::split_balanced_sentences;
 use voice_models::runtime::decoder::{AudioVaeStage, Code2WavStage, StreamingDecoder};
 use voice_models::runtime::subgraph::{
-    resolve_voxcpm_htp_bundle, HtpOffloadConfig, PatchSolveInput, PerfHint,
+    resolve_voxcpm_htp_bundle, AccelOffloadConfig, AccelPolicy, PatchSolveInput, PerfHint,
 };
 use voice_models::runtime::VocoderPrecision;
 use voice_models::voxcpm15::{
@@ -20,15 +20,14 @@ use voice_models::voxcpm15::{
     VoxCpm15Engine, VoxCpmGenerateConfig, VoxCpmSharedCache,
 };
 
-pub const USAGE: &str = "voice-cli bench-stage --stage frontend|qwen-ar|vox-ar|locdit|code2wav|audiovae|resample|sonic [--qtts PATH] [--repack-dir DIR (required for AR/locdit)] [--plugin-dir DIR] [--htp-perf burst|sustained|balanced|eco] [--vocoder-precision fp16|auto] [--timesteps 1..64] [--warmup 0..100] [--rounds 1..1000] [--frames 1..256] [--threads 1..64]";
+pub const USAGE: &str = "voice-cli bench-stage --stage frontend|qwen-ar|vox-ar|locdit|code2wav|audiovae|resample|sonic [--qtts PATH] [--repack-dir DIR (required for AR/locdit)] [--plugin-dir DIR] [--graph-dir DIR] [--accel-policy auto|cpu|hybrid|hybrid-b4|full] [--accel-perf burst|sustained|balanced|eco] [--vocoder-precision fp16|auto] [--timesteps 1..64] [--warmup 0..100] [--rounds 1..1000] [--frames 1..256] [--threads 1..64]";
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 struct Options<'a> {
     stage: &'a str,
     qtts: Option<&'a str>,
     repack: Option<&'a str>,
-    plugin_dir: Option<&'a str>,
-    htp_perf: PerfHint,
+    accel: AccelOffloadConfig,
     vocoder_precision: Option<VocoderPrecision>,
     timesteps: usize,
     warmup: usize,
@@ -38,12 +37,19 @@ struct Options<'a> {
 }
 
 fn parse(args: &[String]) -> Result<Options<'_>> {
+    let default_policy = AccelPolicy::Hybrid {
+        prefer_batch4: false,
+        offload_locenc: false,
+    };
     let mut opts = Options {
         stage: "",
         qtts: None,
         repack: None,
-        plugin_dir: None,
-        htp_perf: PerfHint::Sustained,
+        accel: AccelOffloadConfig {
+            policy: default_policy,
+            initial_perf_hint: PerfHint::Sustained,
+            ..AccelOffloadConfig::default()
+        },
         vocoder_precision: None,
         timesteps: 6,
         warmup: 1,
@@ -52,22 +58,30 @@ fn parse(args: &[String]) -> Result<Options<'_>> {
         threads: 4,
     };
     let mut seen = std::collections::HashSet::new();
-    for pair in args.chunks(2) {
-        let [key, value] = pair else {
+    let mut i = 0;
+    while i < args.len() {
+        let key = &args[i];
+        if !seen.insert(key.as_str()) {
+            return Err("duplicate option".into());
+        }
+        match key.as_str() {
+            "--no-htp-lm" | "--htp-lm" | "--no-locenc-htp" => {
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        let Some(value) = args.get(i + 1) else {
             return Err("missing option value".into());
         };
-        if !seen.insert(key) || value.is_empty() || value.starts_with("--") {
+        if value.is_empty() || value.starts_with("--") {
             return Err("duplicate option or missing value".into());
         }
         match key.as_str() {
             "--stage" => opts.stage = value,
             "--repack-dir" => opts.repack = Some(value),
             "--qtts" => opts.qtts = Some(value),
-            "--plugin-dir" => opts.plugin_dir = Some(value),
-            "--htp-perf" => {
-                opts.htp_perf = PerfHint::from_str_name(value)
-                    .ok_or("invalid --htp-perf (expected burst|sustained|balanced|eco)")?;
-            }
+            "--plugin-dir" | "--graph-dir" | "--accel-policy" | "--accel-perf" | "--htp-perf" => {}
             "--vocoder-precision" => {
                 opts.vocoder_precision = Some(VocoderPrecision::parse(value)?);
             }
@@ -78,7 +92,10 @@ fn parse(args: &[String]) -> Result<Options<'_>> {
             "--threads" => opts.threads = value.parse()?,
             _ => return Err("unknown option".into()),
         }
+        i += 2;
     }
+    opts.accel = super::parse_accel_offload_config(args, default_policy, PerfHint::Sustained, None)
+        .map_err(std::io::Error::other)?;
     if opts.warmup > 100
         || !(1..=1000).contains(&opts.rounds)
         || !(1..=256).contains(&opts.frames)
@@ -303,21 +320,13 @@ pub fn run(args: &[String]) -> Result<Value> {
                     let cache_dir = Path::new(opts.repack.ok_or("missing --repack-dir")?);
                     let cache = container.open_or_build_repack_cache(cache_dir, profile.isa_tier)?;
                     let dims = VoxCpm15Dims::from_qtts(&container)?;
-                    let htp_cfg = HtpOffloadConfig {
-                        plugin_dir: opts.plugin_dir.map(std::path::PathBuf::from),
-                        graph_dir: None,
-                        enable_locenc: false,
-                        enable_batch4: Some(false),
-                        enable_lm: false,
-                        initial_perf_hint: opts.htp_perf,
-                    };
                     let htp_bundle = resolve_voxcpm_htp_bundle(
                         &profile,
                         cache_dir,
                         container.model_fingerprint,
                         dims.is_v2,
                         dims.dit_mean_mode,
-                        &htp_cfg,
+                        &opts.accel,
                     );
                     let exec_profile = htp_bundle.profile;
                     let shared = VoxCpmSharedCache::from_qtts(&container)?;
@@ -362,7 +371,7 @@ pub fn run(args: &[String]) -> Result<Value> {
                         steps: opts.timesteps,
                         cfg_scale: engine.dims.default_cfg_value,
                         use_cfg_zero_star: true,
-                        perf_hint: opts.htp_perf,
+                        perf_hint: opts.accel.initial_perf_hint,
                     };
 
                     let mut report = opts.measure(
@@ -380,7 +389,8 @@ pub fn run(args: &[String]) -> Result<Value> {
                     )?;
                     report["execution_profile"] = json!(exec_profile.to_string());
                     report["timesteps"] = json!(opts.timesteps);
-                    report["htp_perf"] = json!(opts.htp_perf.to_string());
+                    report["accel_policy"] = json!(opts.accel.policy.to_string());
+                    report["htp_perf"] = json!(opts.accel.initial_perf_hint.to_string());
                     report["cpu_loc_dit_loaded"] = json!(engine.has_cpu_loc_dit());
                     report["peak_rss_mb"] = json!(super::read_peak_rss_mb());
                     Ok(report)
@@ -461,6 +471,10 @@ mod tests {
             "--stage locdit --qtts file",
             "--stage locdit --repack-dir cache",
             "--stage locdit --qtts f --repack-dir c --htp-perf turbo",
+            "--stage locdit --qtts f --repack-dir c --accel-perf turbo",
+            "--stage locdit --qtts f --repack-dir c --accel-perf balanced --htp-perf balanced",
+            "--stage locdit --qtts f --repack-dir c --accel-policy turbo",
+            "--stage locdit --qtts f --repack-dir c --accel-policy cpu --no-htp-lm",
             "--stage locdit --qtts f --repack-dir c --timesteps 0",
             "--stage locdit --qtts f --repack-dir c --timesteps 65",
             "--stage code2wav --qtts f --vocoder-precision bf16",
@@ -472,10 +486,17 @@ mod tests {
         );
         let ok = parse(&locdit_args).unwrap();
         assert_eq!(ok.stage, "locdit");
-        assert_eq!(ok.plugin_dir, Some("/tmp/p"));
-        assert_eq!(ok.htp_perf, PerfHint::Balanced);
+        assert_eq!(ok.accel.plugin_dir.as_deref(), Some(Path::new("/tmp/p")));
+        assert_eq!(ok.accel.initial_perf_hint, PerfHint::Balanced);
         assert_eq!(ok.timesteps, 8);
         assert_eq!(ok.vocoder_precision, None);
+
+        let unified_args = args(
+            "--stage locdit --qtts f.qtts --repack-dir /tmp/c --plugin-dir /tmp/p --accel-policy cpu --accel-perf eco",
+        );
+        let ok2 = parse(&unified_args).unwrap();
+        assert_eq!(ok2.accel.policy, AccelPolicy::CpuOnly);
+        assert_eq!(ok2.accel.initial_perf_hint, PerfHint::Eco);
 
         let c2w_args = args("--stage code2wav --qtts f.qtts --vocoder-precision auto");
         assert_eq!(

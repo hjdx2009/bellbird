@@ -14,9 +14,9 @@ use crate::voxcpm15::{sinusoidal_pos_emb, solve_cfm_euler_cfg_guarded};
 
 use super::{
     select_execution_profile, validate_patch_encode_io, validate_patch_solve_io,
-    AccelBackendHealth, ExecutionProfile, HtpOffloadConfig, LmBackboneAccel, LmBackboneSession,
-    PatchDiffusionSolver, PatchEncodeInput, PatchEncoder, PatchSolveInput, PerfHint,
-    VoxCpmHtpBundle,
+    AccelBackendHealth, AccelOffloadConfig, AccelPolicy, ExecutionProfile, LmBackboneAccel,
+    LmBackboneSession, PatchDiffusionSolver, PatchEncodeInput, PatchEncoder, PatchSolveInput,
+    PerfHint, VoxCpmHtpBundle,
 };
 
 const DIT_TIME_EMB_DIM: usize = 1024;
@@ -1151,6 +1151,71 @@ pub fn parse_android_staged_manifest(cache_dir: &Path) -> Option<Vec<(String, st
     }
 }
 
+/// Maximum size (64 KiB) accepted when reading `accel_bundle_manifest.json` from `backend_cache_dir`.
+const MAX_BUNDLE_MANIFEST_BYTES: u64 = 64 * 1024;
+const ACCEL_BUNDLE_MANIFEST_FILENAME: &str = "accel_bundle_manifest.json";
+
+/// Read the declared subgraph IDs from `backend_cache_dir/accel_bundle_manifest.json` (bounded <= 64 KiB).
+///
+/// Accepts both the production object form (`"subgraphs": { "<id>": { ... } }`) emitted by
+/// `compile_htp_offline.py` and the flat array form (`"subgraphs": ["<id>", ...]`).
+/// Returns `None` if the file is absent, a symlink, oversized, malformed, or declares no valid subgraphs
+/// (callers gracefully fall back to probing `backend_cache_dir` for graph files).
+pub fn read_bundle_manifest_subgraphs(backend_cache_dir: &Path) -> Option<Vec<String>> {
+    use std::io::Read;
+
+    let path = backend_cache_dir.join(ACCEL_BUNDLE_MANIFEST_FILENAME);
+    if !is_real_non_symlink_file(&path) {
+        return None;
+    }
+    let file = std::fs::File::open(&path).ok()?;
+    let mut buf = Vec::new();
+    file.take(MAX_BUNDLE_MANIFEST_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > MAX_BUNDLE_MANIFEST_BYTES {
+        return None;
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&buf).ok()?;
+    let root = parsed.as_object()?;
+    let subgraphs = root.get("subgraphs")?;
+    match subgraphs {
+        serde_json::Value::Array(items) => {
+            if items.is_empty() {
+                return None;
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let s = item.as_str()?;
+                if s.is_empty() {
+                    return None;
+                }
+                out.push(s.to_string());
+            }
+            Some(out)
+        }
+        serde_json::Value::Object(map) => {
+            if map.is_empty() {
+                return None;
+            }
+            let mut out = Vec::with_capacity(map.len());
+            for key in map.keys() {
+                if key.is_empty() {
+                    return None;
+                }
+                out.push(key.clone());
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn bundle_has_graph_file(backend_cache_dir: &Path, subgraph_id: &str) -> bool {
+    is_real_non_symlink_file(&backend_cache_dir.join(format!("{subgraph_id}.ctx.onnx")))
+        || is_real_non_symlink_file(&backend_cache_dir.join(format!("{subgraph_id}.onnx")))
+}
+
 /// Resolve optional accelerator subgraph handles for VoxCPM (`locdit.b1`, plus optional
 /// `locdit.b4`, `locenc.b1`, `locenc.b4`, and Full-Accel `base_lm`/`res_lm`) using ordered
 /// multi-plugin discovery (`libvoice_plugin_<backend>.so`), keeping `ExecutionProfile` strictly
@@ -1158,7 +1223,7 @@ pub fn parse_android_staged_manifest(cache_dir: &Path) -> Option<Vec<(String, st
 ///
 /// When `android_staged_backends` is `Some(backends)`:
 /// - Only backends in `backends` are eligible;
-/// - Each backend's asset/cache directory is strictly scoped to `cache_dir/accel/<backend>/`
+/// - Each backend's asset/cache directory is strictly scoped to `cache_dir/accel/<backend>/<gen>`
 ///   (never scanning flat `cache_dir` or `runtime_dir` for stale graphs).
 pub fn resolve_voxcpm_accel_bundle(
     profile: &DeviceProfile,
@@ -1166,11 +1231,15 @@ pub fn resolve_voxcpm_accel_bundle(
     model_fp: [u8; 16],
     is_v2: bool,
     dit_mean_mode: bool,
-    config: &HtpOffloadConfig,
+    config: &AccelOffloadConfig,
     android_staged_backends: Option<&[(String, std::path::PathBuf)]>,
 ) -> VoxCpmHtpBundle {
     use voice_hal::plugin_abi::{discover_plugin_candidates, DEFAULT_PLUGIN_BACKENDS};
     use voice_hal::soc_registry::AccelAuthPolicy;
+
+    if config.policy == AccelPolicy::CpuOnly {
+        return VoxCpmHtpBundle::cpu_only();
+    }
 
     let Some(dir) = config.plugin_dir.as_deref() else {
         return VoxCpmHtpBundle::cpu_only();
@@ -1348,55 +1417,31 @@ pub fn resolve_voxcpm_accel_bundle(
         Arc::clone(&health),
     ));
 
-    let try_batch4 = super::resolve_batch4_intent(config.enable_batch4, cache_dir, is_v2);
-    let loc_dit_b4: Option<Arc<dyn PatchDiffusionSolver>> = open_optional(
-        try_batch4,
-        &format!("{prefix}.locdit.b4"),
-        "B=4 will loop B=1",
-    )
-    .map(|h| {
-        Arc::new(PluginLocDiTSolver::with_options(
-            h,
-            model_fp,
-            4,
-            dit_mean_mode,
-            Arc::clone(&health),
-        )) as Arc<dyn PatchDiffusionSolver>
-    });
+    // Single authoritative bundle inspection scoped strictly to `backend_cache_dir`.
+    let manifest_subgraphs = read_bundle_manifest_subgraphs(&backend_cache_dir);
+    let has_onnx_graphs_on_disk = bundle_has_graph_file(&backend_cache_dir, &locdit_b1_id);
+    let in_bundle = |sg_id: &str| -> bool {
+        if let Some(ref declared) = manifest_subgraphs {
+            declared.iter().any(|s| s == sg_id)
+        } else {
+            bundle_has_graph_file(&backend_cache_dir, sg_id)
+        }
+    };
+    let in_bundle_or_unmanaged = |sg_id: &str| -> bool {
+        if let Some(ref declared) = manifest_subgraphs {
+            declared.iter().any(|s| s == sg_id)
+        } else if has_onnx_graphs_on_disk {
+            bundle_has_graph_file(&backend_cache_dir, sg_id)
+        } else {
+            // Non-ONNX backend or mock plugin without manifest/ONNX files: let explicit policy probe plugin.
+            true
+        }
+    };
 
-    let loc_enc_b1: Option<Arc<dyn PatchEncoder>> = open_optional(
-        config.enable_locenc,
-        &format!("{prefix}.locenc.b1"),
-        "LocEnc stays on CPU",
-    )
-    .map(|h| {
-        Arc::new(PluginPatchEncoder::with_max_batch_and_health(
-            h,
-            model_fp,
-            1,
-            Arc::clone(&health),
-        )) as Arc<dyn PatchEncoder>
-    });
+    let locdit_b4_id = format!("{prefix}.locdit.b4");
+    let locenc_b1_id = format!("{prefix}.locenc.b1");
+    let locenc_b4_id = format!("{prefix}.locenc.b4");
 
-    // Iron law: `locenc.b4` requires `locenc.b1` (otherwise CPU encoder remains bound).
-    let loc_enc_b4: Option<Arc<dyn PatchEncoder>> = open_optional(
-        config.enable_locenc && loc_dit_b4.is_some() && loc_enc_b1.is_some(),
-        &format!("{prefix}.locenc.b4"),
-        "B=4 LocEnc will fall back",
-    )
-    .map(|h| {
-        Arc::new(PluginPatchEncoder::with_max_batch_and_health(
-            h,
-            model_fp,
-            4,
-            Arc::clone(&health),
-        )) as Arc<dyn PatchEncoder>
-    });
-
-    // Iron law: Full-Accel LM offload requires VoxCPM2 + Hybrid B=4 NOT active
-    // (either disabled or B=4 graph open failed) + `locenc.b1` + `enable_lm`
-    // + plugin `VOICE_ACCEL_FLAG_NATIVE_W4A16` intersected with HAL capability (for QNN)
-    // + all 3 LM shards opening cleanly (any shard failure drops partial shards and stays Hybrid).
     let hal_allows_w4a16 = if lib.info().backend_id == "qnn" {
         profile
             .npu
@@ -1407,20 +1452,54 @@ pub fn resolve_voxcpm_accel_bundle(
     };
     let native_w4a16 = lib.info().supports_native_w4a16() && hal_allows_w4a16;
 
-    let (ep, lm_backbone) = if super::should_enable_full_htp_lm(
-        is_v2,
-        loc_dit_b4.is_some(),
-        loc_enc_b1.is_some(),
-        native_w4a16,
-        config.enable_lm,
-    ) {
+    let try_open_loc_enc_b1 = |enabled: bool| -> Option<Arc<dyn PatchEncoder>> {
+        open_optional(enabled, &locenc_b1_id, "LocEnc stays on CPU").map(|h| {
+            Arc::new(PluginPatchEncoder::with_max_batch_and_health(
+                h,
+                model_fp,
+                1,
+                Arc::clone(&health),
+            )) as Arc<dyn PatchEncoder>
+        })
+    };
+    type Batch4Handles = (
+        Option<Arc<dyn PatchDiffusionSolver>>,
+        Option<Arc<dyn PatchEncoder>>,
+    );
+    let try_open_b4 = |want_dit_b4: bool, want_enc_b4: bool, has_enc_b1: bool| -> Batch4Handles {
+        let dit_b4 = open_optional(want_dit_b4, &locdit_b4_id, "B=4 will loop B=1").map(|h| {
+            Arc::new(PluginLocDiTSolver::with_options(
+                h,
+                model_fp,
+                4,
+                dit_mean_mode,
+                Arc::clone(&health),
+            )) as Arc<dyn PatchDiffusionSolver>
+        });
+        // Iron law: `locenc.b4` requires BOTH `locdit.b4` AND `locenc.b1`.
+        let enc_b4 = open_optional(
+            want_enc_b4 && dit_b4.is_some() && has_enc_b1,
+            &locenc_b4_id,
+            "B=4 LocEnc will fall back",
+        )
+        .map(|h| {
+            Arc::new(PluginPatchEncoder::with_max_batch_and_health(
+                h,
+                model_fp,
+                4,
+                Arc::clone(&health),
+            )) as Arc<dyn PatchEncoder>
+        });
+        (dit_b4, enc_b4)
+    };
+    let try_open_full_lm = |base_ep: ExecutionProfile| -> (ExecutionProfile, Option<Arc<dyn LmBackboneAccel>>) {
         let shards = open("voxcpm2.base_lm.p0").and_then(|p0| {
             open("voxcpm2.base_lm.p1")
                 .and_then(|p1| open("voxcpm2.res_lm").map(|res| (p0, p1, res)))
         });
         match shards {
             Ok((p0, p1, res)) => {
-                let target = ep.target().expect("committed HybridAccel has target");
+                let target = base_ep.target().expect("committed HybridAccel has target");
                 crate::diagnostics::log(|| format!(
                     "[voice-hetero] Full-Accel VoxCPM2 active on {target} (base_lm.p0 + base_lm.p1 + res_lm + locdit.b1 + locenc.b1)"
                 ));
@@ -1430,13 +1509,68 @@ pub fn resolve_voxcpm_accel_bundle(
             }
             Err(first_err) => {
                 crate::diagnostics::log(|| format!(
-                    "[voice-hetero] optional Full-Accel LM shards unavailable ({first_err}); staying on {ep}"
+                    "[voice-hetero] optional Full-Accel LM shards unavailable ({first_err}); staying on {base_ep}"
                 ));
-                (ep, None)
+                (base_ep, None)
             }
         }
-    } else {
-        (ep, None)
+    };
+
+    let (ep, loc_dit_b4, loc_enc_b1, loc_enc_b4, lm_backbone) = match config.policy {
+        AccelPolicy::CpuOnly => unreachable!("CpuOnly returned early"),
+        AccelPolicy::Auto => {
+            let has_enc_b1_in_bundle = in_bundle(&locenc_b1_id);
+            let loc_enc_b1 = try_open_loc_enc_b1(has_enc_b1_in_bundle);
+
+            let has_all_lm = is_v2
+                && native_w4a16
+                && loc_enc_b1.is_some()
+                && in_bundle("voxcpm2.base_lm.p0")
+                && in_bundle("voxcpm2.base_lm.p1")
+                && in_bundle("voxcpm2.res_lm");
+            let (ep_after_lm, lm_backbone) = if has_all_lm {
+                try_open_full_lm(ep)
+            } else {
+                (ep, None)
+            };
+
+            if lm_backbone.is_some() {
+                (ep_after_lm, None, loc_enc_b1, None, lm_backbone)
+            } else {
+                // FullAccel not selected or failed -> fall back to Hybrid B4 if present in bundle, else Hybrid B1.
+                let has_b4 = is_v2 && in_bundle(&locdit_b4_id);
+                let has_enc_b4 = is_v2 && in_bundle(&locenc_b4_id);
+                let (dit_b4, enc_b4) = try_open_b4(has_b4, has_enc_b4, loc_enc_b1.is_some());
+                (ep_after_lm, dit_b4, loc_enc_b1, enc_b4, None)
+            }
+        }
+        AccelPolicy::Hybrid {
+            prefer_batch4,
+            offload_locenc,
+        } => {
+            let loc_enc_b1 =
+                try_open_loc_enc_b1(offload_locenc && in_bundle_or_unmanaged(&locenc_b1_id));
+            let want_dit_b4 = is_v2 && prefer_batch4 && in_bundle_or_unmanaged(&locdit_b4_id);
+            let want_enc_b4 =
+                is_v2 && prefer_batch4 && offload_locenc && in_bundle_or_unmanaged(&locenc_b4_id);
+            let (dit_b4, enc_b4) = try_open_b4(want_dit_b4, want_enc_b4, loc_enc_b1.is_some());
+            (ep, dit_b4, loc_enc_b1, enc_b4, None)
+        }
+        AccelPolicy::FullAccel => {
+            let loc_enc_b1 = try_open_loc_enc_b1(in_bundle_or_unmanaged(&locenc_b1_id));
+            let lm_available = is_v2
+                && native_w4a16
+                && loc_enc_b1.is_some()
+                && in_bundle_or_unmanaged("voxcpm2.base_lm.p0")
+                && in_bundle_or_unmanaged("voxcpm2.base_lm.p1")
+                && in_bundle_or_unmanaged("voxcpm2.res_lm");
+            let (ep_after_lm, lm_backbone) = if lm_available {
+                try_open_full_lm(ep)
+            } else {
+                (ep, None)
+            };
+            (ep_after_lm, None, loc_enc_b1, None, lm_backbone)
+        }
     };
 
     VoxCpmHtpBundle {
@@ -1458,7 +1592,7 @@ pub fn resolve_voxcpm_htp_bundle(
     model_fp: [u8; 16],
     is_v2: bool,
     dit_mean_mode: bool,
-    config: &HtpOffloadConfig,
+    config: &AccelOffloadConfig,
 ) -> VoxCpmHtpBundle {
     resolve_voxcpm_accel_bundle(
         profile,

@@ -41,8 +41,8 @@ impl VocoderPrecision {
 pub struct ModelLoadConfig {
     /// Override model default vocoder precision (`None` keeps Qwen3=`Fp16`, VoxCPM=`Auto`).
     pub vocoder_precision: Option<VocoderPrecision>,
-    /// Optional HTP accelerator offload policy (used by VoxCPM2).
-    pub htp: subgraph::HtpOffloadConfig,
+    /// Optional external accelerator offload configuration (used by VoxCPM2).
+    pub accel: subgraph::AccelOffloadConfig,
 }
 
 #[cfg(test)]
@@ -53,10 +53,9 @@ mod tests {
     fn model_load_config_defaults_are_explicit_and_env_free() {
         let cfg = ModelLoadConfig::default();
         assert_eq!(cfg.vocoder_precision, None);
-        assert!(cfg.htp.plugin_dir.is_none());
-        assert!(cfg.htp.enable_locenc);
-        assert_eq!(cfg.htp.enable_batch4, None);
-        assert!(cfg.htp.enable_lm);
-        assert_eq!(cfg.htp.initial_perf_hint, subgraph::PerfHint::Balanced);
+        assert_eq!(cfg.accel.policy, subgraph::AccelPolicy::Auto);
+        assert!(cfg.accel.plugin_dir.is_none());
+        assert!(cfg.accel.graph_dir.is_none());
+        assert_eq!(cfg.accel.initial_perf_hint, subgraph::PerfHint::Balanced);
     }
 }

@@ -241,11 +241,13 @@ fn resolve_htp_bundle_falls_back_gracefully_to_cpu_only() {
         fp,
         true,
         false,
-        &HtpOffloadConfig {
+        &AccelOffloadConfig {
+            policy: AccelPolicy::Hybrid {
+                prefer_batch4: true,
+                offload_locenc: true,
+            },
             plugin_dir: None,
-            enable_locenc: true,
-            enable_batch4: Some(true),
-            ..HtpOffloadConfig::default()
+            ..AccelOffloadConfig::default()
         },
     );
     assert_eq!(b1.profile, ExecutionProfile::CpuOnly);
@@ -262,11 +264,13 @@ fn resolve_htp_bundle_falls_back_gracefully_to_cpu_only() {
         fp,
         true,
         false,
-        &HtpOffloadConfig {
+        &AccelOffloadConfig {
+            policy: AccelPolicy::Hybrid {
+                prefer_batch4: false,
+                offload_locenc: false,
+            },
             plugin_dir: Some(missing.clone()),
-            enable_locenc: false,
-            enable_batch4: Some(false),
-            ..HtpOffloadConfig::default()
+            ..AccelOffloadConfig::default()
         },
     );
     assert_eq!(b2.profile, ExecutionProfile::CpuOnly);
@@ -280,11 +284,10 @@ fn resolve_htp_bundle_falls_back_gracefully_to_cpu_only() {
         fp,
         true,
         false,
-        &HtpOffloadConfig {
+        &AccelOffloadConfig {
+            policy: AccelPolicy::Auto,
             plugin_dir: Some(missing),
-            enable_locenc: true,
-            enable_batch4: Some(true),
-            ..HtpOffloadConfig::default()
+            ..AccelOffloadConfig::default()
         },
     );
     assert_eq!(b3.profile, ExecutionProfile::CpuOnly);
@@ -293,9 +296,83 @@ fn resolve_htp_bundle_falls_back_gracefully_to_cpu_only() {
 }
 
 #[test]
-fn batch4_policy_respects_explicit_false_and_preserves_full_htp_lm_fallback() {
+fn accel_policy_parse_display_and_manifest_reader_bounds() {
+    // 1. Canonical and alias parsing (case-insensitive, trimmed).
+    assert_eq!(AccelPolicy::parse("auto").unwrap(), AccelPolicy::Auto);
+    assert_eq!(AccelPolicy::parse("  AUTO ").unwrap(), AccelPolicy::Auto);
+    assert_eq!(AccelPolicy::parse("cpu").unwrap(), AccelPolicy::CpuOnly);
+    assert_eq!(AccelPolicy::parse("CPU-ONLY").unwrap(), AccelPolicy::CpuOnly);
+    assert_eq!(
+        AccelPolicy::parse("hybrid").unwrap(),
+        AccelPolicy::Hybrid {
+            prefer_batch4: false,
+            offload_locenc: true,
+        }
+    );
+    assert_eq!(
+        AccelPolicy::parse("hybrid-b1").unwrap(),
+        AccelPolicy::Hybrid {
+            prefer_batch4: false,
+            offload_locenc: true,
+        }
+    );
+    assert_eq!(
+        AccelPolicy::parse("hybrid-b4").unwrap(),
+        AccelPolicy::Hybrid {
+            prefer_batch4: true,
+            offload_locenc: true,
+        }
+    );
+    assert_eq!(AccelPolicy::parse("full").unwrap(), AccelPolicy::FullAccel);
+    assert_eq!(
+        AccelPolicy::parse("Full-Accel").unwrap(),
+        AccelPolicy::FullAccel
+    );
+
+    // 2. Display formatting & canonical round-trips.
+    for p in [
+        AccelPolicy::Auto,
+        AccelPolicy::CpuOnly,
+        AccelPolicy::Hybrid {
+            prefer_batch4: false,
+            offload_locenc: true,
+        },
+        AccelPolicy::Hybrid {
+            prefer_batch4: true,
+            offload_locenc: true,
+        },
+        AccelPolicy::FullAccel,
+    ] {
+        assert_eq!(AccelPolicy::parse(&p.to_string()).unwrap(), p);
+    }
+    assert_eq!(
+        AccelPolicy::Hybrid {
+            prefer_batch4: false,
+            offload_locenc: false,
+        }
+        .to_string(),
+        "hybrid-b1(no-locenc)"
+    );
+    assert_eq!(
+        AccelPolicy::Hybrid {
+            prefer_batch4: true,
+            offload_locenc: false,
+        }
+        .to_string(),
+        "hybrid-b4(no-locenc)"
+    );
+
+    // 3. Invalid strings rejected cleanly.
+    for bad in ["", "turbo", "npu", "hybrid-b2", "full_accel"] {
+        assert!(matches!(
+            AccelPolicy::parse(bad),
+            Err(TtsError::InvalidArgument(_))
+        ));
+    }
+
+    // 4. `read_bundle_manifest_subgraphs` supports both object and array forms and rejects malformed/oversized.
     let dir = std::env::temp_dir().join(format!(
-        "bellbird_b4_policy_test_{}_{}",
+        "bellbird_manifest_reader_test_{}_{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -303,25 +380,42 @@ fn batch4_policy_respects_explicit_false_and_preserves_full_htp_lm_fallback() {
             .as_nanos()
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    let staged_b4 = dir.join("voxcpm2.locdit.b4.ctx.onnx");
-    std::fs::write(&staged_b4, b"stub").unwrap();
 
-    // Explicit Some(false) must NEVER be overridden even when locdit.b4 exists on disk.
-    assert!(!resolve_batch4_intent(Some(false), &dir, true));
-    // Auto (None) detects staged locdit.b4 for VoxCPM2, but not for v1.5.
-    assert!(resolve_batch4_intent(None, &dir, true));
-    assert!(!resolve_batch4_intent(None, &dir, false));
-    // Explicit Some(true) enables attempt even when file is absent.
-    let empty_dir = dir.join("empty");
-    std::fs::create_dir_all(&empty_dir).unwrap();
-    assert!(!resolve_batch4_intent(None, &empty_dir, true));
-    assert!(resolve_batch4_intent(Some(true), &empty_dir, true));
+    // Missing -> None
+    assert!(read_bundle_manifest_subgraphs(&dir).is_none());
 
-    // Full-NPU LM fallback: if B=4 graph failed to open (has_loc_dit_b4 == false),
-    // FullHtpVox2 MUST remain eligible! Only suppress when B=4 actually opened.
-    assert!(should_enable_full_htp_lm(true, false, true, true, true));
-    assert!(!should_enable_full_htp_lm(true, true, true, true, true));
-    assert!(!should_enable_full_htp_lm(true, false, true, true, false));
+    // Production object form
+    std::fs::write(
+        dir.join("accel_bundle_manifest.json"),
+        r#"{"schema_version":1,"subgraphs":{"voxcpm2.locdit.b1":{"files":{}},"voxcpm2.locenc.b1":{"files":{}}}}"#,
+    )
+    .unwrap();
+    let mut got_obj = read_bundle_manifest_subgraphs(&dir).unwrap();
+    got_obj.sort();
+    assert_eq!(got_obj, vec!["voxcpm2.locdit.b1", "voxcpm2.locenc.b1"]);
+
+    // Flat string array form
+    std::fs::write(
+        dir.join("accel_bundle_manifest.json"),
+        r#"{"schema_version":1,"subgraphs":["voxcpm2.locdit.b1","voxcpm2.locdit.b4"]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        read_bundle_manifest_subgraphs(&dir).unwrap(),
+        vec!["voxcpm2.locdit.b1", "voxcpm2.locdit.b4"]
+    );
+
+    // Malformed / empty / non-string array / oversized (> 64 KiB) -> None
+    for bad_json in [
+        "{not json".to_string(),
+        r#"{"subgraphs":[]}"#.to_string(),
+        r#"{"subgraphs":{}}"#.to_string(),
+        r#"{"subgraphs":[123]}"#.to_string(),
+        format!(r#"{{"subgraphs":["a"],"pad":"{}"}}"#, "x".repeat(65 * 1024)),
+    ] {
+        std::fs::write(dir.join("accel_bundle_manifest.json"), bad_json).unwrap();
+        assert!(read_bundle_manifest_subgraphs(&dir).is_none());
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1378,12 +1472,13 @@ fn multi_plugin_discovery_falls_through_enforces_auth_and_four_iron_laws() {
     );
 
     let fp = [0x11u8; 16];
-    let cfg = HtpOffloadConfig {
+    let cfg = AccelOffloadConfig {
+        policy: AccelPolicy::Hybrid {
+            prefer_batch4: true,
+            offload_locenc: true,
+        },
         plugin_dir: Some(dir.clone()),
         graph_dir: None,
-        enable_locenc: true,
-        enable_batch4: Some(true),
-        enable_lm: true,
         initial_perf_hint: PerfHint::Balanced,
     };
 
@@ -1472,12 +1567,13 @@ const char* voice_accel_last_error_v3(void* a) {{ (void)a; return ""; }}
         .expect("compile canary plugin");
     assert!(st.success());
 
-    let cfg = HtpOffloadConfig {
+    let cfg = AccelOffloadConfig {
+        policy: AccelPolicy::Hybrid {
+            prefer_batch4: false,
+            offload_locenc: false,
+        },
         plugin_dir: Some(dir.clone()),
         graph_dir: None,
-        enable_locenc: false,
-        enable_batch4: Some(false),
-        enable_lm: false,
         initial_perf_hint: PerfHint::Balanced,
     };
 
@@ -1750,12 +1846,13 @@ const char* voice_accel_last_error_v3(void* a) { (void)a; return "graph not foun
 
     let profile = DeviceProfile::probe().with_npu(NpuCapability::qualcomm(79, true));
     let fp = [0x33u8; 16];
-    let cfg = HtpOffloadConfig {
+    let cfg = AccelOffloadConfig {
+        policy: AccelPolicy::Hybrid {
+            prefer_batch4: false,
+            offload_locenc: false,
+        },
         plugin_dir: Some(plugin_dir.clone()),
         graph_dir: None,
-        enable_locenc: false,
-        enable_batch4: Some(false),
-        enable_lm: false,
         initial_perf_hint: PerfHint::Balanced,
     };
 
@@ -1770,7 +1867,7 @@ const char* voice_accel_last_error_v3(void* a) { (void)a; return "graph not foun
 
     // 2. While `plugin_dir/voxcpm2.locdit.b1.ctx.onnx` STILL EXISTS on disk, explicit `--graph-dir`
     //    pointing to an empty dir OR an empty string MUST stay isolated (NEVER fall back to plugin_dir)!
-    let cfg_empty_graph_dir = HtpOffloadConfig {
+    let cfg_empty_graph_dir = AccelOffloadConfig {
         graph_dir: Some(repack_dir.clone()),
         ..cfg.clone()
     };
@@ -1781,7 +1878,7 @@ const char* voice_accel_last_error_v3(void* a) { (void)a; return "graph not foun
         ExecutionProfile::CpuOnly,
         "explicit empty --graph-dir must NOT fall back to plugin_dir even when plugin_dir has graphs"
     );
-    let cfg_empty_str = HtpOffloadConfig {
+    let cfg_empty_str = AccelOffloadConfig {
         graph_dir: Some(std::path::PathBuf::from("")),
         ..cfg.clone()
     };
@@ -2068,4 +2165,304 @@ fn recover_resident_if_needed_supports_bounded_npu_only_reinit_with_fresh_health
     r2.health.poison();
     let err = run_once().err().expect("third poison must fail cleanly");
     assert!(matches!(err, TtsError::InvalidModel(_)));
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
+#[test]
+fn accel_policy_manifest_selection_cpu_only_and_backend_cache_dir_isolation() {
+    use std::process::Command;
+
+    let root = std::env::temp_dir().join(format!(
+        "voice_models_accel_policy_manifest_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let plugin_dir = root.join("plugins");
+    let outer_cache = root.join("outer_repack");
+    let backend_dir = root.join("backend_bundle");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::create_dir_all(&outer_cache).unwrap();
+    std::fs::create_dir_all(&backend_dir).unwrap();
+
+    let canary = root.join("plugin_loaded.canary");
+    let include_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("voice-hal")
+        .join("include");
+    let src = root.join("mock_qnn_manifest.c");
+    let so = plugin_dir.join("libvoice_plugin_qnn.so");
+    // Mock QNN plugin:
+    // - writes `canary` on dlopen constructor
+    // - advertises `qnn:v79` + `VOICE_ACCEL_FLAG_NATIVE_W4A16`
+    // - opens any subgraph whose `<sg>.ctx.onnx` exists in `cdir` (UNLESS `cdir/fail_res_lm` exists for `res_lm`)
+    std::fs::write(
+        &src,
+        format!(
+            r#"
+#include "voice_accel_plugin.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+__attribute__((constructor)) static void on_load(void) {{
+    FILE* f = fopen("{}", "w");
+    if (f) {{ fputs("loaded\n", f); fclose(f); }}
+}}
+int32_t voice_accel_probe_v3(const char* d, const char* req, VoiceAccelInfo* out) {{
+    (void)d; (void)req;
+    memset(out, 0, sizeof(*out));
+    out->abi_version = VOICE_ACCEL_ABI_VERSION;
+    out->max_batch = 4;
+    out->flags = VOICE_ACCEL_FLAG_BALANCED | VOICE_ACCEL_FLAG_NATIVE_W4A16;
+    strcpy(out->backend_id, "qnn");
+    strcpy(out->target_tag, "qnn:v79");
+    strcpy(out->backend_name, "mock-qnn-v79");
+    return VOICE_ACCEL_OK;
+}}
+int32_t voice_accel_open_v3(
+    const char* rdir, const char* cdir, const uint8_t fp[16], const char* sg,
+    const VoiceAccelOpenConfig* cfg, void** out) {{
+    (void)rdir; (void)fp; (void)cfg;
+    *out = NULL;
+    if (!cdir || !sg) return VOICE_ACCEL_ERR_INVALID;
+    if (strcmp(sg, "voxcpm2.res_lm") == 0) {{
+        char fail_flag[1024];
+        snprintf(fail_flag, sizeof(fail_flag), "%s/fail_res_lm", cdir);
+        FILE* ff = fopen(fail_flag, "rb");
+        if (ff) {{ fclose(ff); return VOICE_ACCEL_ERR_RUNTIME; }}
+    }}
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.ctx.onnx", cdir, sg);
+    FILE* f = fopen(path, "rb");
+    if (!f) return VOICE_ACCEL_ERR_IO;
+    fclose(f);
+    *out = malloc(8);
+    return *out ? VOICE_ACCEL_OK : VOICE_ACCEL_ERR_RUNTIME;
+}}
+int32_t voice_accel_run_v3(void* a, const VoiceAccelRunParams* b, const VoiceTensorIn* c, uint32_t d, const VoiceTensorOut* e, uint32_t f) {{
+    (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; return VOICE_ACCEL_OK;
+}}
+void voice_accel_close_v3(void* a) {{ free(a); }}
+const char* voice_accel_last_error_v3(void* a) {{ (void)a; return "mock"; }}
+"#,
+            canary.display()
+        ),
+    )
+    .unwrap();
+    let st = Command::new("cc")
+        .args(["-shared", "-fPIC", "-I"])
+        .arg(&include_dir)
+        .arg(&src)
+        .arg("-o")
+        .arg(&so)
+        .status()
+        .expect("compile mock_qnn_manifest");
+    assert!(st.success());
+
+    let profile = DeviceProfile::probe().with_npu(NpuCapability::qualcomm(79, true));
+    let fp = [0x44u8; 16];
+    let target_v79 = AccelTarget::from_tag("qnn:v79").unwrap();
+
+    // Create ALL subgraph marker files inside `backend_dir` so manifest selection (not missing files) drives choice.
+    for sg in [
+        "voxcpm2.locdit.b1",
+        "voxcpm2.locdit.b4",
+        "voxcpm2.locenc.b1",
+        "voxcpm2.locenc.b4",
+        "voxcpm2.base_lm.p0",
+        "voxcpm2.base_lm.p1",
+        "voxcpm2.res_lm",
+    ] {
+        std::fs::write(backend_dir.join(format!("{sg}.ctx.onnx")), b"ctx").unwrap();
+    }
+
+    // 1. AccelPolicy::CpuOnly MUST NOT touch plugins or filesystem (canary stays absent!).
+    let b_cpu = resolve_voxcpm_accel_bundle(
+        &profile,
+        &outer_cache,
+        fp,
+        true,
+        false,
+        &AccelOffloadConfig {
+            policy: AccelPolicy::CpuOnly,
+            plugin_dir: Some(plugin_dir.clone()),
+            graph_dir: Some(backend_dir.clone()),
+            initial_perf_hint: PerfHint::Balanced,
+        },
+        None,
+    );
+    assert_eq!(b_cpu.profile, ExecutionProfile::CpuOnly);
+    assert!(b_cpu.loc_dit_b1.is_none());
+    assert!(
+        !canary.exists(),
+        "AccelPolicy::CpuOnly must never dlopen plugins"
+    );
+
+    let base_cfg = |policy: AccelPolicy| AccelOffloadConfig {
+        policy,
+        plugin_dir: Some(plugin_dir.clone()),
+        graph_dir: Some(backend_dir.clone()),
+        initial_perf_hint: PerfHint::Balanced,
+    };
+
+    // 2. Auto + manifest declaring 5 Full-Accel subgraphs (production object form) -> FullAccel (no B4).
+    std::fs::write(
+        backend_dir.join("accel_bundle_manifest.json"),
+        r#"{
+            "schema_version": 1,
+            "subgraphs": {
+                "voxcpm2.base_lm.p0": {"files": {}},
+                "voxcpm2.base_lm.p1": {"files": {}},
+                "voxcpm2.res_lm": {"files": {}},
+                "voxcpm2.locdit.b1": {"files": {}},
+                "voxcpm2.locenc.b1": {"files": {}}
+            }
+        }"#,
+    )
+    .unwrap();
+    let b_full = resolve_voxcpm_accel_bundle(
+        &profile,
+        &outer_cache,
+        fp,
+        true,
+        false,
+        &base_cfg(AccelPolicy::Auto),
+        None,
+    );
+    assert_eq!(b_full.profile, ExecutionProfile::FullAccel(target_v79));
+    assert!(b_full.lm_backbone.is_some());
+    assert!(b_full.loc_dit_b1.is_some());
+    assert!(b_full.loc_enc_b1.is_some());
+    assert!(b_full.loc_dit_b4.is_none());
+
+    // 2b. Explicit Hybrid on the same 5-subgraph manifest NEVER loads LM shards.
+    let b_hyb = resolve_voxcpm_accel_bundle(
+        &profile,
+        &outer_cache,
+        fp,
+        true,
+        false,
+        &base_cfg(AccelPolicy::Hybrid {
+            prefer_batch4: false,
+            offload_locenc: true,
+        }),
+        None,
+    );
+    assert_eq!(b_hyb.profile, ExecutionProfile::HybridAccel(target_v79));
+    assert!(b_hyb.lm_backbone.is_none());
+    assert!(b_hyb.loc_dit_b1.is_some());
+    assert!(b_hyb.loc_enc_b1.is_some());
+    assert!(b_hyb.loc_dit_b4.is_none());
+
+    // 3. Auto + manifest declaring Hybrid B4 (array form) -> HybridAccel with B4, no LM.
+    std::fs::write(
+        backend_dir.join("accel_bundle_manifest.json"),
+        r#"{"schema_version":1,"subgraphs":["voxcpm2.locdit.b1","voxcpm2.locdit.b4","voxcpm2.locenc.b1","voxcpm2.locenc.b4"]}"#,
+    )
+    .unwrap();
+    let b_b4 = resolve_voxcpm_accel_bundle(
+        &profile,
+        &outer_cache,
+        fp,
+        true,
+        false,
+        &base_cfg(AccelPolicy::Auto),
+        None,
+    );
+    assert_eq!(b_b4.profile, ExecutionProfile::HybridAccel(target_v79));
+    assert!(b_b4.lm_backbone.is_none());
+    assert!(b_b4.loc_dit_b1.is_some());
+    assert!(b_b4.loc_dit_b4.is_some());
+    assert!(b_b4.loc_enc_b1.is_some());
+    assert!(b_b4.loc_enc_b4.is_some());
+
+    // 3b. Explicit FullAccel on a B4-only manifest NEVER opens B4 and falls back to Hybrid B1.
+    let b_full_fb = resolve_voxcpm_accel_bundle(
+        &profile,
+        &outer_cache,
+        fp,
+        true,
+        false,
+        &base_cfg(AccelPolicy::FullAccel),
+        None,
+    );
+    assert_eq!(b_full_fb.profile, ExecutionProfile::HybridAccel(target_v79));
+    assert!(b_full_fb.lm_backbone.is_none());
+    assert!(b_full_fb.loc_dit_b4.is_none());
+    assert!(b_full_fb.loc_enc_b1.is_some());
+
+    // 4. Auto + manifest declaring ONLY locdit.b1 + locenc.b1 -> Hybrid B1 (no B4, no LM).
+    std::fs::write(
+        backend_dir.join("accel_bundle_manifest.json"),
+        r#"{"schema_version":1,"subgraphs":["voxcpm2.locdit.b1","voxcpm2.locenc.b1"]}"#,
+    )
+    .unwrap();
+    let b_b1 = resolve_voxcpm_accel_bundle(
+        &profile,
+        &outer_cache,
+        fp,
+        true,
+        false,
+        &base_cfg(AccelPolicy::Auto),
+        None,
+    );
+    assert_eq!(b_b1.profile, ExecutionProfile::HybridAccel(target_v79));
+    assert!(b_b1.lm_backbone.is_none());
+    assert!(b_b1.loc_dit_b1.is_some());
+    assert!(b_b1.loc_enc_b1.is_some());
+    assert!(b_b1.loc_dit_b4.is_none());
+
+    // 5. Auto + Full-Accel LM open failure falls back cleanly to Hybrid B4 if B4 is in manifest.
+    std::fs::write(
+        backend_dir.join("accel_bundle_manifest.json"),
+        r#"{"schema_version":1,"subgraphs":["voxcpm2.base_lm.p0","voxcpm2.base_lm.p1","voxcpm2.res_lm","voxcpm2.locdit.b1","voxcpm2.locdit.b4","voxcpm2.locenc.b1","voxcpm2.locenc.b4"]}"#,
+    )
+    .unwrap();
+    std::fs::write(backend_dir.join("fail_res_lm"), b"1").unwrap();
+    let b_lm_fail = resolve_voxcpm_accel_bundle(
+        &profile,
+        &outer_cache,
+        fp,
+        true,
+        false,
+        &base_cfg(AccelPolicy::Auto),
+        None,
+    );
+    assert_eq!(b_lm_fail.profile, ExecutionProfile::HybridAccel(target_v79));
+    assert!(b_lm_fail.lm_backbone.is_none());
+    assert!(b_lm_fail.loc_dit_b4.is_some());
+    assert!(b_lm_fail.loc_enc_b4.is_some());
+    std::fs::remove_file(backend_dir.join("fail_res_lm")).unwrap();
+
+    // 6. `backend_cache_dir` isolation (no manifest -> filesystem probe strictly scoped to `backend_cache_dir`):
+    //    Putting `voxcpm2.locdit.b4.ctx.onnx` ONLY in outer `outer_cache` MUST NOT leak into `backend_iso`,
+    //    while putting it inside `backend_iso` IS detected!
+    let backend_iso = root.join("backend_iso");
+    std::fs::create_dir_all(&backend_iso).unwrap();
+    std::fs::write(backend_iso.join("voxcpm2.locdit.b1.ctx.onnx"), b"ctx").unwrap();
+    std::fs::write(outer_cache.join("voxcpm2.locdit.b4.ctx.onnx"), b"stale-outer").unwrap();
+    let cfg_iso = AccelOffloadConfig {
+        policy: AccelPolicy::Auto,
+        plugin_dir: Some(plugin_dir.clone()),
+        graph_dir: Some(backend_iso.clone()),
+        initial_perf_hint: PerfHint::Balanced,
+    };
+    let b_no_leak =
+        resolve_voxcpm_accel_bundle(&profile, &outer_cache, fp, true, false, &cfg_iso, None);
+    assert_eq!(b_no_leak.profile, ExecutionProfile::HybridAccel(target_v79));
+    assert!(
+        b_no_leak.loc_dit_b4.is_none(),
+        "outer cache_dir locdit.b4 must NOT leak into backend_cache_dir"
+    );
+
+    // Now place `voxcpm2.locdit.b4.ctx.onnx` inside `backend_iso` -> detected!
+    std::fs::write(backend_iso.join("voxcpm2.locdit.b4.ctx.onnx"), b"iso-b4").unwrap();
+    let b_iso_hit =
+        resolve_voxcpm_accel_bundle(&profile, &outer_cache, fp, true, false, &cfg_iso, None);
+    assert_eq!(b_iso_hit.profile, ExecutionProfile::HybridAccel(target_v79));
+    assert!(
+        b_iso_hit.loc_dit_b4.is_some(),
+        "locdit.b4 placed inside backend_cache_dir must be detected"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
 }

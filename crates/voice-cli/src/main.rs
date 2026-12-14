@@ -34,7 +34,9 @@ use voice_models::qwen3_tts::{
     ParagraphSynthOptions, Qwen3TtsPipeline, INTER_SENTENCE_PAUSE_MS,
 };
 use voice_models::runtime::buffering::{Buffering, FixedBudget};
-use voice_models::runtime::subgraph::{resolve_voxcpm_htp_bundle, HtpOffloadConfig, PerfHint};
+use voice_models::runtime::subgraph::{
+    resolve_voxcpm_htp_bundle, AccelOffloadConfig, AccelPolicy, PerfHint,
+};
 use voice_models::runtime::{ModelLoadConfig, VocoderPrecision};
 use voice_models::voxcpm15::{
     VoxCpm15Dims, VoxCpm15Engine, VoxCpm15Pipeline, VoxCpmGenerateConfig, VoxCpmSharedCache,
@@ -86,10 +88,10 @@ fn main() {
             eprintln!("  voice-cli bench-cp [--batch 1|4] [--threads N] [--frames F] [--warmup W]");
             eprintln!("  voice-cli inspect-qtts <file.qtts> [--repack-dir <dir>]");
             eprintln!("  voice-cli synth-codes --qtts <file.qtts> --repack-dir <dir> --text <text> [--speaker uncle_fu] [--language chinese] [--max-frames 80] [--threads N] [--out-codes <file.bin>] [--greedy] [--streaming-text] [--seed 42]");
-            eprintln!("  voice-cli synth --qtts <file.qtts> --repack-dir <dir> --text <text> [--speaker uncle_fu] [--language auto] [--mode auto|single|paragraph] [--batch-size N] [--rate 1.0] [--max-frames 120] [--threads N] [--batch-threads N] [--vocoder-threads N] [--vocoder-precision fp16|auto] [--plugin-dir <dir>] [--htp-perf burst|sustained|balanced|eco] [--no-locenc-htp] [--no-htp-lm] --out <file.wav>");
+            eprintln!("  voice-cli synth --qtts <file.qtts> --repack-dir <dir> --text <text> [--speaker uncle_fu] [--language auto] [--mode auto|single|paragraph] [--batch-size N] [--rate 1.0] [--max-frames 120] [--threads N] [--batch-threads N] [--vocoder-threads N] [--vocoder-precision fp16|auto] [--plugin-dir <dir>] [--graph-dir <dir>] [--accel-policy auto|cpu|hybrid|hybrid-b4|full] [--accel-perf burst|sustained|balanced|eco] --out <file.wav>");
             eprintln!("  voice-cli bench-paragraph --qtts <file.qtts> --repack-dir <dir> [--text <paragraph>] [--speaker uncle_fu] [--batch-size 4] [--threads N] [--batch-threads 4] [--vocoder-threads N] [--vocoder-precision fp16|auto] [--max-frames 120] [--compare-b1] --out <file.wav>");
-            eprintln!("  voice-cli bench-vox2-batch --qtts <voxcpm2.qtts> --repack-dir <dir> [--plugin-dir <dir>] [--htp-perf sustained|balanced|burst|eco] [--vocoder-precision fp16|auto] [--no-locenc-htp] [--batch-size 1|2|4] [--htp-lm] [--lock-voice] [--no-kv-prefix-cache] [--legado] [--rounds 1] [--pace-rate 0.0] [--timesteps 6] [--threads 4] [--vocoder-threads 1] [--seed 42] [--text <paragraph>] [--out <file.wav>]");
-            eprintln!("  voice-cli stream-sim --qtts <file.qtts> --repack-dir <dir> [--text <text>] [--speaker <id>] [--rate 1.0] [--rounds 1] [--pace-ms 0] [--pcm-budget-secs 3..60] [--vocoder-precision fp16|auto] [--plugin-dir <dir>] [--htp-perf balanced|sustained|burst|eco] [--no-locenc-htp] [--no-htp-lm] [--out <file.wav>]");
+            eprintln!("  voice-cli bench-vox2-batch --qtts <voxcpm2.qtts> --repack-dir <dir> [--plugin-dir <dir>] [--graph-dir <dir>] [--accel-policy auto|cpu|hybrid|hybrid-b4|full] [--accel-perf sustained|balanced|burst|eco] [--vocoder-precision fp16|auto] [--batch-size 1|2|4] [--lock-voice] [--no-kv-prefix-cache] [--legado] [--rounds 1] [--pace-rate 0.0] [--timesteps 6] [--threads 4] [--vocoder-threads 1] [--seed 42] [--text <paragraph>] [--out <file.wav>]");
+            eprintln!("  voice-cli stream-sim --qtts <file.qtts> --repack-dir <dir> [--text <text>] [--speaker <id>] [--rate 1.0] [--rounds 1] [--pace-ms 0] [--pcm-budget-secs 3..60] [--vocoder-precision fp16|auto] [--plugin-dir <dir>] [--graph-dir <dir>] [--accel-policy auto|cpu|hybrid|hybrid-b4|full] [--accel-perf balanced|sustained|burst|eco] [--out <file.wav>]");
             std::process::exit(2);
         }
     }
@@ -194,14 +196,106 @@ fn parse_vocoder_precision_flag(args: &[String]) -> Option<VocoderPrecision> {
     })
 }
 
-fn parse_htp_perf_flag(args: &[String], default: PerfHint) -> PerfHint {
-    match parse_string_flag(args, "--htp-perf") {
-        Some(raw) => PerfHint::from_str_name(&raw).unwrap_or_else(|| {
-            eprintln!("Invalid --htp-perf `{raw}` (expected burst|sustained|balanced|eco)");
-            std::process::exit(2);
-        }),
-        None => default,
+fn parse_checked_value_flag(args: &[String], flag: &str) -> Result<Option<String>, String> {
+    let mut found: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == flag {
+            if found.is_some() {
+                return Err(format!("Duplicate {flag} flag"));
+            }
+            match args.get(i + 1) {
+                Some(v) if !v.trim().is_empty() && !v.starts_with("--") => {
+                    found = Some(v.clone());
+                    i += 2;
+                    continue;
+                }
+                _ => {
+                    return Err(format!("Invalid {flag}: requires a non-empty value"));
+                }
+            }
+        }
+        i += 1;
     }
+    Ok(found)
+}
+
+/// Unified accelerator CLI parser shared across `synth`, `stream-sim`, `bench-stage`, and
+/// `bench-vox2-batch`. Supports `--accel-policy` + `--accel-perf` alongside backward-compatible
+/// legacy flags (`--htp-perf`, `--no-htp-lm`, `--htp-lm`, `--no-locenc-htp`), rejecting
+/// contradictory combinations with an explicit error.
+pub(crate) fn parse_accel_offload_config(
+    args: &[String],
+    default_policy: AccelPolicy,
+    default_perf: PerfHint,
+    legacy_prefer_batch4: Option<bool>,
+) -> Result<AccelOffloadConfig, String> {
+    let policy_raw = parse_checked_value_flag(args, "--accel-policy")?;
+    let no_htp_lm = has_flag(args, "--no-htp-lm");
+    let htp_lm = has_flag(args, "--htp-lm");
+    let no_locenc = has_flag(args, "--no-locenc-htp");
+    let has_legacy_policy = no_htp_lm || htp_lm || no_locenc;
+
+    if policy_raw.is_some() && has_legacy_policy {
+        return Err(
+            "Cannot combine --accel-policy with legacy flag(s) (--no-htp-lm / --htp-lm / --no-locenc-htp)"
+                .into(),
+        );
+    }
+    if htp_lm && no_htp_lm {
+        return Err("Cannot combine --htp-lm and --no-htp-lm".into());
+    }
+    if htp_lm && no_locenc {
+        return Err(
+            "Cannot combine --htp-lm with --no-locenc-htp (Full-Accel LM requires LocEnc)".into(),
+        );
+    }
+
+    let policy = if let Some(raw) = policy_raw {
+        AccelPolicy::parse(&raw).map_err(|e| format!("Invalid --accel-policy: {e}"))?
+    } else if has_legacy_policy {
+        if htp_lm {
+            if legacy_prefer_batch4 == Some(true) {
+                AccelPolicy::Hybrid {
+                    prefer_batch4: true,
+                    offload_locenc: true,
+                }
+            } else {
+                AccelPolicy::FullAccel
+            }
+        } else {
+            AccelPolicy::Hybrid {
+                prefer_batch4: legacy_prefer_batch4.unwrap_or(false),
+                offload_locenc: !no_locenc,
+            }
+        }
+    } else {
+        default_policy
+    };
+
+    let accel_perf_raw = parse_checked_value_flag(args, "--accel-perf")?;
+    let htp_perf_raw = parse_checked_value_flag(args, "--htp-perf")?;
+    if accel_perf_raw.is_some() && htp_perf_raw.is_some() {
+        return Err("Cannot combine --accel-perf with legacy --htp-perf".into());
+    }
+    let initial_perf_hint = match accel_perf_raw.or(htp_perf_raw) {
+        Some(raw) => PerfHint::from_str_name(&raw).ok_or_else(|| {
+            format!(
+                "Invalid --accel-perf / --htp-perf `{raw}` (expected burst|sustained|balanced|eco)"
+            )
+        })?,
+        None => default_perf,
+    };
+
+    let plugin_dir = parse_checked_value_flag(args, "--plugin-dir")?.map(PathBuf::from);
+    let graph_dir = parse_checked_value_flag(args, "--graph-dir")?.map(PathBuf::from);
+
+    Ok(AccelOffloadConfig {
+        policy,
+        plugin_dir,
+        graph_dir,
+        initial_perf_hint,
+    })
 }
 
 fn run_bench_cp(args: &[String]) {
@@ -354,23 +448,6 @@ fn parse_string_flag(args: &[String], flag: &str) -> Option<String> {
     for i in 0..args.len() {
         if args[i] == flag {
             return args.get(i + 1).cloned();
-        }
-    }
-    None
-}
-
-fn parse_optional_nonempty_path_flag(args: &[String], flag: &str) -> Option<PathBuf> {
-    for i in 0..args.len() {
-        if args[i] == flag {
-            match args.get(i + 1) {
-                Some(v) if !v.trim().is_empty() && !v.starts_with("--") => {
-                    return Some(PathBuf::from(v));
-                }
-                _ => {
-                    eprintln!("Invalid {flag}: requires a non-empty directory path");
-                    std::process::exit(2);
-                }
-            }
         }
     }
     None
@@ -657,10 +734,13 @@ fn run_synth(args: &[String]) {
     let ar_batch_threads_override = parse_optional_usize_flag(args, "--batch-threads");
     let voc_threads_override = parse_optional_usize_flag(args, "--vocoder-threads");
     let pause_ms = parse_usize_flag(args, "--pause-ms", INTER_SENTENCE_PAUSE_MS);
-    let plugin_dir = parse_string_flag(args, "--plugin-dir").map(PathBuf::from);
-    let htp_perf = parse_htp_perf_flag(args, PerfHint::Sustained);
+    let accel_cfg = parse_accel_offload_config(args, AccelPolicy::Auto, PerfHint::Sustained, None)
+        .unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(2);
+        });
+    let htp_perf = accel_cfg.initial_perf_hint;
     let vocoder_precision = parse_vocoder_precision_flag(args);
-    let enable_lm = !has_flag(args, "--no-htp-lm");
 
     let profile = DeviceProfile::probe();
     print_profile(&profile);
@@ -687,25 +767,16 @@ fn run_synth(args: &[String]) {
             .unwrap_or(1.0);
         let max_patches = parse_usize_flag(args, "--max-patches", 2000);
         let no_retry = has_flag(args, "--no-retry");
-        let enable_locenc = !has_flag(args, "--no-locenc-htp");
 
         let t_bind = Instant::now();
         let dims_preview = VoxCpm15Dims::from_qtts(&container).expect("parse VoxCPM dims");
-        let htp_cfg = HtpOffloadConfig {
-            plugin_dir: plugin_dir.clone(),
-            graph_dir: parse_optional_nonempty_path_flag(args, "--graph-dir"),
-            enable_locenc,
-            enable_batch4: Some(false),
-            enable_lm,
-            initial_perf_hint: htp_perf,
-        };
         let htp_bundle = resolve_voxcpm_htp_bundle(
             &profile,
             &repack_dir,
             container.model_fingerprint,
             dims_preview.is_v2,
             dims_preview.dit_mean_mode,
-            &htp_cfg,
+            &accel_cfg,
         );
         let exec_profile = htp_bundle.profile;
         let shared = VoxCpmSharedCache::from_qtts(&container).expect("load VoxCpmSharedCache");
@@ -1499,14 +1570,11 @@ fn run_stream_sim(args: &[String]) {
     let pcm_budget_secs = parse_optional_usize_flag(args, "--pcm-budget-secs");
     let load_cfg = ModelLoadConfig {
         vocoder_precision: parse_vocoder_precision_flag(args),
-        htp: HtpOffloadConfig {
-            plugin_dir: parse_string_flag(args, "--plugin-dir").map(PathBuf::from),
-            graph_dir: parse_optional_nonempty_path_flag(args, "--graph-dir"),
-            enable_locenc: !has_flag(args, "--no-locenc-htp"),
-            enable_batch4: Some(false),
-            enable_lm: !has_flag(args, "--no-htp-lm"),
-            initial_perf_hint: parse_htp_perf_flag(args, PerfHint::Balanced),
-        },
+        accel: parse_accel_offload_config(args, AccelPolicy::Auto, PerfHint::Balanced, None)
+            .unwrap_or_else(|e| {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }),
     };
 
     let t_init = Instant::now();
@@ -1690,11 +1758,23 @@ fn run_bench_vox2_batch(args: &[String]) {
     let repack_dir = parse_string_flag(args, "--repack-dir")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp/qtts_repack"));
-    let plugin_dir = parse_string_flag(args, "--plugin-dir").map(PathBuf::from);
-    let htp_perf = parse_htp_perf_flag(args, PerfHint::Sustained);
-    let vocoder_precision = parse_vocoder_precision_flag(args);
-    let enable_locenc = !has_flag(args, "--no-locenc-htp");
     let batch_size = parse_usize_flag(args, "--batch-size", 4).clamp(1, 4);
+    let default_batch_policy = AccelPolicy::Hybrid {
+        prefer_batch4: batch_size > 1,
+        offload_locenc: true,
+    };
+    let accel_cfg = parse_accel_offload_config(
+        args,
+        default_batch_policy,
+        PerfHint::Sustained,
+        Some(batch_size > 1),
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2);
+    });
+    let htp_perf = accel_cfg.initial_perf_hint;
+    let vocoder_precision = parse_vocoder_precision_flag(args);
     let timesteps = parse_usize_flag(args, "--timesteps", 6);
     let cfg_value = parse_string_flag(args, "--cfg")
         .and_then(|s| s.parse::<f32>().ok())
@@ -1712,7 +1792,6 @@ fn run_bench_vox2_batch(args: &[String]) {
     let pace_rate = parse_string_flag(args, "--pace-rate")
         .and_then(|s| s.parse::<f64>().ok())
         .unwrap_or(0.0);
-    let enable_htp_lm = has_flag(args, "--htp-lm") && batch_size == 1;
     let lock_voice = has_flag(args, "--lock-voice");
     let use_kv_prefix_cache = !has_flag(args, "--no-kv-prefix-cache");
     let use_legado_corpus = has_flag(args, "--legado");
@@ -1756,21 +1835,13 @@ fn run_bench_vox2_batch(args: &[String]) {
 
     let t_bind = Instant::now();
     let dims_preview = VoxCpm15Dims::from_qtts(&container).expect("parse VoxCPM dims");
-    let htp_cfg = HtpOffloadConfig {
-        plugin_dir,
-        graph_dir: parse_optional_nonempty_path_flag(args, "--graph-dir"),
-        enable_locenc,
-        enable_batch4: Some(batch_size > 1),
-        enable_lm: enable_htp_lm,
-        initial_perf_hint: htp_perf,
-    };
     let htp_bundle = resolve_voxcpm_htp_bundle(
         &profile,
         &repack_dir,
         container.model_fingerprint,
         dims_preview.is_v2,
         dims_preview.dit_mean_mode,
-        &htp_cfg,
+        &accel_cfg,
     );
     let shared = VoxCpmSharedCache::from_qtts(&container).expect("load VoxCpmSharedCache");
     let vox = VoxCpm15Engine::load_with_bundle_and_precision(
@@ -1811,9 +1882,12 @@ fn run_bench_vox2_batch(args: &[String]) {
     let mut total_vae_ms = 0.0f64;
     let t_session = Instant::now();
 
+    let use_htp_lm_loop = vox.execution_profile().offloads_lm()
+        || (batch_size == 1 && matches!(accel_cfg.policy, AccelPolicy::FullAccel));
+
     for round_idx in 0..rounds {
         let t_round = Instant::now();
-        let (pcm_f32, stats) = if enable_htp_lm {
+        let (pcm_f32, stats) = if use_htp_lm_loop {
             let mut all_pcm = Vec::new();
             let mut st = voice_models::voxcpm15::VoxCpmBatchStats {
                 sentences: sentences.len(),
@@ -1965,7 +2039,7 @@ fn run_bench_vox2_batch(args: &[String]) {
             rounds,
             pace_rate,
             batch_size,
-            enable_htp_lm,
+            use_htp_lm_loop,
             session_wall_sec,
             total_active_ms / 1000.0,
             duty_pct,
@@ -2149,5 +2223,88 @@ mod probe_device_tests {
         assert!(parsed["qualcomm_fastrpc"]["dlopen_libcdsprpc_status"].is_string());
         assert!(parsed["nnapi"]["status"].is_string());
         assert!(parsed["vulkan_compute"]["status"].is_string());
+    }
+
+    fn svec(s: &str) -> Vec<String> {
+        s.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn unified_accel_cli_flags_and_legacy_shim_validation() {
+        use super::parse_accel_offload_config;
+        use voice_models::runtime::subgraph::{AccelPolicy, PerfHint};
+
+        // 1. Unified flags parse cleanly
+        let c1 = parse_accel_offload_config(
+            &svec("--plugin-dir /p --graph-dir /g --accel-policy hybrid-b4 --accel-perf eco"),
+            AccelPolicy::Auto,
+            PerfHint::Sustained,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            c1.policy,
+            AccelPolicy::Hybrid {
+                prefer_batch4: true,
+                offload_locenc: true,
+            }
+        );
+        assert_eq!(c1.initial_perf_hint, PerfHint::Eco);
+        assert_eq!(c1.plugin_dir.as_deref(), Some(std::path::Path::new("/p")));
+        assert_eq!(c1.graph_dir.as_deref(), Some(std::path::Path::new("/g")));
+
+        // 2. Legacy flags map cleanly when --accel-policy is absent
+        let c2 = parse_accel_offload_config(
+            &svec("--no-htp-lm --no-locenc-htp --htp-perf balanced"),
+            AccelPolicy::Auto,
+            PerfHint::Sustained,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            c2.policy,
+            AccelPolicy::Hybrid {
+                prefer_batch4: false,
+                offload_locenc: false,
+            }
+        );
+        assert_eq!(c2.initial_perf_hint, PerfHint::Balanced);
+
+        let c3 = parse_accel_offload_config(
+            &svec("--htp-lm"),
+            AccelPolicy::Hybrid {
+                prefer_batch4: false,
+                offload_locenc: true,
+            },
+            PerfHint::Sustained,
+            Some(false),
+        )
+        .unwrap();
+        assert_eq!(c3.policy, AccelPolicy::FullAccel);
+
+        // 3. Contradictory combinations rejected explicitly
+        for bad in [
+            "--accel-policy full --no-htp-lm",
+            "--accel-policy auto --htp-lm",
+            "--accel-policy hybrid --no-locenc-htp",
+            "--htp-lm --no-htp-lm",
+            "--htp-lm --no-locenc-htp",
+            "--accel-perf balanced --htp-perf sustained",
+            "--accel-policy turbo",
+            "--accel-perf nitro",
+            "--accel-policy",
+            "--graph-dir",
+        ] {
+            assert!(
+                parse_accel_offload_config(
+                    &svec(bad),
+                    AccelPolicy::Auto,
+                    PerfHint::Balanced,
+                    None
+                )
+                .is_err(),
+                "expected error for: {bad}"
+            );
+        }
     }
 }

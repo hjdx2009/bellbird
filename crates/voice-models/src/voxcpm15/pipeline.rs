@@ -7,7 +7,7 @@ use super::*;
 use crate::ref_audio::preprocess_reference_pcm16;
 use crate::runtime::subgraph::{
     parse_android_staged_manifest, resolve_voxcpm_accel_bundle, AccelBackendHealth,
-    HtpOffloadConfig,
+    AccelOffloadConfig, AccelPolicy,
 };
 use crate::voice_store::{
     canonicalize_patches_f16, decode_bbvoice, default_preview_text_for_lang, delete_bbvoice,
@@ -289,7 +289,7 @@ pub struct VoxCpm15Pipeline {
     prepared: Arc<std::sync::RwLock<Arc<PreparedVox>>>,
     npu_only: bool,
     cache_dir: PathBuf,
-    htp_cfg: HtpOffloadConfig,
+    accel_cfg: AccelOffloadConfig,
     staged_backends: Option<Vec<(String, PathBuf)>>,
     npu_reinit_attempts: Arc<std::sync::atomic::AtomicUsize>,
     htp_perf_hint: PerfHint,
@@ -373,35 +373,22 @@ impl VoxCpm15Pipeline {
         let shared = Arc::new(VoxCpmSharedCache::from_qtts(&container)?);
 
         // Opt-in accelerator plugin path:
-        // - Explicit `config.htp.plugin_dir` (CLI / host tests) uses flat `cache_dir`.
+        // - `AccelPolicy::CpuOnly` skips plugins and staged manifest inspection completely.
+        // - Explicit `config.accel.plugin_dir` (CLI / host tests) uses `graph_dir` or `plugin_dir`.
         // - Android auto-discovery (`plugin_dir.is_none()`) is strictly gated on a committed
         //   `.accel_staged_manifest` inside `cache_dir`; if missing, incomplete, or in
         //   `cpu_fallback/`, zero `dlopen`/`probe` is executed (staying cleanly on `CpuOnly`).
         let dims_preview = VoxCpm15Dims::from_qtts(&container)?;
         let vocoder_precision = config.vocoder_precision.unwrap_or(VocoderPrecision::Auto);
-        let mut htp_cfg = config.htp.clone();
+        let mut accel_cfg = config.accel.clone();
         let mut staged_backends: Option<Vec<(String, std::path::PathBuf)>> = None;
-        if htp_cfg.plugin_dir.is_none() {
+        if accel_cfg.policy != AccelPolicy::CpuOnly && accel_cfg.plugin_dir.is_none() {
             if let Some(backends) = parse_android_staged_manifest(cache_dir) {
-                htp_cfg.plugin_dir = voice_hal::plugin_abi::discover_sibling_plugin_dir();
+                accel_cfg.plugin_dir = voice_hal::plugin_abi::discover_sibling_plugin_dir();
                 staged_backends = Some(backends);
             }
         }
-        // Declarative asset-driven Batch=4 activation (only when `enable_batch4` is `None`/Auto;
-        // explicit `Some(false)` is never overridden).
-        if htp_cfg.enable_batch4.is_none()
-            && crate::runtime::subgraph::resolve_batch4_intent(
-                htp_cfg.enable_batch4,
-                cache_dir,
-                dims_preview.is_v2,
-            )
-        {
-            crate::diagnostics::log(|| {
-                "[voice-hetero] Detected staged voxcpm2.locdit.b4 -> attempting Hybrid B=4 profile"
-                    .into()
-            });
-        }
-        let htp_perf_hint = htp_cfg.initial_perf_hint;
+        let htp_perf_hint = accel_cfg.initial_perf_hint;
         let htp_bundle = if dims_preview.is_v2 {
             resolve_voxcpm_accel_bundle(
                 &profile,
@@ -409,7 +396,7 @@ impl VoxCpm15Pipeline {
                 container.model_fingerprint,
                 true,
                 dims_preview.dit_mean_mode,
-                &htp_cfg,
+                &accel_cfg,
                 staged_backends.as_deref(),
             )
         } else {
@@ -464,7 +451,7 @@ impl VoxCpm15Pipeline {
             prepared: Arc::new(std::sync::RwLock::new(Arc::new(prepared))),
             npu_only,
             cache_dir: cache_dir.to_path_buf(),
-            htp_cfg,
+            accel_cfg,
             staged_backends,
             npu_reinit_attempts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             htp_perf_hint,
@@ -1170,7 +1157,7 @@ fn recover_prepared_resident(
     prepared: &std::sync::RwLock<Arc<PreparedVox>>,
     npu_only: bool,
     cache_dir: &Path,
-    htp_cfg: &HtpOffloadConfig,
+    accel_cfg: &AccelOffloadConfig,
     staged_backends: Option<&[(String, PathBuf)]>,
     npu_reinit_attempts: &std::sync::atomic::AtomicUsize,
     profile: &DeviceProfile,
@@ -1206,7 +1193,7 @@ fn recover_prepared_resident(
                     container.model_fingerprint,
                     true,
                     cur.borrow_dependent().dims.dit_mean_mode,
-                    htp_cfg,
+                    accel_cfg,
                     staged_backends,
                 );
                 let fresh_health = Arc::clone(&fresh_bundle.health);
@@ -1798,7 +1785,7 @@ impl VoxCpm15Pipeline {
         let prepared = Arc::clone(&self.prepared);
         let npu_only = self.npu_only;
         let cache_dir = self.cache_dir.clone();
-        let htp_cfg = self.htp_cfg.clone();
+        let accel_cfg = self.accel_cfg.clone();
         let staged_backends = self.staged_backends.clone();
         let npu_reinit_attempts = Arc::clone(&self.npu_reinit_attempts);
         let htp_perf_hint = self.htp_perf_hint;
@@ -1845,7 +1832,7 @@ impl VoxCpm15Pipeline {
                     &prepared,
                     npu_only,
                     &cache_dir,
-                    &htp_cfg,
+                    &accel_cfg,
                     staged_backends.as_deref(),
                     &npu_reinit_attempts,
                     &profile,
@@ -2850,7 +2837,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
                     &self.prepared,
                     self.npu_only,
                     &self.cache_dir,
-                    &self.htp_cfg,
+                    &self.accel_cfg,
                     self.staged_backends.as_deref(),
                     &self.npu_reinit_attempts,
                     &self.profile,

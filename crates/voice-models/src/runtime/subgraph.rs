@@ -9,7 +9,7 @@
 //!   is unavailable.
 
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -22,8 +22,9 @@ mod plugin;
 mod tests;
 
 pub use plugin::{
-    parse_android_staged_manifest, resolve_voxcpm_accel_bundle, resolve_voxcpm_htp_bundle,
-    PluginLmBackbone, PluginLocDiTSolver, PluginPatchEncoder, ACCEL_STAGED_MANIFEST_FILENAME,
+    parse_android_staged_manifest, read_bundle_manifest_subgraphs, resolve_voxcpm_accel_bundle,
+    resolve_voxcpm_htp_bundle, PluginLmBackbone, PluginLocDiTSolver, PluginPatchEncoder,
+    ACCEL_STAGED_MANIFEST_FILENAME,
 };
 
 /// Compact `Copy` vendor-agnostic accelerator target tag (e.g. `"qnn:v79"`, `"vulkan:adreno"`).
@@ -760,44 +761,81 @@ impl VoxCpmHtpBundle {
     }
 }
 
-/// Resolve whether Hybrid `B=4` subgraphs should be attempted for a VoxCPM model.
-///
-/// - `Some(true)` -> explicitly enabled.
-/// - `Some(false)` -> explicitly disabled (NEVER overridden by staged files on disk).
-/// - `None` -> auto-detect staged `voxcpm2.locdit.b4(.ctx).onnx` inside `cache_dir` for VoxCPM2.
-pub fn resolve_batch4_intent(
-    enable_batch4: Option<bool>,
-    cache_dir: &Path,
-    is_v2: bool,
-) -> bool {
-    match enable_batch4 {
-        Some(explicit) => explicit,
-        None => {
-            is_v2
-                && (cache_dir.join("voxcpm2.locdit.b4.ctx.onnx").is_file()
-                    || cache_dir.join("voxcpm2.locdit.b4.onnx").is_file())
+/// Typed accelerator offload policy replacing ad-hoc boolean combinations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AccelPolicy {
+    /// HAL + staged bundle manifest driven best-effort selection:
+    /// FullAccel (`LM + LocDiT B1 + LocEnc B1`) > Hybrid B4 (`LocDiT B4 + LocEnc B4`) >
+    /// Hybrid B1 (`LocDiT B1 + optional LocEnc B1`) > `CpuOnly`.
+    /// If FullAccel LM open fails, cleanly falls back to Hybrid (B4 if present in bundle, else B1).
+    #[default]
+    Auto,
+    /// Never touch plugins or filesystem; immediately return `VoxCpmHtpBundle::cpu_only()`.
+    CpuOnly,
+    /// Never load LM shards; open `locdit.b1`, optional `locdit.b4` (if `prefer_batch4`),
+    /// optional `locenc.b1` (if `offload_locenc`), and optional `locenc.b4` (if `prefer_batch4
+    /// && offload_locenc && locdit.b4 opened && locenc.b1 opened`).
+    Hybrid {
+        prefer_batch4: bool,
+        offload_locenc: bool,
+    },
+    /// Attempt Full-Accel (`base_lm.p0/p1 + res_lm + locdit.b1 + locenc.b1`, never opening `b4`);
+    /// if unavailable or any shard fails, fall back cleanly to Hybrid B1 / CpuOnly.
+    FullAccel,
+}
+
+impl AccelPolicy {
+    pub fn parse(s: &str) -> Result<Self, TtsError> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "cpu" | "cpu-only" => Ok(Self::CpuOnly),
+            "hybrid" | "hybrid-b1" => Ok(Self::Hybrid {
+                prefer_batch4: false,
+                offload_locenc: true,
+            }),
+            "hybrid-b4" => Ok(Self::Hybrid {
+                prefer_batch4: true,
+                offload_locenc: true,
+            }),
+            "full" | "full-accel" => Ok(Self::FullAccel),
+            other => Err(TtsError::InvalidArgument(format!(
+                "invalid accel policy `{other}` (expected auto|cpu|hybrid|hybrid-b4|full)"
+            ))),
         }
     }
 }
 
-/// Decide whether Full-Accel `base_lm` + `res_lm` offload should be attempted.
-///
-/// Full-Accel LM offload is suppressed ONLY when `locdit.b4` actually opened (`has_loc_dit_b4`).
-/// If `B=4` was requested or auto-detected but opening `locdit.b4` failed, Full-Accel LM remains
-/// eligible so the engine falls back cleanly to Full-Accel B=1 instead of stranding LM on CPU.
-pub const fn should_enable_full_htp_lm(
-    is_v2: bool,
-    has_loc_dit_b4: bool,
-    has_loc_enc_b1: bool,
-    native_w4a16: bool,
-    enable_lm: bool,
-) -> bool {
-    is_v2 && !has_loc_dit_b4 && has_loc_enc_b1 && native_w4a16 && enable_lm
+impl fmt::Display for AccelPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Auto => f.write_str("auto"),
+            Self::CpuOnly => f.write_str("cpu"),
+            Self::Hybrid {
+                prefer_batch4: false,
+                offload_locenc: true,
+            } => f.write_str("hybrid"),
+            Self::Hybrid {
+                prefer_batch4: true,
+                offload_locenc: true,
+            } => f.write_str("hybrid-b4"),
+            Self::Hybrid {
+                prefer_batch4: false,
+                offload_locenc: false,
+            } => f.write_str("hybrid-b1(no-locenc)"),
+            Self::Hybrid {
+                prefer_batch4: true,
+                offload_locenc: false,
+            } => f.write_str("hybrid-b4(no-locenc)"),
+            Self::FullAccel => f.write_str("full"),
+        }
+    }
 }
 
 /// Explicit configuration for resolving optional external accelerator subgraphs.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HtpOffloadConfig {
+pub struct AccelOffloadConfig {
+    /// Typed offload policy (`Auto`, `CpuOnly`, `Hybrid`, `FullAccel`).
+    pub policy: AccelPolicy,
     /// Directory containing `libvoice_plugin_<backend>.so` (`None` uses Android manifest-gated
     /// sibling auto-discovery in pipelines, or stays `CpuOnly` in standalone resolution).
     pub plugin_dir: Option<PathBuf>,
@@ -806,30 +844,19 @@ pub struct HtpOffloadConfig {
     /// and `docs/CONTRIBUTING_NPU.md`), while Android staged discovery always uses each backend's
     /// isolated `gen_<16hex>` directory.
     pub graph_dir: Option<PathBuf>,
-    /// Offload 12-layer `LocEnc` (`feat_encoder` + `enc_to_lm_proj`) when available.
-    pub enable_locenc: bool,
-    /// Policy for `B=4` batched accelerator subgraphs:
-    /// - `None`: auto-detect staged `locdit.b4` assets on disk (falls back to Full-Accel LM if open fails).
-    /// - `Some(true)`: explicitly attempt `B=4` subgraphs.
-    /// - `Some(false)`: explicitly disable `B=4` (never overridden by disk assets).
-    pub enable_batch4: Option<bool>,
-    /// Offload Full-Accel `base_lm` + `res_lm` shards when hardware + plugin support native W4A16.
-    pub enable_lm: bool,
     /// Initial accelerator performance hint used when opening plugin sessions.
     pub initial_perf_hint: PerfHint,
 }
 
-/// Vendor-agnostic alias for [`HtpOffloadConfig`].
-pub type AccelOffloadConfig = HtpOffloadConfig;
+/// Backward-compatible alias for [`AccelOffloadConfig`].
+pub type HtpOffloadConfig = AccelOffloadConfig;
 
-impl Default for HtpOffloadConfig {
+impl Default for AccelOffloadConfig {
     fn default() -> Self {
         Self {
+            policy: AccelPolicy::Auto,
             plugin_dir: None,
             graph_dir: None,
-            enable_locenc: true,
-            enable_batch4: None,
-            enable_lm: true,
             initial_perf_hint: PerfHint::Balanced,
         }
     }

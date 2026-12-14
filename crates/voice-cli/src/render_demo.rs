@@ -21,7 +21,7 @@ use voice_engine::prosody as svc_prosody;
 use voice_hal::{ClusterRole, ClusterThreadPool, DeviceProfile};
 use voice_models::qtts_format::QttsContainer;
 use voice_models::runtime::subgraph::{
-    resolve_voxcpm_accel_bundle, HtpOffloadConfig, PerfHint,
+    resolve_voxcpm_accel_bundle, AccelOffloadConfig, AccelPolicy, PerfHint,
 };
 use voice_models::runtime::{ModelLoadConfig, VocoderPrecision};
 use voice_models::voxcpm15::{
@@ -308,13 +308,15 @@ fn run_native_48k(
         .expect("repack");
     let shared = VoxCpmSharedCache::from_qtts(&container).expect("shared cache");
     let dims = VoxCpm15Dims::from_qtts(&container).expect("dims");
-    let htp_cfg = HtpOffloadConfig {
+    let accel_cfg = AccelOffloadConfig {
+        policy: if plugin_dir.is_some() {
+            AccelPolicy::FullAccel
+        } else {
+            AccelPolicy::CpuOnly
+        },
         plugin_dir,
+        graph_dir: None,
         initial_perf_hint: PerfHint::Sustained,
-        enable_locenc: true,
-        enable_lm: true,
-        enable_batch4: Some(false),
-        ..HtpOffloadConfig::default()
     };
     let bundle = resolve_voxcpm_accel_bundle(
         &profile,
@@ -322,7 +324,7 @@ fn run_native_48k(
         container.model_fingerprint,
         true,
         dims.dit_mean_mode,
-        &htp_cfg,
+        &accel_cfg,
         None,
     );
     let eng = VoxCpm15Engine::load_with_bundle_and_precision(
@@ -606,21 +608,19 @@ pub fn run(args: &[String]) {
     }
 
     let profile = DeviceProfile::probe();
-    let mut load_cfg = ModelLoadConfig {
+    let load_cfg = ModelLoadConfig {
         vocoder_precision: Some(VocoderPrecision::Auto),
-        htp: HtpOffloadConfig {
+        accel: AccelOffloadConfig {
+            policy: if plugin_dir.is_some() {
+                AccelPolicy::FullAccel
+            } else {
+                AccelPolicy::CpuOnly
+            },
             plugin_dir,
+            graph_dir: None,
             initial_perf_hint: PerfHint::Sustained,
-            enable_locenc: true,
-            enable_lm: true,
-            enable_batch4: Some(false),
-            ..HtpOffloadConfig::default()
         },
     };
-    if load_cfg.htp.plugin_dir.is_none() {
-        load_cfg.htp.enable_lm = false;
-        load_cfg.htp.enable_locenc = false;
-    }
 
     let t0 = Instant::now();
     let pipeline = VoxCpm15Pipeline::load_with_config(
