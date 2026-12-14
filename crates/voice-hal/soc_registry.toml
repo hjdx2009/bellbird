@@ -122,9 +122,10 @@ status = "compat"
 id = "sm8650"
 vendor = "qualcomm"
 marketing_name = "Snapdragon 8 Gen 3"
-# Linux qcom,ids.h: 557=SM8650 (unverified downstream candidate 577 omitted pending real-device confirm).
-model_tokens = ["SM8650"]
-soc_ids = [557]
+# Linux qcom,ids.h: 557=SM8650 (unverified downstream candidate 577 omitted pending real-device confirm);
+# 696 is real-device SM8650Q 6-core tablet variant (Lenovo Xiaoxin Pad Pro GT TB710FU, Issue #17).
+model_tokens = ["SM8650", "SM8650Q"]
+soc_ids = [557, 696]
 qnn_soc_model = 57
 backend = "qnn"
 target_tag = "qnn:v75"
