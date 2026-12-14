@@ -231,4 +231,31 @@ class VoicePreferencesTest {
         assertEquals(VoicePreferences.APP_LANGUAGE_ZH, VoicePreferences.normalizeAppLanguage("zh"))
         assertEquals(VoicePreferences.APP_LANGUAGE_ZH, VoicePreferences.normalizeAppLanguage("ZH"))
     }
+
+    @Test
+    fun defaultVoiceId_defaultsToVoxcpmDefaultAndPreservesExplicitOrLegacyValues() {
+        assertEquals("voxcpm_default", VoicePreferences.DEFAULT_VOICE_ID)
+        assertEquals(
+            "voxcpm_default",
+            VoicePreferences.getDefaultVoiceId(InMemorySharedPreferences()),
+        )
+        assertEquals(
+            "voxcpm_default",
+            VoicePreferences.getDefaultVoiceId(
+                InMemorySharedPreferences(mutableMapOf("default_voice_id" to "   ")),
+            ),
+        )
+        assertEquals(
+            "custom_18f0_00",
+            VoicePreferences.getDefaultVoiceId(
+                InMemorySharedPreferences(mutableMapOf("default_voice_id" to " custom_18f0_00 ")),
+            ),
+        )
+        assertEquals(
+            "zh_story_warm",
+            VoicePreferences.getDefaultVoiceId(
+                InMemorySharedPreferences(mutableMapOf("default_voice_id" to "zh_story_warm")),
+            ),
+        )
+    }
 }

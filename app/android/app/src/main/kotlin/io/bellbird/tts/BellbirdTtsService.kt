@@ -14,6 +14,130 @@ import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
+ * Pure-Kotlin non-blocking metadata resolution for [BellbirdTtsService].
+ *
+ * Kept free of Android framework / JNI static initializers so cold-start fallback invariants,
+ * AOSP `setLanguage` consistency, and post-init language matching are directly verified by fast
+ * JVM unit tests.
+ */
+internal object TtsMetadataResolver {
+    internal const val COLD_START_ENGLISH_VOICE_ID = "en_default"
+
+    private val COMPAT_BUILTIN_VOICE_IDS = setOf(
+        VoicePreferences.DEFAULT_VOICE_ID,
+        COLD_START_ENGLISH_VOICE_ID,
+        "zh_story_warm",
+        "zh_narrator_calm",
+        "zh_youth_clear",
+        "en_narrator_studio",
+    )
+
+    private fun isSafeVoiceId(id: String): Boolean =
+        isSafeCustomVoiceId(id) || isSafeBuiltinAnchorId(id)
+
+    private fun normalizePreferredVoiceId(preferredVoiceId: String): String {
+        val trimmed = preferredVoiceId.trim()
+        return if (isSafeVoiceId(trimmed)) trimmed else VoicePreferences.DEFAULT_VOICE_ID
+    }
+
+    private fun isEnglishLanguage(lang: String?): Boolean {
+        val code = lang?.trim()?.lowercase(Locale.ROOT) ?: return false
+        return code == "eng" || code == "en"
+    }
+
+    private fun isEnglishVoiceId(voiceId: String): Boolean {
+        val trimmed = voiceId.trim()
+        return trimmed.equals("en", ignoreCase = true) ||
+            trimmed.startsWith("en_", ignoreCase = true) ||
+            trimmed.startsWith("en-", ignoreCase = true)
+    }
+
+    fun inferFallbackLanguageTag(voiceId: String): String =
+        if (isEnglishVoiceId(voiceId)) "en-US" else "zh-CN"
+
+    fun resolveVoices(
+        initializedVoices: List<VoiceEntry>,
+        preferredVoiceId: String,
+    ): List<VoiceEntry> {
+        if (initializedVoices.isNotEmpty()) return initializedVoices
+        val preferred = normalizePreferredVoiceId(preferredVoiceId)
+        val englishVoiceId = if (isEnglishVoiceId(preferred)) preferred else COLD_START_ENGLISH_VOICE_ID
+        val ids = linkedSetOf(preferred, VoicePreferences.DEFAULT_VOICE_ID, englishVoiceId)
+        return ids.map { id ->
+            VoiceEntry(
+                voiceId = id,
+                displayName = id,
+                languageTag = inferFallbackLanguageTag(id),
+                previewText = "",
+            )
+        }
+    }
+
+    fun isValidVoiceName(
+        initializedVoices: List<VoiceEntry>,
+        preferredVoiceId: String,
+        voiceName: String?,
+    ): Boolean {
+        if (voiceName.isNullOrBlank()) return false
+        if (initializedVoices.isNotEmpty()) {
+            // Honor exact catalog entries plus engine-issued cold-start / legacy built-in aliases
+            // that `resolveSynthesisVoiceName` maps cleanly onto an active initialized voice.
+            return initializedVoices.any { it.voiceId == voiceName } ||
+                voiceName in COMPAT_BUILTIN_VOICE_IDS
+        }
+        val preferred = normalizePreferredVoiceId(preferredVoiceId)
+        return voiceName == preferred ||
+            voiceName in COMPAT_BUILTIN_VOICE_IDS ||
+            isSafeCustomVoiceId(voiceName)
+    }
+
+    fun resolveDefaultVoiceName(
+        initializedVoices: List<VoiceEntry>,
+        preferredVoiceId: String,
+        lang: String?,
+    ): String {
+        val preferred = normalizePreferredVoiceId(preferredVoiceId)
+        val isEnglish = isEnglishLanguage(lang)
+        if (initializedVoices.isEmpty()) {
+            return if (isEnglish) {
+                if (isEnglishVoiceId(preferred)) preferred else COLD_START_ENGLISH_VOICE_ID
+            } else {
+                if (isEnglishVoiceId(preferred)) VoicePreferences.DEFAULT_VOICE_ID else preferred
+            }
+        }
+
+        val preferredVoice = initializedVoices.firstOrNull { it.voiceId == preferred }
+        if (preferredVoice != null) {
+            val prefIsEn = preferredVoice.languageTag.startsWith("en", ignoreCase = true)
+            if (prefIsEn == isEnglish) return preferredVoice.voiceId
+        }
+
+        val langMatch = initializedVoices.firstOrNull {
+            it.languageTag.startsWith(if (isEnglish) "en" else "zh", ignoreCase = true)
+        }
+        return langMatch?.voiceId ?: initializedVoices.first().voiceId
+    }
+
+    fun resolveSynthesisVoiceName(
+        initializedVoices: List<VoiceEntry>,
+        preferredVoiceId: String,
+        requestedVoiceName: String?,
+        lang: String?,
+    ): String {
+        if (!requestedVoiceName.isNullOrBlank() && initializedVoices.any { it.voiceId == requestedVoiceName }) {
+            return requestedVoiceName
+        }
+        val effectiveLang = when {
+            !lang.isNullOrBlank() -> lang
+            !requestedVoiceName.isNullOrBlank() && requestedVoiceName in COMPAT_BUILTIN_VOICE_IDS ->
+                if (isEnglishVoiceId(requestedVoiceName)) "eng" else "zho"
+            else -> null
+        }
+        return resolveDefaultVoiceName(initializedVoices, preferredVoiceId, effectiveLang)
+    }
+}
+
+/**
  * Pure-native Android System TTS Service (~180 lines).
  *
  * IRON RULE: Never starts FlutterEngine during background audiobook playback.
@@ -42,10 +166,8 @@ class BellbirdTtsService : TextToSpeechService() {
         super.onCreate()
         // Warm up native engine + serialized optional prosody config off the Android main thread so binding
         // the TTS service (e.g. from Legado or system settings) never freezes the foreground UI.
-        Thread({
-            EngineBridge.ensureInitialized(applicationContext)
-            ProsodyModelManager.syncFromPreferencesAsync(applicationContext)
-        }, "BellbirdTtsInit").start()
+        EngineBridge.triggerAsyncInit(applicationContext)
+        ProsodyModelManager.syncFromPreferencesAsync(applicationContext)
     }
 
     override fun onIsLanguageAvailable(lang: String?, country: String?, variant: String?): Int {
@@ -64,7 +186,11 @@ class BellbirdTtsService : TextToSpeechService() {
     override fun onGetLanguage(): Array<String> = arrayOf("zho", "CHN", "")
 
     override fun onGetVoices(): MutableList<Voice> {
-        val entries = EngineBridge.listVoices(applicationContext)
+        // Non-blocking on Binder threads: read the lock-free snapshot without acquiring initLock or JNI.
+        val entries = TtsMetadataResolver.resolveVoices(
+            initializedVoices = EngineBridge.listCachedVoicesOrTriggerInit(applicationContext),
+            preferredVoiceId = VoicePreferences.getDefaultVoiceId(applicationContext),
+        )
         return entries.map { entry ->
             Voice(
                 entry.voiceId,
@@ -78,31 +204,22 @@ class BellbirdTtsService : TextToSpeechService() {
     }
 
     override fun onIsValidVoiceName(voiceName: String?): Int {
-        if (voiceName.isNullOrBlank()) return TextToSpeech.ERROR
-        val found = EngineBridge.listVoices(applicationContext).any { it.voiceId == voiceName }
-        return if (found) TextToSpeech.SUCCESS else TextToSpeech.ERROR
+        val valid = TtsMetadataResolver.isValidVoiceName(
+            initializedVoices = EngineBridge.listCachedVoicesOrTriggerInit(applicationContext),
+            preferredVoiceId = VoicePreferences.getDefaultVoiceId(applicationContext),
+            voiceName = voiceName,
+        )
+        return if (valid) TextToSpeech.SUCCESS else TextToSpeech.ERROR
     }
 
     override fun onLoadVoice(voiceName: String?): Int = onIsValidVoiceName(voiceName)
 
     override fun onGetDefaultVoiceNameFor(lang: String?, country: String?, variant: String?): String {
-        val voices = EngineBridge.listVoices(applicationContext)
-        if (voices.isEmpty()) return VoicePreferences.getDefaultVoiceId(applicationContext)
-
-        val preferredId = VoicePreferences.getDefaultVoiceId(applicationContext)
-        val code = lang?.lowercase(Locale.ROOT) ?: "zho"
-        val isEnglish = code == "eng" || code == "en"
-
-        val preferredVoice = voices.firstOrNull { it.voiceId == preferredId }
-        if (preferredVoice != null) {
-            val prefIsEn = preferredVoice.languageTag.startsWith("en", ignoreCase = true)
-            if (prefIsEn == isEnglish) return preferredVoice.voiceId
-        }
-
-        val langMatch = voices.firstOrNull {
-            it.languageTag.startsWith(if (isEnglish) "en" else "zh", ignoreCase = true)
-        }
-        return langMatch?.voiceId ?: voices.first().voiceId
+        return TtsMetadataResolver.resolveDefaultVoiceName(
+            initializedVoices = EngineBridge.listCachedVoicesOrTriggerInit(applicationContext),
+            preferredVoiceId = VoicePreferences.getDefaultVoiceId(applicationContext),
+            lang = lang,
+        )
     }
 
     override fun onSynthesizeText(request: SynthesisRequest?, callback: SynthesisCallback?) {
@@ -318,12 +435,12 @@ class BellbirdTtsService : TextToSpeechService() {
     }
 
     private fun resolveVoiceId(request: SynthesisRequest): String {
-        val voices = EngineBridge.listVoices(applicationContext)
-        val requested = request.voiceName
-        if (!requested.isNullOrBlank() && voices.any { it.voiceId == requested }) {
-            return requested
-        }
-        return onGetDefaultVoiceNameFor(request.language, request.country, request.variant)
+        return TtsMetadataResolver.resolveSynthesisVoiceName(
+            initializedVoices = EngineBridge.listVoices(applicationContext),
+            preferredVoiceId = VoicePreferences.getDefaultVoiceId(applicationContext),
+            requestedVoiceName = request.voiceName,
+            lang = request.language,
+        )
     }
 
     private fun acquireSynthesisWakeLock(): PowerManager.WakeLock? = try {
