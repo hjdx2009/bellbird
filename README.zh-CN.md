@@ -23,7 +23,7 @@
 
 Bellbird 是免费开源的安卓离线 AI 听书引擎，聚焦 **2.0B [VoxCPM2](https://github.com/OpenBMB/VoxCPM)（原生 48 kHz）** 手机端侧 NPU 极致优化。无需联网、零 `INTERNET` 权限，直接接入阅读（Legado）、静读天下、微信读书等支持系统朗读的阅读器。
 
-**[🎧 在线试听](https://keanji-x.github.io/bellbird/?track=0#listen)** · **[⬇️ 下载主应用 Beta (`v0.1.0-beta.1` · 骁龙 8 至尊版)](https://github.com/keanji-x/bellbird/releases/tag/v0.1.0-beta.1)** · **[🔍 检测你的手机 (`Bellbird-Detect.apk`)](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)** · **[🗺️ 支持地图](#设备与芯片支持地图)**
+**[🎧 在线试听](https://keanji-x.github.io/bellbird/?track=0#listen)** · **[⬇️ 选芯片下载引导 (`v0.2.0`)](https://keanji-x.github.io/bellbird/download.html)** · **[📦 Releases (`v0.2.0` · `model-v1`)](https://github.com/keanji-x/bellbird/releases/tag/v0.2.0)** · **[🔍 检测你的手机 (`Bellbird-Detect.apk`)](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)** · **[🗺️ 支持地图](#设备与芯片支持地图)**
 
 ---
 
@@ -63,8 +63,16 @@ Bellbird 是免费开源的安卓离线 AI 听书引擎，聚焦 **2.0B [VoxCPM2
 
 ## 下载与安装
 
-- **骁龙 8 至尊版（`SM8750`）机型**（小米 15、一加 13、iQOO 13 等）：直接下载安装 **[`bellbird-v0.1.0-beta.1-sd8elite-arm64.apk`（`1.59 GiB`）](https://github.com/keanji-x/bellbird/releases/tag/v0.1.0-beta.1)**。装好后点击底部 **「设为手机朗读引擎」** 将 Bellbird 设为系统首选 TTS，即可在阅读（Legado）等软件里离线听书。
-- **其他机型**：花 1 分钟运行下方的 2.5 MB 零权限 [`Bellbird-Detect.apk`](https://github.com/keanji-x/bellbird/releases/tag/detect-v0.2.0)，帮我们尽快点亮你的芯片！
+不确定该下哪个文件？直接打开 **[选芯片下载引导页 ↗](https://keanji-x.github.io/bellbird/download.html)**，3 步直达对应安装包。
+
+Bellbird 采用「轻量主程序 + 零代码芯片模型包」两步安装，后续更新 App 只需下载几十 MB 主程序，无需重复下载 1.5 GiB 大模型：
+
+1. **安装高通全系主程序（`42.3 MiB`）**：**[`bellbird-v0.2.0-qcom-arm64.apk`](https://github.com/keanji-x/bellbird/releases/tag/v0.2.0)**（统一覆盖高通 `v69–v81` 各代 NPU，零 `INTERNET` 权限）。
+2. **安装对应芯片的零代码模型包（[`model-v1`](https://github.com/keanji-x/bellbird/releases/tag/model-v1)）** *（纯数据包无桌面图标属正常现象，装完打开 Bellbird 自动识别）*：
+   - **骁龙 8 至尊版（`SM8750` · `qnn:v79`）**（小米 15、一加 13、iQOO 13、三星 S25 等）：[`bellbird-model-v1-sd8elite-v79.apk`](https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8elite-v79.apk)（`1.57 GiB` · 已验证）
+   - **骁龙 8 Gen 3 / 平板（`SM8650` / `SM8650Q` · `qnn:v75`）**（小米 14、一加 12、联想小新 Pad Pro GT TB710FU 等）：[`bellbird-model-v1-sd8gen3-v75.apk`](https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8gen3-v75.apk)（`1.50 GiB` · 社区实测包）
+3. 打开 **Bellbird** 点击底部 **「设为手机朗读引擎」**，即可在阅读（Legado）、静读天下等软件里离线听书。
+- **其他机型**：花 1 分钟运行下方的 2.56 MiB 零权限 [`Bellbird-Detect.apk`](https://github.com/keanji-x/bellbird/releases/tag/detect-v0.2.0)，帮我们尽快点亮你的芯片！
 
 ---
 
@@ -77,10 +85,10 @@ Bellbird 是免费开源的安卓离线 AI 听书引擎，聚焦 **2.0B [VoxCPM2
 
 | 芯片阵营 / 型号 | 芯片代号 | 加速目标 | 当前状态 | 实测机型 / 点亮进度 |
 | :--- | :--- | :--- | :---: | :--- |
-| **高通 骁龙 8 至尊版** | `SM8750` | `qnn:v79` | 🟢 已验证 | 小米 15（VoxCPM2 2.0B Full-NPU + Detect）· [下载 Beta APK](https://github.com/keanji-x/bellbird/releases/tag/v0.1.0-beta.1) |
+| **高通 骁龙 8 至尊版** | `SM8750` | `qnn:v79` | 🟢 已验证 | 小米 15（VoxCPM2 2.0B Full-NPU + Detect）· [`v0.2.0` 主程序](https://github.com/keanji-x/bellbird/releases/tag/v0.2.0) + [`v79` 模型包](https://github.com/keanji-x/bellbird/releases/tag/model-v1) |
 | **高通 骁龙 8+ Gen 1** | `SM8475` | `qnn:v69` | 🟢 已验证 | 红米 K60（VoxCPM2 2.0B Hybrid HTP + Detect 沙箱） |
 | **高通 骁龙 8 Elite Gen 5** | `SM8850` | `qnn:v81` | 🟡 待点亮 | 兼容配置已内置，等待首台真机提交报告 |
-| **高通 骁龙 8 Gen 3** | `SM8650` | `qnn:v75` | 🟡 待点亮 | 兼容配置已内置，等待首台真机提交报告 |
+| **高通 骁龙 8 Gen 3 / 平板** | `SM8650` / `SM8650Q` | `qnn:v75` | 🟡 待点亮 | 联想 TB710FU (`SM8650Q`) 已收录 (#17) · [`v75` 社区实测模型包](https://github.com/keanji-x/bellbird/releases/tag/model-v1) |
 | **高通 骁龙 8 Gen 2** | `SM8550` | `qnn:v73` | 🟡 待点亮 | 兼容配置已内置，等待首台真机提交报告 |
 | **高通 骁龙 8 Gen 1** | `SM8450` | `qnn:v69` | 🟡 待点亮 | 兼容配置已内置，等待首台真机提交报告 |
 | **高通 骁龙 8s Gen 4 / 8s Gen 3** | `SM8735` / `SM8635` | `qnn:v73` | 🔍 仅识别 | CPU 离线可用；等待社区实测与 `soc_id` 补录 |
