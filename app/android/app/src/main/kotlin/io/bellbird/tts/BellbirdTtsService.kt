@@ -169,11 +169,11 @@ class BellbirdTtsService : TextToSpeechService() {
         var callbackNs = 0L
         var maxCallbackNs = 0L
         var acceptedBytes = 0L
-        var outcome = "incomplete"
+        val measurement = Diagnostics.streams.begin(Route.SYSTEM)
         val wakeLock = acquireSynthesisWakeLock()
         try {
             if (generation.get() != myGen) {
-                outcome = "cancel"
+                measurement.outcome = Outcome.CANCELLED
                 callback.done()
                 return
             }
@@ -198,7 +198,7 @@ class BellbirdTtsService : TextToSpeechService() {
             }
             if (profile) openedUs = (System.nanoTime() - started) / 1000
             if (statusBuf[0] == EngineBridge.STATUS_ERR_CANCELLED) {
-                outcome = "cancel"
+                measurement.outcome = Outcome.CANCELLED
                 callback.done()
                 return
             }
@@ -208,6 +208,7 @@ class BellbirdTtsService : TextToSpeechService() {
                 return
             }
 
+            measurement.outcome = Outcome.REJECTED
             if (callback.start(
                     EngineBridge.SAMPLE_RATE,
                     AudioFormat.ENCODING_PCM_16BIT,
@@ -221,11 +222,12 @@ class BellbirdTtsService : TextToSpeechService() {
             while (true) {
                 val readStatus = EngineBridge.nativeReadPcmInto(streamHandle, directPcmBuffer, metaBuf)
                 if (readStatus == EngineBridge.STATUS_ERR_CANCELLED) {
-                    outcome = "cancel"
+                    measurement.outcome = Outcome.CANCELLED
                     callback.done()
                     return
                 }
                 if (readStatus != EngineBridge.STATUS_OK) {
+                    measurement.outcome = Outcome.READ_FAILED
                     callback.error()
                     return
                 }
@@ -237,6 +239,7 @@ class BellbirdTtsService : TextToSpeechService() {
                     if (profile && firstReadUs < 0) firstReadUs = (System.nanoTime() - started) / 1000
                     directPcmBuffer.position(0)
                     directPcmBuffer.get(transferBytes, 0, bytesWritten)
+                    measurement.add(transferBytes, bytesWritten)
 
                     var offset = 0
                     while (offset < bytesWritten) {
@@ -253,7 +256,7 @@ class BellbirdTtsService : TextToSpeechService() {
                             }
                         }
                         if (result != TextToSpeech.SUCCESS) {
-                            outcome = "rejected"
+                            measurement.outcome = Outcome.REJECTED
                             return
                         }
                         offset += step
@@ -261,11 +264,12 @@ class BellbirdTtsService : TextToSpeechService() {
                 }
 
                 if (isFinal) {
-                    outcome = if (callback.done() == TextToSpeech.SUCCESS) "done" else "rejected"
+                    measurement.outcome = if (callback.done() == TextToSpeech.SUCCESS) Outcome.DONE else Outcome.REJECTED
                     return
                 }
             }
         } catch (e: Exception) {
+            measurement.outcome = Outcome.FAILED
             Log.e(TAG, "Synthesis error: ${e.message}")
             callback.error()
         } finally {
@@ -281,7 +285,14 @@ class BellbirdTtsService : TextToSpeechService() {
                 EngineBridge.nativeCancelTokenFree(cancelToken)
             }
             releaseWakeLock(wakeLock)
+            measurement.finish(generation.get() != myGen)
             if (profile) {
+                val outcome = when (measurement.outcome) {
+                    Outcome.CANCELLED -> "cancel"
+                    Outcome.REJECTED -> "rejected"
+                    Outcome.DONE -> "done"
+                    else -> "incomplete"
+                }
                 val elapsedUs = (System.nanoTime() - started) / 1000
                 Log.d("BellbirdPerf", "chars=${text.codePointCount(0, text.length)} rate=$speechRate " +
                     "open_us=$openedUs read1_us=$firstReadUs accepted1_us=$firstAcceptedUs " +

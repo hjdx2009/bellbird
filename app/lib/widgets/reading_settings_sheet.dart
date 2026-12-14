@@ -11,7 +11,7 @@ const String kBellbirdDisplayVersion = String.fromEnvironment(
   defaultValue: 'v0.2.0',
 );
 
-enum ReadingSettingsAction { system, guide }
+enum ReadingSettingsAction { system, guide, diagnostics }
 
 Future<ReadingSettingsAction?> showReadingSettings({
   required BuildContext context,
@@ -183,6 +183,15 @@ Future<ReadingSettingsAction?> showReadingSettings({
                   onTap: () => openHelp(openAutoStart),
                 ),
               ],
+              const SizedBox(height: 10),
+              _SettingsRow(
+                icon: Icons.monitor_heart_outlined,
+                title: s.diagnostics,
+                subtitle: s.diagnosticsHint,
+                accent: accent,
+                onTap: () =>
+                    Navigator.pop(sheetCtx, ReadingSettingsAction.diagnostics),
+              ),
               const SizedBox(height: 18),
               Center(
                 child: Text(

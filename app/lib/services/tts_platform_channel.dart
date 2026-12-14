@@ -13,6 +13,7 @@ import '../models/reading_setup.dart';
 /// Platform bridge contract between single-page Flutter UI and Kotlin Android shell.
 /// Injectable for clean widget tests.
 abstract class VoicePlatformBridge {
+  Future<String?> getDiagnosticReport();
   Future<EngineStatus> getEngineStatus();
   Future<DeviceModelGuideInfo> getDeviceModelGuideInfo();
   Future<bool> openExternalUrl(String url);
@@ -63,6 +64,10 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
     _cachedLanguage,
     systemLocale: PlatformDispatcher.instance.locale,
   );
+
+  @override
+  Future<String?> getDiagnosticReport() =>
+      _channel.invokeMethod<String>('getDiagnosticReport');
 
   @override
   Future<EngineStatus> getEngineStatus() async {

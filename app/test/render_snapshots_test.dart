@@ -33,6 +33,12 @@ Future<void> _loadRealFonts() async {
     await loader.load();
   }
 
+  final mono = File('/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf');
+  if (mono.existsSync()) {
+    final loader = FontLoader('monospace');
+    loader.addFont(Future.value(ByteData.sublistView(mono.readAsBytesSync())));
+    await loader.load();
+  }
   final iconLoader = FontLoader('MaterialIcons');
   iconLoader.addFont(rootBundle.load('fonts/MaterialIcons-Regular.otf'));
   await iconLoader.load();
@@ -641,7 +647,9 @@ void main() {
     final narrowBridge = FakeVoicePlatformBridge(
       systemDefaultTts: true,
       engineStatus: const EngineStatus(ready: true, htpActive: true),
-    );
+    )..report = File('android/app/src/test/resources/diagnostics-v1.md')
+        .readAsStringSync()
+        .trimRight();
     await tester.pumpWidget(
       RepaintBoundary(
         key: boundary,
@@ -676,11 +684,35 @@ void main() {
     expect(find.byKey(const Key('language_switcher')), findsOneWidget);
     expect(tester.takeException(), isNull);
     await _saveRepaintBoundary(tester, boundary, 'en/06_settings_narrow_320dp.png');
+    await tester.ensureVisible(find.text('Diagnostics'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Diagnostics'));
+    await tester.pumpAndSettle();
+    expect(find.text(narrowBridge.report!), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await _saveRepaintBoundary(tester, boundary, 'en/07_diagnostics_320dp.png');
+    await tester.dragFrom(const Offset(160, 450), const Offset(0, -1500));
+    await tester.pumpAndSettle();
+    await _saveRepaintBoundary(tester, boundary, 'en/07_diagnostics_320dp_end.png');
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('system_settings_btn')));
+    await tester.pumpAndSettle();
 
     await tester.tap(find.byKey(const Key('language_option_zh')));
     await tester.pumpAndSettle();
     expect(find.text('智能情感朗读'), findsNothing);
     expect(tester.takeException(), isNull);
     await _saveRepaintBoundary(tester, boundary, '06_settings_narrow_320dp_zh.png');
+    await tester.ensureVisible(find.text('诊断报告'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('诊断报告'));
+    await tester.pumpAndSettle();
+    expect(find.text(narrowBridge.report!), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await _saveRepaintBoundary(tester, boundary, '07_diagnostics_320dp_zh.png');
+    await tester.dragFrom(const Offset(160, 450), const Offset(0, -1500));
+    await tester.pumpAndSettle();
+    await _saveRepaintBoundary(tester, boundary, '07_diagnostics_320dp_zh_end.png');
   });
 }

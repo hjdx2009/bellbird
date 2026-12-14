@@ -353,22 +353,27 @@ object DeviceModelGuide {
         null
     }
 
-    fun collect(context: Context): DeviceModelGuideInfo {
+    internal fun hardware(): DeviceModelGuideInfo {
         val socModel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             Build.SOC_MODEL
         } else {
             ""
-        }
-        val installedPacks = try {
-            discoverTrustedModelPacks(context.applicationContext).size
-        } catch (_: Exception) {
-            0
         }
         return resolveDeviceModelGuideInfo(
             socModel = socModel,
             hardware = Build.HARDWARE,
             board = Build.BOARD,
             sysfsSocId = readSysfsSocId(),
+        )
+    }
+
+    fun collect(context: Context): DeviceModelGuideInfo {
+        val installedPacks = try {
+            discoverTrustedModelPacks(context.applicationContext).size
+        } catch (_: Exception) {
+            0
+        }
+        return hardware().copy(
             installedPackCount = installedPacks,
             engineReady = EngineBridge.isInitialized(),
         )
