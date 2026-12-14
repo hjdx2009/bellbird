@@ -28,6 +28,7 @@ build/profiles/<profile>.toml   （+ 可选本机 build/local.toml [gitignored] 
 
 | Profile ID | 目标芯片档位 | 加速策略 | 打包内容 |
 | :--- | :--- | :--- | :--- |
+| `voxcpm2-core-qcom` | 全系高通 Hexagon NPU（`v69`/`v73`/`v75`/`v79`/`v81`）+ CPU 回退 | Qualcomm Multi-Arch Core（默认 `--mode core`、`--release-naming`） | 约 `35–65 MB` 高通全系 Core APK（`bellbird-<ver>-qcom-arm64.apk`）：ABI v3 QNN 插件 + 通用高通/ORT 库 + 同目录多架构 Stub/Skel 库；零 `.qtts`、零 `.ctx.onnx`，搭配按芯片 ModelPack 使用 |
 | `voxcpm2-npu-v79`（**默认**） | 骁龙 8 Elite（`SM8750` / Hexagon `v79`） | Full-NPU 精简（`slim_npu=true`，5 子图全上 NPU） | 精简 `voxcpm2.qtts`（`~490 MiB`，保留克隆，裁 1.41 GiB 冗余 CPU 权重）+ 压缩 `v79` 图 + ABI v3 QNN 插件（约 `1.72 GiB`） |
 | `voxcpm2-npu-v75` | 骁龙 8 Gen 3（`SM8650` / Hexagon `v75`） | Full-NPU 精简（`slim_npu=true`） | 精简 `voxcpm2.qtts` + 压缩 `v75` 图 + ABI v3 QNN 插件 |
 | `voxcpm2-npu-v81` | 骁龙 8 Elite Gen 5（`SM8850` / Hexagon `v81`） | Full-NPU 精简（`slim_npu=true`） | 精简 `voxcpm2.qtts` + 压缩 `v81` 图 + ABI v3 QNN 插件 |
@@ -91,6 +92,91 @@ python3 scripts/build-apk.py \
 
 ---
 
+## 三轨道分级发版（Qualcomm Core + ModelPack + Detect）
+
+面对多代高通 Hexagon NPU 芯片，Bellbird 采用**按芯片阵营隔离的三轨道分级发版架构**（高通 `-qcom`，未来平行扩展纯 CPU `-cpu` 与联发科 `-mtk`，避免重型闭源厂商库互相污染）：用户只需安装一个轻量阵营 Core 主程序，再按手机芯片档位安装对应的零代码模型包：
+
+| 轨道 | 产物命名规范（`--release-naming`） | 典型体积 | 权限与安全门禁 | 作用 |
+| :--- | :--- | :--- | :--- | :--- |
+| **1. Detect（硬件检测）** | `Bellbird-Detect.apk` | `~2.6 MB` | `0` 权限、16 KB 对齐、正式签名 | 安装前识别 SoC / `soc_id` 与 Hexagon 档位（`v69`/`v73`/`v75`/`v79`/`v81`） |
+| **2. Core（按芯片阵营主程序）** | `bellbird-<ver>-qcom-arm64.apk`（预留 `-cpu` / `-mtk`） | `~35–65 MB` | 零 `INTERNET` / 零 `QUERY_ALL_PACKAGES`、零 `.qtts` / 零 `.ctx.onnx`、16 KB 对齐、正式签名 | 高通全系唯一主应用，内置 ABI v3 `libvoice_plugin_qnn.so` 与多代 Hexagon Stub/Skel 运行时 |
+| **3. ModelPack（按芯片零代码模型包）** | `bellbird-model-<ver>-<chip>-<arch>.apk` | 按芯片档位 | `hasCode="false"`、`0` 权限、同证书正式签名、`.qtts` `ZIP_STORED` 零拷贝 mmap、16 KB 对齐 | 纯数据模型包（`.qtts` + `assets/accel/qnn/*` + `accel_bundle_manifest.json`），供 Core 同签名免权发现 |
+
+### 轨道 1：构建硬件检测工具 `Bellbird-Detect.apk`
+
+```bash
+./tools/detect-app/build.sh
+```
+
+### 轨道 2：构建高通全系 Core APK（`voxcpm2-core-qcom`）
+
+准备多架构运行库目录（例如 `target/qnn-runtime/qcom/`，严禁使用符号链接）：
+- **必选通用库**（`required_runtime_libs`）：`libonnxruntime.so`、`libQnnHtp.so`、`libQnnSystem.so`
+- **按目录实有成对打包的多架构高通库**（`optional_arch_runtime_libs`）：`libQnnHtpV{69,73,75,79,81}{Stub,Skel}.so`
+  - 目录中存在哪些完整的 `(Stub, Skel)` 架构对，就会安全打包哪些架构，并在 `build-receipt.json` 的 `bundled_hexagon_arches` 中记录；
+  - 仅在目录放半对（缺 Stub 或缺 Skel）、未放任何架构对、或出现 symlink 均会触发 fail-closed 报错拦截；未在白名单中的杂散 `.so` 绝不会被带入 APK。
+
+```bash
+# 1. 体检（默认 --mode core 与 --release-naming）
+python3 scripts/build-apk.py \
+  --profile voxcpm2-core-qcom \
+  --runtime-libs-dir /path/to/qnn-qcom-libs \
+  --fetch-ort-headers \
+  --doctor
+
+# 2. 构建并验证高通全系 Core APK -> bellbird-v0.2.0-qcom-arm64.apk
+python3 scripts/build-apk.py \
+  --profile voxcpm2-core-qcom \
+  --version v0.2.0 \
+  --build-number 20 \
+  --runtime-libs-dir /path/to/qnn-qcom-libs \
+  --fetch-ort-headers
+```
+
+> 通用纯 CPU Core 预留 `bellbird-<ver>-cpu-arm64.apk`（如 `--profile shell --mode core --release-naming`），未来联发科阵营预留 `bellbird-<ver>-mtk-arm64.apk`。单芯片 profile（如 `--profile voxcpm2-npu-v79 --mode core`）保持 100% 向后兼容；传 `--release-naming` 时产出 `bellbird-core-<ver>-<chip>-<arch>-arm64.apk`。
+
+### 轨道 3：按芯片构建零代码 Companion ModelPack APK
+
+无需 Android NDK 与 Flutter，纯 `aapt2 + zipalign + apksigner` 构建，并与 Core APK 使用同一份 `app/android/key.properties` 正式签名（各芯片 profile 已内置 `release_chip_slug`，零代码纯数据包不含 `-arm64` 后缀）：
+
+```bash
+# 骁龙 8 Elite (v79) ModelPack -> bellbird-model-v1-sd8elite-v79.apk
+python3 scripts/build-apk.py \
+  --profile voxcpm2-npu-v79 \
+  --mode model-pack \
+  --release-naming \
+  --version v1 \
+  --build-number 20 \
+  --auto-cap-ir
+
+# 骁龙 8 Gen 3 (v75) ModelPack -> bellbird-model-v1-sd8gen3-v75.apk
+python3 scripts/build-apk.py \
+  --profile voxcpm2-npu-v75 \
+  --mode model-pack \
+  --release-naming \
+  --version v1 \
+  --build-number 20 \
+  --auto-cap-ir
+
+# 骁龙 8+ Gen 1 (v69) ModelPack -> bellbird-model-v1-sd8g1-v69.apk
+# 如需自定义芯片 slug（例如骁龙 8 Gen 2 v73）-> bellbird-model-v1-sd8gen2-v73.apk
+python3 scripts/build-apk.py \
+  --profile voxcpm2-npu-v75 \
+  --mode model-pack \
+  --release-naming \
+  --release-slug sd8gen2-v73 \
+  --version v1 \
+  --build-number 20 \
+  --auto-cap-ir
+```
+
+> **规范命名参数说明**：
+> - `--release-naming`：启用小写连字符资产命名（`voxcpm2-core-qcom` 默认开启，传 `--no-release-naming` 可切回旧版 PascalCase 命名）；
+> - `--release-slug <slug>`：覆盖阵营 slug（如 `qcom`/`cpu`/`mtk`）或芯片 slug（各芯片 profile 默认通过 `[profile].release_chip_slug` 提供 `sd8elite-v79`、`sd8gen3-v75`、`sd8g1-v69`、`sd8eliteg5-v81`）；
+> - 现有单芯片 profile 不传 `--release-naming` 时默认维持旧命名（`Bellbird-<ver>-<stem>-arm64.apk` / `Bellbird-Core-...` / `Bellbird-ModelPack-...`），确保脚本与测试 100% 兼容。
+
+---
+
 ## AI Agent 协作模式（结构化零猜测）
 
 直接把下面这段话发给任意编程 AI（**Claude Code、Codex、Cursor、Antigravity** 等）：
@@ -109,7 +195,7 @@ python3 scripts/build-apk.py \
 - **拒绝覆盖已有资产**：若 `app/android/app/src/main/assets/` 下已存在手动放置的 `.qtts` 或 `accel/`，工具直接报错拒绝覆盖。
 - **多设备绝不盲推**：检测到 2 台及以上在线 ADB 设备时拒绝自动猜测，必须通过 `--device <serial>` 或 `build/local.toml` 显式指定目标手机。
 - **防降级保护**：推机前自动查询目标手机当前已安装的 `io.bellbird.tts` `versionCode`，低于现有版本时提前报错拦截（除非显式 `--allow-downgrade`）。
-- **硬发布门禁**：强制验证 `zipalign -c -P 16 4`、拒绝 `CN=Android Debug`（除非 `--allow-debug-sign`）、强制校验无 `android.permission.INTERNET` 权限。
+- **硬发布门禁**：强制验证 `zipalign -c -P 16 4`、拒绝 `CN=Android Debug`（除非 `--allow-debug-sign`）、强制校验无 `android.permission.INTERNET` 与 `android.permission.QUERY_ALL_PACKAGES` 权限；Core APK 强制审计零 `.qtts` / 零 `.ctx.onnx` / 零模型图污染且必需 `.so` 齐全；ModelPack APK 强制校验 `0` 权限且 `.qtts` 为 `ZIP_STORED` 未压缩存储。
 
 ---
 

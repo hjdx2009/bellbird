@@ -8,6 +8,7 @@ name = "Bellbird Lightweight Shell (Dev / UI Iteration)"
 description = "Thin ~19 MB APK with no bundled .qtts weights or NPU graphs."
 version_suffix = "shell"
 artifact_stem = "shell"
+release_vendor_slug = "cpu"
 default_version = "v1.0.0-beta.7"
 default_build_number = 7
 

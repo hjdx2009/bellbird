@@ -7,6 +7,7 @@ name = "VoxCPM2 2.0B Hybrid-NPU (Hexagon v69 · Snapdragon 8+ Gen 1)"
 description = "Hybrid W8A16 offload (LocDiT + LocEnc on Hexagon v69, LM on KleidiAI big cores)."
 version_suffix = "voxcpm2-hybrid-v69"
 artifact_stem = "VoxCPM2-Hybrid-v69"
+release_chip_slug = "sd8g1-v69"
 default_version = "v1.0.0-beta.7"
 default_build_number = 7
 
