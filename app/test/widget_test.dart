@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:qwen_voice/models/voice_models.dart';
 import 'package:qwen_voice/screens/braun_voice_home.dart';
 import 'package:qwen_voice/theme/morandi_palettes.dart';
+import 'package:qwen_voice/widgets/reading_settings_sheet.dart';
 
 import 'fake_voice_platform_bridge.dart';
 
@@ -243,7 +244,7 @@ void main() {
       expect(find.text('语音设置'), findsOneWidget);
       expect(find.text('电池设置'), findsOneWidget);
       expect(find.text('后台自启动'), findsOneWidget);
-      expect(find.text('Bellbird v1.0'), findsOneWidget);
+      expect(find.text('Bellbird $kBellbirdDisplayVersion'), findsOneWidget);
 
       await tester.tap(find.text('电池设置'));
       await tester.pump();
