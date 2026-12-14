@@ -216,4 +216,16 @@ class VoicePreferencesTest {
             VoicePreferences.resolveActiveControlPrompt(unanchoredPrefs, builtins),
         )
     }
+
+    @Test
+    fun appLanguage_normalizesValidAndUnknownValues() {
+        assertEquals(VoicePreferences.APP_LANGUAGE_SYSTEM, VoicePreferences.normalizeAppLanguage(null))
+        assertEquals(VoicePreferences.APP_LANGUAGE_SYSTEM, VoicePreferences.normalizeAppLanguage(""))
+        assertEquals(VoicePreferences.APP_LANGUAGE_SYSTEM, VoicePreferences.normalizeAppLanguage("system"))
+        assertEquals(VoicePreferences.APP_LANGUAGE_SYSTEM, VoicePreferences.normalizeAppLanguage("ja"))
+        assertEquals(VoicePreferences.APP_LANGUAGE_EN, VoicePreferences.normalizeAppLanguage("en"))
+        assertEquals(VoicePreferences.APP_LANGUAGE_EN, VoicePreferences.normalizeAppLanguage(" EN "))
+        assertEquals(VoicePreferences.APP_LANGUAGE_ZH, VoicePreferences.normalizeAppLanguage("zh"))
+        assertEquals(VoicePreferences.APP_LANGUAGE_ZH, VoicePreferences.normalizeAppLanguage("ZH"))
+    }
 }

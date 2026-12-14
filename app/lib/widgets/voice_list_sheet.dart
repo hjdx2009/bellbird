@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/foundation.dart';
 
+import '../l10n/app_strings.dart';
 import '../models/voice_models.dart';
 import 'player_symbol.dart';
 import 'sheet_container.dart';
@@ -13,77 +14,89 @@ Future<void> showVoiceListSheet({
   required ValueChanged<VoiceItem> onTap,
   VoidCallback? onCreate,
   ValueChanged<VoiceItem>? onManage,
+  AppLanguageController? languageController,
 }) {
   return showModalBottomSheet<void>(
     context: context,
     backgroundColor: Colors.transparent,
     isScrollControlled: true,
     useSafeArea: true,
-    builder: (_) => ValueListenableBuilder<VoicePlayback>(
-      valueListenable: playback,
-      builder: (context, state, _) => SheetContainer(
-        tint: state.voice.palette.surfaceFlat,
-        title: onCreate == null ? '选择音色' : '选择角色',
-        action: onCreate == null
-            ? null
-            : TextButton.icon(
-                key: const Key('create_role'),
-                onPressed: onCreate,
-                icon: const Icon(Icons.add_rounded, size: 19),
-                label: const Text('新建'),
-                style: TextButton.styleFrom(
-                  foregroundColor: state.voice.palette.accent,
-                ),
-              ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            for (final custom in [true, false])
-              if (voices.any((v) => (v.style?.custom ?? false) == custom)) ...[
-                if (onCreate != null)
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(6, 10, 0, 6),
-                    child: Text(
-                      custom ? '我的角色' : '内置风格',
-                      style: const TextStyle(fontSize: 13, color: sheetMuted),
+    builder: (_) {
+      final content = ValueListenableBuilder<VoicePlayback>(
+        valueListenable: playback,
+        builder: (context, state, _) {
+          final s = AppStrings.of(context);
+          return SheetContainer(
+            tint: state.voice.palette.surfaceFlat,
+            title: onCreate == null ? s.selectVoiceTitle : s.selectRoleTitle,
+            action: onCreate == null
+                ? null
+                : TextButton.icon(
+                    key: const Key('create_role'),
+                    onPressed: onCreate,
+                    icon: const Icon(Icons.add_rounded, size: 19),
+                    label: Text(s.createRoleAction),
+                    style: TextButton.styleFrom(
+                      foregroundColor: state.voice.palette.accent,
                     ),
                   ),
-                for (final voice in voices.where(
-                  (v) => (v.style?.custom ?? false) == custom,
-                ))
-                  Row(
-                    children: [
-                      Expanded(
-                        child: _VoiceSheetRow(
-                          voice: voice,
-                          selected: voice.voiceId == state.voice.voiceId,
-                          phase: voice.voiceId == state.voice.voiceId
-                              ? state.phase
-                              : PreviewPhase.ready,
-                          amplitude: state.amplitude,
-                          onTap: () => onTap(voice),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                for (final custom in [true, false])
+                  if (voices.any((v) => (v.style?.custom ?? false) == custom)) ...[
+                    if (onCreate != null)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(6, 10, 0, 6),
+                        child: Text(
+                          custom ? s.myRolesSection : s.builtinStylesSection,
+                          style: const TextStyle(fontSize: 13, color: sheetMuted),
                         ),
                       ),
-                      if (custom && onManage != null)
-                        IconButton(
-                          key: ValueKey('manage_${voice.voiceId}'),
-                          tooltip: '管理${voice.title}',
-                          icon: const Icon(
-                            Icons.more_horiz_rounded,
-                            color: sheetMuted,
+                    for (final voice in voices.where(
+                      (v) => (v.style?.custom ?? false) == custom,
+                    ))
+                      Row(
+                        children: [
+                          Expanded(
+                            child: _VoiceSheetRow(
+                              voice: voice,
+                              selected: voice.voiceId == state.voice.voiceId,
+                              phase: voice.voiceId == state.voice.voiceId
+                                  ? state.phase
+                                  : PreviewPhase.ready,
+                              amplitude: state.amplitude,
+                              onTap: () => onTap(voice),
+                            ),
                           ),
-                          onPressed: () => onManage(voice),
-                        ),
-                    ],
-                  ),
-                if (custom)
-                  Divider(height: 16, color: sheetInk.withValues(alpha: 0.1)),
+                          if (custom && onManage != null)
+                            IconButton(
+                              key: ValueKey('manage_${voice.voiceId}'),
+                              tooltip: s.manageRoleTooltip(s.voiceTitle(voice)),
+                              icon: const Icon(
+                                Icons.more_horiz_rounded,
+                                color: sheetMuted,
+                              ),
+                              onPressed: () => onManage(voice),
+                            ),
+                        ],
+                      ),
+                    if (custom)
+                      Divider(
+                        height: 16,
+                        color: sheetInk.withValues(alpha: 0.1),
+                      ),
+                  ],
               ],
-          ],
-        ),
-      ),
-    ),
+            ),
+          );
+        },
+      );
+      return languageController == null
+          ? content
+          : AppLanguageScope(controller: languageController, child: content);
+    },
   );
 }
 
@@ -105,15 +118,16 @@ class _VoiceSheetRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final s = AppStrings.of(context);
     final accent = voice.palette.accent;
     return Semantics(
       selected: selected,
       button: true,
       hint: switch (phase) {
-        PreviewPhase.queued || PreviewPhase.generating => '取消试听',
-        PreviewPhase.failed => '重试',
-        PreviewPhase.playing => '暂停',
-        _ => selected ? '播放' : '切换并播放',
+        PreviewPhase.queued || PreviewPhase.generating => s.cancelPreviewLabel,
+        PreviewPhase.failed => s.retry,
+        PreviewPhase.playing => s.voiceRowPauseHint,
+        _ => selected ? s.voiceRowPlayHint : s.voiceRowSwitchAndPlayHint,
       },
       child: Material(
         color: selected ? accent.withValues(alpha: 0.09) : Colors.transparent,
@@ -148,7 +162,7 @@ class _VoiceSheetRow extends StatelessWidget {
                 const SizedBox(width: 14),
                 Expanded(
                   child: Text(
-                    voice.title,
+                    s.voiceTitle(voice),
                     style: TextStyle(
                       color: selected ? accent : sheetInk,
                       fontSize: 15.5,
@@ -157,7 +171,7 @@ class _VoiceSheetRow extends StatelessWidget {
                   ),
                 ),
                 if (phase == PreviewPhase.failed)
-                  Text('重试', style: TextStyle(color: accent, fontSize: 13)),
+                  Text(s.retry, style: TextStyle(color: accent, fontSize: 13)),
               ],
             ),
           ),

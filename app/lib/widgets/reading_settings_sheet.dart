@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../l10n/app_strings.dart';
 import '../models/prosody_models.dart';
 import '../models/reading_setup.dart';
 import '../services/tts_platform_channel.dart';
@@ -15,146 +16,175 @@ Future<ReadingSettingsAction?> showReadingSettings({
   required Future<bool> Function() openBattery,
   required Future<bool> Function() openAutoStart,
   VoicePlatformBridge? bridge,
+  AppLanguageController? languageController,
+  ValueChanged<AppLanguage>? onSelectLanguage,
 }) {
   return showModalBottomSheet<ReadingSettingsAction>(
     context: context,
     backgroundColor: Colors.transparent,
     isScrollControlled: true,
     builder: (ctx) {
-      Future<void> openHelp(Future<bool> Function() launch) async {
-        if (!await launch() && ctx.mounted) {
-          Navigator.pop(ctx);
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('无法打开，请在系统设置中查找 Bellbird 的应用信息')),
-          );
-        }
-      }
+      Widget buildSheet(BuildContext sheetCtx) {
+        final s = AppStrings.of(sheetCtx);
+        final activeLang =
+            AppLanguageScope.maybeOf(sheetCtx)?.preference ??
+            languageController?.preference ??
+            AppLanguage.system;
 
-      final accent = palette.accent;
-      return SheetContainer(
-        tint: palette.surfaceFlat,
-        title: '语音设置',
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Material(
-              color: accent.withValues(alpha: 0.10),
-              borderRadius: BorderRadius.circular(18),
-              child: InkWell(
+        Future<void> openHelp(Future<bool> Function() launch) async {
+          if (!await launch() && sheetCtx.mounted) {
+            Navigator.pop(sheetCtx);
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(content: Text(s.openAppInfoFallbackSnack)),
+            );
+          }
+        }
+
+        final accent = palette.accent;
+        return SheetContainer(
+          tint: palette.surfaceFlat,
+          title: s.voiceSettingsTitle,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Material(
+                color: accent.withValues(alpha: 0.10),
                 borderRadius: BorderRadius.circular(18),
-                onTap: () => Navigator.pop(ctx, ReadingSettingsAction.system),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 16,
-                    vertical: 17,
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Expanded(
-                            child: Text(
-                              '手机朗读引擎',
-                              style: TextStyle(
-                                color: palette.ink,
-                                fontSize: 16,
-                                fontWeight: FontWeight.w600,
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(18),
+                  onTap: () =>
+                      Navigator.pop(sheetCtx, ReadingSettingsAction.system),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 17,
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                s.systemTtsEngineTitle,
+                                style: TextStyle(
+                                  color: palette.ink,
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w600,
+                                ),
                               ),
                             ),
-                          ),
-                          if (setup.enabled == true)
-                            Icon(Icons.check_rounded, size: 17, color: accent),
-                          Text(
-                            switch (setup.enabled) {
-                              true => '已设置',
-                              false => '选择引擎',
-                              null => '重新检测',
-                            },
-                            style: TextStyle(
-                              color: accent,
-                              fontSize: 13,
-                              fontWeight: FontWeight.w500,
+                            if (setup.enabled == true)
+                              Icon(
+                                Icons.check_rounded,
+                                size: 17,
+                                color: accent,
+                              ),
+                            Text(
+                              switch (setup.enabled) {
+                                true => s.systemTtsEnabledShort,
+                                false => s.systemTtsSelectAction,
+                                null => s.systemTtsRecheckAction,
+                              },
+                              style: TextStyle(
+                                color: accent,
+                                fontSize: 13,
+                                fontWeight: FontWeight.w500,
+                              ),
                             ),
-                          ),
-                          const SizedBox(width: 3),
-                          Icon(
-                            Icons.chevron_right_rounded,
-                            size: 18,
-                            color: accent,
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 6),
-                      Text(
-                        switch (setup.enabled) {
-                          true => '当前使用 Bellbird',
-                          false => '选择 Bellbird，在阅读应用中听书',
-                          null => '暂时无法确认系统使用的朗读引擎',
-                        },
-                        style: TextStyle(
-                          color: palette.inkSecondary,
-                          fontSize: 13,
+                            const SizedBox(width: 3),
+                            Icon(
+                              Icons.chevron_right_rounded,
+                              size: 18,
+                              color: accent,
+                            ),
+                          ],
                         ),
-                      ),
-                    ],
+                        const SizedBox(height: 6),
+                        Text(
+                          switch (setup.enabled) {
+                            true => s.systemTtsSubtitleEnabled,
+                            false => s.systemTtsSubtitleDisabled,
+                            null => s.systemTtsSubtitleUnknown,
+                          },
+                          style: TextStyle(
+                            color: palette.inkSecondary,
+                            fontSize: 13,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),
-            ),
-            Align(
-              alignment: Alignment.centerLeft,
-              child: TextButton.icon(
-                onPressed: () =>
-                    Navigator.pop(ctx, ReadingSettingsAction.guide),
-                style: TextButton.styleFrom(foregroundColor: accent),
-                icon: const Icon(Icons.help_outline_rounded, size: 16),
-                label: const Text('查看设置步骤'),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton.icon(
+                  onPressed: () =>
+                      Navigator.pop(sheetCtx, ReadingSettingsAction.guide),
+                  style: TextButton.styleFrom(foregroundColor: accent),
+                  icon: const Icon(Icons.help_outline_rounded, size: 16),
+                  label: Text(s.viewSetupSteps),
+                ),
               ),
-            ),
-            if (bridge != null) ...[
-              Divider(height: 24, color: sheetInk.withValues(alpha: 0.10)),
-              _ProsodySettingsCard(
-                bridge: bridge,
-                accent: accent,
-                ink: palette.ink,
-                inkSecondary: palette.inkSecondary,
+              if (bridge != null) ...[
+                Divider(height: 20, color: sheetInk.withValues(alpha: 0.10)),
+                _ProsodySettingsCard(
+                  bridge: bridge,
+                  accent: accent,
+                  ink: palette.ink,
+                  inkSecondary: palette.inkSecondary,
+                ),
+              ],
+              Divider(height: 20, color: sheetInk.withValues(alpha: 0.10)),
+              Padding(
+                padding: const EdgeInsets.only(top: 2, bottom: 10),
+                child: Text(
+                  s.lockScreenSectionTitle,
+                  style: const TextStyle(color: sheetMuted, fontSize: 13),
+                ),
               ),
-            ],
-            Divider(height: 24, color: sheetInk.withValues(alpha: 0.10)),
-            const Padding(
-              padding: EdgeInsets.only(top: 4, bottom: 12),
-              child: Text(
-                '锁屏后朗读中断？',
-                style: TextStyle(color: sheetMuted, fontSize: 13),
-              ),
-            ),
-            _SettingsRow(
-              icon: Icons.battery_charging_full_rounded,
-              title: '电池设置',
-              subtitle: '检查 Bellbird 的后台耗电限制',
-              accent: accent,
-              onTap: () => openHelp(openBattery),
-            ),
-            if (setup.autoStart) ...[
-              const SizedBox(height: 9),
               _SettingsRow(
-                icon: Icons.power_settings_new_rounded,
-                title: '后台自启动',
-                subtitle: '允许阅读应用唤醒 Bellbird',
+                icon: Icons.battery_charging_full_rounded,
+                title: s.batterySettingsTitle,
+                subtitle: s.batterySettingsSubtitle,
                 accent: accent,
-                onTap: () => openHelp(openAutoStart),
+                onTap: () => openHelp(openBattery),
+              ),
+              if (setup.autoStart) ...[
+                const SizedBox(height: 9),
+                _SettingsRow(
+                  icon: Icons.power_settings_new_rounded,
+                  title: s.autoStartTitle,
+                  subtitle: s.autoStartSubtitle,
+                  accent: accent,
+                  onTap: () => openHelp(openAutoStart),
+                ),
+              ],
+              if (onSelectLanguage != null) ...[
+                Divider(height: 20, color: sheetInk.withValues(alpha: 0.10)),
+                _LanguageSwitcherCard(
+                  selected: activeLang,
+                  accent: accent,
+                  onSelect: onSelectLanguage,
+                ),
+              ],
+              const SizedBox(height: 16),
+              const Center(
+                child: Text(
+                  'Bellbird v1.0',
+                  style: TextStyle(color: sheetMuted, fontSize: 11.5),
+                ),
               ),
             ],
-            const SizedBox(height: 16),
-            const Center(
-              child: Text(
-                'Bellbird v1.0',
-                style: TextStyle(color: sheetMuted, fontSize: 11.5),
-              ),
-            ),
-          ],
-        ),
+          ),
+        );
+      }
+
+      if (languageController == null) return buildSheet(ctx);
+      return AppLanguageScope(
+        controller: languageController,
+        child: Builder(builder: buildSheet),
       );
     },
   );
@@ -165,112 +195,219 @@ Future<bool?> showReadingGuide({
   required BuildContext context,
   required MorandiPalette palette,
   SettingsDestination? fallback,
+  AppLanguageController? languageController,
 }) {
   final failed = fallback == SettingsDestination.failed;
   final manual = fallback == SettingsDestination.manual;
-  final steps = [
-    if (failed || manual)
-      ('搜索「文字转语音」', '打开手机设置，在搜索框输入关键词')
-    else
-      ('找到「首选引擎」', '在手机的「文字转语音」设置中查找'),
-    ('选择 Bellbird', '按系统提示确认，返回这里查看结果'),
-    ('回到阅读应用', '在朗读设置中选择系统语音'),
-  ];
   return showModalBottomSheet<bool>(
     context: context,
     backgroundColor: Colors.transparent,
     isScrollControlled: true,
-    builder: (ctx) => SheetContainer(
-      tint: palette.surfaceFlat,
-      title: failed
-          ? '无法打开设置'
-          : manual
-          ? '手动查找朗读设置'
-          : '让手机用 Bellbird 朗读',
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Text(
-            failed
-                ? '可以按以下步骤手动设置，或重新尝试。'
-                : manual
-                ? '未能直达朗读设置，请在系统设置中搜索。'
-                : '支持系统语音的应用可使用当前音色。',
-            style: const TextStyle(color: sheetMuted, fontSize: 14),
+    builder: (ctx) {
+      Widget buildGuide(BuildContext guideCtx) {
+        final s = AppStrings.of(guideCtx);
+        final steps = [
+          if (failed || manual)
+            (s.guideStepSearchTitle, s.guideStepSearchDesc)
+          else
+            (s.guideStepPreferredTitle, s.guideStepPreferredDesc),
+          (s.guideStepSelectTitle, s.guideStepSelectDesc),
+          (s.guideStepReaderTitle, s.guideStepReaderDesc),
+        ];
+        return SheetContainer(
+          tint: palette.surfaceFlat,
+          title: failed
+              ? s.guideTitleFailed
+              : manual
+              ? s.guideTitleManual
+              : s.guideTitleDefault,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                failed
+                    ? s.guideSubtitleFailed
+                    : manual
+                    ? s.guideSubtitleManual
+                    : s.guideSubtitleDefault,
+                style: const TextStyle(color: sheetMuted, fontSize: 14),
+              ),
+              const SizedBox(height: 14),
+              for (final (i, step) in steps.indexed)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 12),
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 32,
+                        height: 32,
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: palette.accent.withValues(alpha: 0.12),
+                        ),
+                        child: Text(
+                          '${i + 1}',
+                          style: TextStyle(
+                            color: palette.accent,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 15),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              step.$1,
+                              style: const TextStyle(
+                                color: sheetInk,
+                                fontSize: 16,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                            const SizedBox(height: 3),
+                            Text(
+                              step.$2,
+                              style: const TextStyle(
+                                color: sheetMuted,
+                                fontSize: 12.5,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              const SizedBox(height: 18),
+              FilledButton(
+                key: const Key('launch_reading_settings'),
+                style: FilledButton.styleFrom(
+                  foregroundColor: palette.surfaceBottom,
+                  backgroundColor: palette.accent,
+                  minimumSize: const Size.fromHeight(50),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(16),
+                  ),
+                ),
+                onPressed: () => Navigator.pop(guideCtx, true),
+                child: Text(
+                  failed
+                      ? s.retry
+                      : manual
+                      ? s.guideActionManual
+                      : s.guideActionDefault,
+                ),
+              ),
+            ],
           ),
-          const SizedBox(height: 14),
-          for (final (i, step) in steps.indexed)
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 12),
-              child: Row(
-                children: [
-                  Container(
-                    width: 32,
-                    height: 32,
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: palette.accent.withValues(alpha: 0.12),
-                    ),
-                    child: Text(
-                      '${i + 1}',
-                      style: TextStyle(
-                        color: palette.accent,
-                        fontWeight: FontWeight.w600,
+        );
+      }
+
+      if (languageController == null) return buildGuide(ctx);
+      return AppLanguageScope(
+        controller: languageController,
+        child: Builder(builder: buildGuide),
+      );
+    },
+  );
+}
+
+class _LanguageSwitcherCard extends StatelessWidget {
+  const _LanguageSwitcherCard({
+    required this.selected,
+    required this.accent,
+    required this.onSelect,
+  });
+
+  final AppLanguage selected;
+  final Color accent;
+  final ValueChanged<AppLanguage> onSelect;
+
+  @override
+  Widget build(BuildContext context) {
+    final s = AppStrings.of(context);
+    final options = [
+      (AppLanguage.system, s.languageSystemLabel, 'language_option_system'),
+      (AppLanguage.en, 'English', 'language_option_en'),
+      (AppLanguage.zh, '简体中文', 'language_option_zh'),
+    ];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(top: 4, bottom: 10),
+          child: Row(
+            children: [
+              Icon(Icons.translate_rounded, size: 15, color: sheetMuted),
+              const SizedBox(width: 6),
+              Text(
+                s.languageSectionTitle,
+                style: const TextStyle(color: sheetMuted, fontSize: 13),
+              ),
+            ],
+          ),
+        ),
+        Container(
+          key: const Key('language_switcher'),
+          padding: const EdgeInsets.all(4),
+          decoration: BoxDecoration(
+            color: sheetCardBg,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: sheetInk.withValues(alpha: 0.07)),
+          ),
+          child: Row(
+            children: [
+              for (final (lang, label, keyName) in options)
+                Expanded(
+                  child: Semantics(
+                    selected: selected == lang,
+                    button: true,
+                    child: Material(
+                      color: selected == lang
+                          ? accent.withValues(alpha: 0.18)
+                          : Colors.transparent,
+                      borderRadius: BorderRadius.circular(10),
+                      child: InkWell(
+                        key: Key(keyName),
+                        borderRadius: BorderRadius.circular(10),
+                        onTap: () => onSelect(lang),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 9,
+                          ),
+                          child: Center(
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              child: Text(
+                                label,
+                                maxLines: 1,
+                                style: TextStyle(
+                                  color: selected == lang
+                                      ? accent
+                                      : sheetMuted,
+                                  fontSize: 13,
+                                  fontWeight: selected == lang
+                                      ? FontWeight.w600
+                                      : FontWeight.w400,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
                       ),
                     ),
                   ),
-                  const SizedBox(width: 15),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          step.$1,
-                          style: const TextStyle(
-                            color: sheetInk,
-                            fontSize: 16,
-                            fontWeight: FontWeight.w500,
-                          ),
-                        ),
-                        const SizedBox(height: 3),
-                        Text(
-                          step.$2,
-                          style: const TextStyle(
-                            color: sheetMuted,
-                            fontSize: 12.5,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          const SizedBox(height: 18),
-          FilledButton(
-            key: const Key('launch_reading_settings'),
-            style: FilledButton.styleFrom(
-              foregroundColor: palette.surfaceBottom,
-              backgroundColor: palette.accent,
-              minimumSize: const Size.fromHeight(50),
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(16),
-              ),
-            ),
-            onPressed: () => Navigator.pop(ctx, true),
-            child: Text(
-              failed
-                  ? '重试'
-                  : manual
-                  ? '打开系统设置首页'
-                  : '前往系统设置',
-            ),
+                ),
+            ],
           ),
-        ],
-      ),
-    ),
-  );
+        ),
+      ],
+    );
+  }
 }
 
 class _SettingsRow extends StatelessWidget {
@@ -414,12 +551,14 @@ class _ProsodySettingsCardState extends State<_ProsodySettingsCard> {
 
   Future<void> _importModel() async {
     final seq = ++_reqSeq;
+    final s = AppStrings.of(context);
     setState(() {
       _busy = true;
-      _message = '正在校验并导入模型…';
+      _message = s.prosodyImportingMsg;
     });
     final res = await widget.bridge.importProsodyModel();
     if (!mounted || seq != _reqSeq) return;
+    final currentStrings = AppStrings.of(context);
     setState(() {
       _busy = false;
       if (res.status != null) {
@@ -428,9 +567,9 @@ class _ProsodySettingsCardState extends State<_ProsodySettingsCard> {
       if (res.cancelled) {
         _message = null;
       } else if (!res.ok) {
-        _message = res.error ?? '导入失败';
+        _message = res.error ?? currentStrings.prosodyImportFailed;
       } else {
-        _message = '模型已导入并通过校验';
+        _message = currentStrings.prosodyImportSuccess;
       }
     });
   }
@@ -443,32 +582,34 @@ class _ProsodySettingsCardState extends State<_ProsodySettingsCard> {
     });
     final res = await widget.bridge.deleteProsodyModel(item.path);
     if (!mounted || seq != _reqSeq) return;
+    final s = AppStrings.of(context);
     setState(() {
       _busy = false;
       if (res.status != null) {
         _status = res.status!;
       }
       if (!res.ok) {
-        _message = res.error ?? '删除失败';
+        _message = res.error ?? s.prosodyDeleteFailed;
       }
     });
   }
 
-  String _stateBadge() {
-    if (_busy) return '处理中…';
-    if (_status.state == 'error') return '加载异常';
-    if (_status.state == 'unloading') return '正在释放内存…';
-    if (!_status.isEnabled) return '已关闭（零占用）';
-    if (_status.mode == 1) return '轻量规则就绪';
+  String _stateBadge(AppStrings s) {
+    if (_busy) return s.prosodyBusy;
+    if (_status.state == 'error') return s.prosodyError;
+    if (_status.state == 'unloading') return s.prosodyUnloading;
+    if (!_status.isEnabled) return s.prosodyOff;
+    if (_status.mode == 1) return s.prosodyRulesReady;
     return switch (_status.state) {
-      'ready' => 'AI 导演就绪',
-      'loading' => '正在加载…',
-      _ => _status.models.isEmpty ? '请导入导演模型' : '待加载',
+      'ready' => s.prosodyAiReady,
+      'loading' => s.prosodyLoading,
+      _ => _status.models.isEmpty ? s.prosodyImportNeeded : s.prosodyPending,
     };
   }
 
   @override
   Widget build(BuildContext context) {
+    final s = AppStrings.of(context);
     final enabled = _status.isEnabled;
     final accent = widget.accent;
     return Container(
@@ -491,16 +632,16 @@ class _ProsodySettingsCardState extends State<_ProsodySettingsCard> {
                       runSpacing: 2,
                       crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
-                        const Text(
-                          '智能情感朗读',
-                          style: TextStyle(
+                        Text(
+                          s.prosodyTitle,
+                          style: const TextStyle(
                             color: sheetInk,
                             fontSize: 15,
                             fontWeight: FontWeight.w600,
                           ),
                         ),
                         Text(
-                          _stateBadge(),
+                          _stateBadge(s),
                           style: TextStyle(
                             color: accent,
                             fontSize: 11.5,
@@ -510,9 +651,9 @@ class _ProsodySettingsCardState extends State<_ProsodySettingsCard> {
                       ],
                     ),
                     const SizedBox(height: 2),
-                    const Text(
-                      '逐句自动识别小说语气与停顿，关闭即释放全部内存',
-                      style: TextStyle(color: sheetMuted, fontSize: 12),
+                    Text(
+                      s.prosodySubtitle,
+                      style: const TextStyle(color: sheetMuted, fontSize: 12),
                     ),
                   ],
                 ),
@@ -543,12 +684,12 @@ class _ProsodySettingsCardState extends State<_ProsodySettingsCard> {
               runSpacing: 6,
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                _modeChip('AI 模型', 2, accent),
-                _modeChip('轻量规则 (0MB)', 1, accent),
-                for (final (idx, label) in const [
-                  (0, '克制'),
-                  (1, '标准'),
-                  (2, '戏剧'),
+                _modeChip(s.prosodyModeAi, 2, accent),
+                _modeChip(s.prosodyModeRules, 1, accent),
+                for (final (idx, label) in [
+                  (0, s.prosodyIntensitySubtle),
+                  (1, s.prosodyIntensityStandard),
+                  (2, s.prosodyIntensityDramatic),
                 ])
                   _intensityChip(label, idx, accent),
               ],
@@ -556,16 +697,16 @@ class _ProsodySettingsCardState extends State<_ProsodySettingsCard> {
             if (_status.mode == 2) ...[
               const SizedBox(height: 10),
               if (_status.models.isEmpty)
-                const Padding(
-                  padding: EdgeInsets.symmetric(vertical: 6),
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 6),
                   child: Text(
-                    '尚未安装导演模型（.qtts），可点击下方导入本地模型，或切换至「轻量规则」。',
-                    style: TextStyle(color: sheetMuted, fontSize: 12),
+                    s.prosodyNoModelHint,
+                    style: const TextStyle(color: sheetMuted, fontSize: 12),
                   ),
                 )
               else
                 for (final item in _status.models)
-                  _buildModelRow(item, accent),
+                  _buildModelRow(item, accent, s),
               const SizedBox(height: 4),
               Align(
                 alignment: Alignment.centerLeft,
@@ -579,9 +720,9 @@ class _ProsodySettingsCardState extends State<_ProsodySettingsCard> {
                     ),
                   ),
                   icon: const Icon(Icons.file_upload_outlined, size: 17),
-                  label: const Text(
-                    '导入 / 替换导演模型 (.qtts)',
-                    style: TextStyle(fontSize: 12.5),
+                  label: Text(
+                    s.prosodyImportButton,
+                    style: const TextStyle(fontSize: 12.5),
                   ),
                 ),
               ),
@@ -667,7 +808,7 @@ class _ProsodySettingsCardState extends State<_ProsodySettingsCard> {
     );
   }
 
-  Widget _buildModelRow(ProsodyModelItem item, Color accent) {
+  Widget _buildModelRow(ProsodyModelItem item, Color accent, AppStrings s) {
     final isSelected = _status.selectedModelPath == item.path;
     final isLoadedReady = _status.activePath == item.path && _status.state == 'ready';
     // Allow tapping even the selected row when it is NOT ready (e.g. failed load -> retry).
@@ -712,7 +853,7 @@ class _ProsodySettingsCardState extends State<_ProsodySettingsCard> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      item.displayName,
+                      s.prosodyModelDisplayName(item.displayName),
                       style: const TextStyle(
                         color: sheetInk,
                         fontSize: 13,
@@ -720,7 +861,11 @@ class _ProsodySettingsCardState extends State<_ProsodySettingsCard> {
                       ),
                     ),
                     Text(
-                      '${item.quant.toUpperCase()} · ${item.sizeLabel} · ${item.labelCount} 类语气',
+                      s.prosodyModelMeta(
+                        item.quant,
+                        item.sizeLabel,
+                        item.labelCount,
+                      ),
                       style: const TextStyle(color: sheetMuted, fontSize: 11),
                     ),
                   ],

@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ui' show PlatformDispatcher;
 
 import 'package:flutter/services.dart';
 
+import '../l10n/app_strings.dart';
 import '../models/prosody_models.dart';
 import '../models/voice_models.dart';
 import '../models/reading_setup.dart';
@@ -17,6 +19,8 @@ abstract class VoicePlatformBridge {
   Future<void> setDefaultVoiceId(String voiceId);
   Future<double> getSpeechRate();
   Future<void> setSpeechRate(double rate);
+  Future<String> getAppLanguage();
+  Future<void> setAppLanguage(String language);
   Future<SettingsDestination> openTtsSettings({bool general = false});
   Future<bool> openHyperOsBatterySettings();
   Future<bool> openHyperOsAutoStartSettings();
@@ -50,6 +54,12 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
   );
 
   Stream<PreviewPlaybackEvent>? _cachedStream;
+  AppLanguage _cachedLanguage = AppLanguage.system;
+
+  AppStrings get _strings => AppStrings.fromPreference(
+    _cachedLanguage,
+    systemLocale: PlatformDispatcher.instance.locale,
+  );
 
   @override
   Future<EngineStatus> getEngineStatus() async {
@@ -64,7 +74,10 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
     } on MissingPluginException {
       return const EngineStatus(ready: true);
     } catch (e) {
-      return EngineStatus(ready: false, error: '引擎状态检查失败：$e');
+      return EngineStatus(
+        ready: false,
+        error: _strings.engineStatusCheckFailed(e),
+      );
     }
   }
 
@@ -156,6 +169,30 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
   }
 
   @override
+  Future<String> getAppLanguage() async {
+    try {
+      final raw =
+          (await _channel.invokeMethod<String>('getAppLanguage')) ?? 'system';
+      _cachedLanguage = AppLanguage.fromStorageKey(raw);
+      return _cachedLanguage.storageKey;
+    } on Exception {
+      return 'system';
+    }
+  }
+
+  @override
+  Future<void> setAppLanguage(String language) async {
+    _cachedLanguage = AppLanguage.fromStorageKey(language);
+    try {
+      await _channel.invokeMethod<void>('setAppLanguage', {
+        'language': _cachedLanguage.storageKey,
+      });
+    } on MissingPluginException {
+      // No-op
+    }
+  }
+
+  @override
   Future<SettingsDestination> openTtsSettings({bool general = false}) async {
     try {
       final route = await _channel.invokeMethod<String>('openTtsSettings', {
@@ -234,11 +271,17 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
         'getProsodyStatus',
       );
       if (raw == null) {
-        return const ProsodyStatus(state: 'error', lastError: '无法读取语气导演状态');
+        return ProsodyStatus(
+          state: 'error',
+          lastError: _strings.prosodyStatusUnavailable,
+        );
       }
       return ProsodyStatus.fromMap(raw);
     } on Exception catch (e) {
-      return ProsodyStatus(state: 'error', lastError: '读取状态失败：$e');
+      return ProsodyStatus(
+        state: 'error',
+        lastError: _strings.prosodyStatusReadFailed(e),
+      );
     }
   }
 
@@ -254,11 +297,17 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
         {'mode': mode, 'intensity': intensity, 'modelPath': ?modelPath},
       );
       if (raw == null) {
-        return const ProsodyStatus(state: 'error', lastError: '更新语气导演配置未返回结果');
+        return ProsodyStatus(
+          state: 'error',
+          lastError: _strings.prosodyConfigNoResult,
+        );
       }
       return ProsodyStatus.fromMap(raw);
     } on Exception catch (e) {
-      return ProsodyStatus(state: 'error', lastError: '更新配置失败：$e');
+      return ProsodyStatus(
+        state: 'error',
+        lastError: _strings.prosodyConfigUpdateFailed(e),
+      );
     }
   }
 
@@ -269,11 +318,17 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
         'importProsodyModel',
       );
       if (raw == null) {
-        return const ProsodyActionResult(ok: false, error: '导入未返回结果');
+        return ProsodyActionResult(
+          ok: false,
+          error: _strings.prosodyImportNoResult,
+        );
       }
       return ProsodyActionResult.fromMap(raw);
     } on Exception catch (e) {
-      return ProsodyActionResult(ok: false, error: '导入失败：$e');
+      return ProsodyActionResult(
+        ok: false,
+        error: _strings.prosodyImportException(e),
+      );
     }
   }
 
@@ -285,11 +340,17 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
         {'modelPath': modelPath},
       );
       if (raw == null) {
-        return const ProsodyActionResult(ok: false, error: '删除未返回结果');
+        return ProsodyActionResult(
+          ok: false,
+          error: _strings.prosodyDeleteNoResult,
+        );
       }
       return ProsodyActionResult.fromMap(raw);
     } on Exception catch (e) {
-      return ProsodyActionResult(ok: false, error: '删除失败：$e');
+      return ProsodyActionResult(
+        ok: false,
+        error: _strings.prosodyDeleteException(e),
+      );
     }
   }
 }

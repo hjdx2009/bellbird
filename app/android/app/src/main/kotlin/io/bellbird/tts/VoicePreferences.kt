@@ -18,6 +18,10 @@ object VoicePreferences {
     private const val KEY_PROSODY_MODEL_PATH = "prosody_model_path"
     private const val KEY_BUNDLED_PROSODY_SEEDED_STAMP = "bundled_prosody_seeded_stamp"
     private const val KEY_LAST_MODEL_SOURCE_KEY = "last_model_source_key"
+    private const val KEY_APP_LANGUAGE = "app_language"
+    const val APP_LANGUAGE_SYSTEM = "system"
+    const val APP_LANGUAGE_EN = "en"
+    const val APP_LANGUAGE_ZH = "zh"
     private const val FALLBACK_VOICE_ID = "zh_story_warm"
 
     private const val BASE_VOX_VOICE = "voxcpm_default"
@@ -52,6 +56,19 @@ object VoicePreferences {
 
     fun setSpeechRate(context: Context, rate: Float) {
         prefs(context).edit().putFloat(KEY_SPEECH_RATE, rate.coerceIn(0.5f, 2.5f)).apply()
+    }
+
+    internal fun normalizeAppLanguage(raw: String?): String = when (raw?.trim()?.lowercase()) {
+        APP_LANGUAGE_EN -> APP_LANGUAGE_EN
+        APP_LANGUAGE_ZH -> APP_LANGUAGE_ZH
+        else -> APP_LANGUAGE_SYSTEM
+    }
+
+    fun getAppLanguage(context: Context): String =
+        normalizeAppLanguage(prefs(context).getString(KEY_APP_LANGUAGE, APP_LANGUAGE_SYSTEM))
+
+    fun setAppLanguage(context: Context, language: String?) {
+        prefs(context).edit().putString(KEY_APP_LANGUAGE, normalizeAppLanguage(language)).apply()
     }
 
     fun getLastModelSourceKey(context: Context): String? =

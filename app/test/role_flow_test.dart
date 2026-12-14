@@ -53,6 +53,8 @@ Future<FakeVoicePlatformBridge> open(
   FakeRoles roles, {
   bool narrow = false,
 }) async {
+  tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
+  addTearDown(tester.platformDispatcher.clearLocaleTestValue);
   tester.view.physicalSize = narrow
       ? const Size(640, 1280)
       : const Size(784, 1744);

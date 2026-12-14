@@ -11,6 +11,8 @@ import 'fake_voice_platform_bridge.dart';
 final _play = find.byKey(const Key('play_pause_btn'));
 
 Future<void> _mount(WidgetTester tester, FakeVoicePlatformBridge bridge) async {
+  tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
+  addTearDown(tester.platformDispatcher.clearLocaleTestValue);
   tester.view.physicalSize = const Size(784, 1744);
   tester.view.devicePixelRatio = 2;
   addTearDown(tester.view.reset);
@@ -211,6 +213,8 @@ void main() {
   testWidgets(
     'Single voice retry and settings are reachable on narrow screens',
     (tester) async {
+      tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
+      addTearDown(tester.platformDispatcher.clearLocaleTestValue);
       final fake = FakeVoicePlatformBridge(
         autoPlay: false,
         voices: [VoiceItem.fallbackDefaults().first],
