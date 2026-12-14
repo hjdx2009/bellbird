@@ -90,6 +90,16 @@ class MainActivity : FlutterActivity() {
                             runOnUiThread { result.success(status) }
                         }, "BellbirdEngineStatus").start()
                     }
+                    "getDeviceModelGuideInfo" -> {
+                        Thread({
+                            val info = DeviceModelGuide.collect(applicationContext)
+                            runOnUiThread { result.success(info.toMap()) }
+                        }, "BellbirdDeviceGuide").start()
+                    }
+                    "openExternalUrl" -> {
+                        val url = call.argument<String>("url")
+                        result.success(openExternalUrl(url))
+                    }
                     "listVoicesJson" -> {
                         Thread({
                             val json = EngineBridge.listVoicesJson(applicationContext)
@@ -728,6 +738,24 @@ class MainActivity : FlutterActivity() {
         Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
             data = Uri.fromParts("package", packageName, null)
         }
+
+    private fun openExternalUrl(rawUrl: String?): Boolean {
+        if (!isAllowedExternalUrl(rawUrl)) return false
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(rawUrl!!.trim())).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return try {
+            startActivity(intent)
+            true
+        } catch (_: ActivityNotFoundException) {
+            false
+        } catch (_: SecurityException) {
+            false
+        } catch (_: Exception) {
+            false
+        }
+    }
 
     private fun launchFirstResolvable(intents: List<Intent>): Boolean {
         for (intent in intents) {

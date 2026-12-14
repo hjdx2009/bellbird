@@ -5,6 +5,7 @@ import 'dart:ui' show PlatformDispatcher;
 import 'package:flutter/services.dart';
 
 import '../l10n/app_strings.dart';
+import '../models/model_guide_info.dart';
 import '../models/prosody_models.dart';
 import '../models/voice_models.dart';
 import '../models/reading_setup.dart';
@@ -13,6 +14,8 @@ import '../models/reading_setup.dart';
 /// Injectable for clean widget tests.
 abstract class VoicePlatformBridge {
   Future<EngineStatus> getEngineStatus();
+  Future<DeviceModelGuideInfo> getDeviceModelGuideInfo();
+  Future<bool> openExternalUrl(String url);
   Future<List<VoiceItem>> listVoices();
   Future<ReadingSetup> readingSetup();
   Future<String> getDefaultVoiceId();
@@ -78,6 +81,33 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
         ready: false,
         error: _strings.engineStatusCheckFailed(e),
       );
+    }
+  }
+
+  @override
+  Future<DeviceModelGuideInfo> getDeviceModelGuideInfo() async {
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'getDeviceModelGuideInfo',
+      );
+      if (raw == null) {
+        return DeviceModelGuideInfo.fallback();
+      }
+      return DeviceModelGuideInfo.fromMap(raw);
+    } on Exception {
+      return DeviceModelGuideInfo.fallback();
+    }
+  }
+
+  @override
+  Future<bool> openExternalUrl(String url) async {
+    try {
+      return await _channel.invokeMethod<bool>('openExternalUrl', {
+            'url': url,
+          }) ??
+          false;
+    } on Exception {
+      return false;
     }
   }
 

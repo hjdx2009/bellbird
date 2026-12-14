@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:qwen_voice/models/model_guide_info.dart';
 import 'package:qwen_voice/models/prosody_models.dart';
 import 'package:qwen_voice/models/voice_models.dart';
 import 'package:qwen_voice/models/reading_setup.dart';
@@ -18,6 +19,19 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
       ready: true,
       modelName: 'qwen3_1.7b_customvoice.qtts',
     ),
+    this.deviceModelGuideInfo = const DeviceModelGuideInfo(
+      socModel: 'SM8750',
+      hardware: 'qcom',
+      board: 'sun',
+      displaySocCode: 'SM8750',
+      chipNameZh: '骁龙 8 至尊版',
+      chipNameEn: 'Snapdragon 8 Elite',
+      targetTag: 'qnn:v79',
+      hexagonArch: 'v79',
+      supportTier: 'verified',
+      recommendedPackFilename: 'bellbird-model-v1-sd8elite-v79.apk',
+      downloadUrl: 'https://keanji-x.github.io/bellbird/download.html?chip=v79',
+    ),
   });
 
   bool? systemDefaultTts;
@@ -30,6 +44,10 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   String appLanguage;
   List<VoiceItem>? voices;
   EngineStatus engineStatus;
+  DeviceModelGuideInfo deviceModelGuideInfo;
+  bool openExternalUrlResult = true;
+  final List<String> openedExternalUrls = <String>[];
+  int engineStatusCalls = 0;
 
   bool openedTtsSettings = false;
   bool openedBatterySettings = false;
@@ -52,8 +70,19 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
 
   @override
   Future<EngineStatus> getEngineStatus() async {
+    engineStatusCalls++;
     await initialization;
     return engineStatus;
+  }
+
+  @override
+  Future<DeviceModelGuideInfo> getDeviceModelGuideInfo() async =>
+      deviceModelGuideInfo;
+
+  @override
+  Future<bool> openExternalUrl(String url) async {
+    openedExternalUrls.add(url);
+    return openExternalUrlResult;
   }
 
   @override
