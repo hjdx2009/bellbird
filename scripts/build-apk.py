@@ -55,7 +55,14 @@ MODEL_PACK_MAX_PACKAGE_LEN = 128
 MAX_PROFILE_EXTENDS_DEPTH = 4
 PROFILE_STEM_REGEX = re.compile(r"^[A-Za-z0-9_-]+$")
 HEXAGON_ARCH_REGEX = re.compile(r"^[vV]?([0-9]+)$")
+UNIVERSAL_HEXAGON_ARCH = "universal"
+UNIVERSAL_QNN_TARGET_TAG = "qnn:universal"
 QNN_ARCH_LIB_REGEX = re.compile(r"^libQnnHtpV([0-9]+)(Skel|Stub)\.so$")
+COMMON_QNN_RUNTIME_LIBS = (
+    "libonnxruntime.so",
+    "libQnnHtp.so",
+    "libQnnSystem.so",
+)
 FULL_NPU_LM_SUBGRAPHS = (
     "voxcpm2.base_lm.p0",
     "voxcpm2.base_lm.p1",
@@ -115,6 +122,17 @@ class CheckItem:
 
 
 @dataclass
+class RuntimeLibDiscovery:
+    required_present: List[str]
+    required_missing: List[str]
+    optional_present: List[str]
+    optional_missing: List[str]
+    detected_hexagon_arches: List[str]
+    incomplete_arch_pairs: List[str]
+    staged_libs: List[str]
+
+
+@dataclass
 class ResolvedPlan:
     profile_path: Path
     local_config_path: Optional[Path]
@@ -127,6 +145,8 @@ class ResolvedPlan:
     build_name: str
     build_number: int
     artifact_name: str
+    release_naming: bool
+    release_slug: str
     out_dir: Path
     out_apk: Path
     voice_backend: str
@@ -140,10 +160,12 @@ class ResolvedPlan:
     accel_backend: str
     target_tag: str
     hexagon_arch: str
+    is_universal_core: bool
     graph_dirs: List[Path]
     subgraphs: List[str]
     runtime_libs_dir: Optional[Path]
     required_runtime_libs: List[str]
+    optional_arch_runtime_libs: List[str]
     plugin_mode: str
     prebuilt_plugin_so: Optional[Path]
     ort_aar_version: str
@@ -372,28 +394,146 @@ def _default_qnn_runtime_libs(arch_num: int) -> List[str]:
     ]
 
 
+def _check_unique_so_list(libs: Sequence[Any], *, label: str) -> List[str]:
+    seen: set[str] = set()
+    out: List[str] = []
+    for raw_lib in libs:
+        lib = validate_so_basename(str(raw_lib))
+        if lib in seen:
+            raise ValueError(f"Duplicate shared library {lib!r} in {label}")
+        seen.add(lib)
+        out.append(lib)
+    return out
+
+
+def _default_universal_optional_arch_libs(
+    arches: Dict[int, Dict[str, Any]],
+    *,
+    excluded: Sequence[str] = (),
+) -> List[str]:
+    excluded_set = set(excluded)
+    out: List[str] = []
+    for arch_num in sorted(arches):
+        for role in ("Stub", "Skel"):
+            lib = f"libQnnHtpV{arch_num}{role}.so"
+            if lib not in excluded_set:
+                out.append(lib)
+    return out
+
+
 def _resolve_qnn_soc_fields(
     accel: Dict[str, Any],
     *,
     registry_path: Optional[Path] = None,
-) -> Tuple[str, List[str], Dict[str, Any], str]:
-    """Validate & auto-derive QNN `target_tag` and `required_runtime_libs` from `soc_registry.toml`."""
+) -> Tuple[str, List[str], List[str], Dict[str, Any], str]:
+    """Validate & auto-derive QNN `target_tag`, `required_runtime_libs`, and `optional_arch_runtime_libs` from `soc_registry.toml`."""
     hexagon_arch = str(accel.get("hexagon_arch", "")).strip()
     explicit_tag = str(accel.get("target_tag", "")).strip()
     has_explicit_libs = "required_runtime_libs" in accel
-    explicit_libs = [validate_so_basename(str(lib)) for lib in accel.get("required_runtime_libs", [])]
+    explicit_libs = _check_unique_so_list(
+        accel.get("required_runtime_libs", []),
+        label="accel.required_runtime_libs",
+    )
+    has_explicit_optional = "optional_arch_runtime_libs" in accel
+    explicit_optional = _check_unique_so_list(
+        accel.get("optional_arch_runtime_libs", []),
+        label="accel.optional_arch_runtime_libs",
+    )
 
     if not hexagon_arch:
         raise ValueError(
             "accel.backend='qnn' requires a registered accel.hexagon_arch "
-            "(e.g. 'v69', 'v75', 'v79', 'v81') from crates/voice-hal/soc_registry.toml"
+            "(e.g. 'v69', 'v75', 'v79', 'v81', or 'universal') from crates/voice-hal/soc_registry.toml"
         )
 
-    arch_num = _parse_hexagon_arch_num(hexagon_arch)
     arches = _load_soc_registry_hexagon_arches(registry_path)
+    known = ", ".join(f"v{k}" for k in sorted(arches))
+
+    if hexagon_arch.lower() == UNIVERSAL_HEXAGON_ARCH:
+        if explicit_tag and explicit_tag != UNIVERSAL_QNN_TARGET_TAG:
+            raise ValueError(
+                f"Conflicting accel.target_tag={explicit_tag!r} for hexagon_arch='universal' "
+                f"(expected {UNIVERSAL_QNN_TARGET_TAG!r})"
+            )
+        target_tag = explicit_tag or UNIVERSAL_QNN_TARGET_TAG
+        if has_explicit_libs:
+            missing_common = [lib for lib in COMMON_QNN_RUNTIME_LIBS if lib not in explicit_libs]
+            if missing_common:
+                raise ValueError(
+                    "accel.required_runtime_libs for hexagon_arch='universal' is missing "
+                    f"baseline common QNN runtime library(s): {missing_common}"
+                )
+            for lib in explicit_libs:
+                m = QNN_ARCH_LIB_REGEX.fullmatch(lib)
+                if m and int(m.group(1)) not in arches:
+                    raise ValueError(
+                        f"accel.required_runtime_libs contains unregistered Hexagon arch library {lib!r} "
+                        f"(known: {known})"
+                    )
+            runtime_libs = explicit_libs
+        else:
+            runtime_libs = list(COMMON_QNN_RUNTIME_LIBS)
+
+        if has_explicit_optional:
+            overlap = [lib for lib in explicit_optional if lib in runtime_libs]
+            if overlap:
+                raise ValueError(
+                    f"Library(s) {overlap} cannot appear in both accel.required_runtime_libs "
+                    "and accel.optional_arch_runtime_libs"
+                )
+            roles_by_arch: Dict[int, set[str]] = {}
+            for lib in explicit_optional:
+                m = QNN_ARCH_LIB_REGEX.fullmatch(lib)
+                if not m:
+                    raise ValueError(
+                        f"accel.optional_arch_runtime_libs entry {lib!r} must match "
+                        "libQnnHtpV<N>Stub.so or libQnnHtpV<N>Skel.so"
+                    )
+                arch_num = int(m.group(1))
+                if arch_num not in arches:
+                    raise ValueError(
+                        f"accel.optional_arch_runtime_libs contains unregistered Hexagon arch library {lib!r} "
+                        f"(known: {known})"
+                    )
+                roles_by_arch.setdefault(arch_num, set()).add(m.group(2))
+            for lib in runtime_libs:
+                m = QNN_ARCH_LIB_REGEX.fullmatch(lib)
+                if m:
+                    roles_by_arch.setdefault(int(m.group(1)), set()).add(m.group(2))
+            unpaired = [
+                f"v{a} (only {sorted(roles)})"
+                for a, roles in sorted(roles_by_arch.items())
+                if roles != {"Stub", "Skel"}
+            ]
+            if unpaired:
+                raise ValueError(
+                    "accel.optional_arch_runtime_libs must declare complete Stub+Skel pairs for every "
+                    f"Hexagon arch; unpaired: {unpaired}"
+                )
+            optional_libs = explicit_optional
+        else:
+            optional_libs = _default_universal_optional_arch_libs(arches, excluded=runtime_libs)
+
+        has_any_arch_lib = any(
+            QNN_ARCH_LIB_REGEX.fullmatch(lib) for lib in (*runtime_libs, *optional_libs)
+        )
+        if not has_any_arch_lib:
+            raise ValueError(
+                "hexagon_arch='universal' requires at least one registered Hexagon Stub+Skel arch pair "
+                "in accel.optional_arch_runtime_libs or accel.required_runtime_libs"
+            )
+
+        universal_info: Dict[str, Any] = {
+            "universal": True,
+            "arches": sorted(arches.keys()),
+            "target_tag": target_tag,
+            "native_w4a16": False,
+        }
+        return target_tag, runtime_libs, optional_libs, universal_info, UNIVERSAL_HEXAGON_ARCH
+
+    arch_num = _parse_hexagon_arch_num(hexagon_arch)
     arch_info = arches.get(arch_num)
     if arch_info is None:
-        known = ", ".join(f"v{k}" for k in sorted(arches))
         raise ValueError(
             f"Unknown hexagon_arch {hexagon_arch!r}: not registered in crates/voice-hal/soc_registry.toml (known: {known})"
         )
@@ -425,7 +565,14 @@ def _resolve_qnn_soc_fields(
         runtime_libs = explicit_libs
     else:
         runtime_libs = baseline_libs
-    return target_tag, runtime_libs, arch_info, f"v{arch_num}"
+
+    if has_explicit_optional and explicit_optional:
+        raise ValueError(
+            f"accel.optional_arch_runtime_libs is only supported with hexagon_arch='universal' "
+            f"(profile has hexagon_arch='v{arch_num}')"
+        )
+
+    return target_tag, runtime_libs, [], arch_info, f"v{arch_num}"
 
 
 def list_profiles(profiles_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
@@ -443,7 +590,7 @@ def list_profiles(profiles_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
             accel = data.get("accel", {})
             backend = str(accel.get("backend", "none"))
             if backend == "qnn":
-                target_tag, _, _, _ = _resolve_qnn_soc_fields(accel)
+                target_tag, _, _, _, _ = _resolve_qnn_soc_fields(accel)
             else:
                 target_tag = str(accel.get("target_tag", ""))
             out.append(
@@ -453,6 +600,7 @@ def list_profiles(profiles_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
                     "description": str(prof.get("description", "")),
                     "backend": backend,
                     "target_tag": target_tag,
+                    "default_mode": str(prof.get("default_mode", "all-in-one")),
                     "path": str(p.relative_to(REPO_ROOT)) if p.is_relative_to(REPO_ROOT) else str(p),
                 }
             )
@@ -581,6 +729,107 @@ def sanitize_model_pack_package_name(profile_id: str) -> str:
     if not re.fullmatch(r"io\.bellbird\.pack\.[a-z][a-z0-9_]*", pkg) or len(pkg) > MODEL_PACK_MAX_PACKAGE_LEN:
         raise ValueError(f"Unable to derive valid Companion ModelPack package name from {profile_id!r}: {pkg!r}")
     return pkg
+
+
+def sanitize_release_slug(raw: str) -> str:
+    """Normalize a profile ID or slug into a safe lowercase hyphenated release token."""
+    cleaned = re.sub(r"[^a-z0-9]+", "-", raw.strip().lower()).strip("-")
+    if not cleaned:
+        raise ValueError(f"Invalid empty release slug from {raw!r}")
+    validate_safe_basename(cleaned, label="release slug")
+    return cleaned
+
+
+def sanitize_release_version(version_tag: str) -> str:
+    """Normalize a SemVer version tag for lowercase hyphenated release artifact naming."""
+    cleaned = version_tag.strip().lower()
+    validate_safe_basename(cleaned, label="version tag")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]*", cleaned):
+        raise ValueError(f"Invalid version tag for release naming: {version_tag!r}")
+    return cleaned
+
+
+def discover_runtime_libs(
+    runtime_libs_dir: Path,
+    required_runtime_libs: Sequence[str],
+    optional_arch_runtime_libs: Sequence[str] = (),
+    *,
+    stop_at: Optional[Path] = None,
+) -> RuntimeLibDiscovery:
+    """Safely discover required and optional multi-arch runtime `.so` files in `runtime_libs_dir`.
+
+    Enforces no-follow symlink checks on `runtime_libs_dir` and every candidate `.so` file,
+    validates basenames, and ensures any configured Stub+Skel Hexagon arch pair is complete
+    (rejecting half-pairs such as Stub without Skel).
+    """
+    _assert_no_symlink_in_path(runtime_libs_dir, stop_at=stop_at, label="runtime_libs_dir")
+    _assert_non_symlink_dir(runtime_libs_dir)
+
+    required_list = _check_unique_so_list(required_runtime_libs, label="required_runtime_libs")
+    optional_list = _check_unique_so_list(optional_arch_runtime_libs, label="optional_arch_runtime_libs")
+    overlap = [lib for lib in optional_list if lib in required_list]
+    if overlap:
+        raise ValueError(f"Duplicate library(s) across required and optional runtime libs: {overlap}")
+
+    def _probe(lib_name: str) -> bool:
+        p = runtime_libs_dir / lib_name
+        try:
+            st = os.lstat(p)
+        except FileNotFoundError:
+            return False
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"Refusing symlink runtime library: {p}")
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Expected regular file (not dir/fifo/device): {p}")
+        return True
+
+    required_present: List[str] = []
+    required_missing: List[str] = []
+    for lib in required_list:
+        if _probe(lib):
+            required_present.append(lib)
+        else:
+            required_missing.append(lib)
+
+    optional_present: List[str] = []
+    optional_missing: List[str] = []
+    for lib in optional_list:
+        if _probe(lib):
+            optional_present.append(lib)
+        else:
+            optional_missing.append(lib)
+
+    configured_roles: Dict[int, set[str]] = {}
+    for lib in (*required_list, *optional_list):
+        m = QNN_ARCH_LIB_REGEX.fullmatch(lib)
+        if m:
+            configured_roles.setdefault(int(m.group(1)), set()).add(m.group(2))
+
+    present_roles: Dict[int, set[str]] = {}
+    for lib in (*required_present, *optional_present):
+        m = QNN_ARCH_LIB_REGEX.fullmatch(lib)
+        if m:
+            present_roles.setdefault(int(m.group(1)), set()).add(m.group(2))
+
+    detected_arches: List[str] = []
+    incomplete_pairs: List[str] = []
+    for arch_num in sorted(present_roles):
+        roles = present_roles[arch_num]
+        if roles == {"Stub", "Skel"}:
+            detected_arches.append(f"v{arch_num}")
+        elif configured_roles.get(arch_num) == {"Stub", "Skel"}:
+            missing_role = "Skel" if "Stub" in roles else "Stub"
+            incomplete_pairs.append(f"v{arch_num} (missing libQnnHtpV{arch_num}{missing_role}.so)")
+
+    return RuntimeLibDiscovery(
+        required_present=required_present,
+        required_missing=required_missing,
+        optional_present=optional_present,
+        optional_missing=optional_missing,
+        detected_hexagon_arches=detected_arches,
+        incomplete_arch_pairs=incomplete_pairs,
+        staged_libs=[*required_present, *optional_present],
+    )
 
 
 def _find_android_jar(android_sdk: Optional[Path], preferred_api: int = 35) -> Optional[Path]:
@@ -712,11 +961,13 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
     local_by_prof = local_paths.get("by_profile", {}).get(profile_id, {})
     local_dev = local_cfg.get("device", {})
 
-    mode = str(getattr(args, "mode", None) or "all-in-one").strip().lower()
+    raw_mode = getattr(args, "mode", None)
+    mode = str(raw_mode if raw_mode is not None else prof.get("default_mode", "all-in-one")).strip().lower()
     if mode not in BUILD_MODES:
         raise ValueError(f"Unsupported --mode {mode!r}; expected one of {BUILD_MODES}")
 
     version_tag = args.version or str(prof.get("default_version", "v1.0.0-beta.7"))
+    validate_safe_basename(version_tag, label="version tag")
     build_number = (
         args.build_number
         if args.build_number is not None
@@ -724,6 +975,38 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
     )
     if build_number <= 0:
         raise ValueError(f"--build-number must be >= 1 (got {build_number})")
+
+    # Accel backend & SoC / multi-arch validation (resolved early so Universal Core rules apply to mode & naming)
+    accel_backend = validate_accel_backend_id(str(accel.get("backend", "none")))
+    if accel_backend == "qnn":
+        (
+            target_tag,
+            required_runtime_libs,
+            optional_arch_runtime_libs,
+            qnn_arch_info,
+            normalized_hexagon_arch,
+        ) = _resolve_qnn_soc_fields(accel)
+    else:
+        target_tag = str(accel.get("target_tag", "")).strip()
+        required_runtime_libs = _check_unique_so_list(
+            accel.get("required_runtime_libs", []),
+            label="accel.required_runtime_libs",
+        )
+        optional_arch_runtime_libs = _check_unique_so_list(
+            accel.get("optional_arch_runtime_libs", []),
+            label="accel.optional_arch_runtime_libs",
+        )
+        qnn_arch_info = None
+        normalized_hexagon_arch = str(accel.get("hexagon_arch", "")).strip()
+
+    is_universal_core = (
+        accel_backend == "qnn" and normalized_hexagon_arch == UNIVERSAL_HEXAGON_ARCH
+    )
+    if is_universal_core and mode != "core":
+        raise ValueError(
+            f"Universal Core profile '{profile_id}' (hexagon_arch='universal') only supports --mode core "
+            f"(got --mode '{mode}'). Use a target-specific profile (e.g. 'voxcpm2-npu-v79') for '{mode}' builds."
+        )
 
     ver_clean = version_tag.lstrip("v")
     version_suffix = str(prof.get("version_suffix", profile_id)).strip()
@@ -737,27 +1020,58 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
         bundle_prosody = False
     if bundle_prosody and "director" not in version_suffix.lower():
         version_suffix = f"{version_suffix}-director" if version_suffix else "director"
+
+    release_naming = (
+        bool(args.release_naming)
+        if getattr(args, "release_naming", None) is not None
+        else bool(prof.get("release_naming", False))
+    )
+    raw_release_slug = (
+        getattr(args, "release_slug", None)
+        or str(prof.get("release_slug", "")).strip()
+        or profile_id
+    )
+    release_slug = sanitize_release_slug(raw_release_slug)
+    if bundle_prosody and "director" not in release_slug.split("-"):
+        release_slug = f"{release_slug}-director"
+
     if mode == "core":
         core_suffix = f"{version_suffix}-core" if version_suffix else "core"
         build_name = f"{ver_clean}-{core_suffix}"
-        artifact_name = f"Bellbird-Core-{profile_id}-{version_tag}.apk"
+        if release_naming:
+            ver_rel = sanitize_release_version(version_tag)
+            if is_universal_core:
+                artifact_name = f"bellbird-{ver_rel}-arm64.apk"
+            else:
+                artifact_name = f"bellbird-core-{ver_rel}-{release_slug}-arm64.apk"
+        else:
+            artifact_name = f"Bellbird-Core-{profile_id}-{version_tag}.apk"
         package_name = HOST_PACKAGE_NAME
         default_out_dir = REPO_ROOT / "dist" / "release" / f"{version_tag}-{profile_id}-core"
     elif mode == "model-pack":
         pack_suffix = f"{version_suffix}-pack" if version_suffix else "pack"
         build_name = f"{ver_clean}-{pack_suffix}"
-        artifact_name = f"Bellbird-ModelPack-{profile_id}-{version_tag}.apk"
+        if release_naming:
+            ver_rel = sanitize_release_version(version_tag)
+            artifact_name = f"bellbird-model-{ver_rel}-{release_slug}-arm64.apk"
+        else:
+            artifact_name = f"Bellbird-ModelPack-{profile_id}-{version_tag}.apk"
         package_name = sanitize_model_pack_package_name(profile_id)
         default_out_dir = REPO_ROOT / "dist" / "release" / f"{version_tag}-{profile_id}-model-pack"
     else:
         build_name = f"{ver_clean}-{version_suffix}" if version_suffix else ver_clean
-        artifact_stem = str(prof.get("artifact_stem", profile_id)).strip()
-        if bundle_prosody and "director" not in artifact_stem.lower():
-            artifact_stem = f"{artifact_stem}-Director"
-        artifact_name = f"Bellbird-{version_tag}-{artifact_stem}-arm64.apk"
+        if release_naming:
+            ver_rel = sanitize_release_version(version_tag)
+            artifact_name = f"bellbird-{ver_rel}-{release_slug}-arm64.apk"
+        else:
+            artifact_stem = str(prof.get("artifact_stem", profile_id)).strip()
+            if bundle_prosody and "director" not in artifact_stem.lower():
+                artifact_stem = f"{artifact_stem}-Director"
+            artifact_name = f"Bellbird-{version_tag}-{artifact_stem}-arm64.apk"
         package_name = HOST_PACKAGE_NAME
         default_out_dir = REPO_ROOT / "dist" / "release" / f"{version_tag}-{profile_id}"
 
+    validate_safe_basename(artifact_name, label="artifact name")
     out_dir = _resolve_path(args.out_dir) if args.out_dir else default_out_dir
     assert out_dir is not None
     out_apk = out_dir / artifact_name
@@ -797,8 +1111,7 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
         else bool(model.get("quantize_embed_q8", False))
     )
 
-    # Accel backend & paths
-    accel_backend = validate_accel_backend_id(str(accel.get("backend", "none")))
+    # Accel graph paths & subgraphs
     raw_graph_dirs: List[str]
     if args.graph_dir:
         raw_graph_dirs = list(args.graph_dir)
@@ -811,17 +1124,6 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
         _assert_no_symlink_in_path(gd, stop_at=REPO_ROOT, label="graph_dir")
 
     subgraphs = [validate_safe_basename(str(sg), label="subgraph id") for sg in accel.get("subgraphs", [])]
-    if accel_backend == "qnn":
-        target_tag, required_runtime_libs, qnn_arch_info, normalized_hexagon_arch = (
-            _resolve_qnn_soc_fields(accel)
-        )
-    else:
-        target_tag = str(accel.get("target_tag", "")).strip()
-        required_runtime_libs = [
-            validate_so_basename(str(lib)) for lib in accel.get("required_runtime_libs", [])
-        ]
-        qnn_arch_info = None
-        normalized_hexagon_arch = str(accel.get("hexagon_arch", "")).strip()
 
     if slim_npu:
         if accel_backend == "none":
@@ -924,6 +1226,8 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
         build_name=build_name,
         build_number=build_number,
         artifact_name=artifact_name,
+        release_naming=release_naming,
+        release_slug=release_slug,
         out_dir=out_dir,
         out_apk=out_apk,
         voice_backend=str(native.get("voice_backend", "kleidiai-backend")),
@@ -937,10 +1241,12 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
         accel_backend=accel_backend,
         target_tag=target_tag,
         hexagon_arch=normalized_hexagon_arch,
+        is_universal_core=is_universal_core,
         graph_dirs=graph_dirs,
         subgraphs=subgraphs,
         runtime_libs_dir=runtime_libs_dir,
         required_runtime_libs=required_runtime_libs,
+        optional_arch_runtime_libs=optional_arch_runtime_libs,
         plugin_mode=str(accel.get("plugin_mode", "auto")),
         prebuilt_plugin_so=prebuilt_plugin_so,
         ort_aar_version=str(accel.get("ort_aar_version", "1.29.0")),
@@ -1397,29 +1703,93 @@ def run_doctor(plan: ResolvedPlan) -> Tuple[bool, List[CheckItem], Optional[Qtts
                     "ModelPack mode (runtime .so bundled in Core APK)",
                 )
             )
-        elif plan.runtime_libs_dir and plan.runtime_libs_dir.is_dir():
-            missing_libs = [
-                lib for lib in plan.required_runtime_libs if not (plan.runtime_libs_dir / lib).is_file()
-            ]
-            if missing_libs:
+        elif plan.runtime_libs_dir and (plan.runtime_libs_dir.exists() or plan.runtime_libs_dir.is_symlink()):
+            try:
+                disc = discover_runtime_libs(
+                    plan.runtime_libs_dir,
+                    plan.required_runtime_libs,
+                    plan.optional_arch_runtime_libs,
+                    stop_at=REPO_ROOT,
+                )
+            except Exception as exc:
                 checks.append(
                     CheckItem(
                         "accel_runtime_libs",
                         "fail",
-                        f"Missing runtime libs in {plan.runtime_libs_dir}: {missing_libs}",
-                        {"dir": str(plan.runtime_libs_dir), "missing": missing_libs},
-                        fix=f"Place {missing_libs} into `{plan.runtime_libs_dir}` or pass `--runtime-libs-dir`.",
+                        f"Unsafe runtime libs directory {plan.runtime_libs_dir}: {exc}",
+                        {"dir": str(plan.runtime_libs_dir)},
+                        fix="Ensure runtime_libs_dir and all .so files are direct regular files (no symlinks).",
                     )
                 )
             else:
-                checks.append(
-                    CheckItem(
-                        "accel_runtime_libs",
-                        "ok",
-                        f"All {len(plan.required_runtime_libs)} QNN/ORT runtime libs present",
-                        {"dir": str(plan.runtime_libs_dir), "libs": plan.required_runtime_libs},
+                if disc.required_missing:
+                    checks.append(
+                        CheckItem(
+                            "accel_runtime_libs",
+                            "fail",
+                            f"Missing runtime libs in {plan.runtime_libs_dir}: {disc.required_missing}",
+                            {"dir": str(plan.runtime_libs_dir), "missing": disc.required_missing},
+                            fix=f"Place {disc.required_missing} into `{plan.runtime_libs_dir}` or pass `--runtime-libs-dir`.",
+                        )
                     )
-                )
+                elif disc.incomplete_arch_pairs:
+                    checks.append(
+                        CheckItem(
+                            "accel_runtime_libs",
+                            "fail",
+                            f"Incomplete Hexagon Stub/Skel pair(s) in {plan.runtime_libs_dir}: {disc.incomplete_arch_pairs}",
+                            {
+                                "dir": str(plan.runtime_libs_dir),
+                                "incomplete_arch_pairs": disc.incomplete_arch_pairs,
+                            },
+                            fix="Provide both libQnnHtpV<N>Stub.so and libQnnHtpV<N>Skel.so for every bundled Hexagon arch.",
+                        )
+                    )
+                elif plan.optional_arch_runtime_libs and not disc.detected_hexagon_arches:
+                    checks.append(
+                        CheckItem(
+                            "accel_runtime_libs",
+                            "fail",
+                            f"No Hexagon Stub/Skel arch pair found in {plan.runtime_libs_dir}",
+                            {
+                                "dir": str(plan.runtime_libs_dir),
+                                "required_libs": disc.required_present,
+                                "optional_libs_absent": disc.optional_missing,
+                            },
+                            fix=(
+                                f"Place at least one Hexagon Stub+Skel pair (e.g. libQnnHtpV79Stub.so + "
+                                f"libQnnHtpV79Skel.so) into `{plan.runtime_libs_dir}` or pass `--runtime-libs-dir`."
+                            ),
+                        )
+                    )
+                elif plan.optional_arch_runtime_libs:
+                    checks.append(
+                        CheckItem(
+                            "accel_runtime_libs",
+                            "ok",
+                            (
+                                f"Universal QNN runtime ready: {len(disc.required_present)} common + "
+                                f"{len(disc.optional_present)} arch libs ({', '.join(disc.detected_hexagon_arches)})"
+                            ),
+                            {
+                                "dir": str(plan.runtime_libs_dir),
+                                "required_libs": disc.required_present,
+                                "optional_libs_present": disc.optional_present,
+                                "optional_libs_absent": disc.optional_missing,
+                                "detected_hexagon_arches": disc.detected_hexagon_arches,
+                                "libs": disc.staged_libs,
+                            },
+                        )
+                    )
+                else:
+                    checks.append(
+                        CheckItem(
+                            "accel_runtime_libs",
+                            "ok",
+                            f"All {len(disc.required_present)} QNN/ORT runtime libs present",
+                            {"dir": str(plan.runtime_libs_dir), "libs": disc.staged_libs},
+                        )
+                    )
         else:
             checks.append(
                 CheckItem(
@@ -1656,22 +2026,42 @@ def stage_jni_libraries(
     runtime_libs_dir: Path,
     required_runtime_libs: Sequence[str],
     *,
+    optional_arch_runtime_libs: Sequence[str] = (),
     stop_at: Optional[Path] = None,
 ) -> List[Path]:
     """Exclusively stage accelerator plugin and runtime `.so` files into `jnilibs_dir`.
 
-    Validates all basenames, rejects symlinks on source/destination paths and ancestor dirs, uses
-    atomic `O_CREAT | O_EXCL | O_NOFOLLOW`, and rolls back ONLY files exclusively created by this
-    call if any later file fails (never modifying or deleting pre-existing files or symlinks).
+    Validates all basenames, rejects symlinks on source/destination paths and ancestor dirs,
+    resolves present `optional_arch_runtime_libs` (enforcing Stub+Skel pair completeness),
+    uses atomic `O_CREAT | O_EXCL | O_NOFOLLOW`, and rolls back ONLY files exclusively created
+    by this call if any later file fails (never modifying or deleting pre-existing files or symlinks).
     """
     _assert_no_symlink_in_path(jnilibs_dir, stop_at=stop_at, label="jniLibs directory")
     validate_so_basename(plugin_so.name)
     _assert_direct_regular_file(plugin_so)
-    _assert_non_symlink_dir(runtime_libs_dir)
+
+    disc = discover_runtime_libs(
+        runtime_libs_dir,
+        required_runtime_libs,
+        optional_arch_runtime_libs,
+        stop_at=stop_at,
+    )
+    if disc.required_missing:
+        raise FileNotFoundError(
+            f"Missing required runtime library(s) in {runtime_libs_dir}: {disc.required_missing}"
+        )
+    if disc.incomplete_arch_pairs:
+        raise ValueError(
+            f"Incomplete Hexagon Stub/Skel pair(s) in {runtime_libs_dir}: {disc.incomplete_arch_pairs}"
+        )
+    if optional_arch_runtime_libs and not disc.detected_hexagon_arches:
+        raise FileNotFoundError(
+            f"No complete Hexagon Stub/Skel arch pair found in {runtime_libs_dir}"
+        )
 
     validated_libs: List[Tuple[str, Path]] = []
     seen_names: set[str] = {plugin_so.name}
-    for lib_name in required_runtime_libs:
+    for lib_name in disc.staged_libs:
         validate_so_basename(lib_name)
         if lib_name in seen_names:
             raise ValueError(f"Duplicate JNI library basename: {lib_name!r}")
@@ -1718,6 +2108,8 @@ def audit_core_apk_zip(
         if (
             low.endswith(".qtts")
             or low.endswith(".qtts.bin")
+            or low.endswith(".ctx.onnx")
+            or (".ctx_" in low and low.endswith(".bin"))
             or low.startswith("assets/accel/")
             or low.startswith("assets/htp/")
             or low.startswith("assets/voices/")
@@ -2261,6 +2653,8 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
             )
 
         prosody_bundled_fp: Optional[str] = None
+        effective_runtime_libs: List[str] = []
+        bundled_hexagon_arches: List[str] = []
         key_props = REPO_ROOT / "app" / "android" / "key.properties"
 
         if is_model_pack:
@@ -2345,12 +2739,21 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
                     for item in _iter_direct_regular_files(bundle_stage_dir):
                         _link_or_copy(item, accel_dst / item.name)
 
+                disc = discover_runtime_libs(
+                    plan.runtime_libs_dir,
+                    plan.required_runtime_libs,
+                    plan.optional_arch_runtime_libs,
+                    stop_at=REPO_ROOT,
+                )
+                effective_runtime_libs = disc.staged_libs
+                bundled_hexagon_arches = disc.detected_hexagon_arches
                 staged_files.extend(
                     stage_jni_libraries(
                         jnilibs_dir=jnilibs_dir,
                         plugin_so=plugin_so,
                         runtime_libs_dir=plan.runtime_libs_dir,
                         required_runtime_libs=plan.required_runtime_libs,
+                        optional_arch_runtime_libs=plan.optional_arch_runtime_libs,
                         stop_at=REPO_ROOT,
                     )
                 )
@@ -2387,7 +2790,7 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
                 audit_core_apk_zip(
                     plan.out_apk,
                     accel_backend=plan.accel_backend,
-                    required_runtime_libs=plan.required_runtime_libs,
+                    required_runtime_libs=effective_runtime_libs,
                 )
             actual_cert_sha, declared_perms = _verify_apk_release_gates(
                 apk_path=plan.out_apk,
@@ -2447,6 +2850,8 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
             "version_tag": plan.version_tag,
             "version_name": plan.build_name,
             "version_code": plan.build_number,
+            "release_naming": plan.release_naming,
+            "is_universal_core": plan.is_universal_core,
             "apk_path": str(plan.out_apk),
             "apk_size_bytes": apk_size,
             "apk_sha256": apk_sha256,
@@ -2454,6 +2859,8 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
             "permissions": declared_perms,
             "accel_backend": plan.accel_backend,
             "target_tag": plan.target_tag,
+            "bundled_runtime_libs": effective_runtime_libs,
+            "bundled_hexagon_arches": bundled_hexagon_arches,
             "subgraphs": [] if is_core else plan.subgraphs,
             "model_qtts": None if is_core else (str(plan.model_qtts) if plan.model_qtts else None),
             "model_fp": qtts_info.model_fp if qtts_info else None,
@@ -2488,6 +2895,9 @@ def plan_to_dict(plan: ResolvedPlan) -> Dict[str, Any]:
         "version_tag": plan.version_tag,
         "version_name": plan.build_name,
         "version_code": plan.build_number,
+        "artifact_name": plan.artifact_name,
+        "release_naming": plan.release_naming,
+        "release_slug": plan.release_slug,
         "out_apk": str(plan.out_apk),
         "voice_backend": plan.voice_backend,
         "model_qtts": None if plan.mode == "core" else (str(plan.model_qtts) if plan.model_qtts else None),
@@ -2499,9 +2909,12 @@ def plan_to_dict(plan: ResolvedPlan) -> Dict[str, Any]:
         "accel_backend": plan.accel_backend,
         "target_tag": plan.target_tag,
         "hexagon_arch": plan.hexagon_arch,
+        "is_universal_core": plan.is_universal_core,
         "graph_dirs": [] if plan.mode == "core" else [str(d) for d in plan.graph_dirs],
         "subgraphs": [] if plan.mode == "core" else plan.subgraphs,
         "runtime_libs_dir": None if plan.mode == "model-pack" else (str(plan.runtime_libs_dir) if plan.runtime_libs_dir else None),
+        "required_runtime_libs": [] if plan.mode == "model-pack" else plan.required_runtime_libs,
+        "optional_arch_runtime_libs": [] if plan.mode == "model-pack" else plan.optional_arch_runtime_libs,
         "plugin_mode": plan.plugin_mode,
         "max_ir_version": plan.max_ir_version,
         "auto_cap_ir": plan.auto_cap_ir,
@@ -2528,8 +2941,26 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument(
         "--mode",
         choices=list(BUILD_MODES),
-        default="all-in-one",
-        help="Packaging mode: all-in-one (default), core (~20-36 MB app + accel .so only), or model-pack (zero-code companion data APK).",
+        default=None,
+        help="Packaging mode: all-in-one (default for chip profiles), core (default for universal core), or model-pack (zero-code companion data APK).",
+    )
+    p.add_argument(
+        "--release-naming",
+        dest="release_naming",
+        action="store_true",
+        default=None,
+        help="Use standardized lowercase hyphenated release artifact naming (bellbird-<ver>-arm64.apk / bellbird-model-<ver>-<slug>-arm64.apk).",
+    )
+    p.add_argument(
+        "--no-release-naming",
+        dest="release_naming",
+        action="store_false",
+        help="Use legacy PascalCase artifact naming even if the profile enables release_naming=true.",
+    )
+    p.add_argument(
+        "--release-slug",
+        default=None,
+        help="Override lowercase hyphenated slug used with --release-naming (e.g. sd8elite, v79).",
     )
     p.add_argument("--config", "-c", default=None, help="Explicit path to a profile TOML file.")
     p.add_argument("--local-config", default=None, help="Override path to local TOML (default: build/local.toml).")
@@ -2615,7 +3046,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print("Available Bellbird APK build profiles:")
             for item in profs:
                 tag = f" [{item.get('target_tag') or item.get('backend')}]"
-                print(f"  - {item['id']:18s}{tag:14s}  {item['name']}")
+                print(f"  - {item['id']:24s}{tag:16s}  {item['name']}")
                 if item.get("description"):
                     print(f"    {item['description']}")
         return 0
@@ -2633,7 +3064,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else:
             print(f"Bellbird APK Plan: {plan.profile_name} ({plan.profile_id})")
             for k, v in payload.items():
-                print(f"  {k:22s}: {v}")
+                print(f"  {k:26s}: {v}")
         return 0
 
     ok, checks, qtts_info = run_doctor(plan)

@@ -905,12 +905,15 @@ def test_all_five_real_profiles_resolve_from_templates_and_soc_registry():
     assert "_voxcpm2_qnn_full" not in ids
     assert set(ids) == {
         "shell",
+        "voxcpm2-core-universal",
         "voxcpm2-npu-v69",
         "voxcpm2-npu-v75",
         "voxcpm2-npu-v79",
         "voxcpm2-npu-v81",
     }
     by_id = {p["id"]: p for p in profs}
+    assert by_id["voxcpm2-core-universal"]["target_tag"] == "qnn:universal"
+    assert by_id["voxcpm2-core-universal"]["default_mode"] == "core"
     assert by_id["voxcpm2-npu-v69"]["target_tag"] == "qnn:v69"
     assert by_id["voxcpm2-npu-v75"]["target_tag"] == "qnn:v75"
     assert by_id["voxcpm2-npu-v79"]["target_tag"] == "qnn:v79"
@@ -1365,3 +1368,504 @@ backend = "none"
         MOD.resolve_plan(MOD.parse_args(["--profile", "demo", "--no-local-config"]))
     with pytest.raises(ValueError, match="symlink"):
         MOD.resolve_plan(MOD.parse_args(["--config", "ext_child.toml", "--no-local-config"]))
+
+
+def test_universal_core_profile_multi_arch_discovery_staging_and_doctor(tmp_path: Path):
+    # 1. Built-in voxcpm2-core-universal profile resolves cleanly in default core mode
+    plan = MOD.resolve_plan(
+        MOD.parse_args(["--profile", "voxcpm2-core-universal", "--no-local-config"])
+    )
+    assert plan.profile_id == "voxcpm2-core-universal"
+    assert plan.mode == "core"
+    assert plan.is_universal_core is True
+    assert plan.package_name == "io.bellbird.tts"
+    assert plan.accel_backend == "qnn"
+    assert plan.hexagon_arch == "universal"
+    assert plan.target_tag == "qnn:universal"
+    assert plan.release_naming is True
+    assert plan.artifact_name == "bellbird-v0.2.0-arm64.apk"
+    assert plan.required_runtime_libs == [
+        "libonnxruntime.so",
+        "libQnnHtp.so",
+        "libQnnSystem.so",
+    ]
+    assert plan.optional_arch_runtime_libs == [
+        "libQnnHtpV69Stub.so",
+        "libQnnHtpV69Skel.so",
+        "libQnnHtpV73Stub.so",
+        "libQnnHtpV73Skel.so",
+        "libQnnHtpV75Stub.so",
+        "libQnnHtpV75Skel.so",
+        "libQnnHtpV79Stub.so",
+        "libQnnHtpV79Skel.so",
+        "libQnnHtpV81Stub.so",
+        "libQnnHtpV81Skel.so",
+    ]
+    assert plan.require_16kb_align is True
+    assert plan.require_release_keystore is True
+    assert set(MOD.DEFAULT_FORBID_PERMISSIONS) <= set(plan.forbid_permissions)
+
+    # Reject non-core modes on Universal Core profile
+    for bad_mode in ("all-in-one", "model-pack"):
+        with pytest.raises(ValueError, match="only supports --mode core"):
+            MOD.resolve_plan(
+                MOD.parse_args(
+                    ["--profile", "voxcpm2-core-universal", "--mode", bad_mode, "--no-local-config"]
+                )
+            )
+
+    # 2. Multi-arch discovery & atomic staging with full 5-arch set + untrusted stray .so ignored
+    rt_full = tmp_path / "rt_full"
+    rt_full.mkdir()
+    for lib in plan.required_runtime_libs + plan.optional_arch_runtime_libs:
+        (rt_full / lib).write_bytes(f"ELF_{lib}".encode("utf-8"))
+    (rt_full / "libUntrustedExtra.so").write_bytes(b"SHOULD_NEVER_STAGE")
+
+    plugin_so = tmp_path / "libvoice_plugin_qnn.so"
+    plugin_so.write_bytes(b"PLUGIN_V3")
+
+    jni_full = tmp_path / "jni_full" / "arm64-v8a"
+    owned_full = MOD.stage_jni_libraries(
+        jnilibs_dir=jni_full,
+        plugin_so=plugin_so,
+        runtime_libs_dir=rt_full,
+        required_runtime_libs=plan.required_runtime_libs,
+        optional_arch_runtime_libs=plan.optional_arch_runtime_libs,
+        stop_at=tmp_path,
+    )
+    staged_names = {p.name for p in owned_full}
+    assert staged_names == {
+        "libvoice_plugin_qnn.so",
+        *plan.required_runtime_libs,
+        *plan.optional_arch_runtime_libs,
+    }
+    assert not (jni_full / "libUntrustedExtra.so").exists()
+
+    # 3. Partial arch subset (e.g. v75 + v79 only) passes doctor and stages only present pairs
+    rt_partial = tmp_path / "rt_partial"
+    rt_partial.mkdir()
+    partial_arch_libs = [
+        "libQnnHtpV75Stub.so",
+        "libQnnHtpV75Skel.so",
+        "libQnnHtpV79Stub.so",
+        "libQnnHtpV79Skel.so",
+    ]
+    for lib in plan.required_runtime_libs + partial_arch_libs:
+        (rt_partial / lib).write_bytes(b"ELF")
+
+    plan_partial = MOD.resolve_plan(
+        MOD.parse_args(
+            [
+                "--profile",
+                "voxcpm2-core-universal",
+                "--no-local-config",
+                "--runtime-libs-dir",
+                str(rt_partial),
+            ]
+        )
+    )
+    _, checks_partial, _ = MOD.run_doctor(plan_partial)
+    rt_chk = next(c for c in checks_partial if c.id == "accel_runtime_libs")
+    assert rt_chk.status == "ok"
+    assert rt_chk.detail["detected_hexagon_arches"] == ["v75", "v79"]
+    assert rt_chk.detail["optional_libs_present"] == partial_arch_libs
+    assert "libQnnHtpV69Stub.so" in rt_chk.detail["optional_libs_absent"]
+
+    jni_partial = tmp_path / "jni_partial" / "arm64-v8a"
+    owned_partial = MOD.stage_jni_libraries(
+        jnilibs_dir=jni_partial,
+        plugin_so=plugin_so,
+        runtime_libs_dir=rt_partial,
+        required_runtime_libs=plan_partial.required_runtime_libs,
+        optional_arch_runtime_libs=plan_partial.optional_arch_runtime_libs,
+        stop_at=tmp_path,
+    )
+    assert {p.name for p in owned_partial} == {
+        "libvoice_plugin_qnn.so",
+        *plan_partial.required_runtime_libs,
+        *partial_arch_libs,
+    }
+
+    # 4. Zero arch pairs present (common libs only) MUST fail doctor & staging
+    rt_common_only = tmp_path / "rt_common_only"
+    rt_common_only.mkdir()
+    for lib in plan.required_runtime_libs:
+        (rt_common_only / lib).write_bytes(b"ELF")
+    plan_common_only = MOD.resolve_plan(
+        MOD.parse_args(
+            [
+                "--profile",
+                "voxcpm2-core-universal",
+                "--no-local-config",
+                "--runtime-libs-dir",
+                str(rt_common_only),
+            ]
+        )
+    )
+    _, checks_common, _ = MOD.run_doctor(plan_common_only)
+    assert next(c for c in checks_common if c.id == "accel_runtime_libs").status == "fail"
+    with pytest.raises(FileNotFoundError, match="No complete Hexagon Stub/Skel arch pair"):
+        MOD.stage_jni_libraries(
+            jnilibs_dir=tmp_path / "jni_zero" / "arm64-v8a",
+            plugin_so=plugin_so,
+            runtime_libs_dir=rt_common_only,
+            required_runtime_libs=plan.required_runtime_libs,
+            optional_arch_runtime_libs=plan.optional_arch_runtime_libs,
+            stop_at=tmp_path,
+        )
+
+    # 5. Half-pair (Stub without Skel) MUST fail doctor & staging
+    rt_half = tmp_path / "rt_half"
+    rt_half.mkdir()
+    for lib in plan.required_runtime_libs + ["libQnnHtpV79Stub.so"]:
+        (rt_half / lib).write_bytes(b"ELF")
+    plan_half = MOD.resolve_plan(
+        MOD.parse_args(
+            [
+                "--profile",
+                "voxcpm2-core-universal",
+                "--no-local-config",
+                "--runtime-libs-dir",
+                str(rt_half),
+            ]
+        )
+    )
+    _, checks_half, _ = MOD.run_doctor(plan_half)
+    half_chk = next(c for c in checks_half if c.id == "accel_runtime_libs")
+    assert half_chk.status == "fail"
+    assert "Incomplete Hexagon Stub/Skel" in half_chk.summary
+    with pytest.raises(ValueError, match="Incomplete Hexagon Stub/Skel"):
+        MOD.stage_jni_libraries(
+            jnilibs_dir=tmp_path / "jni_half" / "arm64-v8a",
+            plugin_so=plugin_so,
+            runtime_libs_dir=rt_half,
+            required_runtime_libs=plan.required_runtime_libs,
+            optional_arch_runtime_libs=plan.optional_arch_runtime_libs,
+            stop_at=tmp_path,
+        )
+
+    # 6. Symlink on optional arch .so MUST fail doctor & staging
+    rt_sym = tmp_path / "rt_sym"
+    rt_sym.mkdir()
+    for lib in plan.required_runtime_libs + ["libQnnHtpV79Skel.so"]:
+        (rt_sym / lib).write_bytes(b"ELF")
+    real_stub = tmp_path / "real_v79_stub.so"
+    real_stub.write_bytes(b"REAL")
+    (rt_sym / "libQnnHtpV79Stub.so").symlink_to(real_stub)
+
+    plan_sym = MOD.resolve_plan(
+        MOD.parse_args(
+            [
+                "--profile",
+                "voxcpm2-core-universal",
+                "--no-local-config",
+                "--runtime-libs-dir",
+                str(rt_sym),
+            ]
+        )
+    )
+    _, checks_sym, _ = MOD.run_doctor(plan_sym)
+    sym_chk = next(c for c in checks_sym if c.id == "accel_runtime_libs")
+    assert sym_chk.status == "fail"
+    assert "symlink" in sym_chk.summary.lower()
+    with pytest.raises(ValueError, match="Refusing symlink runtime library"):
+        MOD.stage_jni_libraries(
+            jnilibs_dir=tmp_path / "jni_sym" / "arm64-v8a",
+            plugin_so=plugin_so,
+            runtime_libs_dir=rt_sym,
+            required_runtime_libs=plan.required_runtime_libs,
+            optional_arch_runtime_libs=plan.optional_arch_runtime_libs,
+            stop_at=tmp_path,
+        )
+
+    # 7. Pre-existing destination file for an optional arch lib triggers atomic rollback
+    jni_clash = tmp_path / "jni_clash" / "arm64-v8a"
+    jni_clash.mkdir(parents=True)
+    preexisting_arch = jni_clash / "libQnnHtpV79Skel.so"
+    preexisting_arch.write_bytes(b"KEEP_EXISTING")
+    with pytest.raises(FileExistsError):
+        MOD.stage_jni_libraries(
+            jnilibs_dir=jni_clash,
+            plugin_so=plugin_so,
+            runtime_libs_dir=rt_partial,
+            required_runtime_libs=plan.required_runtime_libs,
+            optional_arch_runtime_libs=plan.optional_arch_runtime_libs,
+            stop_at=tmp_path,
+        )
+    assert preexisting_arch.read_bytes() == b"KEEP_EXISTING"
+    assert not (jni_clash / "libvoice_plugin_qnn.so").exists()
+    assert not (jni_clash / "libQnnHtpV75Stub.so").exists()
+
+    # 8. Custom universal TOML auto-derivation and invariant rejections
+    auto_uni = tmp_path / "auto_uni.toml"
+    auto_uni.write_text(
+        """
+schema_version = 1
+[profile]
+id = "auto-uni"
+default_mode = "core"
+[accel]
+backend = "qnn"
+hexagon_arch = "universal"
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    plan_auto = MOD.resolve_plan(MOD.parse_args(["--config", str(auto_uni), "--no-local-config"]))
+    assert plan_auto.required_runtime_libs == list(MOD.COMMON_QNN_RUNTIME_LIBS)
+    assert len(plan_auto.optional_arch_runtime_libs) >= 10
+    assert "libQnnHtpV79Stub.so" in plan_auto.optional_arch_runtime_libs
+
+    bad_unreg = tmp_path / "bad_unreg_uni.toml"
+    bad_unreg.write_text(
+        """
+schema_version = 1
+[profile]
+id = "bad-unreg-uni"
+default_mode = "core"
+[accel]
+backend = "qnn"
+hexagon_arch = "universal"
+optional_arch_runtime_libs = ["libQnnHtpV99Stub.so", "libQnnHtpV99Skel.so"]
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="unregistered Hexagon arch"):
+        MOD.resolve_plan(MOD.parse_args(["--config", str(bad_unreg), "--no-local-config"]))
+
+    bad_unpaired = tmp_path / "bad_unpaired_uni.toml"
+    bad_unpaired.write_text(
+        """
+schema_version = 1
+[profile]
+id = "bad-unpaired-uni"
+default_mode = "core"
+[accel]
+backend = "qnn"
+hexagon_arch = "universal"
+optional_arch_runtime_libs = ["libQnnHtpV79Stub.so"]
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="complete Stub\\+Skel pairs"):
+        MOD.resolve_plan(MOD.parse_args(["--config", str(bad_unpaired), "--no-local-config"]))
+
+    bad_empty_opt = tmp_path / "bad_empty_opt.toml"
+    bad_empty_opt.write_text(
+        """
+schema_version = 1
+[profile]
+id = "bad-empty-opt"
+default_mode = "core"
+[accel]
+backend = "qnn"
+hexagon_arch = "universal"
+optional_arch_runtime_libs = []
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="requires at least one registered Hexagon Stub\\+Skel"):
+        MOD.resolve_plan(MOD.parse_args(["--config", str(bad_empty_opt), "--no-local-config"]))
+
+    bad_single_opt = tmp_path / "bad_single_opt.toml"
+    bad_single_opt.write_text(
+        """
+schema_version = 1
+[profile]
+id = "bad-single-opt"
+[accel]
+backend = "qnn"
+hexagon_arch = "v79"
+optional_arch_runtime_libs = ["libQnnHtpV75Stub.so", "libQnnHtpV75Skel.so"]
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="only supported with hexagon_arch='universal'"):
+        MOD.resolve_plan(MOD.parse_args(["--config", str(bad_single_opt), "--no-local-config"]))
+
+
+def test_release_naming_and_universal_core_zip_audit(tmp_path: Path):
+    # 1. Universal Core default lowercase hyphenated naming & legacy opt-out
+    p_uni = MOD.resolve_plan(
+        MOD.parse_args(
+            ["--profile", "voxcpm2-core-universal", "--version", "v0.2.0-beta.1", "--no-local-config"]
+        )
+    )
+    assert p_uni.artifact_name == "bellbird-v0.2.0-beta.1-arm64.apk"
+    assert p_uni.release_naming is True
+
+    p_uni_legacy = MOD.resolve_plan(
+        MOD.parse_args(
+            [
+                "--profile",
+                "voxcpm2-core-universal",
+                "--version",
+                "v0.2.0",
+                "--no-release-naming",
+                "--no-local-config",
+            ]
+        )
+    )
+    assert p_uni_legacy.artifact_name == "Bellbird-Core-voxcpm2-core-universal-v0.2.0.apk"
+    assert p_uni_legacy.release_naming is False
+
+    # 2. ModelPack release naming (default slug from profile_id, custom --release-slug, and --bundle-prosody)
+    p_pack_rel = MOD.resolve_plan(
+        MOD.parse_args(
+            [
+                "--profile",
+                "voxcpm2-npu-v79",
+                "--mode",
+                "model-pack",
+                "--release-naming",
+                "--version",
+                "v0.2.0",
+                "--no-local-config",
+            ]
+        )
+    )
+    assert p_pack_rel.artifact_name == "bellbird-model-v0.2.0-voxcpm2-npu-v79-arm64.apk"
+
+    p_pack_slug = MOD.resolve_plan(
+        MOD.parse_args(
+            [
+                "--profile",
+                "voxcpm2-npu-v75",
+                "--mode",
+                "model-pack",
+                "--release-naming",
+                "--release-slug",
+                "v75",
+                "--version",
+                "v0.2.0",
+                "--no-local-config",
+            ]
+        )
+    )
+    assert p_pack_slug.artifact_name == "bellbird-model-v0.2.0-v75-arm64.apk"
+
+    p_pack_dir = MOD.resolve_plan(
+        MOD.parse_args(
+            [
+                "--profile",
+                "voxcpm2-npu-v79",
+                "--mode",
+                "model-pack",
+                "--release-naming",
+                "--bundle-prosody",
+                "--version",
+                "v0.2.0",
+                "--no-local-config",
+            ]
+        )
+    )
+    assert p_pack_dir.artifact_name == "bellbird-model-v0.2.0-voxcpm2-npu-v79-director-arm64.apk"
+
+    # 3. Single-chip Core & All-in-One with --release-naming
+    p_core_rel = MOD.resolve_plan(
+        MOD.parse_args(
+            [
+                "--profile",
+                "voxcpm2-npu-v79",
+                "--mode",
+                "core",
+                "--release-naming",
+                "--version",
+                "v0.2.0",
+                "--no-local-config",
+            ]
+        )
+    )
+    assert p_core_rel.artifact_name == "bellbird-core-v0.2.0-voxcpm2-npu-v79-arm64.apk"
+
+    p_aio_rel = MOD.resolve_plan(
+        MOD.parse_args(
+            [
+                "--profile",
+                "voxcpm2-npu-v79",
+                "--release-naming",
+                "--release-slug",
+                "sd8elite",
+                "--version",
+                "v0.1.0-beta.1",
+                "--no-local-config",
+            ]
+        )
+    )
+    assert p_aio_rel.artifact_name == "bellbird-v0.1.0-beta.1-sd8elite-arm64.apk"
+
+    # 4. Path traversal in --version MUST be rejected
+    with pytest.raises(ValueError, match="Invalid version tag"):
+        MOD.resolve_plan(
+            MOD.parse_args(
+                ["--profile", "voxcpm2-core-universal", "--version", "../evil", "--no-local-config"]
+            )
+        )
+
+    # 5. Universal Core ZIP audit verifies multi-arch libs and blocks stray .ctx.onnx / .ctx_*.bin
+    def _make_zip(path: Path, entries: list[str]) -> Path:
+        with zipfile.ZipFile(path, "w") as zf:
+            for e in entries:
+                zf.writestr(e, b"stub")
+        return path
+
+    expected_uni_libs = [
+        "libonnxruntime.so",
+        "libQnnHtp.so",
+        "libQnnSystem.so",
+        "libQnnHtpV75Stub.so",
+        "libQnnHtpV75Skel.so",
+        "libQnnHtpV79Stub.so",
+        "libQnnHtpV79Skel.so",
+    ]
+    good_uni_apk = _make_zip(
+        tmp_path / "good_uni.apk",
+        [
+            "AndroidManifest.xml",
+            "lib/arm64-v8a/libvoice_engine.so",
+            "lib/arm64-v8a/libvoice_jni.so",
+            "lib/arm64-v8a/libvoice_plugin_qnn.so",
+            *(f"lib/arm64-v8a/{lib}" for lib in expected_uni_libs),
+        ],
+    )
+    MOD.audit_core_apk_zip(
+        good_uni_apk,
+        accel_backend="qnn",
+        required_runtime_libs=expected_uni_libs,
+    )
+
+    missing_skel_apk = _make_zip(
+        tmp_path / "missing_skel.apk",
+        [
+            "AndroidManifest.xml",
+            "lib/arm64-v8a/libvoice_plugin_qnn.so",
+            *(f"lib/arm64-v8a/{lib}" for lib in expected_uni_libs[:-1]),
+        ],
+    )
+    with pytest.raises(RuntimeError, match="missing expected accelerator libraries"):
+        MOD.audit_core_apk_zip(
+            missing_skel_apk,
+            accel_backend="qnn",
+            required_runtime_libs=expected_uni_libs,
+        )
+
+    for stray_graph in ("assets/voxcpm2.locdit.b1.ctx.onnx", "assets/voxcpm2.base_lm.p0.ctx_qnn.bin"):
+        bad_graph_apk = _make_zip(
+            tmp_path / f"bad_{stray_graph.replace('/', '_')}.apk",
+            [
+                "AndroidManifest.xml",
+                "lib/arm64-v8a/libvoice_plugin_qnn.so",
+                *(f"lib/arm64-v8a/{lib}" for lib in expected_uni_libs),
+                stray_graph,
+            ],
+        )
+        with pytest.raises(RuntimeError, match="forbidden heavy model/accel assets"):
+            MOD.audit_core_apk_zip(
+                bad_graph_apk,
+                accel_backend="qnn",
+                required_runtime_libs=expected_uni_libs,
+            )
