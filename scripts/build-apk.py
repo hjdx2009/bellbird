@@ -2780,6 +2780,7 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
                     "android-arm64",
                     f"--build-name={plan.build_name}",
                     f"--build-number={plan.build_number}",
+                    f"--dart-define=BELLBIRD_VERSION={plan.version_tag}",
                 ],
                 cwd=REPO_ROOT / "app",
                 env=base_env,

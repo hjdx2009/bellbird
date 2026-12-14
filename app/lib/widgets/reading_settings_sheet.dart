@@ -7,6 +7,11 @@ import '../services/tts_platform_channel.dart';
 import '../theme/morandi_palettes.dart';
 import 'sheet_container.dart';
 
+const String kBellbirdDisplayVersion = String.fromEnvironment(
+  'BELLBIRD_VERSION',
+  defaultValue: 'v0.2.0',
+);
+
 enum ReadingSettingsAction { system, guide }
 
 Future<ReadingSettingsAction?> showReadingSettings({
@@ -172,7 +177,7 @@ Future<ReadingSettingsAction?> showReadingSettings({
               const SizedBox(height: 16),
               const Center(
                 child: Text(
-                  'Bellbird v1.0',
+                  'Bellbird $kBellbirdDisplayVersion',
                   style: TextStyle(color: sheetMuted, fontSize: 11.5),
                 ),
               ),
