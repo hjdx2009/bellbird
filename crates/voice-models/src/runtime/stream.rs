@@ -211,6 +211,7 @@ pub(crate) struct WorkerPcmStream {
     rx: Option<Receiver<StreamItem>>,
     cancel: CancelToken,
     pending: Vec<u8>,
+    observation: Option<crate::observation::Observation>,
     pending_pos: usize,
     started: bool,
     state: ReadState,
@@ -241,6 +242,7 @@ impl WorkerPcmStream {
             rx: Some(rx),
             cancel,
             pending: Vec::new(),
+            observation: None,
             pending_pos: 0,
             started: false,
             state: ReadState::Data,
@@ -250,6 +252,11 @@ impl WorkerPcmStream {
 
     pub(crate) fn with_budget(mut self, budget: Arc<PcmBudget>) -> Self {
         self.budget = budget;
+        self
+    }
+
+    pub(crate) fn observed(mut self, obs: crate::observation::Observation) -> Self {
+        self.observation = Some(obs);
         self
     }
 
@@ -278,6 +285,10 @@ impl WorkerPcmStream {
 }
 
 impl PcmStream for WorkerPcmStream {
+    fn observation(&self) -> Option<&crate::observation::Observation> {
+        self.observation.as_ref()
+    }
+
     fn configure_buffering(&mut self, config: Buffering) -> Result<(), TtsError> {
         if self.started {
             return Err(TtsError::InvalidArgument("stream already started".into()));
@@ -322,6 +333,9 @@ impl PcmStream for WorkerPcmStream {
 
         let n = max_bytes.min(self.pending.len() - self.pending_pos);
         out_buf[..n].copy_from_slice(&self.pending[self.pending_pos..self.pending_pos + n]);
+        if let Some(obs) = &self.observation {
+            obs.update(|s| s.pcm(&out_buf[..n], self.pending_pos == 0));
+        }
         self.pending_pos += n;
         self.budget.release(n);
         if self.pending_pos == self.pending.len() {
@@ -488,6 +502,21 @@ mod tests {
         let mut stream = WorkerPcmStream::new(rx, cancel, worker).with_budget(budget);
         stream.configure_buffering(config).unwrap();
         stream
+    }
+
+    #[test]
+    fn only_delivered_block_edges_count_as_seams() {
+        let obs = crate::observation::Observation::default();
+        let mut stream = queued_stream(3, Buffering::immediate(), |tx, token| {
+            for block in [vec![0, 0, 0, 64], vec![0, 0]] {
+                tx.send(StreamItem::PcmBytes(block), &token).unwrap();
+            }
+            tx.send(StreamItem::Done, &token).unwrap();
+        }).observed(obs.clone());
+        for expected in [0, 0, 1] {
+            stream.read_pcm_into(&mut [0; 2]).unwrap().unwrap();
+            assert_eq!(obs.update(|s| s.boundary), expected);
+        }
     }
 
     #[test]

@@ -746,6 +746,7 @@ pub trait LmBackboneAccel: Send + Sync {
 /// governed by the strictly closed `ExecutionProfile`.
 #[derive(Default)]
 pub struct VoxCpmHtpBundle {
+    pub(crate) catalog: crate::observation::Catalog,
     pub profile: ExecutionProfile,
     pub loc_dit_b1: Option<Arc<dyn PatchDiffusionSolver>>,
     pub loc_dit_b4: Option<Arc<dyn PatchDiffusionSolver>>,

@@ -45,8 +45,17 @@ const DEFAULT_CUSTOM_PREVIEW_TEXT: &str =
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+// New enrollment writes provenance. Legacy custom anchors are deliberately unknown.
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum AnchorOrigin {
+    None, Bundled, ColdGen, Cloned, Designed, #[default] Unknown,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredVoiceMeta {
+    #[serde(default)]
+    pub origin: AnchorOrigin,
     pub voice_id: String,
     pub display_name: String,
     pub language_tag: String,
@@ -699,6 +708,7 @@ mod tests {
 
         let rec = StoredVoiceRecord {
             meta: StoredVoiceMeta {
+                origin: Default::default(),
                 voice_id: "custom_narrator_01".into(),
                 display_name: "我的音色".into(),
                 language_tag: "zh-CN".into(),
@@ -800,6 +810,7 @@ mod tests {
 
         let anchor = StoredVoiceRecord {
             meta: StoredVoiceMeta {
+                origin: Default::default(),
                 voice_id: "voxcpm_default".into(),
                 display_name: "VoxCPM2 默认音色 (48kHz)".into(),
                 language_tag: "zh-CN".into(),
@@ -896,6 +907,7 @@ mod tests {
         for i in 0..MAX_CUSTOM_VOICES {
             let custom = StoredVoiceRecord {
                 meta: StoredVoiceMeta {
+                    origin: Default::default(),
                     voice_id: format!("custom_voice_{i:02}"),
                     display_name: format!("角色{i}"),
                     language_tag: "zh-CN".into(),

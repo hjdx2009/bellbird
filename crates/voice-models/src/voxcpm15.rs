@@ -480,6 +480,7 @@ impl VoxCpm15Dims {
 /// VoxCPM 1.5's speaker timbre 100% consistently across every sentence and session!
 #[derive(Debug, Clone)]
 pub struct VoxCpmVoicePrompt {
+    pub(crate) origin: crate::voice_store::AnchorOrigin,
     pub prompt_text: String,
     pub prompt_patches: Vec<Vec<f32>>,
     /// Optional cached `feat_encoder` embeddings `[P_ref * hidden_size]` so subsequent sentences
@@ -503,6 +504,7 @@ impl VoxCpmVoicePrompt {
         cached_feat_embeds: Option<Vec<f32>>,
     ) -> Self {
         Self {
+            origin: Default::default(),
             prompt_text,
             prompt_patches,
             cached_feat_embeds,
@@ -576,6 +578,7 @@ pub(crate) fn is_style_prompt_cache_key(key: &str) -> bool {
 
 #[derive(Debug, Clone)]
 struct CachedVoicePrompt {
+    health: Option<(f64, u64, bool)>,
     version: u64,
     prompt: VoxCpmVoicePrompt,
 }
@@ -665,6 +668,7 @@ impl VoxCpmSharedCache {
         prompts.insert(
             cache_key.to_owned(),
             CachedVoicePrompt {
+                health: None,
                 version,
                 prompt: candidate.clone(),
             },
@@ -677,10 +681,24 @@ impl VoxCpmSharedCache {
         prompts.insert(
             voice_id.to_owned(),
             CachedVoicePrompt {
+                health: None,
                 version: self.next_version(),
                 prompt,
             },
         );
+    }
+
+    // A replacement or deletion must invalidate even a late self-check audit.
+    fn store_health(&self, key: &str, version: u64, health: (f64, u64, bool)) {
+        let mut prompts = self.prompts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = prompts.get_mut(key).filter(|entry| entry.version == version) {
+            entry.health = Some(health);
+        }
+    }
+
+    fn health(&self, key: &str, version: u64) -> Option<(f64, u64, bool)> {
+        let prompts = self.prompts.lock().unwrap_or_else(|e| e.into_inner());
+        prompts.get(key).filter(|entry| entry.version == version)?.health
     }
 
     pub(crate) fn remove_prompt(&self, voice_id: &str) {
@@ -885,6 +903,7 @@ pub struct VoxCpm15Engine<'a> {
     feat_encoder: Option<VoxCpmLocEnc<'a>>,
     /// CPU `LocDiT` weights: `None` when `external_loc_dit` is active (single-owner residency!).
     feat_decoder: Option<VoxCpmLocDiT<'a>>,
+    catalog: crate::observation::Catalog,
     /// Optional external static-KV Full-NPU LM accelerator (`base_lm` + `residual_lm`).
     external_lm: Option<Arc<dyn LmBackboneAccel>>,
     /// Optional external B=1 `PatchDiffusionSolver` (e.g. QNN HTP plugin).
@@ -1077,6 +1096,15 @@ impl<'a> VoxCpm15Engine<'a> {
             residual_lm,
             feat_encoder,
             feat_decoder,
+            catalog: {
+                use crate::observation::Op;
+                let mut catalog = bundle.catalog;
+                if bundle.lm_backbone.is_none() { catalog.cpu(&[Op::P0, Op::P1, Op::Res]); }
+                if bundle.loc_dit_b1.is_none() { catalog.cpu(&[Op::Dit]); }
+                if bundle.loc_enc_b1.is_none() { catalog.cpu(&[Op::Enc]); }
+                catalog.publish();
+                catalog
+            },
             external_lm: bundle.lm_backbone.clone(),
             external_loc_dit: bundle.loc_dit_b1.clone(),
             external_loc_dit_b4: bundle.loc_dit_b4.clone(),
@@ -1181,6 +1209,7 @@ impl<'a> VoxCpm15Engine<'a> {
             }
             Ok(())
         } else if let Some(cpu_enc) = self.feat_encoder.as_ref() {
+            let probe = crate::observation::Probe::start(crate::observation::Op::Enc);
             cpu_enc.encode_patches_batch(
                 &self.backend,
                 pool,
@@ -1193,7 +1222,9 @@ impl<'a> VoxCpm15Engine<'a> {
                 scratch,
                 out_embeds,
                 cancel,
-            )
+            ).inspect_err(|_| probe.failed())?;
+            probe.finish(out_embeds);
+            Ok(())
         } else {
             Err(TtsError::Internal(
                 "VoxCPM engine has neither CPU nor external LocEnc encoder".into(),
@@ -1384,7 +1415,7 @@ impl<'a> VoxCpm15Engine<'a> {
         };
         let prefix_cond = vec![0.0f32; pd];
         let prefix_hash = hash_ref_audio_prefix(&pr.prompt_patches[..ref_len], &control_tokens);
-        let prefix_hit = ext_lm
+        let prefix_hit = !crate::observation::checking() && ext_lm
             .as_deref()
             .is_some_and(|lm| lm.has_cached_prefix(prefix_hash, prefix_len));
 
@@ -2085,6 +2116,8 @@ impl<'a> VoxCpm15Engine<'a> {
         let mut fsq_latent = vec![0.0f32; self.dims.fsq_latent_dim];
 
         // Prefill: [prompt_text + target_text + <|audio_start|>, feat_encoder(prompt_patches)]
+        use crate::observation::{enter, record, Phase};
+        let phase = enter(Phase::RunPrefill);
         let t_prefill = Instant::now();
         let mut lm_session = self
             .external_lm
@@ -2092,7 +2125,7 @@ impl<'a> VoxCpm15Engine<'a> {
             .map(|lm| lm.acquire_session(cancel))
             .transpose()?;
 
-        let Some(pre) = self.prefill_sentence(
+        let pre = self.prefill_sentence(
             pool,
             &arena,
             &cfg.text,
@@ -2103,11 +2136,14 @@ impl<'a> VoxCpm15Engine<'a> {
             &mut fsq_latent,
             &mut scratch,
             cancel,
-        )?
-        else {
+        );
+        let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
+        record(|s| s.prefill += prefill_ms);
+        let Some(pre) = pre? else {
             return Ok((Vec::new(), true, 0, VoxCpmStageBreakdown::default()));
         };
-        let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
+        drop(phase);
+        let _lm = enter(Phase::RunLm);
         let PrefilledSentence {
             target_text_len,
             prefill_len,
@@ -2172,9 +2208,12 @@ impl<'a> VoxCpm15Engine<'a> {
                     dit_mu[i] = dit_h1[i] + dit_h2[i];
                 }
             }
-            lm_ms += t_proj.elapsed().as_secs_f64() * 1000.0;
+            let elapsed = t_proj.elapsed().as_secs_f64() * 1000.0;
+            lm_ms += elapsed;
+            record(|s| s.lm += elapsed);
 
             // 2. Deterministic host noise + LocDiT CFG-Zero* Euler CFM -> pred_patch [P, D]
+            let phase = enter(Phase::RunDit);
             let t_dit = Instant::now();
             for v in init_noise.iter_mut() {
                 *v = rng.next_normal() * cfg.temperature;
@@ -2185,7 +2224,7 @@ impl<'a> VoxCpm15Engine<'a> {
                 Some(t) if t >= ThermalLevel::Moderate => PerfHint::Eco,
                 _ => cfg.perf_hint,
             };
-            locdit.measure(|| {
+            let solved = locdit.measure(|| {
                 let solve_in = PatchSolveInput {
                     batch_size: 1,
                     patch_size: p,
@@ -2207,9 +2246,14 @@ impl<'a> VoxCpm15Engine<'a> {
                     &mut pred_patch,
                     cancel,
                 )
-            })?;
-            locdit_ms += t_dit.elapsed().as_secs_f64() * 1000.0;
+            });
+            let elapsed = t_dit.elapsed().as_secs_f64() * 1000.0;
+            locdit_ms += elapsed;
+            record(|s| s.dit += elapsed);
+            solved?;
 
+            drop(phase);
+            record(|s| s.patch(&pred_patch));
             // 3. Emit patch immediately to streaming callback
             all_latents.extend_from_slice(&pred_patch);
             prefix_cond.copy_from_slice(&pred_patch);
@@ -2224,7 +2268,9 @@ impl<'a> VoxCpm15Engine<'a> {
                 &lm_hidden,
                 &mut stop_tmp,
             );
-            lm_ms += t_stop.elapsed().as_secs_f64() * 1000.0;
+            let elapsed = t_stop.elapsed().as_secs_f64() * 1000.0;
+            lm_ms += elapsed;
+            record(|s| s.lm += elapsed);
             if step > cfg.min_len && stop_flag {
                 stopped_by_head = true;
                 break;
@@ -2257,7 +2303,7 @@ impl<'a> VoxCpm15Engine<'a> {
                     active_perf_hint,
                     &mut next_lm_raw,
                     cancel,
-                )?;
+                ).inspect_err(|_| record(|s| s.lm += t_lm.elapsed().as_secs_f64() * 1000.))?;
             } else {
                 let base_lm = self.base_lm.as_ref().ok_or_else(|| {
                     TtsError::Internal("VoxCPM CPU base_lm missing".into())
@@ -2273,7 +2319,7 @@ impl<'a> VoxCpm15Engine<'a> {
                     &mut scratch,
                     &mut next_lm_raw,
                     cancel,
-                )?;
+                ).inspect_err(|_| record(|s| s.lm += t_lm.elapsed().as_secs_f64() * 1000.))?;
             }
             self.fsq_layer.forward_one(
                 &self.backend,
@@ -2294,7 +2340,8 @@ impl<'a> VoxCpm15Engine<'a> {
                 }
             }
             if let Some(ext_lm) = lm_session.as_deref_mut() {
-                ext_lm.step_res(&res_in, pos, active_perf_hint, &mut next_res, cancel)?;
+                ext_lm.step_res(&res_in, pos, active_perf_hint, &mut next_res, cancel)
+                    .inspect_err(|_| record(|s| s.lm += t_lm.elapsed().as_secs_f64() * 1000.))?;
             } else {
                 let residual_lm = self.residual_lm.as_ref().ok_or_else(|| {
                     TtsError::Internal("VoxCPM CPU residual_lm missing".into())
@@ -2310,12 +2357,18 @@ impl<'a> VoxCpm15Engine<'a> {
                     &mut scratch,
                     &mut next_res,
                     cancel,
-                )?;
+                ).inspect_err(|_| record(|s| s.lm += t_lm.elapsed().as_secs_f64() * 1000.))?;
             }
             res_hidden.copy_from_slice(&next_res);
-            lm_ms += t_lm.elapsed().as_secs_f64() * 1000.0;
+            let elapsed = t_lm.elapsed().as_secs_f64() * 1000.0;
+            lm_ms += elapsed;
+            record(|s| s.lm += elapsed);
         }
 
+        record(|s| {
+            s.eos |= stopped_by_head;
+            s.limit |= !stopped_by_head;
+        });
         let ar_dit_ms = t_ar.elapsed().as_secs_f64() * 1000.0;
         crate::diagnostics::log(|| {
             format!(

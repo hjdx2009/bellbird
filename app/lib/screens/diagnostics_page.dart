@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -23,6 +25,59 @@ class DiagnosticsPage extends StatefulWidget {
 class _DiagnosticsPageState extends State<DiagnosticsPage> {
   // Retain exactly what was previewed, including across language changes.
   late Future<String?> _snapshot = widget.bridge.getDiagnosticReport();
+
+  String? _runId;
+  bool _running = false;
+  bool _saving = false;
+
+  @override
+  void dispose() {
+    final id = _runId;
+    if (id != null) unawaited(widget.bridge.discardSelfCheck(id));
+    super.dispose();
+  }
+
+  Future<void> _run() async {
+    if (_running || _saving) return;
+    final bridge = widget.bridge;
+    setState(() {
+      _runId = null;
+      _running = true;
+    });
+    String? id;
+    try {
+      id = await bridge.runSelfCheck();
+    } on Exception {
+      // Keep native error details out of diagnostics and UI.
+    }
+    if (!mounted) {
+      if (id != null) await bridge.discardSelfCheck(id);
+      return;
+    }
+    setState(() {
+      _running = false;
+      _runId = id;
+      _snapshot = bridge.getDiagnosticReport();
+    });
+    if (id == null) _notify(AppStrings.of(context).selfCheckFailed);
+  }
+
+  Future<void> _save() async {
+    final id = _runId;
+    if (id == null || _running || _saving) return;
+    setState(() => _saving = true);
+    bool? saved;
+    try {
+      saved = await widget.bridge.exportSelfCheck(id);
+    } on Exception {
+      saved = false;
+    }
+    if (!mounted) return;
+    setState(() => _saving = false);
+    if (saved == null) return; // Picker cancelled.
+    final s = AppStrings.of(context);
+    _notify(saved ? s.selfCheckSaved : s.selfCheckSaveFailed);
+  }
 
   Future<void> _copy(String report) async {
     try {
@@ -90,6 +145,11 @@ class _DiagnosticsPageState extends State<DiagnosticsPage> {
                 ),
               );
             }
+            final verdict = RegExp(
+              r'^protocol=1 outcome=[A-Z_]+ verdict=([A-Z_]+)$',
+              multiLine: true,
+            ).firstMatch(report)?.group(1);
+            final summary = s.selfCheckSummary(verdict);
             return Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -119,6 +179,47 @@ class _DiagnosticsPageState extends State<DiagnosticsPage> {
                           ],
                         ),
                         const SizedBox(height: 8),
+                        Text(
+                          s.selfCheckHint,
+                          style: const TextStyle(color: sheetInk, height: 1.35),
+                        ),
+                        const SizedBox(height: 10),
+                        OutlinedButton(
+                          onPressed: _running || _saving ? null : _run,
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: palette.accent,
+                            side: BorderSide(color: palette.accent),
+                            minimumSize: const Size(0, 48),
+                          ),
+                          child: Text(
+                            _running ? s.selfCheckRunning : s.runSelfCheck,
+                          ),
+                        ),
+                        if (!_running && summary != null)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 12),
+                            child: Semantics(
+                              liveRegion: true,
+                              child: Text(
+                                summary,
+                                textAlign: TextAlign.center,
+                                style: const TextStyle(
+                                  color: sheetInk,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ),
+                        if (_runId != null)
+                          TextButton.icon(
+                            onPressed: _saving ? null : _save,
+                            style: TextButton.styleFrom(
+                              foregroundColor: palette.accent,
+                            ),
+                            icon: const Icon(Icons.save_alt_rounded, size: 18),
+                            label: Text(s.exportSelfCheck),
+                          ),
+                        const SizedBox(height: 14),
                         Text(
                           s.diagnosticsPrivacy,
                           style: const TextStyle(color: sheetInk, height: 1.45),
@@ -156,7 +257,7 @@ class _DiagnosticsPageState extends State<DiagnosticsPage> {
                 Padding(
                   padding: const EdgeInsets.fromLTRB(20, 12, 20, 0),
                   child: FilledButton.icon(
-                    onPressed: () => _copy(report),
+                    onPressed: _running ? null : () => _copy(report),
                     style: FilledButton.styleFrom(
                       backgroundColor: palette.accent,
                       foregroundColor: sheetBg,

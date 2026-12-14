@@ -1255,3 +1255,34 @@ Java_io_bellbird_tts_EngineBridge_nativeProsodyValidateFileJson(
     voice_free_string(json);
     return result;
 }
+
+// Private companion interface. Only numbers cross this boundary.
+extern VoiceStreamHandle *bellbird_open_self_check(void);
+extern size_t bellbird_observation(const VoiceStreamHandle *, double *, size_t);
+extern int64_t bellbird_install_breadcrumb(int32_t fd);
+
+JNIEXPORT jlong JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeOpenSelfCheck(JNIEnv *env, jclass clazz) {
+    (void)env;
+    (void)clazz;
+    return (jlong)(intptr_t)bellbird_open_self_check();
+}
+
+JNIEXPORT jdoubleArray JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeObservation(JNIEnv *env, jclass clazz, jlong handle) {
+    (void)clazz;
+    jdouble values[1024];
+    const size_t capacity = sizeof(values) / sizeof(values[0]);
+    const size_t n = bellbird_observation((const VoiceStreamHandle *)(intptr_t)handle, values, capacity);
+    if (!n || n > capacity) return NULL;
+    jdoubleArray out = (*env)->NewDoubleArray(env, (jsize)n);
+    if (out) (*env)->SetDoubleArrayRegion(env, out, 0, (jsize)n, values);
+    return out;
+}
+
+JNIEXPORT jlong JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeInstallBreadcrumb(JNIEnv *env, jclass clazz, jint fd) {
+    (void)env;
+    (void)clazz;
+    return bellbird_install_breadcrumb(fd);
+}

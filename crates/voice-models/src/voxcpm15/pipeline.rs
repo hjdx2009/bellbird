@@ -9,7 +9,9 @@ use crate::runtime::subgraph::{
     parse_android_staged_manifest, resolve_voxcpm_accel_bundle, AccelBackendHealth,
     AccelOffloadConfig, AccelPolicy,
 };
+use crate::observation::{self, enter, Phase};
 use crate::voice_store::{
+    AnchorOrigin,
     canonicalize_patches_f16, decode_bbvoice, default_preview_text_for_lang, delete_bbvoice,
     generate_custom_voice_id, is_valid_builtin_anchor_id, is_valid_custom_voice_id,
     load_all_bbvoices, load_builtin_anchor, now_epoch_ms, sanitize_voice_display_name,
@@ -37,6 +39,7 @@ pub(crate) enum VoiceAnchorMode {
     /// Normal synthesis: built-in voices ALWAYS lock and reuse their base anchor (`voice_id`),
     /// and enrolled `.bbvoice` custom voices use their enrolled anchor.
     LockedVoice,
+    PublicCheck,
     /// Explicit unsaved Voice Design preview in Role Editor: uses an isolated style-scoped
     /// cache key for non-custom voices, applies `control_prompt` on cold start only, and
     /// suppresses `control_prompt` once the Voice Design anchor is captured/cached.
@@ -57,6 +60,12 @@ pub(crate) struct AnchorHealth {
 }
 
 impl AnchorHealth {
+    fn summary(self) -> (f64, u64, bool) {
+        let db = (20.0 * f64::from(self.rms).log10()).max(-120.0);
+        let jumps = (self.high_jump_ratio * self.sample_count.saturating_sub(1) as f32).round();
+        (db, jumps as u64, self.is_healthy)
+    }
+
     /// Lower penalty score means healthier waveform (used for fail-open candidate selection when
     /// all cold-start seed attempts miss the strict acoustic health gate).
     pub(crate) fn penalty_score(&self) -> f32 {
@@ -558,6 +567,7 @@ impl VoxCpm15Pipeline {
             return Err(TtsError::Cancelled);
         }
         let vp = VoxCpmVoicePrompt {
+            origin: AnchorOrigin::ColdGen,
             prompt_text: if eng.dims.is_v2 {
                 String::new()
             } else {
@@ -604,6 +614,7 @@ impl VoxCpm15Pipeline {
                 };
                 let record = StoredVoiceRecord {
                     meta: StoredVoiceMeta {
+                        origin: AnchorOrigin::ColdGen,
                         voice_id: voice.voice_id.clone(),
                         display_name,
                         language_tag,
@@ -1133,6 +1144,9 @@ fn synthesize_and_normalize_cold_anchor(
         )));
     };
 
+    if chosen_pcm.is_some() {
+        observation::record(|s| s.anchor_health = Some(_health.summary()));
+    }
     let mut encoder_normalized = false;
     if eng.dims.is_v2 && has_audio_encoder {
         if let Some(ref pcm_native) = chosen_pcm {
@@ -1548,6 +1562,7 @@ where
         voice_id = generate_custom_voice_id();
     }
     let meta = StoredVoiceMeta {
+        origin: AnchorOrigin::Designed,
         voice_id: voice_id.clone(),
         display_name: clean_name,
         language_tag: lang,
@@ -1567,6 +1582,7 @@ where
     shared.set_prompt(
         &voice_id,
         VoxCpmVoicePrompt {
+            origin: AnchorOrigin::Designed,
             prompt_text: String::new(),
             prompt_patches: patches,
             cached_feat_embeds,
@@ -1596,8 +1612,14 @@ fn ensure_prompt_embeds_cached(
     cancel: &CancelToken,
 ) -> Result<(), TtsError> {
     if prompt.cached_feat_embeds.is_none() && !prompt.prompt_patches.is_empty() {
-        let embeds =
-            eng.preencode_prompt_patches(ar_pool, &prompt.prompt_patches, perf_hint, cancel)?;
+        let _phase = enter(Phase::AnchorInit);
+        let start = Instant::now();
+        let result = eng.preencode_prompt_patches(ar_pool, &prompt.prompt_patches, perf_hint, cancel);
+        observation::record(|s| {
+            s.anchor_ms += start.elapsed().as_secs_f64() * 1000.;
+            s.anchor_failed |= result.is_err();
+        });
+        let embeds = result?;
         let _ = shared.set_prompt_embeds_if_present(voice_id, version, embeds.clone());
         prompt.cached_feat_embeds = Some(embeds);
     }
@@ -1645,6 +1667,10 @@ fn load_builtin_anchors_into_cache(
                     shared.set_prompt(
                         &voice.voice_id,
                         VoxCpmVoicePrompt {
+                            origin: match rec.meta.origin {
+                                AnchorOrigin::Unknown => AnchorOrigin::Bundled,
+                                known => known,
+                            },
                             prompt_text,
                             prompt_patches: patches,
                             cached_feat_embeds: None,
@@ -1706,6 +1732,7 @@ fn load_custom_voices_into_cache(
         shared.set_prompt(
             &rec.meta.voice_id,
             VoxCpmVoicePrompt {
+                origin: rec.meta.origin,
                 prompt_text: String::new(),
                 prompt_patches: rec.prompt_patches,
                 cached_feat_embeds: None,
@@ -1841,7 +1868,7 @@ pub(crate) fn snapshot_voice_prompt(
 ) -> Result<(String, Option<(u64, VoxCpmVoicePrompt)>), TtsError> {
     let is_custom = is_valid_custom_voice_id(voice_id);
     let cache_key = match anchor_mode {
-        VoiceAnchorMode::LockedVoice => voice_id.to_owned(),
+        VoiceAnchorMode::LockedVoice | VoiceAnchorMode::PublicCheck => voice_id.to_owned(),
         VoiceAnchorMode::VoiceDesignPreview => {
             prompt_cache_key(voice_id, is_custom, design_control)
         }
@@ -1880,6 +1907,8 @@ impl VoxCpm15Pipeline {
         if cancel.is_cancelled() {
             return Err(TtsError::Cancelled);
         }
+        let started = Instant::now();
+        let checking = anchor_mode == VoiceAnchorMode::PublicCheck;
         let text = req.text.trim().to_owned();
         if text.is_empty() {
             return Err(TtsError::InvalidArgument("text must not be empty".into()));
@@ -1971,6 +2000,8 @@ impl VoxCpm15Pipeline {
         let tx = StreamSender::new(tx);
         let budget = tx.budget();
 
+        let observation = observation::Observation::default();
+        let trace = observation.clone();
         let worker = std::thread::Builder::new()
             .name("voxcpm15-synth".into())
             .spawn(move || {
@@ -2069,6 +2100,16 @@ impl VoxCpm15Pipeline {
                 let is_styled_voice_design = anchor_mode == VoiceAnchorMode::VoiceDesignPreview
                     && !is_custom_voice
                     && super::is_style_prompt_cache_key(&prompt_key);
+                let anchor = enter(Phase::AnchorInit);
+                let anchor_start = Instant::now();
+                let setup_ms = started.elapsed().as_secs_f64() * 1000.;
+                let _check = checking.then(observation::public_check);
+                let _scope = trace.attach();
+                trace.update(|s| {
+                    s.catalog = eng.catalog;
+                    s.speed = (speech_rate * 100.0).round() as u32;
+                    s.scaler = (speech_rate - 1.0).abs() >= 1e-3;
+                });
                 let mut active_prompt = initial_prompt;
                 if active_prompt.is_none() && !is_styled_voice_design {
                     let Some(ref b_voice) = builtin_voice_info else {
@@ -2084,7 +2125,11 @@ impl VoxCpm15Pipeline {
                     } else {
                         PerfHint::from_thermal(level())
                     };
-                    match VoxCpm15Pipeline::ensure_builtin_prompt_locked(
+                    // The anchor has its own AR loop. Never attribute its EOS, tensors,
+                    // or patches to the caller, even if it fails before publication.
+                    let cold = observation::Observation::default();
+                    let nested = cold.attach();
+                    let result = VoxCpm15Pipeline::ensure_builtin_prompt_locked(
                         b_voice,
                         container,
                         has_audio_encoder,
@@ -2096,7 +2141,16 @@ impl VoxCpm15Pipeline {
                         anchor_perf_hint,
                         Some(&status),
                         &cancel_worker,
-                    ) {
+                    );
+                    drop(nested);
+                    trace.update(|s| {
+                        s.anchor_health = cold.update(|a| a.anchor_health);
+                        s.anchor_ms = anchor_start.elapsed().as_secs_f64() * 1000.;
+                        s.anchor_failed = result.is_err();
+                        s.setup_ms = Some(setup_ms);
+                        s.kind = AnchorOrigin::ColdGen as u8;
+                    });
+                    match result {
                         Ok(locked) => active_prompt = Some(locked),
                         Err(e) => {
                             let _ =
@@ -2106,6 +2160,30 @@ impl VoxCpm15Pipeline {
                     }
                 }
 
+                trace.update(|s| {
+                    s.setup_ms = Some(setup_ms);
+                    s.anchor_ms = anchor_start.elapsed().as_secs_f64() * 1000.;
+                    if let Some((version, prompt)) = &mut active_prompt {
+                        if let Some(health) = s.anchor_health {
+                            shared.store_health(&prompt_key, *version, health);
+                        } else {
+                            s.anchor_health = shared.health(&prompt_key, *version);
+                        }
+                        s.anchor_patches = prompt.prompt_patches.len();
+                        s.kind = prompt.origin as u8;
+                        if checking { prompt.cached_feat_embeds = None; }
+                    }
+                });
+                drop(anchor);
+                if checking && !matches!(active_prompt.as_ref().map(|(_, p)| p.origin),
+                    Some(AnchorOrigin::Bundled | AnchorOrigin::ColdGen)) {
+                    let _ = send_item_cancellable(&tx, StreamItem::Error(TtsError::InvalidModel(
+                        "public anchor unavailable".into())), &cancel_worker);
+                    return;
+                }
+                let audit = if checking {
+                    active_prompt.as_ref().map(|(version, prompt)| (*version, prompt.prompt_patches.clone()))
+                } else { None };
                 enum VocMsg {
                     SentenceStart { gain_db: f32 },
                     Patch(Vec<f32>),
@@ -2128,6 +2206,9 @@ impl VoxCpm15Pipeline {
 
                     let profile_ref = &profile;
                     let ar_done_ref = &ar_done_flag;
+                    let voc_trace = &trace;
+                    let anchor_cache = &shared;
+                    let anchor_key = &prompt_key;
                     let voc_handle = s.spawn(move || -> Result<(), TtsError> {
                         let _ = voc_pool.pin_caller_slot();
                         let mut decoder = DecoderSession::new(
@@ -2149,6 +2230,7 @@ impl VoxCpm15Pipeline {
 
                         let mut batch_buf: Vec<f32> = Vec::new();
 
+                        let mut first_send = true;
                         let mut emit_24k = |samples_24k: &[f32], gain_db: f32| -> bool {
                             if samples_24k.is_empty() {
                                 return true;
@@ -2157,6 +2239,10 @@ impl VoxCpm15Pipeline {
                                 vec![0u8; samples_24k.len() * AUDIO_BYTES_PER_SAMPLE];
                             let n = f32_to_pcm16_le_with_gain_limit(samples_24k, gain_db, &mut bytes);
                             bytes.truncate(n);
+                            if first_send {
+                                first_send = false;
+                                voc_trace.update(|s| s.first_emit_ms = Some(started.elapsed().as_secs_f64() * 1000.));
+                            }
                             send.measure(|| {
                                 send_item_cancellable(
                                     &tx_voc,
@@ -2241,12 +2327,18 @@ impl VoxCpm15Pipeline {
                                             None,
                                         );
                                     }
-                                    let pcm_44k = decoder.decode(
+                                    let phase = enter(Phase::RunVae);
+                                    let begin = Instant::now();
+                                    let decoded = decoder.decode(
                                         &batch_buf,
                                         batched_patches * p_frames,
                                         &voc_pool,
                                         &cancel_voc,
-                                    )?;
+                                    );
+                                    let ms = begin.elapsed().as_secs_f64() * 1000.;
+                                    voc_trace.update(|s| s.vae += ms);
+                                    drop(phase);
+                                    let pcm_44k = decoded?;
                                     let pcm_24k = resample.measure(|| resampler.push(&pcm_44k, false));
                                     let trimmed_24k = trimmer.push(&pcm_24k);
                                     let out_24k = if use_rate {
@@ -2302,6 +2394,24 @@ impl VoxCpm15Pipeline {
                             active_gain_db,
                             &mut emit_24k,
                         );
+                        voc_trace.update(|s| s.total = Some(started.elapsed().as_secs_f64() * 1000.));
+                        // Extra decode is confined to explicit public checks, after the last
+                        // output. Never forward the anchor waveform to the PCM channel.
+                        if let Some((version, patches)) = audit {
+                            let _phase = enter(Phase::AnchorInit);
+                            let begin = Instant::now();
+                            let frames = patches.len() * p_frames;
+                            let flat = patches.concat();
+                            let health = audio_vae.decode_full(&voc_pool, &flat, frames, &cancel_voc)
+                                .ok().map(|pcm| assess_anchor_waveform_health(&pcm).summary());
+                            if let Some(summary) = health {
+                                anchor_cache.store_health(anchor_key, version, summary);
+                            }
+                            voc_trace.update(|s| {
+                                s.anchor_health = health;
+                                s.audit_ms = begin.elapsed().as_secs_f64() * 1000.;
+                            });
+                        }
                         Ok(())
                     });
 
@@ -2453,6 +2563,7 @@ impl VoxCpm15Pipeline {
                                 }
                             }
                         }
+                        trace.update(|s| s.style |= sent_control.is_some());
                         prev_pause_ms = sent_pause_ms;
                         prev_pause_scale_rate = effective_pause_scale_rate(
                             speech_rate,
@@ -2519,6 +2630,9 @@ impl VoxCpm15Pipeline {
                             &cancel_worker,
                             Some(&status),
                             |_idx, patch| {
+                                if s_idx == 0 && emitted_patches == 0 {
+                                    trace.update(|s| s.first_patch_ms = Some(started.elapsed().as_secs_f64() * 1000.));
+                                }
                                 emitted_patches += 1;
                                 if capture_style_design_prompt
                                     && captured_patches.len() < max_lock_patches
@@ -2574,6 +2688,7 @@ impl VoxCpm15Pipeline {
                                                 }
                                             };
                                             let vp = VoxCpmVoicePrompt {
+                                                origin: AnchorOrigin::Designed,
                                                 prompt_text: if eng.dims.is_v2 {
                                                     String::new()
                                                 } else {
@@ -2631,12 +2746,30 @@ impl VoxCpm15Pipeline {
             .map_err(|e| TtsError::Internal(format!("spawn voxcpm15 worker failed: {e}")))?;
 
         Ok(Box::new(
-            WorkerPcmStream::new(rx, cancel, worker).with_budget(budget),
+            WorkerPcmStream::new(rx, cancel, worker).with_budget(budget).observed(observation),
         ))
     }
 }
 
 impl VoicePipeline for VoxCpm15Pipeline {
+    fn public_self_check(&self, thermal: ThermalLevel) -> Result<Box<dyn PcmStream>, TtsError> {
+        if !self.load_stats.dims.is_v2 {
+            return Err(TtsError::InvalidModel("self-check requires VoxCPM2".into()));
+        }
+        self.synthesize_stream_inner(
+            SynthesisRequest {
+                text: "清晨的阳光照进窗台，小鸟在树上轻轻歌唱。".into(),
+                voice_id: "voxcpm_default".into(),
+                speech_rate: 1.0,
+            },
+            ProsodyControlIntent::ManualOverride(None),
+            None,
+            VoiceAnchorMode::PublicCheck,
+            CancelToken::new(),
+            thermal,
+        )
+    }
+
     fn pipeline_name(&self) -> &'static str {
         if self.load_stats.dims.is_v2 {
             "voxcpm2-48khz-kleidiai"
@@ -2830,6 +2963,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
             voice_id = generate_custom_voice_id();
         }
         let meta = StoredVoiceMeta {
+            origin: AnchorOrigin::Cloned,
             voice_id: voice_id.clone(),
             display_name: clean_name,
             language_tag: lang,
@@ -2850,6 +2984,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
         self.shared.set_prompt(
             &voice_id,
             VoxCpmVoicePrompt {
+                origin: AnchorOrigin::Cloned,
                 prompt_text: String::new(),
                 prompt_patches: patches,
                 cached_feat_embeds: None,
@@ -4006,6 +4141,7 @@ mod tests {
         let custom_id = "custom_0123456789abcdef";
         assert!(is_valid_custom_voice_id(custom_id));
         let custom_voices = std::sync::RwLock::new(vec![StoredVoiceMeta {
+            origin: Default::default(),
             voice_id: custom_id.into(),
             display_name: "Test Custom".into(),
             language_tag: "zh-CN".into(),
@@ -4026,6 +4162,7 @@ mod tests {
         assert_eq!(builtin_key, "voxcpm_default");
         assert!(builtin_snap.is_none());
         let candidate = VoxCpmVoicePrompt {
+            origin: Default::default(),
             prompt_text: String::new(),
             prompt_patches: vec![vec![0.25f32; 8]],
             cached_feat_embeds: None,
@@ -4106,6 +4243,7 @@ mod tests {
         }];
         let custom_id = "custom_abcdef0123456789";
         let custom_voices = std::sync::RwLock::new(vec![StoredVoiceMeta {
+            origin: Default::default(),
             voice_id: custom_id.into(),
             display_name: "Voice A".into(),
             language_tag: "zh-CN".into(),
@@ -4114,6 +4252,7 @@ mod tests {
         }]);
 
         let prompt_v1 = VoxCpmVoicePrompt {
+            origin: Default::default(),
             prompt_text: String::new(),
             prompt_patches: vec![vec![0.1f32; 8]],
             cached_feat_embeds: None,
@@ -4134,6 +4273,7 @@ mod tests {
 
         // Simulate reloading another voice directory containing a different voice under the same ID.
         let prompt_v2 = VoxCpmVoicePrompt {
+            origin: Default::default(),
             prompt_text: String::new(),
             prompt_patches: vec![vec![0.9f32; 8]],
             cached_feat_embeds: None,
@@ -4161,6 +4301,10 @@ mod tests {
         .expect("v2 should snapshot");
         let (ver2, snap2) = snap_opt2.expect("v2 prompt present");
         assert!(ver2 > ver1);
+        shared.store_health(custom_id, ver1, (-90., 128, false));
+        assert_eq!(shared.health(custom_id, ver2), None);
+        shared.store_health(custom_id, ver2, (-19., 0, true));
+        assert_eq!(shared.health(custom_id, ver2), Some((-19., 0, true)));
         assert_eq!(snap2.prompt_patches, prompt_v2.prompt_patches);
         assert!(shared.set_prompt_embeds_if_present(custom_id, ver2, vec![2.0f32; 4]));
         let after_fresh = shared
@@ -4240,6 +4384,7 @@ mod tests {
         }];
         let custom_id = "custom_0011223344556677";
         let custom_voices = std::sync::RwLock::new(vec![StoredVoiceMeta {
+            origin: Default::default(),
             voice_id: custom_id.into(),
             display_name: "Cloned".into(),
             language_tag: "zh-CN".into(),
@@ -4248,6 +4393,7 @@ mod tests {
         }]);
 
         let make_prompt = |val: f32| VoxCpmVoicePrompt {
+            origin: Default::default(),
             prompt_text: String::new(),
             prompt_patches: vec![vec![val; 8]],
             cached_feat_embeds: None,
@@ -4487,6 +4633,7 @@ mod tests {
         }];
         let custom_id = "custom_fedcba9876543210";
         let custom_voices = std::sync::RwLock::new(vec![StoredVoiceMeta {
+            origin: Default::default(),
             voice_id: custom_id.into(),
             display_name: "Batch Custom".into(),
             language_tag: "zh-CN".into(),
@@ -4497,6 +4644,7 @@ mod tests {
         // 1. Registered custom voice with enrolled prompt succeeds under B=4 snapshot helper
         //    and ignores control prompt for its cache key (never uses style-scoped key).
         let prompt_v1 = VoxCpmVoicePrompt {
+            origin: Default::default(),
             prompt_text: String::new(),
             prompt_patches: vec![vec![0.42f32; 8]],
             cached_feat_embeds: None,
@@ -4518,6 +4666,7 @@ mod tests {
 
         // 2. Same-ID reload bumps version so stale lazy LocEnc writeback from B=4 worker is rejected.
         let prompt_v2 = VoxCpmVoicePrompt {
+            origin: Default::default(),
             prompt_text: String::new(),
             prompt_patches: vec![vec![0.84f32; 8]],
             cached_feat_embeds: None,
@@ -4585,6 +4734,7 @@ mod tests {
 
         let anchor_record = StoredVoiceRecord {
             meta: StoredVoiceMeta {
+                origin: Default::default(),
                 voice_id: "voxcpm_default".into(),
                 display_name: "VoxCPM2 默认音色 (48kHz)".into(),
                 language_tag: "zh-CN".into(),
@@ -4601,6 +4751,7 @@ mod tests {
         let custom_id = "custom_test_voice_01";
         let custom_record = StoredVoiceRecord {
             meta: StoredVoiceMeta {
+                origin: Default::default(),
                 voice_id: custom_id.into(),
                 display_name: "测试克隆".into(),
                 language_tag: "zh-CN".into(),
@@ -4747,12 +4898,14 @@ mod tests {
     fn publish_prompt_inserted_first_writer_wins_and_preserves_version() {
         let shared = tiny_shared_cache();
         let first = VoxCpmVoicePrompt {
+            origin: Default::default(),
             prompt_text: String::new(),
             prompt_patches: vec![vec![1.0f32; 4]],
             cached_feat_embeds: Some(vec![10.0f32; 4]),
             encoder_normalized: false,
         };
         let second = VoxCpmVoicePrompt {
+            origin: Default::default(),
             prompt_text: String::new(),
             prompt_patches: vec![vec![2.0f32; 4]],
             cached_feat_embeds: Some(vec![20.0f32; 4]),
@@ -4797,6 +4950,7 @@ mod tests {
         canonicalize_patches_f16(&mut patches40);
         let rec_v2 = StoredVoiceRecord {
             meta: StoredVoiceMeta {
+                origin: Default::default(),
                 voice_id: "voxcpm_default".into(),
                 display_name: "Default".into(),
                 language_tag: "zh-CN".into(),
@@ -4835,6 +4989,7 @@ mod tests {
         let dir_v15 = dir.join("v15_blank");
         let rec_v15 = StoredVoiceRecord {
             meta: StoredVoiceMeta {
+                origin: Default::default(),
                 voice_id: "voxcpm_default".into(),
                 display_name: "Default".into(),
                 language_tag: "zh-CN".into(),
@@ -4961,6 +5116,7 @@ mod tests {
             .publish_prompt(
                 &style_key,
                 VoxCpmVoicePrompt {
+                    origin: Default::default(),
                     prompt_text: String::new(),
                     prompt_patches: raw_patches.clone(),
                     cached_feat_embeds: Some(vec![9.9f32; 8]),
@@ -5189,6 +5345,7 @@ mod tests {
             let mut customs = custom_voices.write().unwrap();
             for i in 0..MAX_CUSTOM_VOICES {
                 customs.push(StoredVoiceMeta {
+                    origin: Default::default(),
                     voice_id: format!("custom_cap_{i:02}"),
                     display_name: format!("Cap {i}"),
                     language_tag: "zh-CN".into(),
@@ -5378,6 +5535,7 @@ mod tests {
             .publish_prompt(
                 &style_key_norm,
                 VoxCpmVoicePrompt {
+                    origin: Default::default(),
                     prompt_text: String::new(),
                     prompt_patches: preview_norm_patches.clone(),
                     cached_feat_embeds: Some(vec![1.0f32; 8]),
@@ -5435,6 +5593,7 @@ mod tests {
             .publish_prompt(
                 &style_key_raw,
                 VoxCpmVoicePrompt {
+                    origin: Default::default(),
                     prompt_text: String::new(),
                     prompt_patches: raw_preview_patches,
                     cached_feat_embeds: None,
@@ -5501,6 +5660,7 @@ mod tests {
         canonicalize_patches_f16(&mut builtin_patches);
         let builtin_rec = StoredVoiceRecord {
             meta: StoredVoiceMeta {
+                origin: Default::default(),
                 voice_id: "voxcpm_default".into(),
                 display_name: "VoxCPM2 默认音色 (48kHz)".into(),
                 language_tag: "zh-CN".into(),
@@ -5642,6 +5802,7 @@ mod tests {
                             .publish_prompt(
                                 &style_key,
                                 VoxCpmVoicePrompt {
+                                    origin: Default::default(),
                                     prompt_text: String::new(),
                                     prompt_patches: preview_patches.clone(),
                                     cached_feat_embeds: None,

@@ -14,6 +14,9 @@ import '../models/reading_setup.dart';
 /// Injectable for clean widget tests.
 abstract class VoicePlatformBridge {
   Future<String?> getDiagnosticReport();
+  Future<String?> runSelfCheck();
+  Future<bool?> exportSelfCheck(String runId);
+  Future<void> discardSelfCheck(String runId);
   Future<EngineStatus> getEngineStatus();
   Future<DeviceModelGuideInfo> getDeviceModelGuideInfo();
   Future<bool> openExternalUrl(String url);
@@ -68,6 +71,23 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
   @override
   Future<String?> getDiagnosticReport() =>
       _channel.invokeMethod<String>('getDiagnosticReport');
+
+  @override
+  Future<String?> runSelfCheck() =>
+      _channel.invokeMethod<String>('runSelfCheck');
+
+  @override
+  Future<bool?> exportSelfCheck(String runId) =>
+      _channel.invokeMethod<bool>('exportSelfCheck', runId);
+
+  @override
+  Future<void> discardSelfCheck(String runId) async {
+    try {
+      await _channel.invokeMethod<void>('discardSelfCheck', runId);
+    } on Exception {
+      // Activity teardown also drops the in-memory clip.
+    }
+  }
 
   @override
   Future<EngineStatus> getEngineStatus() async {

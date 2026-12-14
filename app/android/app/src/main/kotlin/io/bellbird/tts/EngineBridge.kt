@@ -414,6 +414,25 @@ object EngineBridge {
     @JvmStatic
     external fun nativeIsHtpActive(): Boolean
 
+    @JvmStatic external fun nativeOpenSelfCheck(): Long
+    @JvmStatic external fun nativeObservation(handle: Long): DoubleArray?
+    @JvmStatic private external fun nativeInstallBreadcrumb(fd: Int): Long
+
+    private val breadcrumbLock = Any()
+    private var installed = false
+    internal fun installBreadcrumb(context: Context) = synchronized(breadcrumbLock) {
+        if (!installed) {
+            Diagnostics.previous = runCatching {
+                val file = File(context.noBackupFilesDir, "synthesis.stage")
+                android.os.ParcelFileDescriptor.open(
+                    file, android.os.ParcelFileDescriptor.MODE_READ_WRITE or
+                        android.os.ParcelFileDescriptor.MODE_CREATE,
+                ).use { previousBreadcrumb(nativeInstallBreadcrumb(it.fd)) }
+            }.getOrNull()
+            installed = true
+        }
+    }
+
     @JvmStatic
     external fun nativeSupportsBatch4(): Boolean
 
@@ -794,6 +813,7 @@ object EngineBridge {
         synchronized(initLock) {
             if (initialized) return true
             val appCtx = context.applicationContext
+            installBreadcrumb(appCtx)
             Diagnostics.engine = EngineFacts(init = InitState.LOADING)
             val trustedPacks = discoverTrustedModelPacks(appCtx) { state, rejected ->
                 Diagnostics.engine = Diagnostics.engine.copy(pack = state, signatureRejected = rejected)

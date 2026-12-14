@@ -280,6 +280,7 @@ class PreviewPlayer(
                     try { track?.release() } catch (_: Exception) {}
                 }
                 if (completed) measurement.outcome = Outcome.DONE
+                if (streamHandle != 0L) measurement.capture(streamHandle)
                 measurement.finish(cancelled || generation.get() != myGen, underruns)
                 if (streamHandle != 0L) EngineBridge.nativeStreamFree(streamHandle)
                 if (cancelToken != 0L) EngineBridge.nativeCancelTokenFree(cancelToken)

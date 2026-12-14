@@ -64,7 +64,7 @@ TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 cp -f "$TARGET_DIR/aarch64-linux-android/release/libvoice_engine.so" "$JNILIBS_DIR/libvoice_engine.so"
 
 echo "==> [2/2] Building C JNI bridge libvoice_jni.so (aarch64-linux-android, 16KB aligned)..."
-"$CLANG" -shared -fPIC -O2 -Wall -Wextra \
+"$CLANG" -shared -fPIC -O2 -Wall -Wextra -Werror \
   -ffile-prefix-map="${REPO_ROOT}=/src" \
   -ffile-prefix-map="${HOME}=/home" \
   -I"$REPO_ROOT/crates/voice-contract/include" \
@@ -102,6 +102,9 @@ verify_16kb_alignment "$JNILIBS_DIR/libvoice_engine.so"
 verify_16kb_alignment "$JNILIBS_DIR/libvoice_jni.so"
 "$READELF" --dyn-syms -W "$JNILIBS_DIR/libvoice_jni.so" | grep "Java_io_bellbird_tts_EngineBridge_" | awk '{print $NF}' | sort
 for jni_sym in \
+  Java_io_bellbird_tts_EngineBridge_nativeInstallBreadcrumb \
+  Java_io_bellbird_tts_EngineBridge_nativeObservation \
+  Java_io_bellbird_tts_EngineBridge_nativeOpenSelfCheck \
   Java_io_bellbird_tts_EngineBridge_nativeEnableAudiobookBuffer \
   Java_io_bellbird_tts_EngineBridge_nativeListStylePresetsJson \
   Java_io_bellbird_tts_EngineBridge_nativeSupportsStyleControl \

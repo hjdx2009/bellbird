@@ -49,13 +49,22 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   final List<String> openedExternalUrls = <String>[];
   int engineStatusCalls = 0;
   int diagnosticCalls = 0;
-  String? report = '## Bellbird diagnostics v1\n```text\nstreams=0\n```';
+  String? report = '## Bellbird diagnostics v2\n```text\nstreams=0\n```';
 
   @override
   Future<String?> getDiagnosticReport() async {
     diagnosticCalls++;
     return report;
   }
+
+  @override
+  Future<String?> runSelfCheck() async => '1';
+
+  @override
+  Future<bool?> exportSelfCheck(String runId) async => true;
+
+  @override
+  Future<void> discardSelfCheck(String runId) async {}
 
   bool openedTtsSettings = false;
   bool openedBatterySettings = false;

@@ -3,12 +3,12 @@ package io.bellbird.tts
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
-internal enum class Route { PREVIEW, SYSTEM }
+internal enum class Route { PREVIEW, SYSTEM, AIDL_SINGLE, SELF_CHECK }
 internal enum class Outcome { DONE, CANCELLED, OPEN_FAILED, READ_FAILED, REJECTED, PLAYBACK_FAILED, FAILED }
 internal enum class InitState { UNKNOWN, LOADING, MISSING, INVALID_MODEL, OPEN_FAILED, STAGE_FAILED, READY }
 internal enum class PackState { UNKNOWN, NONE, UNVERIFIED, VERIFIED }
 internal enum class Stage { UNKNOWN, EMPTY, FAILED, INVALID_MANIFEST, STAGED, VERIFIED }
-internal enum class Exit { UNKNOWN, LOW_MEMORY, CRASH, NATIVE_CRASH, ANR, USER, OTHER }
+internal enum class Exit { UNKNOWN, LOW_MEMORY, CRASH, CRASH_NATIVE, ANR, USER, OTHER }
 internal enum class Target {
     V69, V73, V75, V79, V81, UNKNOWN;
 
@@ -67,6 +67,8 @@ internal data class StreamFacts(
     val firstPcmMs: Long?,
     val underruns: Int?,
     val health: PcmHealth?,
+    val observation: Observation? = null,
+    val audioMs: Double = 0.0,
 )
 
 internal class RecentStreams {
@@ -91,18 +93,26 @@ internal class StreamMeasurement(
     private val meter = PcmMeter()
     private val start = System.nanoTime()
     private var latency: Long? = null
+    private var observation: Observation? = null
+    private var samples = 0L
     var outcome = Outcome.OPEN_FAILED
+
+    fun capture(handle: Long) {
+        observation = runCatching { decodeObservation(EngineBridge.nativeObservation(handle)) }.getOrNull()
+    }
 
     fun add(bytes: ByteArray, length: Int) {
         if (latency == null) latency = (System.nanoTime() - start) / 1_000_000
+        samples += length.coerceIn(0, bytes.size) / 2
         meter.add(bytes, length)
     }
 
-    fun finish(cancelled: Boolean, underruns: Int? = null) {
-        history.record(StreamFacts(
+    fun finish(cancelled: Boolean, underruns: Int? = null): StreamFacts {
+        return StreamFacts(
             route, first, if (cancelled) Outcome.CANCELLED else outcome,
             latency, underruns?.takeIf { route == Route.PREVIEW && it >= 0 }, meter.finish(),
-        ))
+            observation, samples * 1000.0 / EngineBridge.SAMPLE_RATE,
+        ).also { if (route != Route.SELF_CHECK) history.record(it) }
     }
 }
 
@@ -110,14 +120,19 @@ internal object Diagnostics {
     // Only the serialized EngineBridge initialization path writes these immutable facts.
     @Volatile var engine = EngineFacts()
     val streams = RecentStreams()
+    @Volatile var previous: Breadcrumb? = null
+    @Volatile var selfCheck: StreamFacts? = null
 }
 
-private fun Double?.decimal(places: Int) =
+internal fun Double?.decimal(places: Int) =
     if (this == null || !isFinite()) "unknown" else String.format(Locale.ROOT, "%.${places}f", this)
 
-internal fun diagnosticMarkdown(env: EnvironmentFacts, engine: EngineFacts, streams: List<StreamFacts>): String =
+internal fun diagnosticMarkdown(
+    env: EnvironmentFacts, engine: EngineFacts, streams: List<StreamFacts>,
+    previous: Breadcrumb? = null, inventory: Observation? = null, check: StreamFacts? = null,
+): String =
     buildString {
-        appendLine("## Bellbird diagnostics v1")
+        appendLine("## Bellbird diagnostics v2")
         appendLine("```text")
         appendLine("core_code=${env.coreCode}")
         appendLine("sdk=${env.sdk}")
@@ -126,6 +141,8 @@ internal fun diagnosticMarkdown(env: EnvironmentFacts, engine: EngineFacts, stre
         appendLine("target=${env.target}")
         appendLine("cdsp_visible=${env.cdspVisible ?: "unknown"}")
         appendLine("previous_exit=${env.previousExit}")
+        appendLine("previous_stage=${previous?.phase ?: "unknown"}")
+        appendLine("stage_count=${previous?.count ?: "unknown"}")
         appendLine("pack=${engine.pack}")
         appendLine("signature_rejected=${engine.signatureRejected ?: "unknown"}")
         appendLine("pack_code=${engine.packCode ?: "unknown"}")
@@ -140,9 +157,18 @@ internal fun diagnosticMarkdown(env: EnvironmentFacts, engine: EngineFacts, stre
         appendLine("anchor_reload=${engine.anchorReload ?: "unknown"}")
         appendLine("default_anchor=${env.defaultAnchor ?: "unknown"}")
         appendLine("streams=${streams.size}")
-        for ((i, stream) in streams.withIndex()) {
+        if (inventory != null) {
+            appendLine("[INVENTORY]")
+            appendGraphs(inventory.ops, inventory = true)
+        }
+        for ((i, stream) in (listOfNotNull(check) + streams).withIndex()) {
             appendLine()
-            appendLine("[${i + 1}] ${stream.route} ${stream.outcome}")
+            if (stream.route == Route.SELF_CHECK) {
+                appendLine("[SELF_CHECK]")
+                appendLine("protocol=1 outcome=${stream.outcome} verdict=${verdict(stream)}")
+            } else {
+                appendLine("[${if (check == null) i + 1 else i}] ${stream.route} ${stream.outcome}")
+            }
             appendLine("first=${stream.first}")
             appendLine("first_pcm_ms=${stream.firstPcmMs ?: "unknown"}")
             appendLine("underruns=${stream.underruns ?: "unknown"}")
@@ -153,6 +179,7 @@ internal fun diagnosticMarkdown(env: EnvironmentFacts, engine: EngineFacts, stre
             appendLine("body_rms_dbfs=${pcm?.bodyDb.decimal(1)}")
             appendLine("tail_rms_dbfs=${pcm?.tailDb.decimal(1)}")
             appendLine("tail_hf_ratio=${pcm?.tailHfRatio.decimal(3)}")
+            appendObservation(stream)
         }
         append("```")
     }

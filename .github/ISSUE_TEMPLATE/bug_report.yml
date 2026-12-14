@@ -52,10 +52,24 @@ body:
     id: description
     attributes:
       label: Issue Description & Reproduction Steps
-      description: Describe what happened, what you expected, and any relevant details (e.g., screen-off playback, speech rate, sample text).
+      description: Describe what happened, what you expected, and any relevant details (e.g., screen-off playback, speech rate, public self-check verdict).
       placeholder: |
         1. Set Bellbird as default system TTS engine
         2. Start reading in Legado at 1.5x speed
         3. Observed behavior...
     validations:
       required: true
+
+  - type: textarea
+    id: diagnostics_v2
+    attributes:
+      label: Bellbird diagnostics v2
+      description: |
+        Open Settings → Diagnostics. If possible, run the 5s Self-Check, review the report and paste it here.
+        The report contains only numeric values, flags and predefined states. No book text, audio, voice names, device IDs, paths or logs. Nothing is uploaded automatically.
+        Optionally attach the public Self-Check WAV from “Save test WAV”. It uses a fixed public sentence and the built-in voice. Never attach personal audio, recordings, book excerpts or logcat.
+      placeholder: |
+        ## Bellbird diagnostics v2
+        ...
+    validations:
+      required: false

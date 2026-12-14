@@ -181,6 +181,7 @@ impl<'a> MiniCpmBlock<'a> {
 }
 
 pub(super) struct MiniCpmBackbone<'a> {
+    pub(super) observed: Option<crate::observation::Op>,
     pub(super) layers: Vec<MiniCpmBlock<'a>>,
     pub(super) final_norm: Vec<f32>,
     pub(super) hidden_size: usize,
@@ -247,6 +248,11 @@ impl<'a> MiniCpmBackbone<'a> {
             1.0f32
         };
         Ok(Self {
+            observed: match prefix {
+                "base_lm" if dims.is_v2 => Some(crate::observation::Op::P0),
+                "residual_lm" if dims.is_v2 => Some(crate::observation::Op::Res),
+                _ => None,
+            },
             layers,
             final_norm,
             hidden_size: h,
@@ -283,7 +289,14 @@ impl<'a> MiniCpmBackbone<'a> {
         let kv_dim = self.num_kv_heads * self.head_dim;
         let res_scale = self.residual_scale;
 
+        use crate::observation::{Op, Probe};
+        let mut probe = self.observed.map(Probe::start);
         for (layer_idx, layer) in self.layers.iter().enumerate() {
+            // Match the 0..14 shard exported by export_real_lm.py.
+            if layer_idx == 14 && self.observed == Some(Op::P0) {
+                if let Some(first) = probe.take() { first.finish(hidden); }
+                probe = Some(Probe::start(Op::P1));
+            }
             if cancel.is_cancelled() {
                 return Err(TtsError::Cancelled);
             }
@@ -327,6 +340,7 @@ impl<'a> MiniCpmBackbone<'a> {
         let norm = &mut scratch.norm[..m * h];
         rmsnorm_batch(hidden, &self.final_norm, h, self.rms_eps, norm);
         hidden.copy_from_slice(norm);
+        if let Some(last) = probe { last.finish(hidden); }
         Ok(())
     }
 
