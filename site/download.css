@@ -352,11 +352,20 @@ html[lang="en"] .step-head h2 {
   font-size: 13px;
 }
 
-/* Step 1: Chip selector grid */
+/* Step 1: Chip selector grid (2 flagship + 3 secondary balanced 5-card grid) */
 .chip-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 14px;
+}
+
+.chip-grid > .chip-card {
+  grid-column: span 2;
+}
+
+.chip-grid > .chip-card:nth-child(1),
+.chip-grid > .chip-card:nth-child(2) {
+  grid-column: span 3;
 }
 
 .chip-card {
@@ -806,11 +815,31 @@ html[lang="en"] .step-head h2 {
   color: var(--accent);
 }
 
-/* Mobile responsive */
-@media (max-width: 780px) {
+/* Tablet & mobile responsive */
+@media (max-width: 900px) {
+  .chip-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .chip-grid > .chip-card,
+  .chip-grid > .chip-card:nth-child(1),
+  .chip-grid > .chip-card:nth-child(2) {
+    grid-column: span 1;
+  }
+
+  .chip-grid > .chip-card:nth-child(5) {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (max-width: 680px) {
   .chip-grid,
   .guide-steps {
     grid-template-columns: 1fr;
+  }
+
+  .chip-grid > .chip-card:nth-child(5) {
+    grid-column: auto;
   }
 
   .dl-header {
