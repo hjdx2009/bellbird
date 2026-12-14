@@ -78,25 +78,24 @@ Bellbird 采用「轻量主程序 + 零代码芯片模型包」两步安装，�
 
 ## 设备与芯片支持地图
 
-> **所有 64 位（`arm64-v8a`）安卓手机均已支持离线 CPU 朗读（Arm KleidiAI 加速）。**
-> 下表记录各芯片的 **NPU 硬件加速** 适配与社区点亮进度（Bellbird 按芯片匹配，同一芯片不限手机品牌；真源同步自 [`soc_registry.toml`](crates/voice-hal/soc_registry.toml)）：
+> **怎么看这张表：** 直接按左侧**手机芯片型号**对号入座（不限手机品牌），依次安装统一的 **42.3 MiB 主程序 APK** + 对应芯片的**模型包**即可（也可以直接用 **[选芯片下载引导页 ↗](https://keanji-x.github.io/bellbird/download.html)**）。
+> *注：括号里的 `v79 / v75 / v73 / v69` 是高通各代 NPU 的硬件架构代号（不同代不能混用模型包），普通用户直接看左侧芯片名称即可。*
 
-**图例**：🟢 `已实机验证`（NPU 加速可用） · 🟡 `已内置兼容`（**急需真机点亮**） · 🔍 `仅识别`（默认走 CPU，待实测解锁） · ⚪ `欢迎点亮`（CPU 可用，待收录 / 跨厂商插件）
+**图例**：🟢 `已实机验证（可直接下载）` · 🟡 `社区实测中（可直接下载试跑）` · ⏳ `暂未打包模型`（跑 1 分钟检测提交报告即可帮我们优先解锁）
 
-| 芯片阵营 / 型号 | 芯片代号 | 加速目标 | 当前状态 | 实测机型 / 点亮进度 |
-| :--- | :--- | :--- | :---: | :--- |
-| **高通 骁龙 8 至尊版** | `SM8750` | `qnn:v79` | 🟢 已验证 | 小米 15（VoxCPM2 2.0B Full-NPU + Detect）· [`v0.2.0` 主程序](https://github.com/keanji-x/bellbird/releases/tag/v0.2.0) + [`v79` 模型包](https://github.com/keanji-x/bellbird/releases/tag/model-v1) |
-| **高通 骁龙 8+ Gen 1** | `SM8475` | `qnn:v69` | 🟢 已验证 | 红米 K60（VoxCPM2 2.0B Hybrid HTP + Detect 沙箱） |
-| **高通 骁龙 8 Elite Gen 5** | `SM8850` | `qnn:v81` | 🟡 待点亮 | 兼容配置已内置，等待首台真机提交报告 |
-| **高通 骁龙 8 Gen 3 / 平板** | `SM8650` / `SM8650Q` | `qnn:v75` | 🟡 待点亮 | 联想 TB710FU (`SM8650Q`) 已收录 (#17) · [`v75` 社区实测模型包](https://github.com/keanji-x/bellbird/releases/tag/model-v1) |
-| **高通 骁龙 8 Gen 2** | `SM8550` | `qnn:v73` | 🟡 待点亮 | 兼容配置已内置，等待首台真机提交报告 |
-| **高通 骁龙 8 Gen 1** | `SM8450` | `qnn:v69` | 🟡 待点亮 | 兼容配置已内置，等待首台真机提交报告 |
-| **高通 骁龙 8s Gen 4 / 8s Gen 3** | `SM8735` / `SM8635` | `qnn:v73` | 🔍 仅识别 | CPU 离线可用；等待社区实测与 `soc_id` 补录 |
-| **高通 骁龙 7+ Gen 3 / 7+ Gen 2** | `SM7675` / `SM7475` | `qnn:v73` / `v69` | 🔍 仅识别 | CPU 离线可用；等待社区实测与 `soc_id` 补录 |
-| **高通 骁龙 7 Gen 3 / 7s Gen 3 / 7 Gen 1** | `SM7550` / `SM7635` / `SM7450` | `qnn:v69` | 🔍 仅识别 | CPU 离线可用；等待社区实测与 `soc_id` 补录 |
-| **联发科 天玑 / Helio** | `MT*` | 独立插件通道 | ⚪ 欢迎点亮 | 已测 Detect：Redmi Note 11 Pro (`MT6781`)、三星 Galaxy A12；开放跨厂商插件 |
-| **三星 Exynos / Google Tensor / 华为麒麟** | — | 独立插件通道 | ⚪ 欢迎点亮 | CPU 离线可用；欢迎提交 `Bellbird-Detect` 硬件档案与跨厂商插件 |
-| **旧款骁龙（如 骁龙 865 等）** | `SM8250` 等 | CPU 回退 | ⚪ CPU 可用 | 已测 Detect：小米 10；自动安全回退 CPU 离线朗读 |
+| 手机芯片 | 代号（NPU 架构） | 状态 | 下载什么 / 下一步 |
+| :--- | :--- | :---: | :--- |
+| **骁龙 8 至尊版** | `SM8750`（`v79`） | 🟢 已验证 | **[主程序 APK（`42.3 MiB`）](https://github.com/keanji-x/bellbird/releases/download/v0.2.0/bellbird-v0.2.0-qcom-arm64.apk)** + **[骁龙 8 至尊版模型包（`1.57 GiB`）](https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8elite-v79.apk)** *（小米 15 已验证）* |
+| **骁龙 8 Gen 3 / 平板** | `SM8650` / `SM8650Q`（`v75`） | 🟡 实测中 | **[主程序 APK（`42.3 MiB`）](https://github.com/keanji-x/bellbird/releases/download/v0.2.0/bellbird-v0.2.0-qcom-arm64.apk)** + **[骁龙 8 Gen 3 模型包（`1.50 GiB`）](https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8gen3-v75.apk)** *（含联想 TB710FU #17，待真机回传）* |
+| **骁龙 8+ Gen 1** | `SM8475`（`v69`） | 🟢 已验证 | 红米 K60 已实机验证 Hybrid NPU · 独立模型包即将上架 |
+| **骁龙 8 Elite Gen 5** | `SM8850`（`v81`） | ⏳ 暂未打包 | 暂未编模型包 — 先装 **[`Bellbird-Detect.apk`](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)** 并 [提交报告](https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml) 解锁 |
+| **骁龙 8 Gen 2** | `SM8550`（`v73`） | ⏳ 暂未打包 | 暂未编模型包 — 先装 **[`Bellbird-Detect.apk`](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)** 并 [提交报告](https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml) 解锁 |
+| **骁龙 8 Gen 1** | `SM8450`（`v69`） | ⏳ 暂未打包 | 暂未编模型包 — 先装 **[`Bellbird-Detect.apk`](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)** 并 [提交报告](https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml) 解锁 |
+| **骁龙 8s / 7 系** | `SM8735` / `SM8635` / `SM7*` | ⏳ 暂未打包 | 先装 **[`Bellbird-Detect.apk`](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)** 并 [提交报告](https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml)，按社区人数优先适配 |
+| **联发科天玑 / 三星 / Tensor / 麒麟** | `MT*` / 其他 ARM64 | ⏳ 暂未打包 | 先装 **[`Bellbird-Detect.apk`](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)** 并 [提交报告](https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml) · 开放跨厂商 NPU 插件 |
+| **旧款骁龙（如 骁龙 865 等）** | `SM8250` 等 | ⏳ 仅 CPU | 后续将在独立 `-cpu-arm64` 轨道提供纯 CPU 离线朗读包 |
+
+*（芯片匹配真源：[`soc_registry.toml`](crates/voice-hal/soc_registry.toml)）*
 
 ### 1 分钟帮我们适配你的手机（不用写代码、不用电脑）
 
