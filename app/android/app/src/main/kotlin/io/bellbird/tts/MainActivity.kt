@@ -84,6 +84,12 @@ class MainActivity : FlutterActivity() {
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, METHOD_CHANNEL)
             .setMethodCallHandler { call, result ->
                 when (call.method) {
+                    "getDiagnosticReport" -> {
+                        Thread({
+                            val report = runCatching { buildDiagnosticSnapshot(applicationContext) }.getOrNull()
+                            runOnUiThread { result.success(report) }
+                        }, "BellbirdDiagnostics").start()
+                    }
                     "getEngineStatus" -> {
                         Thread({
                             val status = EngineBridge.getEngineStatus(applicationContext)

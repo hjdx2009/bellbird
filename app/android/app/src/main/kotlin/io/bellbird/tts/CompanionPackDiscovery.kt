@@ -326,7 +326,7 @@ private fun getPackageInfoWithSigningCerts(pm: PackageManager, pkg: String): Pac
 }
 
 @Suppress("DEPRECATION")
-private fun queryModelPackServices(pm: PackageManager): List<ResolveInfo> {
+private fun queryModelPackServices(pm: PackageManager): List<ResolveInfo>? {
     val intent = Intent(ACTION_MODEL_PACK)
     return try {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -339,7 +339,7 @@ private fun queryModelPackServices(pm: PackageManager): List<ResolveInfo> {
         }
     } catch (e: Exception) {
         Log.w(TAG_COMPANION_PACK, "Failed to query companion model packs: ${e.message}")
-        emptyList()
+        null
     }
 }
 
@@ -349,7 +349,10 @@ private fun queryModelPackServices(pm: PackageManager): List<ResolveInfo> {
  * read-only [AssetManager] handles via `createPackageContext(pkg, 0)`, and re-verify signer,
  * `sourceDir`, `uid`, `versionCode`, and `lastUpdateTime` immediately post-open.
  */
-internal fun discoverTrustedModelPacks(context: Context): List<TrustedModelPack> {
+internal fun discoverTrustedModelPacks(
+    context: Context,
+    onDiscovery: (PackState, Boolean) -> Unit = { _, _ -> },
+): List<TrustedModelPack> {
     val appCtx = context.applicationContext
     val pm = appCtx.packageManager
     val hostPkgInfo = getPackageInfoWithSigningCerts(pm, appCtx.packageName) ?: run {
@@ -362,10 +365,8 @@ internal fun discoverTrustedModelPacks(context: Context): List<TrustedModelPack>
         return emptyList()
     }
 
-    val resolved = queryModelPackServices(pm)
-    if (resolved.isEmpty()) {
-        return emptyList()
-    }
+    val resolved = queryModelPackServices(pm) ?: return emptyList()
+    var signatureRejected = false
 
     val candidatePkgs = resolved
         .mapNotNull { it.serviceInfo?.packageName }
@@ -384,6 +385,7 @@ internal fun discoverTrustedModelPacks(context: Context): List<TrustedModelPack>
             identity = preSnapshot,
         )
         if (!isTrustedSameSignature(hostSigs, preSnapshot.signatures)) {
+            signatureRejected = true
             Log.w(TAG_COMPANION_PACK, "Rejected untrusted companion model pack (signature mismatch): $pkg")
             continue
         }
@@ -435,5 +437,11 @@ internal fun discoverTrustedModelPacks(context: Context): List<TrustedModelPack>
             Log.w(TAG_COMPANION_PACK, "Failed to open companion model pack ${cand.packageName}: ${e.message}")
         }
     }
+    val state = when {
+        result.isNotEmpty() -> PackState.VERIFIED
+        candidatePkgs.isEmpty() -> PackState.NONE
+        else -> PackState.UNVERIFIED
+    }
+    onDiscovery(state, signatureRejected)
     return result
 }

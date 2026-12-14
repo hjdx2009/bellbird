@@ -113,6 +113,7 @@ class PreviewPlayer(
                 null
             }
 
+            val measurement = Diagnostics.streams.begin(Route.PREVIEW)
             try {
                 val supportsStyleControl = EngineBridge.supportsStyleControl(context)
                 val effectiveRate = resolveEffectiveSpeechRate(rate, supportsStyleControl)
@@ -162,6 +163,7 @@ class PreviewPlayer(
                     "Cannot configure preview buffering"
                 }
 
+                measurement.outcome = Outcome.PLAYBACK_FAILED
                 val minBufSize = AudioTrack.getMinBufferSize(
                     EngineBridge.SAMPLE_RATE,
                     AudioFormat.CHANNEL_OUT_MONO,
@@ -205,6 +207,7 @@ class PreviewPlayer(
                         break
                     }
                     if (readStatus != EngineBridge.STATUS_OK) {
+                        measurement.outcome = Outcome.READ_FAILED
                         break
                     }
 
@@ -214,6 +217,7 @@ class PreviewPlayer(
                     if (bytesWritten > 0) {
                         directBuf.position(0)
                         directBuf.get(pcmBytes, 0, bytesWritten)
+                        measurement.add(pcmBytes, bytesWritten)
                         var offset = 0
                         while (offset < bytesWritten && generation.get() == myGen) {
                             val written = track.write(pcmBytes, offset, bytesWritten - offset, AudioTrack.WRITE_BLOCKING)
@@ -261,6 +265,7 @@ class PreviewPlayer(
                     if (activeCancelToken == cancelToken) activeCancelToken = 0L
                     if (activeTrack === track) activeTrack = null
                 }
+                val underruns = runCatching { track?.underrunCount }.getOrNull()
                 try {
                     if (completed && track != null && track.playState == AudioTrack.PLAYSTATE_PLAYING) {
                         // Graceful drain on natural EOF so the final ~200-400ms tail is never truncated.
@@ -274,6 +279,8 @@ class PreviewPlayer(
                 } finally {
                     try { track?.release() } catch (_: Exception) {}
                 }
+                if (completed) measurement.outcome = Outcome.DONE
+                measurement.finish(cancelled || generation.get() != myGen, underruns)
                 if (streamHandle != 0L) EngineBridge.nativeStreamFree(streamHandle)
                 if (cancelToken != 0L) EngineBridge.nativeCancelTokenFree(cancelToken)
                 try {

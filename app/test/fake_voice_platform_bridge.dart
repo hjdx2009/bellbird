@@ -48,6 +48,14 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   bool openExternalUrlResult = true;
   final List<String> openedExternalUrls = <String>[];
   int engineStatusCalls = 0;
+  int diagnosticCalls = 0;
+  String? report = '## Bellbird diagnostics v1\n```text\nstreams=0\n```';
+
+  @override
+  Future<String?> getDiagnosticReport() async {
+    diagnosticCalls++;
+    return report;
+  }
 
   bool openedTtsSettings = false;
   bool openedBatterySettings = false;

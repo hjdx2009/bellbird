@@ -570,6 +570,7 @@ object EngineBridge {
         data class AssetPayload(
             val assets: AssetManager,
             val sourceStampSuffix: String?,
+            val packCode: Long? = null,
         ) : ModelSourcePayload()
 
         data class DirectoryPayload(
@@ -713,6 +714,13 @@ object EngineBridge {
             expectedDigests = stampPlan.expectedDigestsByBackend,
             invalidManifestBackends = stampPlan.invalidBackends,
         )
+        Diagnostics.engine = Diagnostics.engine.copy(accelStage = when {
+            stampPlan.hasInvalidManifest -> Stage.INVALID_MANIFEST
+            !ok || backendAssets == null -> Stage.FAILED
+            backendAssets.isEmpty() -> Stage.EMPTY
+            stampPlan.expectedDigestsByBackend.keys.containsAll(backendAssets.keys) -> Stage.VERIFIED
+            else -> Stage.STAGED
+        })
         return try {
             resolveEffectiveCacheDir(appCtx.cacheDir, ok)
         } catch (e: IOException) {
@@ -735,6 +743,9 @@ object EngineBridge {
                     afd.length,
                     cacheDir,
                 )
+            }
+            if (status == STATUS_ERR_INVALID_MODEL) {
+                Diagnostics.engine = Diagnostics.engine.progress(InitState.INVALID_MODEL)
             }
             if (status == STATUS_OK) {
                 Log.i(TAG, "Bellbird native engine opened from $sourceLabel: $assetName")
@@ -783,12 +794,22 @@ object EngineBridge {
         synchronized(initLock) {
             if (initialized) return true
             val appCtx = context.applicationContext
-            val trustedPacks = discoverTrustedModelPacks(appCtx)
+            Diagnostics.engine = EngineFacts(init = InitState.LOADING)
+            val trustedPacks = discoverTrustedModelPacks(appCtx) { state, rejected ->
+                Diagnostics.engine = Diagnostics.engine.copy(pack = state, signatureRejected = rejected)
+            }
             val bundledBackends = resolveBundledAccelBackends(appCtx)
+            Diagnostics.engine = Diagnostics.engine.copy(
+                packCode = trustedPacks.singleOrNull()?.versionCode,
+                qnnPlugin = "qnn" in bundledBackends,
+            )
 
             // Register durable custom-voice storage (`filesDir/voices`, never `cacheDir`) before
             // loading the model so persisted `.bbvoice` characters and built-in anchors are available immediately.
             val voicesDir = voicesDirectory(appCtx)
+            Diagnostics.engine = Diagnostics.engine.copy(
+                anchorBefore = hasPersistedVoiceAnchor(voicesDir, "voxcpm_default"),
+            )
             if (!voicesDir.exists()) {
                 voicesDir.mkdirs()
             }
@@ -818,6 +839,7 @@ object EngineBridge {
                     allowsSourceAccel = true,
                     payload = ModelSourcePayload.AssetPayload(
                         assets = pack.assets,
+                        packCode = pack.versionCode,
                         sourceStampSuffix = "${pack.packageName}@${pack.versionCode}:${pack.lastUpdateTime}",
                     ),
                     sourceKey = "companion:$packSnapshotKey",
@@ -861,6 +883,7 @@ object EngineBridge {
                     sourceStampSuffix = null,
                     sourceLabel = "empty",
                 )
+                Diagnostics.engine = Diagnostics.engine.progress(InitState.MISSING)
                 activeModelName = ""
                 lastInitError = "未找到模型文件（.qtts），请安装配套模型包或导入本地模型"
                 Log.w(TAG, "Bellbird native engine unavailable: $lastInitError")
@@ -871,6 +894,8 @@ object EngineBridge {
             val outcome = tryInitializeOrderedModelSources(
                 sources = orderedSources,
                 prepareSource = { source ->
+                    val packCode = (source.payload as? ModelSourcePayload.AssetPayload)?.packCode
+                    Diagnostics.engine = Diagnostics.engine.preparing(source.tier, packCode)
                     when (val payload = source.payload) {
                         is ModelSourcePayload.AssetPayload -> {
                             // Do NOT seed bundled voice anchors here: defer until openModel succeeds
@@ -896,6 +921,7 @@ object EngineBridge {
                     }
                 },
                 openModel = { source, modelName, cacheDir ->
+                    Diagnostics.engine = Diagnostics.engine.progress(InitState.LOADING)
                     when (val payload = source.payload) {
                         is ModelSourcePayload.AssetPayload -> {
                             tryInitFromAssetManager(
@@ -911,6 +937,9 @@ object EngineBridge {
                                 "本地模型文件缺失（$modelName）"
                             } else {
                                 val status = nativeInitFromPath(modelFile.absolutePath, cacheDir)
+                                if (status == STATUS_ERR_INVALID_MODEL) {
+                                    Diagnostics.engine = Diagnostics.engine.progress(InitState.INVALID_MODEL)
+                                }
                                 if (status == STATUS_OK) {
                                     Log.i(TAG, "Bellbird native engine opened from local file: ${modelFile.absolutePath}")
                                     null
@@ -920,6 +949,10 @@ object EngineBridge {
                                     err
                                 }
                             }
+                        }
+                    }.also { error ->
+                        if (error != null && Diagnostics.engine.init == InitState.LOADING) {
+                            Diagnostics.engine = Diagnostics.engine.progress(InitState.OPEN_FAILED)
                         }
                     }
                 },
@@ -936,6 +969,7 @@ object EngineBridge {
                             sourceLabel = source.sourceLabel,
                         )
                         val reloadStatus = nativeSetVoicesDir(voicesDir.absolutePath)
+                        Diagnostics.engine = Diagnostics.engine.copy(anchorReload = reloadStatus == STATUS_OK)
                         if (reloadStatus != STATUS_OK) {
                             Log.w(TAG, "Failed to reload custom voices dir after anchor seeding: status=$reloadStatus")
                         }
@@ -948,6 +982,7 @@ object EngineBridge {
                     if (source.sourceKey.isNotEmpty()) {
                         VoicePreferences.setLastModelSourceKey(appCtx, source.sourceKey)
                     }
+                    Diagnostics.engine = Diagnostics.engine.progress(InitState.READY)
                     initialized = true
                     Log.i(TAG, "Bellbird native engine initialized from ${source.sourceLabel}: $modelName")
                 },
@@ -957,6 +992,9 @@ object EngineBridge {
                 return true
             }
 
+            if (Diagnostics.engine.init == InitState.LOADING) {
+                Diagnostics.engine = Diagnostics.engine.progress(InitState.STAGE_FAILED)
+            }
             activeModelName = ""
             lastInitError = firstFailure ?: "未找到模型文件（.qtts），请安装配套模型包或导入本地模型"
             Log.w(TAG, "Bellbird native engine unavailable: $lastInitError")

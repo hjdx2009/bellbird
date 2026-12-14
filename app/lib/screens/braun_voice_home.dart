@@ -11,6 +11,7 @@ import '../models/reading_setup.dart';
 import '../services/tts_platform_channel.dart';
 import '../services/role_api.dart';
 import '../widgets/role_menu.dart';
+import 'diagnostics_page.dart';
 import 'role_editor.dart';
 import '../theme/morandi_palettes.dart';
 import '../widgets/excerpt_editor_sheet.dart';
@@ -723,6 +724,17 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       onSelectLanguage: _selectAppLanguage,
     );
     if (!mounted || action == null) return;
+    if (action == ReadingSettingsAction.diagnostics) {
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute(
+          builder: (_) => AppLanguageScope(
+            controller: _effectiveLanguageController,
+            child: DiagnosticsPage(bridge: _bridge, palette: _currentVoice.palette),
+          ),
+        ),
+      );
+      return;
+    }
     await _enableReading(showGuide: action == ReadingSettingsAction.guide);
   }
 

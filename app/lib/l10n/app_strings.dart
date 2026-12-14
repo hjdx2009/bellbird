@@ -242,6 +242,22 @@ class AppStrings {
 
   String get preparingVoice => isZh ? '正在准备声音' : 'Preparing voice';
   String get playbackFailed => isZh ? '暂时无法播放' : 'Playback failed';
+  String get diagnostics => isZh ? '诊断报告' : 'Diagnostics';
+  String get diagnosticsHint => isZh ? '先预览，再决定是否分享' : 'Review before sharing';
+  String get localOnly => isZh ? '仅在本机生成' : 'Generated on this device';
+  String get diagnosticsPrivacy => isZh
+      ? '仅含运行状态、系统参数和最近三次合成的统计值。无正文、音频、音色名称或设备标识。不会自动上传。'
+      : 'System and engine status plus up to three recent synthesis summaries. No input text, audio, voice names or device IDs. No uploads.';
+  String get diagnosticsClipboard => isZh
+      ? '复制会写入系统剪贴板。打开 GitHub 不会自动填写报告。'
+      : 'Copy uses your clipboard. GitHub opens a blank issue. You choose what to paste.';
+  String get copyReport => isZh ? '复制报告' : 'Copy report';
+  String get openIssue => isZh ? '打开 GitHub 议题页' : 'Open GitHub Issues';
+  String get reportCopied => isZh ? '报告已复制' : 'Report copied';
+  String get reportFailed => isZh ? '暂时无法生成报告' : 'Report unavailable';
+  String get copyFailed => isZh ? '复制失败，请重试' : 'Could not copy the report';
+  String get issueFailed => isZh ? '无法打开 GitHub' : 'Could not open GitHub';
+
   String get retry => isZh ? '重试' : 'Retry';
   String get systemTtsEnabledShort => isZh ? '已设置' : 'Enabled';
   String get systemTtsEnabledSemantics =>
