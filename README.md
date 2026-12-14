@@ -80,25 +80,24 @@ Bellbird uses a two-part install so future app updates stay tiny (`42.3 MiB`) wi
 
 ## Device Support Map
 
-> **All 64-bit (`arm64-v8a`) Android phones support offline CPU synthesis via Arm KleidiAI.**
-> The map below tracks **NPU hardware acceleration** by chipset (matched by SoC, not brand; source of truth: [`soc_registry.toml`](crates/voice-hal/soc_registry.toml)):
+> **How to read this table:** Match your phone by **Chipset** (first column) — brands don't matter. Install the shared **42.3 MiB Core App** + your chipset's **Model Pack** (or use the **[Chipset Download Guide ↗](https://keanji-x.github.io/bellbird/download.html?lang=en)**).
+> *Note: `v79 / v75 / v73 / v69` are Qualcomm's internal Hexagon NPU architecture generations — just match by your Snapdragon marketing name.*
 
-**Legend:** 🟢 `Verified` (tested on silicon) · 🟡 `Compat` (**help light it up**) · 🔍 `Detect Only` (safe CPU fallback until verified) · ⚪ `Open / Welcome` (CPU ready, welcoming profiles & ABI v3 plugins)
+**Legend:** 🟢 `Ready (Verified)` · 🟡 `Ready (Community Test)` · ⏳ `No Model Pack Yet` (submit a 1-min Detect report to help unlock)
 
-| Chipset Family / Model | SoC Token | Target | Status | Tested Devices / Notes |
-| :--- | :--- | :--- | :---: | :--- |
-| **Snapdragon 8 Elite** | `SM8750` | `qnn:v79` | 🟢 Verified | Xiaomi 15 (Full-NPU VoxCPM2 2.0B + Detect) · [`v0.2.0` Core](https://github.com/keanji-x/bellbird/releases/tag/v0.2.0) + [`v79` Pack](https://github.com/keanji-x/bellbird/releases/tag/model-v1) |
-| **Snapdragon 8+ Gen 1** | `SM8475` | `qnn:v69` | 🟢 Verified | Redmi K60 (Hybrid HTP VoxCPM2 2.0B + Detect sandbox) |
-| **Snapdragon 8 Elite Gen 5** | `SM8850` | `qnn:v81` | 🟡 Compat | Preset ready — waiting for first real-device report |
-| **Snapdragon 8 Gen 3 / Tablet** | `SM8650` / `SM8650Q` | `qnn:v75` | 🟡 Compat | Lenovo TB710FU (`SM8650Q`) registered (#17) · [`v75` Community Test Pack](https://github.com/keanji-x/bellbird/releases/tag/model-v1) |
-| **Snapdragon 8 Gen 2** | `SM8550` | `qnn:v73` | 🟡 Compat | Preset ready — waiting for first real-device report |
-| **Snapdragon 8 Gen 1** | `SM8450` | `qnn:v69` | 🟡 Compat | Preset ready — waiting for first real-device report |
-| **Snapdragon 8s Gen 4 / 8s Gen 3** | `SM8735` / `SM8635` | `qnn:v73` | 🔍 Detect Only | Offline CPU ready; awaiting community reports & `soc_id` |
-| **Snapdragon 7+ Gen 3 / 7+ Gen 2** | `SM7675` / `SM7475` | `qnn:v73` / `v69` | 🔍 Detect Only | Offline CPU ready; awaiting community reports & `soc_id` |
-| **Snapdragon 7 Gen 3 / 7s Gen 3 / 7 Gen 1** | `SM7550` / `SM7635` / `SM7450` | `qnn:v69` | 🔍 Detect Only | Offline CPU ready; awaiting community reports & `soc_id` |
-| **MediaTek Dimensity / Helio** | `MT*` | Plugin slot | ⚪ Welcome | Detect tested on Redmi Note 11 Pro (`MT6781`) & Galaxy A12; ABI v3 plugin slot open |
-| **Exynos / Google Tensor / Kirin** | — | Plugin slot | ⚪ Welcome | Offline CPU ready; welcoming `Bellbird-Detect` profiles & standalone ABI v3 plugins |
-| **Older Snapdragon (e.g. 865)** | `SM8250`, etc. | CPU fallback | ⚪ CPU Ready | Detect tested on Xiaomi Mi 10; safe fallback to Arm KleidiAI CPU |
+| Chipset | SoC Code (NPU Gen) | Status | What to Download / Next Step |
+| :--- | :--- | :---: | :--- |
+| **Snapdragon 8 Elite** | `SM8750` (`v79`) | 🟢 Verified | **[Core APK (`42.3 MiB`)](https://github.com/keanji-x/bellbird/releases/download/v0.2.0/bellbird-v0.2.0-qcom-arm64.apk)** + **[8 Elite Model Pack (`1.57 GiB`)](https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8elite-v79.apk)** *(Verified on Xiaomi 15)* |
+| **Snapdragon 8 Gen 3 / Tablet** | `SM8650` / `SM8650Q` (`v75`) | 🟡 Community Test | **[Core APK (`42.3 MiB`)](https://github.com/keanji-x/bellbird/releases/download/v0.2.0/bellbird-v0.2.0-qcom-arm64.apk)** + **[8 Gen 3 Model Pack (`1.50 GiB`)](https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8gen3-v75.apk)** *(Test build incl. Lenovo TB710FU #17)* |
+| **Snapdragon 8+ Gen 1** | `SM8475` (`v69`) | 🟢 Verified | Hybrid NPU verified on Redmi K60 · Standalone Model Pack coming soon |
+| **Snapdragon 8 Elite Gen 5** | `SM8850` (`v81`) | ⏳ No Pack Yet | No Model Pack yet — run **[`Bellbird-Detect.apk`](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)** & [submit report](https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml) to unlock |
+| **Snapdragon 8 Gen 2** | `SM8550` (`v73`) | ⏳ No Pack Yet | No Model Pack yet — run **[`Bellbird-Detect.apk`](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)** & [submit report](https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml) to unlock |
+| **Snapdragon 8 Gen 1** | `SM8450` (`v69`) | ⏳ No Pack Yet | No Model Pack yet — run **[`Bellbird-Detect.apk`](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)** & [submit report](https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml) to unlock |
+| **Snapdragon 8s / 7-Series** | `SM8735` / `SM8635` / `SM7*` | ⏳ No Pack Yet | Run **[`Bellbird-Detect.apk`](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)** & [submit report](https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml) to help prioritize NPU support |
+| **MediaTek / Exynos / Tensor / Kirin** | `MT*` / Other ARM64 | ⏳ No Pack Yet | Run **[`Bellbird-Detect.apk`](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)** & [submit report](https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml) · ABI v3 NPU plugin slot open |
+| **Older Snapdragon (e.g. 865)** | `SM8250`, etc. | ⏳ CPU Only | Safe offline CPU fallback planned in future `-cpu-arm64` track |
+
+*(Source of truth for SoC matching: [`soc_registry.toml`](crates/voice-hal/soc_registry.toml).)*
 
 ### Adapt Your Phone in 1 Minute (No Coding, No PC)
 
