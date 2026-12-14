@@ -1462,11 +1462,13 @@ mod tests {
         assert_eq!(NpuCapability::parse_qualcomm_soc_model("SM8475"), Some(69));
         assert_eq!(NpuCapability::parse_qualcomm_soc_model("SM8550"), Some(73));
         assert_eq!(NpuCapability::parse_qualcomm_soc_model("SM8650"), Some(75));
+        assert_eq!(NpuCapability::parse_qualcomm_soc_model("SM8650Q"), Some(75));
         assert_eq!(NpuCapability::parse_qualcomm_soc_model("SM8750"), Some(79));
         assert_eq!(NpuCapability::parse_qualcomm_soc_model("SM8850"), Some(81));
         assert_eq!(NpuCapability::parse_qualcomm_soc_model("MT6989"), None);
 
         assert_eq!(NpuCapability::parse_qualcomm_soc_id("530\n"), Some(69));
+        assert_eq!(NpuCapability::parse_qualcomm_soc_id("696"), Some(75));
         assert_eq!(NpuCapability::parse_qualcomm_soc_id("618"), Some(79));
         assert_eq!(NpuCapability::parse_qualcomm_soc_id("999999"), None);
 
@@ -1514,6 +1516,22 @@ mod tests {
         assert_eq!(
             NpuCapability::resolve_qualcomm_arch(None, None, Some("639")),
             None
+        );
+        assert_eq!(
+            NpuCapability::resolve_qualcomm_arch(Some("SM8650Q"), None, Some("696")),
+            Some(75)
+        );
+        assert_eq!(
+            NpuCapability::resolve_qualcomm_arch(None, None, Some("696")),
+            None
+        );
+        assert_eq!(
+            NpuCapability::resolve_qualcomm_arch_with_signals(&crate::soc_registry::SocSignals {
+                soc_manufacturer: Some("QTI"),
+                soc_id: Some("696"),
+                ..Default::default()
+            }),
+            Some(75)
         );
         assert_eq!(
             NpuCapability::resolve_qualcomm_arch_with_signals(&crate::soc_registry::SocSignals {

@@ -726,6 +726,110 @@ mod tests {
     }
 
     #[test]
+    fn sm8650q_lenovo_tb710fu_matches_sm8650_qnn_v75_without_conflict() {
+        // Real-device Bellbird-Detect v0.2.0 signals from Lenovo Xiaoxin Pad Pro GT (TB710FU, Issue #17).
+        let full = resolve_soc_identity(&SocSignals {
+            soc_manufacturer: Some("QTI"),
+            soc_model: Some("SM8650Q"),
+            soc_machine: None,
+            soc_id: Some("696"),
+            soc_family: Some("Snapdragon"),
+            hardware: Some("qcom"),
+            board_platform: Some("pineapple"),
+        });
+        match full {
+            SocIdentityResolution::Matched(e) => {
+                assert_eq!(e.id, "sm8650");
+                assert_eq!(e.vendor, "qualcomm");
+                assert_eq!(e.backend, "qnn");
+                assert_eq!(e.target_tag, "qnn:v75");
+                assert_eq!(e.hexagon_arch, 75);
+                assert_eq!(e.status, SocSupportStatus::Compat);
+            }
+            other => panic!("expected Matched(sm8650), got {other:?}"),
+        }
+        assert_eq!(
+            authorize_accel(&full),
+            AccelAuthPolicy::Authoritative {
+                soc_id: "sm8650",
+                backend_id: "qnn",
+                target_tag: "qnn:v75",
+                hexagon_arch: 75,
+                native_w4a16: true,
+            }
+        );
+
+        // Model token alone and combined with base SM8650 machine token agree on canonical `sm8650`.
+        assert_eq!(parse_authorized_qualcomm_model("SM8650Q"), Some(75));
+        assert_eq!(parse_authorized_qualcomm_model("SM8650Q-AB"), Some(75));
+        assert_eq!(parse_authorized_qualcomm_soc_id("696"), Some(75));
+        assert_eq!(parse_authorized_qualcomm_model("SM8650QQ"), None);
+        assert_eq!(parse_authorized_qualcomm_model("XSM8650Q"), None);
+
+        let same_family = resolve_soc_identity(&SocSignals {
+            soc_manufacturer: Some("QTI"),
+            soc_model: Some("SM8650Q"),
+            soc_machine: Some("SM8650"),
+            soc_id: Some("696"),
+            ..Default::default()
+        });
+        assert!(matches!(same_family, SocIdentityResolution::Matched(e) if e.id == "sm8650"));
+
+        // Numeric soc_id 696 without vendor proof stays fail-closed (NumericCandidateOnly -> Denied).
+        let numeric_only = resolve_soc_identity(&SocSignals {
+            soc_id: Some("696"),
+            ..Default::default()
+        });
+        assert!(matches!(
+            numeric_only,
+            SocIdentityResolution::NumericCandidateOnly(e) if e.id == "sm8650"
+        ));
+        assert_eq!(
+            authorize_accel(&numeric_only),
+            AccelAuthPolicy::Denied {
+                reason: "missing_qualcomm_vendor_evidence"
+            }
+        );
+
+        // Numeric soc_id 696 with positive QTI vendor proof resolves and authorizes qnn:v75.
+        let id_with_vendor = resolve_soc_identity(&SocSignals {
+            soc_manufacturer: Some("QTI"),
+            soc_id: Some("696"),
+            ..Default::default()
+        });
+        assert_eq!(
+            authorize_accel(&id_with_vendor),
+            AccelAuthPolicy::Authoritative {
+                soc_id: "sm8650",
+                backend_id: "qnn",
+                target_tag: "qnn:v75",
+                hexagon_arch: 75,
+                native_w4a16: true,
+            }
+        );
+
+        // Cross-SoC conflict (SM8650Q model vs SM8750 soc_id 618) is still rejected.
+        let conflict = resolve_soc_identity(&SocSignals {
+            soc_manufacturer: Some("QTI"),
+            soc_model: Some("SM8650Q"),
+            soc_id: Some("618"),
+            ..Default::default()
+        });
+        assert_eq!(
+            conflict,
+            SocIdentityResolution::Conflict {
+                reason: "soc_id_model_conflict"
+            }
+        );
+        assert_eq!(
+            authorize_accel(&conflict),
+            AccelAuthPolicy::Denied {
+                reason: "soc_id_model_conflict"
+            }
+        );
+    }
+
+    #[test]
     fn generated_c_header_matches_soc_registry_arches() {
         let header_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("include/voice_soc_arches.h");
