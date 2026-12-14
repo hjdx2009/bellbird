@@ -72,8 +72,8 @@ const RELEASE_CONFIG = {
       status: "upcoming", // Flip to "available" when v0.2.0 Core ships
       kind: "core",
       version: "v0.2.0",
-      fileName: "bellbird-v0.2.0-core-arm64.apk",
-      size: "~35 MiB",
+      fileName: "bellbird-v0.2.0-qcom-arm64.apk",
+      size: "~45 MiB",
       sha256: "",
       sha256Url: "",
       releaseUrl: "https://github.com/keanji-x/bellbird/releases",
@@ -103,7 +103,7 @@ const RELEASE_CONFIG = {
       status: "upcoming", // Flip to "available" when model-v1 (v79) ships
       kind: "model",
       version: "model-v1",
-      fileName: "bellbird-model-v1-voxcpm2-qnn-v79.apk",
+      fileName: "bellbird-model-v1-sd8elite-v79.apk",
       size: "~1.55 GiB",
       sha256: "",
       sha256Url: "",
@@ -134,7 +134,7 @@ const RELEASE_CONFIG = {
       status: "upcoming", // Flip to "available" when model-v1 (v75) ships
       kind: "model",
       version: "model-v1",
-      fileName: "bellbird-model-v1-voxcpm2-qnn-v75.apk",
+      fileName: "bellbird-model-v1-sd8gen3-v75.apk",
       size: "~1.55 GiB",
       sha256: "",
       sha256Url: "",
@@ -201,6 +201,17 @@ const CHIP_ALIASES = {
   sm8650q: "v75",
   sd8gen3: "v75",
   "8gen3": "v75",
+  v73: "other",
+  "qnn:v73": "other",
+  sm8550: "other",
+  sd8gen2: "other",
+  "8gen2": "other",
+  v69: "other",
+  "qnn:v69": "other",
+  sm8475: "other",
+  sm8450: "other",
+  sd8g1: "other",
+  "8g1": "other",
   other: "other",
   unknown: "other",
   detect: "other",
@@ -263,7 +274,7 @@ const COPY = {
     },
     kindLabels: {
       aio: "一体包 · 单 APK 即装即用",
-      core: "主程序 Core · 全机型通用",
+      core: "主程序 Core · 高通全系通用",
       model: "芯片模型包 · 无桌面图标",
       detect: "独立探测工具 · 0 权限",
     },
@@ -292,8 +303,8 @@ const COPY = {
         desc: "内置完整 VoxCPM2 2.0B（原生 48 kHz Full-NPU）权重与运行时，单个 APK 安装即可离线听书，无需额外模型包。",
       },
       core_v020: {
-        title: "Bellbird Core 主程序（全机型通用）",
-        desc: "包含极简暗色界面、纯原生系统 TTS 后台服务与各架构运行库（约 35 MB）。后续修复 Bug 或升级功能只需更新此包。",
+        title: "Bellbird Core 主程序（高通骁龙全系）",
+        desc: "包含极简暗色界面、纯原生系统 TTS 后台服务与高通全代 QNN 运行库。后续修复 Bug 或升级功能只需更新此小包；未来扩展天玑或纯 CPU 时将提供独立阵营包。",
       },
       model_v79: {
         title: "Bellbird ModelPack · v79 模型包",
@@ -465,7 +476,7 @@ const COPY = {
     },
     kindLabels: {
       aio: "All-in-One · Single APK",
-      core: "Core App · Universal",
+      core: "Core App · Snapdragon",
       model: "ModelPack · No Launcher Icon",
       detect: "Standalone Tool · 0 Permissions",
     },
@@ -494,8 +505,8 @@ const COPY = {
         desc: "Bundles the full VoxCPM2 2.0B (native 48 kHz Full-NPU) weights and runtime in one APK. Install and listen offline immediately.",
       },
       core_v020: {
-        title: "Bellbird Core App (Universal ARM64)",
-        desc: "Minimal dark UI, native Android system TTS service, and shared runtimes (~35 MB). Future bug fixes and UI updates only need this small APK.",
+        title: "Bellbird Core App (Qualcomm Snapdragon)",
+        desc: "Minimal dark UI, native Android system TTS service, and shared Qualcomm QNN runtimes. Future bug fixes and UI updates only need this small APK; future MediaTek or CPU builds will ship separately.",
       },
       model_v79: {
         title: "Bellbird ModelPack · v79",
