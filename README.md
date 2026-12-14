@@ -23,7 +23,7 @@
 
 Bellbird is an open-source, 100% offline Android AI reading engine built around **2.0B [VoxCPM2](https://github.com/OpenBMB/VoxCPM) (native 48 kHz)** with on-device NPU acceleration. It requires **zero `INTERNET` permission** and integrates directly as an Android system TTS engine for Moon+ Reader, ReadEra, Librera, Legado, and any reader app.
 
-**[🎧 Listen Online](https://keanji-x.github.io/bellbird/en.html)** · **[⬇️ Download Beta (`v0.1.0-beta.1` · Snapdragon 8 Elite)](https://github.com/keanji-x/bellbird/releases/tag/v0.1.0-beta.1)** · **[🔍 Check Your Phone (`Bellbird-Detect.apk`)](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)** · **[🗺️ Device Map](#device-support-map)**
+**[🎧 Listen Online](https://keanji-x.github.io/bellbird/en.html)** · **[⬇️ Download Guide (`v0.2.0`)](https://keanji-x.github.io/bellbird/download.html?lang=en)** · **[📦 Releases (`v0.2.0` · `model-v1`)](https://github.com/keanji-x/bellbird/releases/tag/v0.2.0)** · **[🔍 Check Your Phone (`Bellbird-Detect.apk`)](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)** · **[🗺️ Device Map](#device-support-map)**
 
 ---
 
@@ -65,8 +65,16 @@ Bellbird is an open-source, 100% offline Android AI reading engine built around 
 
 ## Download & Install
 
-- **Snapdragon 8 Elite (`SM8750`) phones** (Xiaomi 15, OnePlus 13, iQOO 13, etc.): download **[`bellbird-v0.1.0-beta.1-sd8elite-arm64.apk` (`1.59 GiB`)](https://github.com/keanji-x/bellbird/releases/tag/v0.1.0-beta.1)**. After installing, tap **Set as phone speech engine** in Bellbird to enable it in your reader app.
-- **Other Android phones:** help us verify your chipset in 1 minute using the 2.5 MB zero-permission [`Bellbird-Detect.apk`](https://github.com/keanji-x/bellbird/releases/tag/detect-v0.2.0) below!
+Not sure which files match your phone? Open the **[Chipset Download Guide ↗](https://keanji-x.github.io/bellbird/download.html?lang=en)**.
+
+Bellbird uses a two-part install so future app updates stay tiny (`42.3 MiB`) without re-downloading 1.5 GiB model weights:
+
+1. **Install the Qualcomm Core App (`42.3 MiB`)**: **[`bellbird-v0.2.0-qcom-arm64.apk`](https://github.com/keanji-x/bellbird/releases/tag/v0.2.0)** (covers all Hexagon `v69–v81` generations, 0 `INTERNET` permission).
+2. **Install your chipset's zero-code Model Pack ([`model-v1`](https://github.com/keanji-x/bellbird/releases/tag/model-v1))** *(no launcher icon by design — open Bellbird and it auto-detects the pack)*:
+   - **Snapdragon 8 Elite (`SM8750` · `qnn:v79`)** *(Xiaomi 15, OnePlus 13, iQOO 13, S25, etc.)*: [`bellbird-model-v1-sd8elite-v79.apk`](https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8elite-v79.apk) (`1.57 GiB` · Verified)
+   - **Snapdragon 8 Gen 3 / Tablet (`SM8650` / `SM8650Q` · `qnn:v75`)** *(Xiaomi 14, OnePlus 12, Lenovo TB710FU, etc.)*: [`bellbird-model-v1-sd8gen3-v75.apk`](https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8gen3-v75.apk) (`1.50 GiB` · Community Test)
+3. Open **Bellbird** and tap **Set as phone speech engine** to enable it in your reader app.
+- **Other Android phones:** help us verify your chipset in 1 minute using the 2.56 MiB zero-permission [`Bellbird-Detect.apk`](https://github.com/keanji-x/bellbird/releases/tag/detect-v0.2.0) below!
 
 ---
 
@@ -79,10 +87,10 @@ Bellbird is an open-source, 100% offline Android AI reading engine built around 
 
 | Chipset Family / Model | SoC Token | Target | Status | Tested Devices / Notes |
 | :--- | :--- | :--- | :---: | :--- |
-| **Snapdragon 8 Elite** | `SM8750` | `qnn:v79` | 🟢 Verified | Xiaomi 15 (Full-NPU VoxCPM2 2.0B + Detect) · [Beta APK](https://github.com/keanji-x/bellbird/releases/tag/v0.1.0-beta.1) |
+| **Snapdragon 8 Elite** | `SM8750` | `qnn:v79` | 🟢 Verified | Xiaomi 15 (Full-NPU VoxCPM2 2.0B + Detect) · [`v0.2.0` Core](https://github.com/keanji-x/bellbird/releases/tag/v0.2.0) + [`v79` Pack](https://github.com/keanji-x/bellbird/releases/tag/model-v1) |
 | **Snapdragon 8+ Gen 1** | `SM8475` | `qnn:v69` | 🟢 Verified | Redmi K60 (Hybrid HTP VoxCPM2 2.0B + Detect sandbox) |
 | **Snapdragon 8 Elite Gen 5** | `SM8850` | `qnn:v81` | 🟡 Compat | Preset ready — waiting for first real-device report |
-| **Snapdragon 8 Gen 3** | `SM8650` | `qnn:v75` | 🟡 Compat | Preset ready — waiting for first real-device report |
+| **Snapdragon 8 Gen 3 / Tablet** | `SM8650` / `SM8650Q` | `qnn:v75` | 🟡 Compat | Lenovo TB710FU (`SM8650Q`) registered (#17) · [`v75` Community Test Pack](https://github.com/keanji-x/bellbird/releases/tag/model-v1) |
 | **Snapdragon 8 Gen 2** | `SM8550` | `qnn:v73` | 🟡 Compat | Preset ready — waiting for first real-device report |
 | **Snapdragon 8 Gen 1** | `SM8450` | `qnn:v69` | 🟡 Compat | Preset ready — waiting for first real-device report |
 | **Snapdragon 8s Gen 4 / 8s Gen 3** | `SM8735` / `SM8635` | `qnn:v73` | 🔍 Detect Only | Offline CPU ready; awaiting community reports & `soc_id` |
