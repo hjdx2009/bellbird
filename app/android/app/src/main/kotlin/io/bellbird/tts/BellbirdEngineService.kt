@@ -898,11 +898,11 @@ class BellbirdEngineService : Service() {
                         free = { handle ->
                             try {
                                 measurement.capture(handle)
-                                measurement.finish(isSessionStopped(session))
                             } finally {
                                 EngineBridge.nativeStreamFree(handle)
                             }
                         },
+                        onFinish = { measurement.finish(isSessionStopped(session)) },
                     ) { streamHandle ->
                         if (statusBuf[0] == EngineBridge.STATUS_ERR_CANCELLED || isSessionStopped(session)) {
                             return

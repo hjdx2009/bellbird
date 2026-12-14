@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'package:qwen_voice/models/diagnostic_snapshot.dart';
 import 'package:qwen_voice/models/model_guide_info.dart';
 import 'package:qwen_voice/models/reading_setup.dart';
 import 'package:qwen_voice/models/voice_models.dart';
@@ -647,7 +648,8 @@ void main() {
     final narrowBridge = FakeVoicePlatformBridge(
       systemDefaultTts: true,
       engineStatus: const EngineStatus(ready: true, htpActive: true),
-    )..report = File('android/app/src/test/resources/diagnostics-v2.md')
+    )..verdict = SelfCheckVerdict.healthy
+      ..report = File('android/app/src/test/resources/diagnostics-v2.md')
         .readAsStringSync()
         .trimRight();
     await tester.pumpWidget(

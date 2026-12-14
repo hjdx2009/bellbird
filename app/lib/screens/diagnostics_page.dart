@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../l10n/app_strings.dart';
+import '../models/diagnostic_snapshot.dart';
 import '../services/tts_platform_channel.dart';
 import '../theme/morandi_palettes.dart';
 import '../widgets/sheet_container.dart';
@@ -24,10 +25,12 @@ class DiagnosticsPage extends StatefulWidget {
 
 class _DiagnosticsPageState extends State<DiagnosticsPage> {
   // Retain exactly what was previewed, including across language changes.
-  late Future<String?> _snapshot = widget.bridge.getDiagnosticReport();
+  late Future<DiagnosticSnapshot?> _snapshot = widget.bridge
+      .getDiagnosticSnapshot();
 
   String? _runId;
   bool _running = false;
+  bool _runUnavailable = false;
   bool _saving = false;
 
   @override
@@ -37,6 +40,12 @@ class _DiagnosticsPageState extends State<DiagnosticsPage> {
     super.dispose();
   }
 
+  void _retrySnapshot() {
+    setState(() {
+      _snapshot = widget.bridge.getDiagnosticSnapshot();
+    });
+  }
+
   Future<void> _run() async {
     if (_running || _saving) return;
     final bridge = widget.bridge;
@@ -44,12 +53,13 @@ class _DiagnosticsPageState extends State<DiagnosticsPage> {
       _runId = null;
       _running = true;
     });
-    String? id;
+    SelfCheckResult? result;
     try {
-      id = await bridge.runSelfCheck();
+      result = await bridge.runSelfCheck();
     } on Exception {
       // Keep native error details out of diagnostics and UI.
     }
+    final id = result?.exportId;
     if (!mounted) {
       if (id != null) await bridge.discardSelfCheck(id);
       return;
@@ -57,9 +67,9 @@ class _DiagnosticsPageState extends State<DiagnosticsPage> {
     setState(() {
       _running = false;
       _runId = id;
-      _snapshot = bridge.getDiagnosticReport();
+      _runUnavailable = result == null;
+      _snapshot = Future.value(result?.snapshot);
     });
-    if (id == null) _notify(AppStrings.of(context).selfCheckFailed);
   }
 
   Future<void> _save() async {
@@ -116,28 +126,27 @@ class _DiagnosticsPageState extends State<DiagnosticsPage> {
       ),
       body: SafeArea(
         top: false,
-        child: FutureBuilder<String?>(
+        child: FutureBuilder<DiagnosticSnapshot?>(
           future: _snapshot,
           builder: (context, state) {
             if (state.connectionState != ConnectionState.done) {
               return const Center(child: CircularProgressIndicator());
             }
-            final report = state.data;
-            if (report == null || report.isEmpty) {
+            final snapshot = state.data;
+            if (snapshot == null) {
+              final retry = _runUnavailable ? _run : _retrySnapshot;
               return Center(
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Text(
-                      s.reportFailed,
+                      _runUnavailable ? s.selfCheckFailed : s.reportFailed,
                       style: const TextStyle(color: sheetInk),
                     ),
                     TextButton(
-                      onPressed: () => setState(() {
-                        _snapshot = widget.bridge.getDiagnosticReport();
-                      }),
+                      onPressed: _running ? null : retry,
                       child: Text(
-                        s.retry,
+                        _running ? s.selfCheckRunning : s.retry,
                         style: TextStyle(color: palette.accent),
                       ),
                     ),
@@ -145,11 +154,11 @@ class _DiagnosticsPageState extends State<DiagnosticsPage> {
                 ),
               );
             }
-            final verdict = RegExp(
-              r'^protocol=1 outcome=[A-Z_]+ verdict=([A-Z_]+)$',
-              multiLine: true,
-            ).firstMatch(report)?.group(1);
-            final summary = s.selfCheckSummary(verdict);
+            final report = snapshot.report;
+            final summary = switch (snapshot.verdict) {
+              final verdict? => s.selfCheckSummary(verdict),
+              null => null,
+            };
             return Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -224,16 +233,7 @@ class _DiagnosticsPageState extends State<DiagnosticsPage> {
                           s.diagnosticsPrivacy,
                           style: const TextStyle(color: sheetInk, height: 1.45),
                         ),
-                        const SizedBox(height: 8),
-                        Text(
-                          s.diagnosticsClipboard,
-                          style: const TextStyle(
-                            color: sheetMuted,
-                            fontSize: 13,
-                            height: 1.45,
-                          ),
-                        ),
-                        const SizedBox(height: 18),
+                        const SizedBox(height: 12),
                         Container(
                           padding: const EdgeInsets.all(14),
                           decoration: BoxDecoration(
@@ -250,10 +250,20 @@ class _DiagnosticsPageState extends State<DiagnosticsPage> {
                             ),
                           ),
                         ),
+                        const SizedBox(height: 8),
+                        Text(
+                          s.diagnosticsClipboard,
+                          style: const TextStyle(
+                            color: sheetMuted,
+                            fontSize: 13,
+                            height: 1.45,
+                          ),
+                        ),
                       ],
                     ),
                   ),
                 ),
+                Divider(height: 1, color: sheetInk.withValues(alpha: .08)),
                 Padding(
                   padding: const EdgeInsets.fromLTRB(20, 12, 20, 0),
                   child: FilledButton.icon(

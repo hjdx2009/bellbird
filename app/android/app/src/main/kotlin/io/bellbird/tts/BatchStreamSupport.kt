@@ -154,10 +154,12 @@ internal inline fun <T : Any> SafeCancelToken.useStream(
     token: Long,
     open: () -> Long,
     free: (Long) -> Unit,
+    onFinish: () -> Unit = {},
     read: (Long) -> T,
 ): T? {
-    if (!install(token)) return null
+    val installed = install(token)
     try {
+        if (!installed) return null
         val handle = open()
         try {
             return read(handle)
@@ -165,7 +167,8 @@ internal inline fun <T : Any> SafeCancelToken.useStream(
             if (handle != 0L) free(handle)
         }
     } finally {
-        release(token)
+        if (installed) release(token)
+        onFinish()
     }
 }
 

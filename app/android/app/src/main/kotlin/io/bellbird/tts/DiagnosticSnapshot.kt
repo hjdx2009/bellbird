@@ -25,7 +25,7 @@ private fun previousExit(context: Context): Exit {
 }
 
 // No model initialization, package discovery, log reading or DSP activation on export.
-internal fun buildDiagnosticSnapshot(context: Context): String {
+internal fun buildDiagnosticSnapshot(context: Context): DiagnosticSnapshot {
     runCatching { EngineBridge.installBreadcrumb(context) }
     val engine = Diagnostics.engine
     val streams = Diagnostics.streams.snapshot()
@@ -47,5 +47,5 @@ internal fun buildDiagnosticSnapshot(context: Context): String {
         }.getOrNull(),
     )
     val inventory = runCatching { decodeObservation(EngineBridge.nativeObservation(0)) }.getOrNull()
-    return diagnosticMarkdown(env, engine, streams, Diagnostics.previous, inventory, Diagnostics.selfCheck)
+    return diagnosticSnapshot(env, engine, streams, Diagnostics.previous, inventory, Diagnostics.selfCheck)
 }

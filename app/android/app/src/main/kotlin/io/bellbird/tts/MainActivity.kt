@@ -98,10 +98,10 @@ class MainActivity : FlutterActivity() {
                         if (call.arguments == selfCheckId.toString()) selfCheckClip = null
                         result.success(null)
                     }
-                    "getDiagnosticReport" -> {
+                    "getDiagnosticSnapshot" -> {
                         Thread({
-                            val report = runCatching { buildDiagnosticSnapshot(applicationContext) }.getOrNull()
-                            runOnUiThread { result.success(report) }
+                            val snapshot = runCatching { buildDiagnosticSnapshot(applicationContext) }.getOrNull()
+                            runOnUiThread { result.success(snapshot?.toMap()) }
                         }, "BellbirdDiagnostics").start()
                     }
                     "getEngineStatus" -> {
@@ -638,7 +638,6 @@ class MainActivity : FlutterActivity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
     }
 
-    @Suppress("DEPRECATION")
     private fun runSelfCheck(result: MethodChannel.Result) {
         val id = selfCheckGate.begin() ?: return result.success(null)
         selfCheckId = id
@@ -646,12 +645,16 @@ class MainActivity : FlutterActivity() {
         Diagnostics.selfCheck = null
         Thread({
             val clip = runCatching { PublicSelfCheck.run(applicationContext) }.getOrNull()
+            // Capture the completed run before releasing the gate. A later run
+            // must never supply the verdict for this clip.
+            val snapshot = runCatching { buildDiagnosticSnapshot(applicationContext) }.getOrNull()
             runOnUiThread {
                 val alive = !activityDestroyed.get()
-                selfCheckGate.complete(alive && clip != null)
+                val exportable = alive && snapshot != null && clip != null
+                selfCheckGate.complete(exportable)
                 if (alive) {
-                    selfCheckClip = clip
-                    result.success(if (clip != null) id.toString() else null)
+                    selfCheckClip = if (exportable) clip else null
+                    result.success(snapshot?.toMap(if (exportable) id else null))
                 }
             }
         }, "BellbirdSelfCheck").start()

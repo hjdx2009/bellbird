@@ -54,10 +54,12 @@ internal class PublicSelfCheck private constructor(private val pcm: ByteArray, p
         }
 
         fun run(context: Context): PublicSelfCheck? {
+            // Keep cold initialization out of the standardized synthesis timer.
+            val ready = runCatching { EngineBridge.ensureInitialized(context) }.getOrDefault(false)
             val measurement = Diagnostics.streams.begin(Route.SELF_CHECK)
             var handle = 0L
             try {
-                if (!EngineBridge.ensureInitialized(context)) return null
+                if (!ready) return null
                 measurement.outcome = Outcome.REJECTED
                 handle = EngineBridge.nativeOpenSelfCheck()
                 if (handle == 0L) return null

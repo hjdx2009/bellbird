@@ -438,7 +438,7 @@ where
         if !(use_cfg_zero_star && step <= zero_init_steps) {
             step_guard(&mut || {
                 let probe = crate::observation::Probe::start(crate::observation::Op::Dit);
-                eval_velocity(t, dt, out_patches, vel_active).inspect_err(|_| probe.failed())?;
+                eval_velocity(t, dt, out_patches, vel_active).inspect_err(|err| probe.record_error(err))?;
                 // Verify output integrity BEFORE checking post-call cancellation so a faulty
                 // plugin returning NaN/unwritten sentinel during concurrent cancel still poisons!
                 if !probe.finish(vel_active) {

@@ -18,7 +18,9 @@ The label describes a short audio sample. End-of-speech determines its duration.
 
 ## Schema
 
-Parse the fenced report by lines, accepting appended fields. Keys and section labels are constants. Values are locale-independent numbers, booleans or closed enums. `unknown` denotes unavailable evidence. A zero call count gives no amplitude or average. No raw strings cross the diagnostic JNI boundary.
+The app receives the report and a separate, nullable verdict in one snapshot. The page presents the report as plain text and copies it verbatim. It never parses Markdown or extracts state from display text. Only a successful manual check can return a separate export ID. This ID is excluded from the report.
+
+For external analysis, parse the fenced report by lines, accepting appended fields. Keys and section labels are constants. Values are locale-independent numbers, booleans or closed enums. `unknown` denotes unavailable evidence. A zero call count gives no amplitude or average. No raw strings cross the diagnostic JNI boundary.
 
 | Fields | Meaning |
 | --- | --- |
@@ -34,9 +36,9 @@ Parse the fenced report by lines, accepting appended fields. Keys and section la
 | [INVENTORY], [SELF_CHECK], protocol, verdict | Last engine catalog, optional latest manual run, comparison protocol and deterministic classification |
 | base_lm.p0, base_lm.p1, res_lm, locdit.b1, locenc.b1 | Stable operator IDs 1–5. CPU p0 ends after layer 14 (exclusive upper bound), p1 includes final norm. DiT counts velocity evaluations, including the positive and negative lanes |
 | backend, sdk, open_failed | HTP, CPU, MISSING, FAILED, PLUGIN or UNKNOWN. Graph SDK is the numeric major/minor of that graph's qnn_sdk_version in the staged bundle manifest. Never infer it from Android SDK, target or runtime libraries |
-| calls, max_abs, rms, nan_inf_count, avg_ms_per_call | Calls including failed attempts, maximum absolute finite output, element-weighted finite RMS, nonfinite element count and mean call time in ms. Prefill and decode can have different shapes |
+| calls, max_abs, rms, nan_inf_count, avg_ms_per_call | Calls including failed attempts (cooperative cancellation does not mark a backend failed), maximum absolute finite output, element-weighted finite RMS, nonfinite element count and mean call time in ms. Prefill and decode can have different shapes |
 | setup_ms, anchor_ms, prefill_ms | Start to worker setup, reference acquisition including lazy encoding, and cumulative LM prefill |
-| first_patch_ms, first_emit_ms, first_pcm_ms | Elapsed until first predicted patch, first native PCM enqueue attempt and first Android read. Android starts at request measurement and can include initialization |
+| first_patch_ms, first_emit_ms, first_pcm_ms | Elapsed until first predicted patch, first native PCM enqueue attempt and first Android read. Self-check starts its synthesis clock after engine initialization. Ordinary routes measure from request start |
 | lm_ms_p, dit_ms_p, vae_ms_p | Cumulative LM decode including projections and stop head, diffusion solver and decoder times divided by emitted patches. Excludes prefill. VAE batches may contain several patches |
 | total_ms, audio_ms, rtf | Native start through final output flush including queue pressure, delivered PCM duration, and total/audio. RTF above 1 means slower than real time on that path |
 | patches, eos_stopped, max_len_hit | Produced patch count, any sentence stopped by the head, any sentence exhausted its allowance. Both flags may be true across sentences |
@@ -64,7 +66,7 @@ Apply the first matching row. The rules are triage hints. HEALTHY only covers th
 | Missing PCM | INCOMPLETE |
 | Failed anchor waveform gate (finite, RMS ≥0.025, clip ratio ≤0.001, high-jump ratio ≤0.015) | ANCHOR_CONTAMINATED |
 | At least one output seam jump | STREAM_BOUNDARY_ARTIFACT |
-| Silence, a rail sample, or any quarter above −65 dBFS with HF ≥0.65 | PCM_ANOMALY |
+| An intra-block hard jump, silence, a rail sample, or any quarter above −65 dBFS with HF ≥0.65 | PCM_ANOMALY |
 | Length limit, missing EOS, no patches, missing anchor audit, total or any required graph fingerprint | INCOMPLETE |
 | Non-HTP required graph, RTF >1 or first PCM >2000 ms | SLOW_OR_FALLBACK |
 | Otherwise | HEALTHY |

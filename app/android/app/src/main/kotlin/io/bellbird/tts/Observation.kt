@@ -100,7 +100,9 @@ internal fun verdict(s: StreamFacts): Verdict {
     val pcm = s.health ?: return Verdict.INCOMPLETE
     if (o.anchorHealthy == false) return Verdict.ANCHOR_CONTAMINATED
     if (o.boundary > 0) return Verdict.STREAM_BOUNDARY_ARTIFACT
-    if (pcm.peakAbs == 0 || pcm.clipCount > 0 || pcm.quarters.any {
+    // Seam jumps were handled above. Remaining jumps are inside a block,
+    // even when a sparse impulse never reaches a rail or raises a whole window's HF.
+    if (pcm.hardJumpCount > 0 || pcm.peakAbs == 0 || pcm.clipCount > 0 || pcm.quarters.any {
             it != null && (it.hf ?: 0.0) >= 0.65 && it.db > -65
         }) return Verdict.PCM_ANOMALY
     if (o.limit || !o.eos || o.patches == 0L || o.anchorHealthy == null || o.totalMs == null ||

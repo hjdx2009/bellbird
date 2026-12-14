@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:qwen_voice/l10n/app_strings.dart';
+import 'package:qwen_voice/models/diagnostic_snapshot.dart';
 import 'package:qwen_voice/screens/diagnostics_page.dart';
 import 'package:qwen_voice/services/tts_platform_channel.dart';
 import 'package:qwen_voice/theme/morandi_palettes.dart';
@@ -11,17 +12,38 @@ import 'package:qwen_voice/theme/morandi_palettes.dart';
 import 'fake_voice_platform_bridge.dart';
 
 void main() {
+  test('verdict is typed and never inferred from the report', () {
+    const text = 'protocol=1 outcome=DONE verdict=HEALTHY';
+    for (final code in [null, 'UNKNOWN', 'private text', 1]) {
+      final data = DiagnosticSnapshot.fromMap({
+        'report': text,
+        'verdict': code,
+      });
+      expect(data?.report, text);
+      expect(data?.verdict, isNull);
+    }
+    for (final verdict in SelfCheckVerdict.values) {
+      final data = DiagnosticSnapshot.fromMap({
+        'report': text,
+        'verdict': verdict.code,
+      });
+      expect(data?.verdict, verdict);
+    }
+    expect(DiagnosticSnapshot.fromMap({'report': 123}), isNull);
+    expect(DiagnosticSnapshot.fromMap({'report': ''}), isNull);
+  });
+
   testWidgets(
     'leaving during synthesis discards a late clip without exporting',
     (tester) async {
       const channel = MethodChannel('io.bellbird.tts/tts');
       final messenger = tester.binding.defaultBinaryMessenger;
-      final pending = Completer<String>();
+      final pending = Completer<Map<String, String>>();
       final discarded = <Object?>[];
       messenger.setMockMethodCallHandler(channel, (call) async {
         switch (call.method) {
-          case 'getDiagnosticReport':
-            return 'stats';
+          case 'getDiagnosticSnapshot':
+            return {'report': 'stats'};
           case 'runSelfCheck':
             return pending.future;
           case 'discardSelfCheck':
@@ -46,7 +68,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('运行 5 秒标准自检'));
       await tester.pumpWidget(const SizedBox());
-      pending.complete('19');
+      pending.complete({'report': 'stats', 'exportId': '19'});
       await tester.pumpAndSettle();
       expect(discarded, ['19']);
       expect(tester.takeException(), isNull);
@@ -59,19 +81,22 @@ void main() {
     const channel = MethodChannel('io.bellbird.tts/tts');
     const sensitive = 'private preview /data/voice.wav';
     final messenger = tester.binding.defaultBinaryMessenger;
-    final first = Completer<String>();
+    final first = Completer<Map<String, String>>();
     final calls = <String>[];
     var runs = 0;
     messenger.setMockMethodCallHandler(channel, (call) async {
       calls.add(call.method);
       switch (call.method) {
-        case 'getDiagnosticReport':
+        case 'getDiagnosticSnapshot':
           expect(call.arguments, isNull);
-          if (runs == 1) return 'protocol=1 outcome=DONE verdict=HEALTHY';
-          return 'stats $runs';
+          return {'report': 'stats 0', 'exportId': 'invalid'};
         case 'runSelfCheck':
           expect(call.arguments, isNull);
           if (++runs == 1) return first.future;
+          if (runs == 2) return null;
+          if (runs == 3) {
+            return {'report': 'stats 3', 'verdict': 'SUBGRAPH_ANOMALY'};
+          }
           throw PlatformException(code: 'error', message: sensitive);
         case 'exportSelfCheck':
           expect(call.arguments, '17');
@@ -95,7 +120,7 @@ void main() {
     await tester.pumpAndSettle();
     final run = find.text('Run 5s Self-Check');
     final save = find.text('Save test WAV');
-    expect(calls, ['getDiagnosticReport']);
+    expect(calls, ['getDiagnosticSnapshot']);
     expect(save, findsNothing);
     await tester.tap(run);
     await tester.tap(run);
@@ -103,22 +128,38 @@ void main() {
     expect(runs, 1);
     expect(find.text('Running…'), findsOneWidget);
     expect(save, findsNothing);
-    first.complete('17');
+    first.complete({
+      'report': 'different format',
+      'verdict': 'HEALTHY',
+      'exportId': '17',
+    });
     await tester.pumpAndSettle();
     expect(find.text('Self-check passed'), findsOneWidget);
     expect(save, findsOneWidget);
-    expect(calls, [
-      'getDiagnosticReport',
-      'runSelfCheck',
-      'getDiagnosticReport',
-    ]);
+    expect(calls, ['getDiagnosticSnapshot', 'runSelfCheck']);
     await tester.tap(save);
     await tester.pumpAndSettle();
     expect(calls.last, 'exportSelfCheck');
     expect(find.text('Test WAV saved'), findsNothing);
     await tester.tap(run);
     await tester.pumpAndSettle();
-    expect(find.text('stats 2'), findsOneWidget);
+    expect(find.text('Check incomplete. Try again later.'), findsOneWidget);
+    expect(find.text('Self-check passed'), findsNothing);
+    expect(find.text('different format'), findsNothing);
+    expect(find.text('Copy report'), findsNothing);
+    expect(save, findsNothing);
+    await tester.tap(find.text('Retry'));
+    await tester.pumpAndSettle();
+    expect(find.text('stats 3'), findsOneWidget);
+    expect(find.text('Model computation anomaly'), findsOneWidget);
+    expect(find.text('Check incomplete. Try again later.'), findsNothing);
+    expect(find.byType(SnackBar), findsNothing);
+    expect(save, findsNothing);
+    await tester.tap(run);
+    await tester.pumpAndSettle();
+    expect(find.text('Check incomplete. Try again later.'), findsOneWidget);
+    expect(find.text('Model computation anomaly'), findsNothing);
+    expect(find.text('Copy report'), findsNothing);
     expect(save, findsNothing);
     expect(find.textContaining(sensitive), findsNothing);
     expect(tester.takeException(), isNull);
@@ -131,6 +172,7 @@ void main() {
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.reset);
       final bridge = FakeVoicePlatformBridge()
+        ..verdict = SelfCheckVerdict.pcmAnomaly
         ..report =
             '## Bellbird diagnostics v2\n```text\n${'peak_abs=16384\n' * 60}```';
       final original = bridge.report!;
@@ -161,6 +203,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.text(original), findsOneWidget);
+      expect(find.text('Audio output anomaly'), findsOneWidget);
       expect(find.text('Copy report'), findsOneWidget);
       expect(tester.takeException(), isNull);
       expect(clipboard, isEmpty);
@@ -170,6 +213,7 @@ void main() {
       language.setPreference(AppLanguage.zh);
       await tester.pumpAndSettle();
       expect(find.text('诊断报告'), findsOneWidget);
+      expect(find.text('输出音频异常'), findsOneWidget);
       expect(find.text(original), findsOneWidget);
       await tester.drag(
         find.byType(SingleChildScrollView),
@@ -203,13 +247,13 @@ void main() {
       final messenger = tester.binding.defaultBinaryMessenger;
       var calls = 0;
       messenger.setMockMethodCallHandler(channel, (call) async {
-        expect(call.method, 'getDiagnosticReport');
+        expect(call.method, 'getDiagnosticSnapshot');
         expect(call.arguments, isNull);
         calls++;
         if (calls == 1) {
           throw PlatformException(code: 'error', message: sensitive);
         }
-        return '## Bellbird diagnostics v2';
+        return {'report': '## Bellbird diagnostics v2'};
       });
       addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
       await tester.pumpWidget(

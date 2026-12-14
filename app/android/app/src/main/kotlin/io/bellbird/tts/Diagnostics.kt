@@ -127,11 +127,22 @@ internal object Diagnostics {
 internal fun Double?.decimal(places: Int) =
     if (this == null || !isFinite()) "unknown" else String.format(Locale.ROOT, "%.${places}f", this)
 
-internal fun diagnosticMarkdown(
+// Render once from the same facts that supply the UI verdict. Report layout
+// and localization can then evolve independently.
+internal data class DiagnosticSnapshot(val report: String, val verdict: Verdict?) {
+    fun toMap(exportId: Long? = null) = buildMap {
+        put("report", report)
+        put("verdict", verdict?.name)
+        if (exportId != null) put("exportId", exportId.toString())
+    }
+}
+
+internal fun diagnosticSnapshot(
     env: EnvironmentFacts, engine: EngineFacts, streams: List<StreamFacts>,
     previous: Breadcrumb? = null, inventory: Observation? = null, check: StreamFacts? = null,
-): String =
-    buildString {
+): DiagnosticSnapshot {
+    val result = check?.let(::verdict)
+    val report = buildString {
         appendLine("## Bellbird diagnostics v2")
         appendLine("```text")
         appendLine("core_code=${env.coreCode}")
@@ -165,7 +176,7 @@ internal fun diagnosticMarkdown(
             appendLine()
             if (stream.route == Route.SELF_CHECK) {
                 appendLine("[SELF_CHECK]")
-                appendLine("protocol=1 outcome=${stream.outcome} verdict=${verdict(stream)}")
+                appendLine("protocol=1 outcome=${stream.outcome} verdict=$result")
             } else {
                 appendLine("[${if (check == null) i + 1 else i}] ${stream.route} ${stream.outcome}")
             }
@@ -183,3 +194,5 @@ internal fun diagnosticMarkdown(
         }
         append("```")
     }
+    return DiagnosticSnapshot(report, result)
+}

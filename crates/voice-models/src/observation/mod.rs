@@ -340,6 +340,13 @@ impl Probe {
         record(|s| s.metrics[self.0 as usize].merge(m, ns));
         m.bad == 0
     }
+    // A cooperative stop says nothing about the selected backend's health.
+    pub fn record_error(&self, error: &voice_contract::TtsError) {
+        if !matches!(error, voice_contract::TtsError::Cancelled) {
+            self.failed();
+        }
+    }
+
     pub fn failed(&self) {
         let ns = self.1.elapsed().as_nanos() as u64;
         record(|s| {
@@ -408,6 +415,37 @@ mod tests {
         assert_eq!(c.0[1].sdk, Some((2, 42)));
         assert_eq!(c.0[2].sdk, None);
     }
+    #[test]
+    fn cancellation_does_not_poison_cpu_probes() {
+        use voice_contract::{CancelToken, TtsError};
+        let obs = Observation::default();
+        let _scope = obs.attach();
+        obs.update(|s| s.catalog.cpu(&[Op::Enc, Op::Dit]));
+        Probe::start(Op::Enc).record_error(&TtsError::Cancelled);
+        let result = crate::voxcpm15::solve_cfm_euler_cfg(
+            1,
+            1,
+            &[0.],
+            1,
+            2.,
+            false,
+            &mut [0.; 2],
+            &mut [0.],
+            &CancelToken::new(),
+            |_, _, _, _| Err(TtsError::Cancelled),
+        );
+        assert!(matches!(result, Err(TtsError::Cancelled)));
+        obs.update(|s| {
+            for op in [Op::Enc, Op::Dit] {
+                let m = s.metrics[op as usize];
+                assert!(!m.failed);
+                assert_eq!(m.calls, 0);
+            }
+        });
+        Probe::start(Op::Enc).record_error(&TtsError::Internal("fault".into()));
+        obs.update(|s| assert!(s.metrics[Op::Enc as usize].failed));
+    }
+
     #[test]
     fn distinguish_velocity_failure_from_euler_overflow() {
         for (velocity, graph, latent) in [(f32::NAN, 1, 0), (f32::MAX, 0, 1)] {

@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:qwen_voice/models/diagnostic_snapshot.dart';
 import 'package:qwen_voice/models/model_guide_info.dart';
 import 'package:qwen_voice/models/prosody_models.dart';
 import 'package:qwen_voice/models/voice_models.dart';
@@ -49,16 +50,21 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   final List<String> openedExternalUrls = <String>[];
   int engineStatusCalls = 0;
   int diagnosticCalls = 0;
+  SelfCheckVerdict? verdict;
   String? report = '## Bellbird diagnostics v2\n```text\nstreams=0\n```';
 
   @override
-  Future<String?> getDiagnosticReport() async {
+  Future<DiagnosticSnapshot?> getDiagnosticSnapshot() async {
     diagnosticCalls++;
-    return report;
+    final text = report;
+    return text == null ? null : DiagnosticSnapshot(text, verdict: verdict);
   }
 
   @override
-  Future<String?> runSelfCheck() async => '1';
+  Future<SelfCheckResult?> runSelfCheck() async {
+    final snapshot = await getDiagnosticSnapshot();
+    return snapshot == null ? null : (snapshot: snapshot, exportId: '1');
+  }
 
   @override
   Future<bool?> exportSelfCheck(String runId) async => true;

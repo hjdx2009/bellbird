@@ -1222,7 +1222,7 @@ impl<'a> VoxCpm15Engine<'a> {
                 scratch,
                 out_embeds,
                 cancel,
-            ).inspect_err(|_| probe.failed())?;
+            ).inspect_err(|err| probe.record_error(err))?;
             probe.finish(out_embeds);
             Ok(())
         } else {
