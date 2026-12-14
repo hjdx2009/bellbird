@@ -994,6 +994,17 @@ if (en) {
   switcher.textContent = "简体中文";
   switcher.lang = switcher.hreflang = "zh-CN";
   switcher.href = "?lang=zh";
+  const guideTop = $("#guide-top");
+  if (guideTop) {
+    guideTop.textContent = "Download Guide";
+    guideTop.href = "download.html?lang=en";
+  }
+  const guideBottom = $("#guide-bottom");
+  if (guideBottom) {
+    guideBottom.textContent =
+      "Not sure which APK to pick? Open Chipset Download Guide ↗";
+    guideBottom.href = "download.html?lang=en";
+  }
   $("#slogan").innerHTML = "Give every <br>book a voice.";
   $("#home p").textContent = "Free, open-source offline narration for Android";
   $("#listen span").textContent = "Hear a sample";
@@ -1010,7 +1021,10 @@ if (en) {
     "<li><b>Check your phone with Bellbird-Detect</b><br>Install the 2.6 MB zero-permission Bellbird-Detect.apk to check NPU readiness and help adapt your chipset.</li><li><b>Install & enable Bellbird</b><br>Install the VoxCPM2 NPU APK and choose Bellbird as your preferred engine in Android’s text-to-speech settings.</li><li><b>Open your reader</b><br>Choose system text-to-speech in a compatible reading app.</li>";
   $("#download small").textContent =
     "All samples were generated 100% offline on a real Xiaomi 15 (VoxCPM2 2.0B Full-NPU).";
-  $("#download .primary").textContent = "Check GitHub Releases ↗";
+  $("#download .primary").textContent = "Open Chipset Download Guide ↗";
+  $("#download .primary").href = "download.html?lang=en";
+  const secondaryLink = $("#download .secondary-link");
+  if (secondaryLink) secondaryLink.textContent = "Browse all GitHub Releases ↗";
   $("#picker strong").textContent = "Choose a voice";
   document
     .querySelectorAll(".close")
