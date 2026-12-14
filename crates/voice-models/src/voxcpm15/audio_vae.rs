@@ -54,6 +54,16 @@ impl Snake1dParams {
     }
 }
 
+/// Grow-only high-water-mark scratch buffer helper: avoids per-chunk zero-fill `memset`
+/// when activation scratch shrinks and regrows across frames.
+#[inline]
+fn ensure_scratch<T: Copy>(buf: &mut Vec<T>, need: usize, fill: T) -> &mut [T] {
+    if buf.len() < need {
+        buf.resize(need, fill);
+    }
+    &mut buf[..need]
+}
+
 /// Depthwise Causal Conv1d (`groups == C`, unpacked `[kernel, C]` for contiguous SIMD).
 pub(super) struct DepthwiseConv1d {
     pub(super) weight_kc: Vec<f32>, // [kernel, C]
@@ -126,7 +136,13 @@ impl DepthwiseConv1d {
         let grain = (4096 / c.max(1)).clamp(4, 256);
         pool.parallel_chunks_mut(out, grain * c, |chunk_idx, out_chunk| {
             let t_start = chunk_idx * grain;
-            for (dt, dst) in out_chunk.chunks_exact_mut(c).enumerate() {
+            let chunk_frames = out_chunk.len() / c;
+            // Prefix frames (`t < pad`) may tap into `hist_ref`.
+            let prefix_frames = pad.saturating_sub(t_start).min(chunk_frames);
+            for (dt, dst) in out_chunk[..prefix_frames * c]
+                .chunks_exact_mut(c)
+                .enumerate()
+            {
                 let t = t_start + dt;
                 dst.copy_from_slice(bias);
                 for k in 0..k_size {
@@ -138,8 +154,24 @@ impl DepthwiseConv1d {
                         &hist_ref[h_idx * c..(h_idx + 1) * c]
                     };
                     let w_row = &w_kc[k * c..(k + 1) * c];
-                    for ch in 0..c {
-                        dst[ch] += src_row[ch] * w_row[ch];
+                    for (d, (&s, &w)) in dst.iter_mut().zip(src_row.iter().zip(w_row.iter())) {
+                        *d += s * w;
+                    }
+                }
+            }
+            // Interior frames (`t >= pad`): branch-free direct indexing into `input`.
+            for (dt, dst) in out_chunk[prefix_frames * c..]
+                .chunks_exact_mut(c)
+                .enumerate()
+            {
+                let t = t_start + prefix_frames + dt;
+                dst.copy_from_slice(bias);
+                for k in 0..k_size {
+                    let tap = (k_size - 1 - k) * dil;
+                    let src_row = &input[(t - tap) * c..(t - tap + 1) * c];
+                    let w_row = &w_kc[k * c..(k + 1) * c];
+                    for (d, (&s, &w)) in dst.iter_mut().zip(src_row.iter().zip(w_row.iter())) {
+                        *d += s * w;
                     }
                 }
             }
@@ -239,16 +271,16 @@ impl<'a> PointwiseConv1d<'a> {
         }
         let beta = if add_to_out { 1.0f32 } else { 0.0f32 };
         if let Some((b_i8, b_sc)) = self.packed_i8.as_ref() {
-            a_q8_buf.resize(t_len * self.c_in, 0);
-            a_sc_buf.resize(t_len, 0.0);
-            quantize_rows_i8(pool, t_len, self.c_in, input, a_q8_buf, a_sc_buf);
+            let a_q8 = ensure_scratch(a_q8_buf, t_len * self.c_in, 0);
+            let a_sc = ensure_scratch(a_sc_buf, t_len, 0.0);
+            quantize_rows_i8(pool, t_len, self.c_in, input, a_q8, a_sc);
             sgemm_nt_w8a8(
                 pool,
                 t_len,
                 self.c_out,
                 self.c_in,
-                a_q8_buf,
-                a_sc_buf,
+                a_q8,
+                a_sc,
                 b_i8,
                 b_sc,
                 Some(&self.bias),
@@ -289,7 +321,9 @@ impl<'a> PointwiseConv1d<'a> {
                 beta,
             );
         } else {
-            self.weight.decode_all_into(w_scratch);
+            let w_elems = self.weight.num_elems();
+            let w_f32 = ensure_scratch(w_scratch, w_elems, 0.0);
+            self.weight.decode_range(0, w_f32);
             sgemm_nt_f32_f32(
                 pool,
                 t_len,
@@ -297,7 +331,7 @@ impl<'a> PointwiseConv1d<'a> {
                 self.c_in,
                 input,
                 self.c_in,
-                w_scratch,
+                w_f32,
                 self.c_in,
                 Some(&self.bias),
                 out,
@@ -465,27 +499,27 @@ impl<'a> CausalTransConv1d<'a> {
         if let Some((taps_b, taps_sc)) = self.taps_i8.as_ref() {
             // Quantize `prev_frame` (if any) + `input` ONCE and reuse across all 2*stride taps!
             let total_rows = t_in + usize::from(*has_prev);
-            a_q8_buf.resize(total_rows * c_in, 0);
-            a_sc_buf.resize(total_rows, 0.0);
+            let a_q8 = ensure_scratch(a_q8_buf, total_rows * c_in, 0);
+            let a_sc = ensure_scratch(a_sc_buf, total_rows, 0.0);
             if *has_prev {
                 quantize_rows_i8(
                     pool,
                     1,
                     c_in,
                     prev_frame,
-                    &mut a_q8_buf[..c_in],
-                    &mut a_sc_buf[..1],
+                    &mut a_q8[..c_in],
+                    &mut a_sc[..1],
                 );
                 quantize_rows_i8(
                     pool,
                     t_in,
                     c_in,
                     input,
-                    &mut a_q8_buf[c_in..],
-                    &mut a_sc_buf[1..],
+                    &mut a_q8[c_in..],
+                    &mut a_sc[1..],
                 );
             } else {
-                quantize_rows_i8(pool, t_in, c_in, input, a_q8_buf, a_sc_buf);
+                quantize_rows_i8(pool, t_in, c_in, input, a_q8, a_sc);
             }
             let in_off = usize::from(*has_prev);
             let tap_elems = c_out * c_in;
@@ -495,8 +529,8 @@ impl<'a> CausalTransConv1d<'a> {
                     t_in,
                     c_out,
                     c_in,
-                    &a_q8_buf[in_off * c_in..(in_off + t_in) * c_in],
-                    &a_sc_buf[in_off..in_off + t_in],
+                    &a_q8[in_off * c_in..(in_off + t_in) * c_in],
+                    &a_sc[in_off..in_off + t_in],
                     &taps_b[phase * tap_elems..(phase + 1) * tap_elems],
                     &taps_sc[phase * c_out..(phase + 1) * c_out],
                     Some(&self.bias),
@@ -511,8 +545,8 @@ impl<'a> CausalTransConv1d<'a> {
                         t_in,
                         c_out,
                         c_in,
-                        &a_q8_buf[..t_in * c_in],
-                        &a_sc_buf[..t_in],
+                        &a_q8[..t_in * c_in],
+                        &a_sc[..t_in],
                         &taps_b[k_lag * tap_elems..(k_lag + 1) * tap_elems],
                         &taps_sc[k_lag * c_out..(k_lag + 1) * c_out],
                         None,
@@ -527,8 +561,8 @@ impl<'a> CausalTransConv1d<'a> {
                         m,
                         c_out,
                         c_in,
-                        &a_q8_buf[..m * c_in],
-                        &a_sc_buf[..m],
+                        &a_q8[..m * c_in],
+                        &a_sc[..m],
                         &taps_b[k_lag * tap_elems..(k_lag + 1) * tap_elems],
                         &taps_sc[k_lag * c_out..(k_lag + 1) * c_out],
                         None,
@@ -604,9 +638,9 @@ impl<'a> CausalTransConv1d<'a> {
             }
         } else if let Some(weight) = self.weight.as_ref() {
             if let Some(w_all_f16) = weight.as_f16_slice() {
-                w_f16_buf.resize(c_out * c_in, 0);
+                let w_f16 = ensure_scratch(w_f16_buf, c_out * c_in, 0);
                 for phase in 0..stride {
-                    extract_trans_conv1d_tap_f16(pool, w_all_f16, c_in, c_out, k_size, phase, w_f16_buf);
+                    extract_trans_conv1d_tap_f16(pool, w_all_f16, c_in, c_out, k_size, phase, w_f16);
                     sgemm_nt_f32_f16(
                         pool,
                         t_in,
@@ -614,7 +648,7 @@ impl<'a> CausalTransConv1d<'a> {
                         c_in,
                         input,
                         c_in,
-                        w_f16_buf,
+                        w_f16,
                         c_in,
                         Some(&self.bias),
                         &mut out[phase * c_out..],
@@ -623,7 +657,7 @@ impl<'a> CausalTransConv1d<'a> {
                     );
 
                     let k_lag = stride + phase;
-                    extract_trans_conv1d_tap_f16(pool, w_all_f16, c_in, c_out, k_size, k_lag, w_f16_buf);
+                    extract_trans_conv1d_tap_f16(pool, w_all_f16, c_in, c_out, k_size, k_lag, w_f16);
                     if *has_prev {
                         sgemm_nt_f32_f16(
                             pool,
@@ -632,7 +666,7 @@ impl<'a> CausalTransConv1d<'a> {
                             c_in,
                             prev_frame,
                             c_in,
-                            w_f16_buf,
+                            w_f16,
                             c_in,
                             None,
                             &mut out[phase * c_out..],
@@ -649,7 +683,7 @@ impl<'a> CausalTransConv1d<'a> {
                             c_in,
                             &input[..m * c_in],
                             c_in,
-                            w_f16_buf,
+                            w_f16,
                             c_in,
                             None,
                             &mut out[(stride + phase) * c_out..],
@@ -659,10 +693,10 @@ impl<'a> CausalTransConv1d<'a> {
                     }
                 }
             } else {
-                w_f32_buf.resize(c_out * c_in, 0.0);
+                let w_f32 = ensure_scratch(w_f32_buf, c_out * c_in, 0.0);
                 for phase in 0..stride {
                     for oc in 0..c_out {
-                        let row = &mut w_f32_buf[oc * c_in..(oc + 1) * c_in];
+                        let row = &mut w_f32[oc * c_in..(oc + 1) * c_in];
                         for (ic, slot) in row.iter_mut().enumerate() {
                             *slot = weight.get_f32((ic * c_out + oc) * k_size + phase);
                         }
@@ -674,7 +708,7 @@ impl<'a> CausalTransConv1d<'a> {
                         c_in,
                         input,
                         c_in,
-                        w_f32_buf,
+                        w_f32,
                         c_in,
                         Some(&self.bias),
                         &mut out[phase * c_out..],
@@ -684,7 +718,7 @@ impl<'a> CausalTransConv1d<'a> {
 
                     let k_lag = stride + phase;
                     for oc in 0..c_out {
-                        let row = &mut w_f32_buf[oc * c_in..(oc + 1) * c_in];
+                        let row = &mut w_f32[oc * c_in..(oc + 1) * c_in];
                         for (ic, slot) in row.iter_mut().enumerate() {
                             *slot = weight.get_f32((ic * c_out + oc) * k_size + k_lag);
                         }
@@ -697,7 +731,7 @@ impl<'a> CausalTransConv1d<'a> {
                             c_in,
                             prev_frame,
                             c_in,
-                            w_f32_buf,
+                            w_f32,
                             c_in,
                             None,
                             &mut out[phase * c_out..],
@@ -714,7 +748,7 @@ impl<'a> CausalTransConv1d<'a> {
                             c_in,
                             &input[..m * c_in],
                             c_in,
-                            w_f32_buf,
+                            w_f32,
                             c_in,
                             None,
                             &mut out[(stride + phase) * c_out..],
@@ -795,7 +829,9 @@ impl FinalAudioConv1d {
         const GRAIN: usize = 256;
         pool.parallel_chunks_mut(out, GRAIN, |chunk_idx, dst| {
             let t_start = chunk_idx * GRAIN;
-            for (dt, out_sample) in dst.iter_mut().enumerate() {
+            // Prefix frames (`t < pad`) may tap into `hist_ref`.
+            let prefix_frames = pad.saturating_sub(t_start).min(dst.len());
+            for (dt, out_sample) in dst[..prefix_frames].iter_mut().enumerate() {
                 let t = t_start + dt;
                 let mut acc = bias;
                 for k in 0..k_size {
@@ -807,8 +843,22 @@ impl FinalAudioConv1d {
                         &hist_ref[h_idx * c..(h_idx + 1) * c]
                     };
                     let w_row = &w_kc[k * c..(k + 1) * c];
-                    for ic in 0..c {
-                        acc += src_row[ic] * w_row[ic];
+                    for (&s, &w) in src_row.iter().zip(w_row.iter()) {
+                        acc += s * w;
+                    }
+                }
+                *out_sample = acc.tanh();
+            }
+            // Interior frames (`t >= pad`): branch-free direct indexing into `input`.
+            for (dt, out_sample) in dst[prefix_frames..].iter_mut().enumerate() {
+                let t = t_start + prefix_frames + dt;
+                let mut acc = bias;
+                for k in 0..k_size {
+                    let tap = k_size - 1 - k;
+                    let src_row = &input[(t - tap) * c..(t - tap + 1) * c];
+                    let w_row = &w_kc[k * c..(k + 1) * c];
+                    for (&s, &w) in src_row.iter().zip(w_row.iter()) {
+                        acc += s * w;
                     }
                 }
                 *out_sample = acc.tanh();
@@ -856,6 +906,23 @@ pub struct AudioVaeStreamState {
     w_f32_buf: Vec<f32>,
     a_q8_buf: Vec<i8>,
     a_sc_buf: Vec<f32>,
+}
+
+impl AudioVaeStreamState {
+    /// Reset causal convolution history for a new sentence while retaining scratch capacity.
+    pub fn reset(&mut self) {
+        self.init_dw_hist.fill(0.0);
+        for (prev_frame, has_prev) in &mut self.block_prev_frames {
+            prev_frame.fill(0.0);
+            *has_prev = false;
+        }
+        for blk_hists in &mut self.res_dw_hists {
+            for h in blk_hists {
+                h.fill(0.0);
+            }
+        }
+        self.final_conv_hist.fill(0.0);
+    }
 }
 
 /// Zero-copy `VoxCPM 1.5` 44.1 kHz Causal `AudioVAE` Decoder (`[7, 7, 6, 3, 2]` = `1764×`).
@@ -1108,29 +1175,35 @@ impl<'a> AudioVaeDecoder<'a> {
         let init_tmp_len = t_frames
             .checked_mul(self.init_dw.channels)
             .ok_or_else(|| TtsError::InvalidArgument("AudioVAE init_dw buffer overflow".into()))?;
-        state.buf_tmp1.resize(init_tmp_len, 0.0);
-        self.init_dw.forward_stateful(
-            pool,
-            latents_tm,
-            t_frames,
-            &mut state.init_dw_hist,
-            &mut state.buf_tmp1,
-        );
+        {
+            let tmp1 = ensure_scratch(&mut state.buf_tmp1, init_tmp_len, 0.0);
+            self.init_dw.forward_stateful(
+                pool,
+                latents_tm,
+                t_frames,
+                &mut state.init_dw_hist,
+                tmp1,
+            );
+        }
 
         // model.1: pointwise CausalConv1d(64 -> decoder_dim, k=1)
         let mut cur_t = t_frames;
         let mut cur_c = self.init_pw.c_out;
-        state.buf_x.resize(cur_t * cur_c, 0.0);
-        self.init_pw.forward(
-            pool,
-            &state.buf_tmp1,
-            cur_t,
-            &mut state.w_f32_buf,
-            &mut state.a_q8_buf,
-            &mut state.a_sc_buf,
-            &mut state.buf_x,
-            false,
-        );
+        let mut cur_len = cur_t * cur_c;
+        {
+            let tmp1 = &state.buf_tmp1[..init_tmp_len];
+            let x = ensure_scratch(&mut state.buf_x, cur_len, 0.0);
+            self.init_pw.forward(
+                pool,
+                tmp1,
+                cur_t,
+                &mut state.w_f32_buf,
+                &mut state.a_q8_buf,
+                &mut state.a_sc_buf,
+                x,
+                false,
+            );
+        }
 
         // model.2..: 5 (v1.5) or 6 (v2) CausalDecoderBlocks
         for (bi, blk) in self.blocks.iter().enumerate() {
@@ -1147,58 +1220,69 @@ impl<'a> AudioVaeDecoder<'a> {
                 }
             }
             // block.0: Snake1d(in_ch) in-place on buf_x
-            blk.act.apply_inplace(pool, &mut state.buf_x, cur_t);
+            blk.act
+                .apply_inplace(pool, &mut state.buf_x[..cur_len], cur_t);
 
             // block.1: polyphase CausalTransposeConv1d(in_ch -> out_ch, stride=s)
             let next_t = cur_t * blk.transconv.stride;
             let next_c = blk.transconv.c_out;
-            state.buf_y.resize(next_t * next_c, 0.0);
-            let (prev_frame, has_prev) = &mut state.block_prev_frames[bi];
-            blk.transconv.forward_stateful(
-                pool,
-                &state.buf_x,
-                cur_t,
-                prev_frame,
-                has_prev,
-                &mut state.w_f16_buf,
-                &mut state.w_f32_buf,
-                &mut state.a_q8_buf,
-                &mut state.a_sc_buf,
-                &mut state.buf_y,
-            );
+            let next_len = next_t * next_c;
+            {
+                let x = &state.buf_x[..cur_len];
+                let y = ensure_scratch(&mut state.buf_y, next_len, 0.0);
+                let (prev_frame, has_prev) = &mut state.block_prev_frames[bi];
+                blk.transconv.forward_stateful(
+                    pool,
+                    x,
+                    cur_t,
+                    prev_frame,
+                    has_prev,
+                    &mut state.w_f16_buf,
+                    &mut state.w_f32_buf,
+                    &mut state.a_q8_buf,
+                    &mut state.a_sc_buf,
+                    y,
+                );
+            }
             std::mem::swap(&mut state.buf_x, &mut state.buf_y);
             cur_t = next_t;
             cur_c = next_c;
+            cur_len = next_len;
 
             // block.2..4: 3 CausalResidualUnits (d = 1, 3, 9)
-            state.buf_tmp1.resize(cur_t * cur_c, 0.0);
-            state.buf_tmp2.resize(cur_t * cur_c, 0.0);
+            ensure_scratch(&mut state.buf_tmp1, cur_len, 0.0);
+            ensure_scratch(&mut state.buf_tmp2, cur_len, 0.0);
             for (ri, ru) in blk.res_units.iter().enumerate() {
                 if cancel.is_cancelled() {
                     return Err(TtsError::Cancelled);
                 }
                 // Snake1d out-of-place: buf_x -> buf_tmp1 (preserving residual in buf_x)
-                ru.act1
-                    .apply_into(pool, &state.buf_x, &mut state.buf_tmp1, cur_t);
+                ru.act1.apply_into(
+                    pool,
+                    &state.buf_x[..cur_len],
+                    &mut state.buf_tmp1[..cur_len],
+                    cur_t,
+                );
                 // Depthwise CausalConv1d: buf_tmp1 -> buf_tmp2
                 ru.dw_conv.forward_stateful(
                     pool,
-                    &state.buf_tmp1,
+                    &state.buf_tmp1[..cur_len],
                     cur_t,
                     &mut state.res_dw_hists[bi][ri],
-                    &mut state.buf_tmp2,
+                    &mut state.buf_tmp2[..cur_len],
                 );
                 // Snake1d in-place on buf_tmp2
-                ru.act2.apply_inplace(pool, &mut state.buf_tmp2, cur_t);
+                ru.act2
+                    .apply_inplace(pool, &mut state.buf_tmp2[..cur_len], cur_t);
                 // Pointwise 1×1 Conv1d fused with residual add directly into buf_x!
                 ru.pw_conv.forward(
                     pool,
-                    &state.buf_tmp2,
+                    &state.buf_tmp2[..cur_len],
                     cur_t,
                     &mut state.w_f32_buf,
                     &mut state.a_q8_buf,
                     &mut state.a_sc_buf,
-                    &mut state.buf_x,
+                    &mut state.buf_x[..cur_len],
                     true,
                 );
             }
@@ -1209,13 +1293,14 @@ impl<'a> AudioVaeDecoder<'a> {
         }
 
         // model.7: Snake1d(64)
-        self.final_act.apply_inplace(pool, &mut state.buf_x, cur_t);
+        self.final_act
+            .apply_inplace(pool, &mut state.buf_x[..cur_len], cur_t);
 
         // model.8 + model.9: CausalConv1d(64 -> 1, k=7) + tanh
         let mut audio = vec![0.0f32; cur_t];
         self.final_conv.forward_stateful_tanh(
             pool,
-            &state.buf_x,
+            &state.buf_x[..cur_len],
             cur_t,
             &mut state.final_conv_hist,
             &mut audio,
@@ -1240,20 +1325,62 @@ impl<'a> AudioVaeDecoder<'a> {
 // 7. Stateful Windowed-Sinc 44.1 kHz -> 24 kHz Resampler (for frozen C-ABI)
 // ============================================================================
 
-/// High-quality, click-free stateful streaming resampler from `44,100 Hz` -> `24,000 Hz`
-/// (ratio `147 / 80 = 1.8375`) using a 17-tap Hann-windowed low-pass sinc kernel.
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+const POLYPHASE_MAX_PHASES: usize = 256;
+
+struct PolyphaseTable {
+    in_step: u64,
+    out_phases: usize,
+    taps: usize,
+    /// Pre-normalized `[out_phases, taps]` Hann-windowed sinc filter bank.
+    weights: Vec<f32>,
+}
+
+/// High-quality, click-free stateful streaming resampler from `44,100 Hz` / `48,000 Hz` -> `24,000 Hz`
+/// using a 17-tap Hann-windowed low-pass sinc kernel.
+///
+/// Uses an exact integer-phase precomputed polyphase filter bank whenever `out_rate / gcd(in, out) <= 256`
+/// (zero per-sample transcendentals, zero long-stream floating-point phase drift) and falls back to
+/// the generic `f64` kernel for arbitrary irrational/large-denominator ratios.
 pub struct StreamingResampler {
-    in_rate: f64,
-    out_rate: f64,
+    in_rate_u32: u32,
+    out_rate_u32: u32,
     step: f64,
     cutoff: f64,
     half_taps: usize,
+    polyphase: Option<PolyphaseTable>,
+    sample_idx: usize,
+    phase_idx: usize,
     pos: f64,
     history: Vec<f32>,
 }
 
 impl StreamingResampler {
     pub fn new(in_rate: u32, out_rate: u32) -> Self {
+        let half_taps = 8usize;
+        if in_rate == 0 || out_rate == 0 {
+            return Self {
+                in_rate_u32: in_rate,
+                out_rate_u32: out_rate,
+                step: 0.0,
+                cutoff: 0.46,
+                half_taps,
+                polyphase: None,
+                sample_idx: 0,
+                phase_idx: 0,
+                pos: 0.0,
+                history: Vec::new(),
+            };
+        }
+
         let in_f = in_rate as f64;
         let out_f = out_rate as f64;
         let step = in_f / out_f;
@@ -1263,26 +1390,166 @@ impl StreamingResampler {
         } else {
             0.46
         };
+
+        let polyphase = if in_rate != out_rate {
+            let g = gcd_u64(u64::from(in_rate), u64::from(out_rate));
+            let in_step = u64::from(in_rate) / g;
+            let out_phases_u64 = u64::from(out_rate) / g;
+            if out_phases_u64 <= POLYPHASE_MAX_PHASES as u64 {
+                let out_phases = out_phases_u64 as usize;
+                let taps = 2 * half_taps + 1;
+                let win_radius = (half_taps as f64) + 1.0;
+                let ht = half_taps as isize;
+                let mut weights = vec![0.0f32; out_phases * taps];
+                let mut raw_w = vec![0.0f64; taps];
+                for p in 0..out_phases {
+                    let frac = (p as f64) / (out_phases as f64);
+                    let mut w_sum = 0.0f64;
+                    for (tap_idx, k) in (-ht..=ht).enumerate() {
+                        let dx = (k as f64) - frac;
+                        if dx.abs() < win_radius {
+                            let sinc = if dx.abs() < 1e-9 {
+                                2.0 * cutoff
+                            } else {
+                                let a = 2.0 * std::f64::consts::PI * cutoff * dx;
+                                a.sin() / (std::f64::consts::PI * dx)
+                            };
+                            let w_hann =
+                                0.5 * (1.0 + (std::f64::consts::PI * dx / win_radius).cos());
+                            let w = sinc * w_hann;
+                            raw_w[tap_idx] = w;
+                            w_sum += w;
+                        } else {
+                            raw_w[tap_idx] = 0.0;
+                        }
+                    }
+                    let inv_w = if w_sum.abs() > 1e-9 { 1.0 / w_sum } else { 0.0 };
+                    let row = &mut weights[p * taps..(p + 1) * taps];
+                    for (dst, &w) in row.iter_mut().zip(raw_w.iter()) {
+                        *dst = (w * inv_w) as f32;
+                    }
+                }
+                Some(PolyphaseTable {
+                    in_step,
+                    out_phases,
+                    taps,
+                    weights,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         Self {
-            in_rate: in_f,
-            out_rate: out_f,
+            in_rate_u32: in_rate,
+            out_rate_u32: out_rate,
             step,
             cutoff,
-            half_taps: 8,
+            half_taps,
+            polyphase,
+            sample_idx: 0,
+            phase_idx: 0,
             pos: 0.0,
             history: Vec::new(),
         }
     }
 
+    /// Reset streaming history and phase position for a new sentence without reallocating the filter table.
+    pub fn reset(&mut self) {
+        self.history.clear();
+        self.sample_idx = 0;
+        self.phase_idx = 0;
+        self.pos = 0.0;
+    }
+
     /// Push a chunk of input samples and emit resampled output samples.
     pub fn push(&mut self, input: &[f32], is_final: bool) -> Vec<f32> {
-        if (self.in_rate - self.out_rate).abs() < 1e-6 {
+        if self.in_rate_u32 == 0 || self.out_rate_u32 == 0 {
+            if is_final {
+                self.reset();
+            }
+            return Vec::new();
+        }
+        if self.in_rate_u32 == self.out_rate_u32 {
+            if is_final {
+                self.reset();
+            }
             return input.to_vec();
         }
         self.history.extend_from_slice(input);
         let len = self.history.len();
         if len == 0 {
+            if is_final {
+                self.reset();
+            }
             return Vec::new();
+        }
+
+        if let Some(ref poly) = self.polyphase {
+            let safe_end_idx = if is_final {
+                len
+            } else {
+                len.saturating_sub(self.half_taps + 2)
+            };
+            if safe_end_idx <= self.sample_idx {
+                if is_final {
+                    self.reset();
+                }
+                return Vec::new();
+            }
+
+            let remaining = safe_end_idx - self.sample_idx;
+            let out_phases_u64 = poly.out_phases as u64;
+            let est = ((remaining as u64).saturating_mul(out_phases_u64) / poly.in_step.max(1))
+                as usize
+                + 2;
+            let mut out = Vec::with_capacity(est);
+            let ht = self.half_taps;
+            let ht_i = ht as isize;
+            let taps = poly.taps;
+            let weights = &poly.weights;
+            let history = &self.history;
+            let in_step = poly.in_step;
+
+            while self.sample_idx < safe_end_idx {
+                let w = &weights[self.phase_idx * taps..(self.phase_idx + 1) * taps];
+                let acc = if self.sample_idx >= ht && self.sample_idx + ht < len {
+                    let slice = &history[self.sample_idx - ht..self.sample_idx + ht + 1];
+                    let mut sum = 0.0f32;
+                    for (&s, &wk) in slice.iter().zip(w.iter()) {
+                        sum += s * wk;
+                    }
+                    sum
+                } else {
+                    let center = self.sample_idx as isize;
+                    let mut sum = 0.0f32;
+                    for (tap_idx, &wk) in w.iter().enumerate() {
+                        let idx = center + (tap_idx as isize - ht_i);
+                        if idx >= 0 && (idx as usize) < len {
+                            sum += history[idx as usize] * wk;
+                        }
+                    }
+                    sum
+                };
+                out.push(acc.clamp(-1.0, 1.0));
+
+                let next_num = (self.phase_idx as u64) + in_step;
+                self.sample_idx += (next_num / out_phases_u64) as usize;
+                self.phase_idx = (next_num % out_phases_u64) as usize;
+            }
+
+            // Trim consumed prefix while keeping `half_taps + 1` left context
+            let drop_n = self.sample_idx.saturating_sub(self.half_taps + 1);
+            if drop_n > 0 && drop_n <= self.history.len() {
+                self.history.drain(0..drop_n);
+                self.sample_idx -= drop_n;
+            }
+            if is_final {
+                self.reset();
+            }
+            return out;
         }
 
         let safe_end = if is_final {
@@ -1291,6 +1558,9 @@ impl StreamingResampler {
             len.saturating_sub(self.half_taps + 2) as f64
         };
         if safe_end <= self.pos {
+            if is_final {
+                self.reset();
+            }
             return Vec::new();
         }
 
@@ -1320,8 +1590,7 @@ impl StreamingResampler {
                         let a = 2.0 * std::f64::consts::PI * self.cutoff * dx;
                         a.sin() / (std::f64::consts::PI * dx)
                     };
-                    let w_hann = 0.5
-                        * (1.0 + (std::f64::consts::PI * dx / win_radius).cos());
+                    let w_hann = 0.5 * (1.0 + (std::f64::consts::PI * dx / win_radius).cos());
                     let w = sinc * w_hann;
                     acc += sample * w;
                     w_sum += w;
@@ -1343,10 +1612,461 @@ impl StreamingResampler {
             self.pos -= drop_n as f64;
         }
         if is_final {
-            self.history.clear();
-            self.pos = 0.0;
+            self.reset();
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use voice_hal::quant::{f16_from_f32_finite, QuantDType};
+    use voice_hal::{ClusterRole, DeviceProfile};
+
+    /// Exact f64 windowed-sinc reference matching the legacy `StreamingResampler` formula.
+    fn reference_resample_f64(input: &[f32], in_rate: u32, out_rate: u32) -> Vec<f32> {
+        if in_rate == 0 || out_rate == 0 {
+            return Vec::new();
+        }
+        if in_rate == out_rate {
+            return input.to_vec();
+        }
+        if input.is_empty() {
+            return Vec::new();
+        }
+        let in_f = in_rate as f64;
+        let out_f = out_rate as f64;
+        let cutoff = if out_f < in_f {
+            0.46 * (out_f / in_f)
+        } else {
+            0.46
+        };
+        let half_taps = 8isize;
+        let win_radius = (half_taps as f64) + 1.0;
+        let g = gcd_u64(u64::from(in_rate), u64::from(out_rate));
+        let in_step = u64::from(in_rate) / g;
+        let out_phases = u64::from(out_rate) / g;
+
+        let len = input.len();
+        let mut out = Vec::new();
+        let mut n = 0u64;
+        loop {
+            let num = n * in_step;
+            let sample_idx = (num / out_phases) as usize;
+            if sample_idx >= len {
+                break;
+            }
+            let pos = (num as f64) / (out_phases as f64);
+            let center = sample_idx as isize;
+            let mut acc = 0.0f64;
+            let mut w_sum = 0.0f64;
+            for k in -half_taps..=half_taps {
+                let idx = center + k;
+                let sample = if idx >= 0 && (idx as usize) < len {
+                    input[idx as usize] as f64
+                } else {
+                    0.0
+                };
+                let dx = (idx as f64) - pos;
+                if dx.abs() < win_radius {
+                    let sinc = if dx.abs() < 1e-9 {
+                        2.0 * cutoff
+                    } else {
+                        let a = 2.0 * std::f64::consts::PI * cutoff * dx;
+                        a.sin() / (std::f64::consts::PI * dx)
+                    };
+                    let w_hann = 0.5 * (1.0 + (std::f64::consts::PI * dx / win_radius).cos());
+                    let w = sinc * w_hann;
+                    acc += sample * w;
+                    w_sum += w;
+                }
+            }
+            let val = if w_sum.abs() > 1e-9 {
+                (acc / w_sum) as f32
+            } else {
+                0.0
+            };
+            out.push(val.clamp(-1.0, 1.0));
+            n += 1;
+        }
+        out
+    }
+
+    #[test]
+    fn streaming_resampler_polyphase_matches_f64_reference_and_reset_parity() {
+        let signal: Vec<f32> = (0..4096)
+            .map(|i| {
+                let t = i as f32;
+                0.45 * (t * 0.073).sin() + 0.30 * (t * 0.191).cos() + 0.15 * (t * 0.41).sin()
+            })
+            .collect();
+
+        // Cover polyphase ratios (<= 256 phases), passthrough (1:1), and generic f64 fallback (> 256 phases).
+        let cases = [
+            (48_000u32, 24_000u32, true),
+            (44_100u32, 24_000u32, true),
+            (16_000u32, 24_000u32, true),
+            (22_050u32, 24_000u32, true),
+            (24_000u32, 24_000u32, false),
+            (44_100u32, 22_051u32, false),
+        ];
+
+        for (in_sr, out_sr, expect_poly) in cases {
+            let mut rs_one = StreamingResampler::new(in_sr, out_sr);
+            assert_eq!(
+                rs_one.polyphase.is_some(),
+                expect_poly,
+                "unexpected polyphase dispatch for {in_sr}->{out_sr}"
+            );
+            let one_shot = rs_one.push(&signal, true);
+            let expected = reference_resample_f64(&signal, in_sr, out_sr);
+            assert_eq!(
+                one_shot.len(),
+                expected.len(),
+                "length mismatch for {in_sr}->{out_sr}"
+            );
+            let max_diff = one_shot
+                .iter()
+                .zip(expected.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-5,
+                "one-shot diverged from f64 reference for {in_sr}->{out_sr}: max_diff={max_diff}"
+            );
+
+            // Multi-chunk streaming parity (varying chunk sizes including smaller than half_taps).
+            let mut rs_stream = StreamingResampler::new(in_sr, out_sr);
+            let mut streamed = Vec::new();
+            let chunk_sizes = [3usize, 17, 1, 251, 509, 97];
+            let mut off = 0usize;
+            let mut ci = 0usize;
+            while off < signal.len() {
+                let take = chunk_sizes[ci % chunk_sizes.len()].min(signal.len() - off);
+                streamed.extend_from_slice(&rs_stream.push(&signal[off..off + take], false));
+                off += take;
+                ci += 1;
+            }
+            streamed.extend_from_slice(&rs_stream.push(&[], true));
+            assert_eq!(
+                streamed.len(),
+                one_shot.len(),
+                "streaming length mismatch for {in_sr}->{out_sr}"
+            );
+            let stream_diff = streamed
+                .iter()
+                .zip(one_shot.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                stream_diff < 1e-6,
+                "streaming vs one-shot diverged for {in_sr}->{out_sr}: max_diff={stream_diff}"
+            );
+
+            // reset() parity: feed partial state, reset, then re-run and assert exact match.
+            let _ = rs_stream.push(&signal[..123], false);
+            rs_stream.reset();
+            let after_reset = rs_stream.push(&signal, true);
+            assert_eq!(
+                after_reset, one_shot,
+                "reset() failed to restore exact initial state for {in_sr}->{out_sr}"
+            );
+        }
+
+        // Degenerate zero rates must not panic or hang.
+        for (in_sr, out_sr) in [(0u32, 24_000u32), (24_000u32, 0u32), (0u32, 0u32)] {
+            let mut rs = StreamingResampler::new(in_sr, out_sr);
+            assert!(rs.push(&signal[..32], false).is_empty());
+            assert!(rs.push(&signal[32..64], true).is_empty());
+            rs.reset();
+        }
+    }
+
+    #[test]
+    fn depthwise_and_final_conv_branch_free_interior_match_scalar_reference() {
+        let profile = DeviceProfile::probe();
+        let pool = ClusterThreadPool::for_role(&profile, ClusterRole::PerfSteady, Some(2));
+
+        // 1. DepthwiseConv1d across t_len < pad, t_len == pad, and t_len > pad (including 257).
+        let c = 12usize;
+        let kernel = 7usize;
+        let dil = 3usize;
+        let dw = DepthwiseConv1d {
+            weight_kc: (0..kernel * c)
+                .map(|i| ((i as f32) * 0.13).sin() * 0.25)
+                .collect(),
+            bias: (0..c).map(|i| (i as f32) * 0.03 - 0.15).collect(),
+            channels: c,
+            kernel,
+            dilation: dil,
+        };
+        let pad = dw.left_pad(); // 18
+        for t_len in [5usize, pad, pad + 1, 257] {
+            let init_hist: Vec<f32> = (0..pad * c)
+                .map(|i| ((i as f32) * 0.07).cos() * 0.4)
+                .collect();
+            let input: Vec<f32> = (0..t_len * c)
+                .map(|i| ((i as f32) * 0.11).sin() * 0.6)
+                .collect();
+
+            // Scalar reference
+            let mut ref_out = vec![0.0f32; t_len * c];
+            for t in 0..t_len {
+                for ch in 0..c {
+                    let mut acc = dw.bias[ch];
+                    for k in 0..kernel {
+                        let tap = (kernel - 1 - k) * dil;
+                        let s = if t >= tap {
+                            input[(t - tap) * c + ch]
+                        } else {
+                            init_hist[(pad - (tap - t)) * c + ch]
+                        };
+                        acc += s * dw.weight_kc[k * c + ch];
+                    }
+                    ref_out[t * c + ch] = acc;
+                }
+            }
+
+            let mut hist = init_hist.clone();
+            let mut out = vec![0.0f32; t_len * c];
+            dw.forward_stateful(&pool, &input, t_len, &mut hist, &mut out);
+            let max_err = out
+                .iter()
+                .zip(ref_out.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_err < 1e-6, "DepthwiseConv1d t_len={t_len} err={max_err}");
+        }
+
+        // 2. FinalAudioConv1d across t_len < pad, t_len == pad, and t_len > pad (including 257).
+        let fc = FinalAudioConv1d {
+            weight_kc: (0..kernel * c)
+                .map(|i| ((i as f32) * 0.17).cos() * 0.15)
+                .collect(),
+            bias: -0.04,
+            c_in: c,
+            kernel,
+        };
+        let fpad = fc.left_pad(); // 6
+        for t_len in [3usize, fpad, fpad + 1, 257] {
+            let init_hist: Vec<f32> = (0..fpad * c)
+                .map(|i| ((i as f32) * 0.05).sin() * 0.3)
+                .collect();
+            let input: Vec<f32> = (0..t_len * c)
+                .map(|i| ((i as f32) * 0.09).cos() * 0.5)
+                .collect();
+
+            let mut ref_out = vec![0.0f32; t_len];
+            for t in 0..t_len {
+                let mut acc = fc.bias;
+                for k in 0..kernel {
+                    let tap = kernel - 1 - k;
+                    for ic in 0..c {
+                        let s = if t >= tap {
+                            input[(t - tap) * c + ic]
+                        } else {
+                            init_hist[(fpad - (tap - t)) * c + ic]
+                        };
+                        acc += s * fc.weight_kc[k * c + ic];
+                    }
+                }
+                ref_out[t] = acc.tanh();
+            }
+
+            let mut hist = init_hist.clone();
+            let mut out = vec![0.0f32; t_len];
+            fc.forward_stateful_tanh(&pool, &input, t_len, &mut hist, &mut out);
+            let max_err = out
+                .iter()
+                .zip(ref_out.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err < 1e-6,
+                "FinalAudioConv1d t_len={t_len} err={max_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn audio_vae_grow_only_scratch_varying_chunks_and_reset_match_decode_full() {
+        let profile = DeviceProfile::probe();
+        let pool = ClusterThreadPool::for_role(&profile, ClusterRole::PerfSteady, Some(2));
+        let cancel = CancelToken::new();
+
+        // Build a complete miniature AudioVaeDecoder with 1 upsampling block (stride=2),
+        // sr_cond, Snake1d, CausalTransConv1d (F16 + W8A8), and a VaeResidualUnit so every
+        // grow-only scratch buffer (`buf_x`, `buf_y`, `buf_tmp1`, `buf_tmp2`, `a_q8_buf`,
+        // `a_sc_buf`, `w_f16_buf`, `w_f32_buf`) is exercised across shrinking/growing chunk sizes.
+        let latent_dim = 16usize;
+        let hid_dim = 32usize;
+        let out_dim = 32usize;
+        let stride = 2usize;
+        let tc_k = 2 * stride;
+
+        let init_pw_f16: Vec<u16> = (0..hid_dim * latent_dim)
+            .map(|i| f16_from_f32_finite(((i as f32) * 0.09).sin() * 0.15))
+            .collect();
+        let init_pw_bytes: Vec<u8> = init_pw_f16.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        let tc_taps_f16: Vec<u16> = (0..tc_k * out_dim * hid_dim)
+            .map(|i| f16_from_f32_finite(((i as f32) * 0.07).cos() * 0.12))
+            .collect();
+
+        let ru_pw_f16: Vec<u16> = (0..out_dim * out_dim)
+            .map(|i| f16_from_f32_finite(((i as f32) * 0.11).sin() * 0.1))
+            .collect();
+        let ru_pw_bytes: Vec<u8> = ru_pw_f16.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        for use_int8 in [false, true] {
+            let init_pw_i8 = use_int8.then(|| pack_f16_matrix_to_i8_smmla(&init_pw_f16, hid_dim, latent_dim));
+            let tc_i8 = CausalTransConv1d::pack_taps_i8_if_enabled(
+                &tc_taps_f16,
+                tc_k,
+                out_dim,
+                hid_dim,
+                use_int8,
+            );
+            let ru_pw_i8 = use_int8.then(|| pack_f16_matrix_to_i8_smmla(&ru_pw_f16, out_dim, out_dim));
+
+            let decoder = AudioVaeDecoder {
+                sample_rate: 48_000,
+                latent_dim,
+                hop_length: stride,
+                decoder_rates: vec![stride],
+                init_dw: DepthwiseConv1d {
+                    weight_kc: (0..3 * latent_dim)
+                        .map(|i| ((i as f32) * 0.13).sin() * 0.2)
+                        .collect(),
+                    bias: vec![0.02; latent_dim],
+                    channels: latent_dim,
+                    kernel: 3,
+                    dilation: 1,
+                },
+                init_pw: PointwiseConv1d {
+                    weight: FloatWeightView {
+                        dtype: QuantDType::F16,
+                        bytes: &init_pw_bytes,
+                        shape: [hid_dim, latent_dim, 1, 0],
+                        ndim: 3,
+                    },
+                    packed_i8: init_pw_i8,
+                    bias: vec![-0.01; hid_dim],
+                    c_in: latent_dim,
+                    c_out: hid_dim,
+                },
+                blocks: vec![VaeDecoderBlock {
+                    sr_cond: Some((vec![1.05; hid_dim], vec![0.02; hid_dim])),
+                    act: Snake1dParams::from_alpha(vec![0.8; hid_dim]),
+                    transconv: CausalTransConv1d {
+                        weight: None,
+                        taps_mmap_f16: None,
+                        taps_f16: Some(tc_taps_f16.clone()),
+                        taps_i8: tc_i8,
+                        bias: vec![0.01; out_dim],
+                        c_in: hid_dim,
+                        c_out: out_dim,
+                        kernel: tc_k,
+                        stride,
+                    },
+                    res_units: vec![VaeResidualUnit {
+                        act1: Snake1dParams::from_alpha(vec![1.1; out_dim]),
+                        dw_conv: DepthwiseConv1d {
+                            weight_kc: (0..5 * out_dim)
+                                .map(|i| ((i as f32) * 0.19).cos() * 0.15)
+                                .collect(),
+                            bias: vec![0.0; out_dim],
+                            channels: out_dim,
+                            kernel: 5,
+                            dilation: 2,
+                        },
+                        act2: Snake1dParams::from_alpha(vec![0.9; out_dim]),
+                        pw_conv: PointwiseConv1d {
+                            weight: FloatWeightView {
+                                dtype: QuantDType::F16,
+                                bytes: &ru_pw_bytes,
+                                shape: [out_dim, out_dim, 1, 0],
+                                ndim: 3,
+                            },
+                            packed_i8: ru_pw_i8,
+                            bias: vec![0.0; out_dim],
+                            c_in: out_dim,
+                            c_out: out_dim,
+                        },
+                    }],
+                }],
+                final_act: Snake1dParams::from_alpha(vec![1.0; out_dim]),
+                final_conv: FinalAudioConv1d {
+                    weight_kc: (0..7 * out_dim)
+                        .map(|i| ((i as f32) * 0.23).sin() * 0.08)
+                        .collect(),
+                    bias: 0.01,
+                    c_in: out_dim,
+                    kernel: 7,
+                },
+            };
+
+            // Varying chunk sizes `[3, 1, 5, 2]` (total 11 frames) forces grow -> shrink -> grow -> shrink.
+            let chunks = [3usize, 1, 5, 2];
+            let total_frames: usize = chunks.iter().sum();
+            let latents: Vec<f32> = (0..total_frames * latent_dim)
+                .map(|i| ((i as f32) * 0.17).sin() * 0.4)
+                .collect();
+
+            let full = decoder
+                .decode_full(&pool, &latents, total_frames, &cancel)
+                .expect("decode_full ok");
+
+            let mut state = decoder.new_stream_state();
+            let mut streamed = Vec::new();
+            let mut off = 0usize;
+            for &ch in &chunks {
+                let slice = &latents[off * latent_dim..(off + ch) * latent_dim];
+                let part = decoder
+                    .decode_chunk_stateful(&pool, &mut state, slice, ch, &cancel)
+                    .expect("chunk ok");
+                streamed.extend_from_slice(&part);
+                off += ch;
+            }
+            assert_eq!(streamed.len(), full.len());
+            let max_err = streamed
+                .iter()
+                .zip(full.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err < 1e-5,
+                "varying-chunk stateful decode (use_int8={use_int8}) diverged from decode_full: {max_err}"
+            );
+
+            // Reset retains scratch capacity and reproduces exact decode_full on a fresh utterance.
+            let cap_x = state.buf_x.capacity();
+            let cap_tmp1 = state.buf_tmp1.capacity();
+            state.reset();
+            assert!(state.buf_x.capacity() >= cap_x);
+            assert!(state.buf_tmp1.capacity() >= cap_tmp1);
+
+            let mut after_reset = Vec::new();
+            let mut off2 = 0usize;
+            for &ch in &[2usize, 5, 1, 3] {
+                let slice = &latents[off2 * latent_dim..(off2 + ch) * latent_dim];
+                let part = decoder
+                    .decode_chunk_stateful(&pool, &mut state, slice, ch, &cancel)
+                    .expect("chunk after reset ok");
+                after_reset.extend_from_slice(&part);
+                off2 += ch;
+            }
+            let reset_err = after_reset
+                .iter()
+                .zip(full.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                reset_err < 1e-5,
+                "post-reset decode (use_int8={use_int8}) diverged from decode_full: {reset_err}"
+            );
+        }
     }
 }
 

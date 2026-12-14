@@ -79,7 +79,7 @@ impl StreamingDecoder<[f32]> for AudioVaeStage<'_> {
         "cpu"
     }
     fn reset(&mut self) {
-        self.state = self.model.new_stream_state();
+        self.state.reset();
     }
     fn decode(
         &mut self,

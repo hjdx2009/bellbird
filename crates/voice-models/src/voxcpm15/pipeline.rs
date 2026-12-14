@@ -2132,7 +2132,7 @@ impl VoxCpm15Pipeline {
                                     return Err(TtsError::Cancelled);
                                 }
                                 decoder.reset();
-                                resampler = StreamingResampler::new(native_sr, AUDIO_SAMPLE_RATE);
+                                resampler.reset();
                                 trimmer.reset();
                                 scaler.reset();
                                 active_gain_db = 0.0;
@@ -3327,7 +3327,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
                                 return Err(TtsError::Cancelled);
                             }
                             decoder.reset();
-                            *resampler = StreamingResampler::new(native_sr, AUDIO_SAMPLE_RATE);
+                            resampler.reset();
                             trimmer.reset();
                             scaler.reset();
                             Ok(())
