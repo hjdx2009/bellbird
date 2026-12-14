@@ -24,7 +24,7 @@
     <meta name="twitter:image:alt" content="Bellbird · 让每一本书，都娓娓道来。" />
     <title>Bellbird · 让每一本书，都娓娓道来。</title>
     <link rel="icon" href="bellbird_logo.svg" />
-    <link rel="stylesheet" href="style.css?v=4" />
+    <link rel="stylesheet" href="style.css?v=5" />
   </head>
   <body class="screen gallery">
     <svg class="symbols" xmlns="http://www.w3.org/2000/svg">
@@ -99,7 +99,11 @@
         </button>
       </nav>
     </header>
-    <a id="locale" href="?lang=en" lang="en" hreflang="en">English</a>
+    <div class="top-links">
+      <a id="guide-top" href="download.html">下载引导</a>
+      <span class="top-sep" aria-hidden="true">·</span>
+      <a id="locale" href="?lang=en" lang="en" hreflang="en">English</a>
+    </div>
     <section id="home" aria-labelledby="slogan">
       <span class="brand"
         ><img
@@ -139,6 +143,11 @@
         <button id="listen" aria-label="试听秋风旧信">
           <svg><use href="#play" /></svg><span>试听《秋风旧信》</span>
         </button>
+      </div>
+      <div class="home-guide">
+        <a id="guide-bottom" href="download.html"
+          >不知道下哪个包？前往选芯片下载引导 ↗</a
+        >
       </div>
     </section>
     <main aria-label="Bellbird 朗读试听">
@@ -217,17 +226,20 @@
           ><br />在支持系统朗读的阅读器里打开一本书，选择系统语音，点朗读。
         </li>
       </ol>
+      <a class="primary" href="download.html"
+        >按芯片选择安装包 · 下载引导 ↗</a
+      >
       <a
-        class="primary"
+        class="secondary-link"
         href="https://github.com/keanji-x/bellbird/releases"
         target="_blank"
         rel="noopener"
-        >在 GitHub 查看发布进度 ↗</a
+        >在 GitHub 查看全部发布 ↗</a
       >
       <small>网页试听音频均在小米 15（VoxCPM2 2.0B 原生 48 kHz Full-NPU）真机离线直出。</small>
     </dialog>
     <audio preload="metadata"></audio>
-    <script src="player.js?v=4"></script>
+    <script src="player.js?v=5"></script>
     <script src="landscape.js?v=3"></script>
   </body>
 </html>

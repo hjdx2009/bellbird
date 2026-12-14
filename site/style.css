@@ -362,6 +362,18 @@ dialog .primary {
   color: var(--bottom);
   border-radius: 25px;
   padding: 12px;
+  font-weight: 600;
+}
+dialog .secondary-link {
+  display: flex;
+  width: 100%;
+  margin-top: 10px;
+  padding: 8px 12px;
+  font-size: 13px;
+  color: #ffffffc4;
+}
+dialog .secondary-link:hover {
+  color: var(--accent);
 }
 dialog small {
   display: block;
@@ -641,21 +653,47 @@ nav a {
 }
 
 [hidden],
-body:not(.gallery) #locale {
+body:not(.gallery) .top-links {
   display: none;
 }
-#locale {
+.top-links {
   position: absolute;
   right: 5vw;
   top: max(24px, 4svh);
+  display: flex;
+  align-items: center;
+  gap: 6px;
   font:
     15px/1.5 Arial,
+    "Noto Sans CJK SC",
     sans-serif;
   color: #ffffffc9;
+}
+.top-links a {
   padding: 6px 8px;
 }
-#locale:hover {
+.top-links a:hover {
   color: white;
+}
+.top-sep {
+  opacity: 0.45;
+  user-select: none;
+}
+.home-guide {
+  margin-top: clamp(20px, 3.2svh, 34px);
+}
+.home-guide a {
+  font-size: 14px;
+  color: #fff6e8c7;
+  border-bottom: 1px solid #e7c29a66;
+  padding-bottom: 3px;
+  transition:
+    color 0.2s,
+    border-color 0.2s;
+}
+.home-guide a:hover {
+  color: var(--accent);
+  border-color: var(--accent);
 }
 .top {
   display: flex;
@@ -714,8 +752,12 @@ html[lang="en"] #home p {
     font-size: 13px;
     padding-left: 10px;
   }
-  #locale {
+  .top-links {
     font-size: 14px;
+    gap: 4px;
+  }
+  .home-guide a {
+    font-size: 13px;
   }
 }
 @media (max-width: 359px) {
