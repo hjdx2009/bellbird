@@ -23,9 +23,9 @@
 
 Bellbird 是免费开源的安卓离线 AI 听书引擎，聚焦 **2.0B [VoxCPM2](https://github.com/OpenBMB/VoxCPM)（原生 48 kHz）** 手机端侧 NPU 极致优化。无需联网、零 `INTERNET` 权限，直接接入阅读（Legado）、静读天下、微信读书等支持系统朗读的阅读器。
 
-**[先听《秋风旧信》（48 kHz 原声）](https://keanji-x.github.io/bellbird/?track=0#listen)** · [English samples](https://keanji-x.github.io/bellbird/en.html) · **[🗺️ 设备与芯片支持地图](#设备与芯片支持地图)** · **[⬇️ 下载 Bellbird-Detect.apk (v0.2.0)](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)**
+**[先听《秋风旧信》（48 kHz 原声）](https://keanji-x.github.io/bellbird/?track=0#listen)** · [English samples](https://keanji-x.github.io/bellbird/en.html) · **[🗺️ 设备与芯片支持地图](#设备与芯片支持地图)** · **[⬇️ 下载主应用 Beta (`v1.0.0-beta.12` · 骁龙 8 Elite)](https://github.com/keanji-x/bellbird/releases/tag/v1.0.0-beta.12)** · **[🔍 硬件检测 APK (`v0.2.0`)](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)**
 
-零权限硬件检测工具 `Bellbird-Detect.apk` 已正式发布；VoxCPM2 2.0B Full-NPU 主应用已在骁龙真机进入 beta 实测阶段。
+VoxCPM2 2.0B Full-NPU 主应用首版测试包 [`v1.0.0-beta.12`](https://github.com/keanji-x/bellbird/releases/tag/v1.0.0-beta.12)（`1.59 GiB`，适配骁龙 8 Elite / Hexagon `v79`）与零权限硬件检测工具 `Bellbird-Detect.apk` 均已发布至 GitHub Releases。
 
 ---
 
@@ -46,7 +46,7 @@ Bellbird 是免费开源的安卓离线 AI 听书引擎，聚焦 **2.0B [VoxCPM2
 
 - **极致自然的 48 kHz 广播级人声。** 告别机械电子音——`2.0B` 语音大模型原生理解语境，端侧直出 48 kHz 高解析度人声，音色稳如磐石、气口停顿自然，听长篇小说久听不累。
 - **随心克隆与创建角色。** 导入几秒钟参考音频即可在手机本地克隆任意声音，也可以直接用文字描述“捏”出新声线并保存到专属角色库，给不同的书配上最贴合的播讲声音。
-- **低功耗、长时间后台稳播。** 专为手机 NPU 深度优化续航与温控——实测整机功耗低至 `2.50 W`、边播边降温；后台静默接管安卓系统朗读，息屏揣兜里也能安心连听数小时，且全程 **100% 离线、零网络权限**。
+- **后台稳播、零泄漏、100% 离线。** 纯原生 Kotlin 服务在后台静默接管安卓系统朗读（阅读/Legado、静读天下等），息屏连听 2 小时零卡顿，停播即回落至 `0.15 W` 零后台耗电；全程 **100% 离线、零 `INTERNET` 权限**（当前正在持续推进 2-step 蒸馏与 `B=4` 批量深睡进一步降功耗）。
 
 ---
 
@@ -57,7 +57,7 @@ Bellbird 是免费开源的安卓离线 AI 听书引擎，聚焦 **2.0B [VoxCPM2
 | **速度与首包** | Full-NPU `B=1` **`1.60×` 实时**（**`232 ms`** 首包）· `B=4` 合批 **`2.67×` 实时** |
 | **内存占用** | 完整 2.0B 模型峰值仅 **`717 MB` RSS**（Slim W4 + 原地 KV 前缀缓存） |
 | **语音质量** | SenseVoice 盲测 **`0.00%` CER / `0.00%` 拼音 SER**（0 吞字、0 欠载、48 kHz） |
-| **整机功耗** | `B=4` 突发深睡压至 **`2.50 W`**（`-40%`，**边播边降温 `-0.3°C`**） |
+| **整机功耗** | 阅读（Legado）`1.2×` 熄屏实测 **`3.6–4.4 W`**（停播 **`0.15 W`** 零泄漏）· 批量 `B=4` 深睡 **`2.50 W`**（`-40%`） |
 
 > 完整各机型测试明细（含红米 K60 `v69` 与社区机型实测表）已独立维护于 **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)**，欢迎社区提交自己的设备数据！
 

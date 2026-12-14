@@ -30,9 +30,9 @@
 
 Bellbird 是免费开源的安卓离线 AI 听书引擎，聚焦 **2.0B [VoxCPM2](https://github.com/OpenBMB/VoxCPM)（原生 48 kHz）** 手机端侧 NPU 极致优化。无需联网、零 `INTERNET` 权限，直接接入阅读（Legado）、静读天下、微信读书等支持系统朗读的阅读器。
 
-**[先听《秋风旧信》（48 kHz 原声）](https://keanji-x.github.io/bellbird/?track=0#listen)** · **[🗺️ 设备与芯片支持地图](#设备与芯片支持地图)** · **[⬇️ 下载 Bellbird-Detect.apk (v0.2.0)](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)**
+**[先听《秋风旧信》（48 kHz 原声）](https://keanji-x.github.io/bellbird/?track=0#listen)** · **[🗺️ 设备与芯片支持地图](#设备与芯片支持地图)** · **[⬇️ 下载主应用 Beta (`v1.0.0-beta.12`)](https://github.com/keanji-x/bellbird/releases/tag/v1.0.0-beta.12)** · **[🔍 Bellbird-Detect.apk (`v0.2.0`)](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)**
 
-零权限硬件检测工具 `Bellbird-Detect.apk` 已正式发布；VoxCPM2 2.0B NPU 主应用已在骁龙真机进入 beta 实测阶段。
+VoxCPM2 2.0B Full-NPU 主应用首版测试包 [`v1.0.0-beta.12`](https://github.com/keanji-x/bellbird/releases/tag/v1.0.0-beta.12)（`1.59 GiB`，骁龙 8 Elite / Hexagon `v79`）与零权限硬件检测工具 `Bellbird-Detect.apk` 均已发布至 GitHub Releases。
 
 ---
 
@@ -40,7 +40,7 @@ Bellbird 是免费开源的安卓离线 AI 听书引擎，聚焦 **2.0B [VoxCPM2
 
 - **极致自然的 48 kHz 广播级人声。** 告别机械电子音——`2.0B` 语音大模型原生理解语境，端侧直出 48 kHz 高解析度人声，音色稳如磐石、气口停顿自然，听长篇小说久听不累。
 - **随心克隆与创建角色。** 导入几秒钟参考音频即可在手机本地克隆任意声音，也可以直接用文字描述“捏”出新声线并保存到专属角色库，给不同的书配上最贴合的播讲声音。
-- **低功耗、长时间后台稳播。** 专为手机 NPU 深度优化续航与温控——实测整机功耗低至 `2.50 W`、边播边降温；后台静默接管安卓系统朗读，息屏揣兜里也能安心连听数小时，且全程 **100% 离线、零网络权限**。
+- **后台稳播、零泄漏、100% 离线。** 纯原生 Kotlin 服务在后台静默接管安卓系统朗读（阅读/Legado、静读天下等），息屏连听 2 小时零卡顿，停播即回落至 `0.15 W` 零后台耗电；全程 **100% 离线、零 `INTERNET` 权限**（当前正在持续推进 2-step 蒸馏与 `B=4` 批量深睡进一步降功耗）。
 
 ## 关键真机数据（小米 15 · VoxCPM2 2.0B · 48 kHz）
 
@@ -49,7 +49,7 @@ Bellbird 是免费开源的安卓离线 AI 听书引擎，聚焦 **2.0B [VoxCPM2
 | **速度与首包** | Full-NPU `B=1` **`1.60×` 实时**（**`232 ms`** 首包）· `B=4` 合批 **`2.67×` 实时** |
 | **内存占用** | 完整 2.0B 模型峰值仅 **`717 MB` RSS**（Slim W4 + 原地 KV 前缀缓存） |
 | **语音质量** | SenseVoice 盲测 **`0.00%` CER / `0.00%` 拼音 SER**（0 吞字、0 欠载、48 kHz） |
-| **整机功耗** | `B=4` 突发深睡压至 **`2.50 W`**（`-40%`，**边播边降温 `-0.3°C`**） |
+| **整机功耗** | 阅读（Legado）`1.2×` 熄屏实测 **`3.6–4.4 W`**（停播 **`0.15 W`** 零泄漏）· 批量 `B=4` 深睡 **`2.50 W`**（`-40%`） |
 
 > 完整各机型测试明细（含红米 K60 `v69` 与社区机型实测表）已独立维护于 **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)**，欢迎社区提交自己的设备数据！
 
@@ -127,9 +127,9 @@ cargo run -p voice-cli -- verify-plugin target/plugins/host/libvoice_plugin_temp
 
 Bellbird is an open-source, fully offline Android AI reading engine focused on **2.0B [VoxCPM2](https://github.com/OpenBMB/VoxCPM) (native 48 kHz)** on-device NPU acceleration. It requires **zero `INTERNET` permission** and works seamlessly with Moon+ Reader, ReadEra, Librera, and any app that supports Android system TTS.
 
-**[Listen to 48 kHz samples](https://keanji-x.github.io/bellbird/en.html)** · [中文 48 kHz 原声试听](https://keanji-x.github.io/bellbird/?track=0#listen) · **[🗺️ Device Support Map](#device-support-map)** · **[⬇️ Download Bellbird-Detect.apk (v0.2.0)](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)**
+**[Listen to 48 kHz samples](https://keanji-x.github.io/bellbird/en.html)** · [中文 48 kHz 原声试听](https://keanji-x.github.io/bellbird/?track=0#listen) · **[🗺️ Device Support Map](#device-support-map)** · **[⬇️ Download App Beta (`v1.0.0-beta.12` · Snapdragon 8 Elite)](https://github.com/keanji-x/bellbird/releases/tag/v1.0.0-beta.12)** · **[🔍 Bellbird-Detect.apk (`v0.2.0`)](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)**
 
-`Bellbird-Detect.apk` (zero-permission hardware profiler) is publicly released now; the main VoxCPM2 2.0B Full-NPU app is in active beta testing on real Snapdragon devices.
+The first VoxCPM2 2.0B Full-NPU beta APK [`v1.0.0-beta.12`](https://github.com/keanji-x/bellbird/releases/tag/v1.0.0-beta.12) (`1.59 GiB`, Snapdragon 8 Elite / Hexagon `v79`) and zero-permission `Bellbird-Detect.apk` are both available on GitHub Releases.
 
 ---
 
@@ -152,7 +152,7 @@ Bellbird is an open-source, fully offline Android AI reading engine focused on *
 
 - **Studio-grade native 48 kHz voices.** Leave robotic TTS behind — a `2.0B` speech language model renders crisp, expressive 48 kHz narration directly on your phone with rock-steady timbre and natural breathing pauses for hours of effortless listening.
 - **Clone & create character voices effortlessly.** Drop in a few seconds of audio to clone a voice locally on-device, or design new character voices with plain text prompts and save them to your own voice library for every book.
-- **Low-power, all-day background reading.** Tuned for on-device NPU efficiency (`2.50 W` whole-device power — stays cool while playing) with native Android system TTS in the background, so you can lock your screen and listen for hours in Moon+ Reader, ReadEra, Librera, or any reader app — **100% offline, zero `INTERNET` permission**.
+- **Rock-solid background reading, 100% offline.** Pure native Kotlin Android TTS service runs silently in the background with screen off (Moon+ Reader, ReadEra, Legado, etc.) — drops straight back to `0.15 W` when paused (zero background leak) with **zero `INTERNET` permission**, while ongoing 2-step distillation and `B=4` batching target even lower active power.
 
 ---
 
@@ -163,7 +163,7 @@ Bellbird is an open-source, fully offline Android AI reading engine focused on *
 | **Speed & Latency** | **`1.60×` real-time** (`232 ms` TTFA) in Full-NPU `B=1` · **`2.67×`** in `B=4` |
 | **Memory** | **`717 MB` Peak RSS** for the complete 2.0B model (Slim W4 + KV prefix cache) |
 | **Speech Quality** | **`0.00%` CER / `0.00%` SER** (SenseVoice blind ASR, `DEL=0`, 48 kHz, 0 underruns) |
-| **Power** | **`2.50 W`** whole-device power in `B=4` burst-sleep (`-40%`, cools **`-0.3°C`** while playing) |
+| **Power** | **`3.6–4.4 W`** in real screen-off Legado `1.2×` `B=1` reading (**`0.15 W`** idle, zero leak) · **`2.50 W`** in `B=4` batch burst-sleep (`-40%`) |
 
 > Detailed per-device benchmarks (including Redmi K60 `v69` & community submissions) live in **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)** — PRs for new devices welcome!
 
