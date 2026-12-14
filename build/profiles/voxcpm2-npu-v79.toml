@@ -2,8 +2,7 @@
 # Usage:
 #   python3 scripts/build-apk.py --profile voxcpm2-npu-v79 --doctor
 #   python3 scripts/build-apk.py --profile voxcpm2-npu-v79 --version v1.0.0-beta.7 --build-number 7
-
-schema_version = 1
+extends = "_voxcpm2_qnn_full"
 
 [profile]
 id = "voxcpm2-npu-v79"
@@ -14,48 +13,7 @@ artifact_stem = "VoxCPM2-FullNPU-v79"
 default_version = "v1.0.0-beta.7"
 default_build_number = 7
 
-[native]
-voice_backend = "kleidiai-backend"
-android_api = 31
-
-[model]
-qtts = "target/models/voxcpm2_with_enc.qtts"
-asset_name = "voxcpm2.qtts"
-require_voice_cloning = true
-slim_npu = true
-quantize_embed_q8 = true
-
 [accel]
-backend = "qnn"
-target_tag = "qnn:v79"
 hexagon_arch = "v79"
 graph_dirs = ["target/htp/v79"]
-subgraphs = [
-    "voxcpm2.base_lm.p0",
-    "voxcpm2.base_lm.p1",
-    "voxcpm2.res_lm",
-    "voxcpm2.locdit.b1",
-    "voxcpm2.locenc.b1",
-]
 runtime_libs_dir = "target/qnn-runtime/v79"
-required_runtime_libs = [
-    "libonnxruntime.so",
-    "libQnnHtp.so",
-    "libQnnHtpV79Skel.so",
-    "libQnnHtpV79Stub.so",
-    "libQnnSystem.so",
-]
-plugin_mode = "auto"
-ort_aar_version = "1.29.0"
-opt_mode = "3"
-max_ir_version = 10
-
-[signing]
-require_release_keystore = true
-
-[audit]
-require_16kb_align = true
-forbid_permissions = ["android.permission.INTERNET", "android.permission.QUERY_ALL_PACKAGES"]
-
-[companion]
-prosody_qtts = "target/models/qwen3_0.6b_prosody_q8_prod.qtts"

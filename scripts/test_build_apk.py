@@ -896,3 +896,285 @@ required_runtime_libs = ["libQnnHtp.so"]
     )
     assert ok_plan.graph_dirs == [real_graphs]
     assert ok_plan.model_qtts == real_qtts
+
+
+def test_all_five_real_profiles_resolve_from_templates_and_soc_registry():
+    profs = MOD.list_profiles()
+    ids = [p["id"] for p in profs]
+    assert "_base" not in ids
+    assert "_voxcpm2_qnn_full" not in ids
+    assert set(ids) == {
+        "shell",
+        "voxcpm2-npu-v69",
+        "voxcpm2-npu-v75",
+        "voxcpm2-npu-v79",
+        "voxcpm2-npu-v81",
+    }
+    by_id = {p["id"]: p for p in profs}
+    assert by_id["voxcpm2-npu-v69"]["target_tag"] == "qnn:v69"
+    assert by_id["voxcpm2-npu-v75"]["target_tag"] == "qnn:v75"
+    assert by_id["voxcpm2-npu-v79"]["target_tag"] == "qnn:v79"
+    assert by_id["voxcpm2-npu-v81"]["target_tag"] == "qnn:v81"
+    assert by_id["shell"]["target_tag"] == ""
+
+    # Direct selection of internal `_` templates MUST be rejected.
+    for internal in ("_base", "_voxcpm2_qnn_full"):
+        with pytest.raises(ValueError, match="internal template"):
+            MOD.resolve_plan(MOD.parse_args(["--profile", internal, "--no-local-config"]))
+
+    # Verify exact resolved fields for shell
+    p_shell = MOD.resolve_plan(MOD.parse_args(["--profile", "shell", "--no-local-config"]))
+    assert p_shell.accel_backend == "none"
+    assert p_shell.target_tag == ""
+    assert p_shell.required_runtime_libs == []
+    assert p_shell.subgraphs == []
+    assert p_shell.slim_npu is False
+    assert p_shell.require_16kb_align is True
+    assert p_shell.require_release_keystore is True
+    assert p_shell.voice_backend == "kleidiai-backend"
+    assert p_shell.android_api == 31
+    assert set(MOD.DEFAULT_FORBID_PERMISSIONS) <= set(p_shell.forbid_permissions)
+
+    # Verify exact resolved fields for Hybrid v69
+    p_v69 = MOD.resolve_plan(MOD.parse_args(["--profile", "voxcpm2-npu-v69", "--no-local-config"]))
+    assert p_v69.accel_backend == "qnn"
+    assert p_v69.hexagon_arch == "v69"
+    assert p_v69.target_tag == "qnn:v69"
+    assert p_v69.slim_npu is False
+    assert p_v69.subgraphs == ["voxcpm2.locdit.b1", "voxcpm2.locenc.b1"]
+    assert p_v69.required_runtime_libs == [
+        "libonnxruntime.so",
+        "libQnnHtp.so",
+        "libQnnHtpV69Skel.so",
+        "libQnnHtpV69Stub.so",
+        "libQnnSystem.so",
+    ]
+    assert p_v69.require_16kb_align is True
+    assert set(MOD.DEFAULT_FORBID_PERMISSIONS) <= set(p_v69.forbid_permissions)
+
+    # Verify exact resolved fields for Full-NPU v75 / v79 / v81
+    expected_full_sgs = [
+        "voxcpm2.base_lm.p0",
+        "voxcpm2.base_lm.p1",
+        "voxcpm2.res_lm",
+        "voxcpm2.locdit.b1",
+        "voxcpm2.locenc.b1",
+    ]
+    for arch_num in (75, 79, 81):
+        pid = f"voxcpm2-npu-v{arch_num}"
+        p = MOD.resolve_plan(MOD.parse_args(["--profile", pid, "--no-local-config"]))
+        assert p.profile_id == pid
+        assert p.accel_backend == "qnn"
+        assert p.hexagon_arch == f"v{arch_num}"
+        assert p.target_tag == f"qnn:v{arch_num}"
+        assert p.slim_npu is True
+        assert p.quantize_embed_q8 is True
+        assert p.require_voice_cloning is True
+        assert p.subgraphs == expected_full_sgs
+        assert p.required_runtime_libs == [
+            "libonnxruntime.so",
+            "libQnnHtp.so",
+            f"libQnnHtpV{arch_num}Skel.so",
+            f"libQnnHtpV{arch_num}Stub.so",
+            "libQnnSystem.so",
+        ]
+        assert p.require_16kb_align is True
+        assert p.require_release_keystore is True
+        assert set(MOD.DEFAULT_FORBID_PERMISSIONS) <= set(p.forbid_permissions)
+
+
+def test_profile_extends_deep_merge_cycle_depth_and_traversal_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(MOD, "PROFILES_DIR", tmp_path)
+
+    # 1. Deep-merge & list-replacement behavior
+    (tmp_path / "_parent.toml").write_text(
+        """
+schema_version = 1
+[native]
+voice_backend = "kleidiai-backend"
+android_api = 31
+[accel]
+backend = "qnn"
+hexagon_arch = "v79"
+subgraphs = ["voxcpm2.locdit.b1", "voxcpm2.locenc.b1"]
+opt_mode = "3"
+[audit]
+require_16kb_align = true
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    child = tmp_path / "child.toml"
+    child.write_text(
+        """
+extends = "_parent"
+[profile]
+id = "child-override"
+[accel]
+subgraphs = ["voxcpm2.locdit.b1"]
+opt_mode = "2"
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    plan = MOD.resolve_plan(MOD.parse_args(["--profile", "child", "--no-local-config"]))
+    assert plan.profile_id == "child-override"
+    assert plan.voice_backend == "kleidiai-backend"
+    assert plan.android_api == 31
+    assert plan.target_tag == "qnn:v79"
+    assert plan.opt_mode == "2"
+    # Lists replace parent lists rather than concatenating
+    assert plan.subgraphs == ["voxcpm2.locdit.b1"]
+    assert plan.require_16kb_align is True
+
+    # 2. Cycle detection (2-node and self-cycle)
+    (tmp_path / "_cyc_a.toml").write_text('extends = "_cyc_b"\n', encoding="utf-8")
+    (tmp_path / "_cyc_b.toml").write_text('extends = "_cyc_a"\n', encoding="utf-8")
+    (tmp_path / "cyc_entry.toml").write_text('extends = "_cyc_a"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="inheritance cycle"):
+        MOD.resolve_plan(MOD.parse_args(["--profile", "cyc_entry", "--no-local-config"]))
+
+    # 3. Max extends depth (> 4) rejected
+    (tmp_path / "_d0.toml").write_text("schema_version = 1\n", encoding="utf-8")
+    for idx in range(1, 6):
+        (tmp_path / f"_d{idx}.toml").write_text(f'extends = "_d{idx - 1}"\n', encoding="utf-8")
+    (tmp_path / "too_deep.toml").write_text('extends = "_d5"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="depth exceeds maximum"):
+        MOD.resolve_plan(MOD.parse_args(["--profile", "too_deep", "--no-local-config"]))
+
+    # 4. Path-traversal & symlink rejection in `extends` and `--profile`
+    for bad_extends in ("../escape", "sub/nested", "/etc/passwd", "a\\b", "_parent.toml"):
+        p_bad = tmp_path / "bad_ext.toml"
+        p_bad.write_text(f'extends = "{bad_extends}"\n', encoding="utf-8")
+        with pytest.raises(ValueError, match="Invalid extends profile name"):
+            MOD._load_profile_with_extends(p_bad, profiles_dir=tmp_path)
+
+    with pytest.raises(ValueError, match="Invalid profile name"):
+        MOD.resolve_plan(MOD.parse_args(["--profile", "../escape", "--no-local-config"]))
+
+    outside = tmp_path.parent / f"outside_{tmp_path.name}.toml"
+    outside.write_text("schema_version = 1\n", encoding="utf-8")
+    try:
+        (tmp_path / "_sym_parent.toml").symlink_to(outside)
+        p_sym_ext = tmp_path / "sym_ext.toml"
+        p_sym_ext.write_text('extends = "_sym_parent"\n', encoding="utf-8")
+        with pytest.raises(ValueError, match="symlink"):
+            MOD._load_profile_with_extends(p_sym_ext, profiles_dir=tmp_path)
+    finally:
+        outside.unlink(missing_ok=True)
+
+
+def test_soc_registry_validation_unknown_arch_and_slim_npu_invariants(tmp_path: Path):
+    # 1. Unknown hexagon_arch rejected
+    unknown_arch = tmp_path / "unknown_v99.toml"
+    unknown_arch.write_text(
+        """
+schema_version = 1
+[profile]
+id = "unknown-v99"
+[accel]
+backend = "qnn"
+hexagon_arch = "v99"
+subgraphs = ["voxcpm2.locdit.b1"]
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="not registered in crates/voice-hal/soc_registry.toml"):
+        MOD.resolve_plan(MOD.parse_args(["--config", str(unknown_arch), "--no-local-config"]))
+
+    # 2. Conflicting explicit target_tag vs hexagon_arch rejected
+    mismatch_tag = tmp_path / "mismatch_tag.toml"
+    mismatch_tag.write_text(
+        """
+schema_version = 1
+[profile]
+id = "mismatch-tag"
+[accel]
+backend = "qnn"
+hexagon_arch = "v79"
+target_tag = "qnn:v75"
+subgraphs = ["voxcpm2.locdit.b1"]
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Conflicting accel.target_tag"):
+        MOD.resolve_plan(MOD.parse_args(["--config", str(mismatch_tag), "--no-local-config"]))
+
+    # 3. slim_npu=true on non-native_w4a16 arch (v69) MUST fail fast (both CLI and TOML)
+    with pytest.raises(ValueError, match="native_w4a16=false"):
+        MOD.resolve_plan(
+            MOD.parse_args(["--profile", "voxcpm2-npu-v69", "--slim-npu", "--no-local-config"])
+        )
+
+    v69_slim_toml = tmp_path / "v69_slim.toml"
+    v69_slim_toml.write_text(
+        """
+schema_version = 1
+[profile]
+id = "v69-slim"
+[model]
+slim_npu = true
+[accel]
+backend = "qnn"
+hexagon_arch = "v69"
+subgraphs = [
+    "voxcpm2.base_lm.p0",
+    "voxcpm2.base_lm.p1",
+    "voxcpm2.res_lm",
+    "voxcpm2.locdit.b1",
+    "voxcpm2.locenc.b1",
+]
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="native_w4a16=false"):
+        MOD.resolve_plan(MOD.parse_args(["--config", str(v69_slim_toml), "--no-local-config"]))
+
+    # 4. slim_npu=true on native_w4a16 arch (v79) missing any of the 3 LM shards MUST fail fast
+    missing_lm_toml = tmp_path / "v79_missing_lm.toml"
+    missing_lm_toml.write_text(
+        """
+schema_version = 1
+[profile]
+id = "v79-missing-lm"
+[model]
+slim_npu = true
+[accel]
+backend = "qnn"
+hexagon_arch = "v79"
+subgraphs = [
+    "voxcpm2.base_lm.p0",
+    "voxcpm2.locdit.b1",
+    "voxcpm2.locenc.b1",
+]
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="requires all 3 Full-NPU LM subgraphs"):
+        MOD.resolve_plan(MOD.parse_args(["--config", str(missing_lm_toml), "--no-local-config"]))
+
+    # 5. Explicit required_runtime_libs overrides auto-derived list when provided
+    custom_libs = tmp_path / "v79_custom_libs.toml"
+    custom_libs.write_text(
+        """
+schema_version = 1
+[profile]
+id = "v79-custom-libs"
+[accel]
+backend = "qnn"
+hexagon_arch = "v79"
+subgraphs = ["voxcpm2.locdit.b1"]
+required_runtime_libs = ["libonnxruntime.so", "libQnnHtp.so"]
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    plan_custom = MOD.resolve_plan(MOD.parse_args(["--config", str(custom_libs), "--no-local-config"]))
+    assert plan_custom.target_tag == "qnn:v79"
+    assert plan_custom.required_runtime_libs == ["libonnxruntime.so", "libQnnHtp.so"]

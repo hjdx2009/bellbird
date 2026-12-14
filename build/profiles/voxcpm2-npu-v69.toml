@@ -1,5 +1,5 @@
 # Bellbird APK Build Profile — Snapdragon 8+ Gen 1 (SM8475 / Hexagon v69) Hybrid W8A16 NPU
-schema_version = 1
+extends = "_base"
 
 [profile]
 id = "voxcpm2-npu-v69"
@@ -10,18 +10,14 @@ artifact_stem = "VoxCPM2-Hybrid-v69"
 default_version = "v1.0.0-beta.7"
 default_build_number = 7
 
-[native]
-voice_backend = "kleidiai-backend"
-android_api = 31
-
 [model]
 qtts = "target/models/voxcpm2_with_enc.qtts"
 asset_name = "voxcpm2.qtts"
 require_voice_cloning = true
+slim_npu = false
 
 [accel]
 backend = "qnn"
-target_tag = "qnn:v69"
 hexagon_arch = "v69"
 graph_dirs = ["target/htp/v69"]
 subgraphs = [
@@ -29,24 +25,10 @@ subgraphs = [
     "voxcpm2.locenc.b1",
 ]
 runtime_libs_dir = "target/qnn-runtime/v69"
-required_runtime_libs = [
-    "libonnxruntime.so",
-    "libQnnHtp.so",
-    "libQnnHtpV69Skel.so",
-    "libQnnHtpV69Stub.so",
-    "libQnnSystem.so",
-]
 plugin_mode = "auto"
 ort_aar_version = "1.29.0"
 opt_mode = "3"
 max_ir_version = 10
-
-[signing]
-require_release_keystore = true
-
-[audit]
-require_16kb_align = true
-forbid_permissions = ["android.permission.INTERNET", "android.permission.QUERY_ALL_PACKAGES"]
 
 [companion]
 prosody_qtts = "target/models/qwen3_0.6b_prosody_q8_prod.qtts"

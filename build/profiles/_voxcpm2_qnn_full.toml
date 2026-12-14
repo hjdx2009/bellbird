@@ -1,0 +1,27 @@
+# Internal shared template for VoxCPM2 2.0B Full-NPU (5-subgraph W4A16) QNN profiles.
+# Not directly selectable via `--profile _voxcpm2_qnn_full`.
+extends = "_base"
+
+[model]
+qtts = "target/models/voxcpm2_with_enc.qtts"
+asset_name = "voxcpm2.qtts"
+require_voice_cloning = true
+slim_npu = true
+quantize_embed_q8 = true
+
+[accel]
+backend = "qnn"
+subgraphs = [
+    "voxcpm2.base_lm.p0",
+    "voxcpm2.base_lm.p1",
+    "voxcpm2.res_lm",
+    "voxcpm2.locdit.b1",
+    "voxcpm2.locenc.b1",
+]
+plugin_mode = "auto"
+ort_aar_version = "1.29.0"
+opt_mode = "3"
+max_ir_version = 10
+
+[companion]
+prosody_qtts = "target/models/qwen3_0.6b_prosody_q8_prod.qtts"
