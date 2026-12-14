@@ -87,17 +87,17 @@ const RELEASE_CONFIG = {
       id: "core_qcom",
       status: "available",
       kind: "core",
-      version: "v0.2.0",
-      fileName: "bellbird-v0.2.0-qcom-arm64.apk",
+      version: "v0.2.1",
+      fileName: "bellbird-v0.2.1-qcom-arm64.apk",
       size: "42.3 MiB",
       sha256:
-        "eb5d351e836e3de843f58762b1e5b85a6d17f4def8e3252547bea1150bc78281",
+        "ebe0ed8120958468f7c5df5a4ade39587ff15f56fad872f3fe3000f78840ddc5",
       sha256Url:
-        "https://github.com/keanji-x/bellbird/releases/download/v0.2.0/SHA256SUMS.txt",
+        "https://github.com/keanji-x/bellbird/releases/download/v0.2.1/SHA256SUMS.txt",
       releaseUrl:
-        "https://github.com/keanji-x/bellbird/releases/tag/v0.2.0",
+        "https://github.com/keanji-x/bellbird/releases/tag/v0.2.1",
       downloadUrl:
-        "https://github.com/keanji-x/bellbird/releases/download/v0.2.0/bellbird-v0.2.0-qcom-arm64.apk",
+        "https://github.com/keanji-x/bellbird/releases/download/v0.2.1/bellbird-v0.2.1-qcom-arm64.apk",
       mirrors: [
         {
           id: "quark",
@@ -413,8 +413,8 @@ const COPY = {
     },
     statusLabels: {
       chipAvailableAio: "现已可用 · v0.1.0-beta.1",
-      chipAvailableSplit: "现已可用 · v0.2.0 分级包",
-      chipUpcomingSplit: "即将上线 · v0.2.0 分级包",
+      chipAvailableSplit: "现已可用 · v0.2.1 分级包",
+      chipUpcomingSplit: "待打包 · model-v1",
       chipDetect: "先测芯片 · 1 分钟",
       pkgAvailable: "当前可用",
       pkgUpcoming: "即将上线",
@@ -429,7 +429,7 @@ const COPY = {
     groupLabels: {
       recommended: "当前建议下载",
       splitRequired: "需依次安装以下 2 个包（高通主程序 + 对应芯片模型包）",
-      upcomingPreview: "即将上线 · v0.2.0-qcom 主程序 + model-v1 模型包预览",
+      upcomingPreview: "模型包筹备中 · 高通主程序（v0.2.1）+ 待编译芯片模型包",
       optionalTool: "不确定型号？可选辅助探测工具",
     },
     notices: {
@@ -520,7 +520,7 @@ const COPY = {
       split: [
         {
           title: "依次安装高通主程序 + 芯片模型包",
-          body: "先装 bellbird-v0.2.0-qcom-arm64.apk，再装对应芯片的 model-v1 模型包（纯数据模型包没有桌面图标属正常现象）。",
+          body: "先装 bellbird-v0.2.1-qcom-arm64.apk，再装对应芯片的 model-v1 模型包（纯数据模型包没有桌面图标属正常现象）。",
         },
         {
           title: "设为系统首选朗读引擎",
@@ -651,8 +651,8 @@ const COPY = {
     },
     statusLabels: {
       chipAvailableAio: "Available · v0.1.0-beta.1",
-      chipAvailableSplit: "Available · v0.2.0 Split",
-      chipUpcomingSplit: "Upcoming · v0.2.0 Split",
+      chipAvailableSplit: "Available · v0.2.1 Split",
+      chipUpcomingSplit: "ModelPack Pending",
       chipDetect: "1-min Check · Detect",
       pkgAvailable: "Available Now",
       pkgUpcoming: "Coming Soon",
@@ -669,7 +669,7 @@ const COPY = {
       splitRequired:
         "Install Both Packages (Qualcomm Core App + Chipset ModelPack)",
       upcomingPreview:
-        "Coming Soon · v0.2.0-qcom Core + model-v1 ModelPack Preview",
+        "ModelPack Pending · Qualcomm Core (v0.2.1) + Upcoming Chipset Pack",
       optionalTool: "Not sure about your SoC? Optional Quick Check",
     },
     notices: {
@@ -760,7 +760,7 @@ const COPY = {
       split: [
         {
           title: "Install Qualcomm Core + ModelPack",
-          body: "Install bellbird-v0.2.0-qcom-arm64.apk first, then install your chipset’s model-v1 ModelPack APK (having no launcher icon for the data pack is expected).",
+          body: "Install bellbird-v0.2.1-qcom-arm64.apk first, then install your chipset’s model-v1 ModelPack APK (having no launcher icon for the data pack is expected).",
         },
         {
           title: "Set as preferred system TTS",
