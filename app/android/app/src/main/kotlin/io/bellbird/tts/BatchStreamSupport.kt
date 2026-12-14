@@ -1,5 +1,7 @@
 package io.bellbird.tts
 
+import java.io.IOException
+import java.io.OutputStream
 import kotlin.math.abs
 import kotlin.math.sqrt
 
@@ -66,7 +68,12 @@ internal fun resolveEffectiveSpeechRate(
 internal enum class BatchMode {
     AUTO,
     LOW_LATENCY,
-    BATCH4,
+    BATCH4;
+
+    // voice_store::is_valid_custom_voice_id reserves this prefix for .bbvoice files.
+    // Keep AIDL custom voices on one B=1 path for the session, even when Rust supports B=4.
+    fun forVoice(resolvedVoice: String): BatchMode =
+        if (resolvedVoice.startsWith("custom_")) LOW_LATENCY else this
 }
 
 /**
@@ -139,6 +146,26 @@ internal class SafeCancelToken(
             }
         }
         freeFn(token)
+    }
+}
+
+/** The reader owns both handles until a normal return, cancellation or pipe failure. */
+internal inline fun <T : Any> SafeCancelToken.useStream(
+    token: Long,
+    open: () -> Long,
+    free: (Long) -> Unit,
+    read: (Long) -> T,
+): T? {
+    if (!install(token)) return null
+    try {
+        val handle = open()
+        try {
+            return read(handle)
+        } finally {
+            if (handle != 0L) free(handle)
+        }
+    } finally {
+        release(token)
     }
 }
 
@@ -319,6 +346,7 @@ internal data class RawBatchItem(
     val token: String,
     val text: String,
     val style: String,
+    val pauseAfterMs: Int? = null,
 )
 
 internal data class RawBatchRequest(
@@ -327,12 +355,16 @@ internal data class RawBatchRequest(
     val speechRate: Double,
     val stylePresetId: String,
     val controlPrompt: String,
-    val interItemPauseMs: Int,
+    val interItemPauseMs: Long,
     val detectPauses: Boolean,
     val batchMode: String,
     val legacyPreferBatch4: Boolean?,
     val warmupVoiceFirst: Boolean,
     val items: List<RawBatchItem>,
+    val leadingPauseMs: Int? = null,
+    val alignmentMode: String? = null,
+    val alignmentEncoding: String? = null,
+    val alignmentPolicy: String? = null,
 )
 
 internal data class ValidatedBatchItem(
@@ -341,7 +373,11 @@ internal data class ValidatedBatchItem(
     val rawText: String,
     val spokenText: String,
     val effectiveControl: String?,
-)
+    val pauseAfterMs: Int? = null,
+) {
+    // spokenText is a trimmed suffix (possibly after a seek). String indices are UTF-16.
+    val leadingTrimUtf16: Int = if (spokenText.isEmpty()) 0 else rawText.lastIndexOf(spokenText)
+}
 
 internal data class ValidatedBatchRequest(
     val sessionId: String,
@@ -352,7 +388,21 @@ internal data class ValidatedBatchRequest(
     val batchMode: BatchMode,
     val warmupVoiceFirst: Boolean,
     val items: List<ValidatedBatchItem>,
-)
+    val leadingPauseMs: Int? = null,
+    val alignmentMode: String? = null,
+    val alignmentEncoding: String? = null,
+    val alignmentPolicy: String? = null,
+) {
+    val hasExplicitPausePolicy = leadingPauseMs != null || items.any { it.pauseAfterMs != null }
+
+    fun effectivePauseMs(item: ValidatedBatchItem): Int =
+        (item.pauseAfterMs ?: interItemPauseMs).coerceIn(0, BatchStreamLimits.MAX_INTER_ITEM_PAUSE_MS)
+
+    inline fun enablesAlignment(isInteractive: () -> Boolean): Boolean =
+        detectPauses && alignmentMode == PackedAlignmentEncoder.MODE &&
+            alignmentEncoding == PackedAlignmentEncoder.ENCODING &&
+            (alignmentPolicy != "screen_on_only" || isInteractive())
+}
 
 internal data class BatchStylePresetMeta(
     val id: String,
@@ -591,6 +641,7 @@ internal object BatchStreamValidator {
                     rawText = item.text,
                     spokenText = extractSpokenText(item.text),
                     effectiveControl = effectiveControl,
+                    pauseAfterMs = item.pauseAfterMs?.coerceIn(0, BatchStreamLimits.MAX_INTER_ITEM_PAUSE_MS),
                 )
             )
         }
@@ -611,11 +662,16 @@ internal object BatchStreamValidator {
                 sessionId = raw.sessionId,
                 voiceId = effectiveVoiceId,
                 speechRate = clampedRate,
-                interItemPauseMs = raw.interItemPauseMs.coerceIn(0, BatchStreamLimits.MAX_INTER_ITEM_PAUSE_MS),
+                interItemPauseMs = raw.interItemPauseMs
+                    .coerceIn(0L, BatchStreamLimits.MAX_INTER_ITEM_PAUSE_MS.toLong()).toInt(),
                 detectPauses = raw.detectPauses,
                 batchMode = batchMode,
                 warmupVoiceFirst = raw.warmupVoiceFirst,
                 items = finalItems,
+                leadingPauseMs = raw.leadingPauseMs?.coerceIn(0, BatchStreamLimits.MAX_INTER_ITEM_PAUSE_MS),
+                alignmentMode = raw.alignmentMode,
+                alignmentEncoding = raw.alignmentEncoding,
+                alignmentPolicy = raw.alignmentPolicy,
             )
         )
     }
@@ -677,5 +733,128 @@ internal object BatchStreamValidator {
             endExclusive++
         }
         return startIndex until endExclusive
+    }
+}
+
+/**
+ * One writer per slice. Explicit pauses have no EOF flush: only a nonempty speech
+ * chunk can consume a pending pause. Legacy requests still write immediately after
+ * a nonempty item with a successor, even if that successor turns out to be empty.
+ */
+internal class SlicePcmWriter(
+    private val request: ValidatedBatchRequest,
+    private val output: OutputStream,
+    private val runway: PlaybackRunwayTracker,
+    private val sampleRate: Int,
+) {
+    private var pendingPauseMs = (request.leadingPauseMs ?: 0).coerceIn(0, BatchStreamLimits.MAX_INTER_ITEM_PAUSE_MS)
+    private var silence = ByteArray(0)
+    var totalSamplesWritten = 0L
+        private set
+
+    // Report write/flush failures before EOF. A second failure on close must
+    // never replace the original error or duplicate a native terminal callback.
+    inline fun stream(
+        isStopped: () -> Boolean,
+        onError: (Int, IOException) -> Unit,
+        onCompleted: (Long) -> Unit,
+        produce: () -> Unit,
+    ) {
+        val closeError: IOException?
+        try {
+            produce()
+            output.flush()
+        } catch (e: IOException) {
+            if (!isStopped()) onError(BatchStreamLimits.ERR_STREAM_READ_FAILED, e)
+            return
+        } finally {
+            closeError = closePipe()
+        }
+        // Reached only after normal production and flush, never a native early return.
+        if (isStopped()) return
+        if (closeError != null) {
+            onError(BatchStreamLimits.ERR_STREAM_READ_FAILED, closeError)
+        } else {
+            onCompleted(totalSamplesWritten)
+        }
+    }
+
+    private fun closePipe(): IOException? = try {
+        output.close()
+        null
+    } catch (e: IOException) {
+        e
+    }
+
+    fun beforeFirstPcm() {
+        writeSilence(pendingPauseMs)
+        pendingPauseMs = 0
+    }
+
+    fun afterMapped(index: Int, speechSamples: Long) {
+        if (speechSamples <= 0L) return
+        if (request.hasExplicitPausePolicy) {
+            pendingPauseMs = request.effectivePauseMs(request.items[index])
+        } else if (index != request.items.lastIndex) {
+            writeSilence(request.interItemPauseMs)
+        }
+    }
+
+    private fun writeSilence(ms: Int) {
+        if (ms == 0) return
+        val bytes = (sampleRate * ms / 1000) * RmsPauseScanner.FRAME_BYTES
+        if (silence.size < bytes) silence = ByteArray(bytes)
+        write(silence, bytes)
+    }
+
+    fun write(pcm: ByteArray, length: Int) {
+        output.write(pcm, 0, length)
+        val samples = (length / RmsPauseScanner.FRAME_BYTES).toLong()
+        totalSamplesWritten += samples
+        runway.onSamplesProduced(samples)
+    }
+}
+
+internal object PackedAlignmentEncoder {
+    const val MODE = "word_dsp"
+    const val ENCODING = "packed_frames_v1"
+    const val MAX_PAUSES = 128
+    const val MAX_TOKENS = 384
+    const val MAX_TOKEN_INTS = 3 * MAX_TOKENS
+    const val MAX_PACKED_INTS = 4 + MAX_PAUSES + MAX_TOKEN_INTS
+    private const val MAGIC = -0x42420101
+
+    // Rust checks grapheme boundaries against the raw input. Recheck both axes
+    // against this owner's actual PCM and text before publishing a mapping.
+    fun encode(pauses: IntArray, tokens: IntArray?, textLength: Int, samples: Long): IntArray {
+        if (tokens == null || tokens.size !in 3..MAX_TOKEN_INTS || tokens.size % 3 != 0 ||
+            pauses.size > MAX_PAUSES || samples <= 0L
+        ) return pauses
+        var previousPause = 0
+        for (ms in pauses) {
+            if (ms < previousPause || ms.toLong() * 24L > samples) return pauses
+            previousPause = ms
+        }
+        var previousEnd = 0
+        var previousFrame = 0
+        for (i in tokens.indices step 3) {
+            val start = tokens[i] ushr 16
+            val end = tokens[i] and 0xffff
+            val firstFrame = tokens[i + 1]
+            val endFrame = tokens[i + 2]
+            if (start < previousEnd || end <= start || end > textLength ||
+                firstFrame < previousFrame || endFrame <= firstFrame || endFrame > samples
+            ) return pauses
+            previousEnd = end
+            previousFrame = endFrame
+        }
+        return IntArray(4 + pauses.size + tokens.size).also { packed ->
+            packed[0] = MAGIC
+            packed[1] = 1 // word_dsp
+            packed[2] = pauses.size
+            packed[3] = tokens.size / 3
+            pauses.copyInto(packed, 4)
+            tokens.copyInto(packed, 4 + pauses.size)
+        }
     }
 }
