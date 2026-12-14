@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../l10n/app_strings.dart';
+import '../models/model_guide_info.dart';
 import '../models/passage_timeline.dart';
 import '../models/voice_models.dart';
 import '../models/reading_setup.dart';
@@ -13,6 +14,7 @@ import '../widgets/role_menu.dart';
 import 'role_editor.dart';
 import '../theme/morandi_palettes.dart';
 import '../widgets/excerpt_editor_sheet.dart';
+import '../widgets/model_pack_setup_card.dart';
 import '../widgets/reading_settings_sheet.dart';
 import '../widgets/voice_list_sheet.dart';
 import '../widgets/player_controls.dart';
@@ -66,6 +68,8 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   bool _configuring = false;
   int _refreshRevision = 0;
   EngineStatus _engineStatus = const EngineStatus(ready: false);
+  DeviceModelGuideInfo? _modelGuideInfo;
+  bool _recheckingModel = false;
 
   late PassageTimeline _timeline;
   SamplePassage get _passage => _timeline.passage;
@@ -256,6 +260,10 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       _bridge.getAppLanguage(),
     ).wait;
     if (!mounted) return;
+    final modelGuide = engineStatus.ready
+        ? null
+        : await _bridge.getDeviceModelGuideInfo();
+    if (!mounted) return;
 
     if (langRevision == _languageRevision) {
       _effectiveLanguageController.setPreference(
@@ -276,6 +284,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     setState(() {
       if (revision == _refreshRevision) {
         _engineStatus = engineStatus;
+        _modelGuideInfo = engineStatus.ready ? null : modelGuide;
         _reading.refresh(setup, modelReady: engineStatus.ready);
       }
       _catalog = catalog;
@@ -316,9 +325,12 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       _bridge.getEngineStatus(),
     ).wait;
     if (!mounted || revision != _refreshRevision) return;
+    final guide = status.ready ? null : await _bridge.getDeviceModelGuideInfo();
+    if (!mounted || revision != _refreshRevision) return;
     final becameReady = !_loading && !_engineStatus.ready && status.ready;
     setState(() {
       _engineStatus = status;
+      _modelGuideInfo = status.ready ? null : guide;
       _reading.refresh(setup, modelReady: status.ready);
     });
     _confirmationTimer?.cancel();
@@ -331,6 +343,52 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       _loading = true;
       _voiceLoad = _hydrateFromNative();
       await _voiceLoad;
+    }
+  }
+
+  void _showGuideSnack(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  Future<void> _openModelGuideUrl() async {
+    final url =
+        _modelGuideInfo?.downloadUrl ??
+        DeviceModelGuideInfo.defaultDownloadUrl;
+    final opened = await _bridge.openExternalUrl(url);
+    if (!opened && mounted) {
+      await Clipboard.setData(ClipboardData(text: url));
+      if (!mounted) return;
+      _showGuideSnack(AppStrings.of(context).modelGuideBrowserFallbackSnack);
+    }
+  }
+
+  Future<void> _copyModelGuideUrl() async {
+    final url =
+        _modelGuideInfo?.downloadUrl ??
+        DeviceModelGuideInfo.defaultDownloadUrl;
+    HapticFeedback.selectionClick();
+    await Clipboard.setData(ClipboardData(text: url));
+    if (!mounted) return;
+    _showGuideSnack(AppStrings.of(context).modelGuideLinkCopiedSnack);
+  }
+
+  Future<void> _recheckModelPack() async {
+    if (_recheckingModel) return;
+    HapticFeedback.selectionClick();
+    setState(() => _recheckingModel = true);
+    try {
+      await _refreshSystemTtsStatus();
+      if (!mounted) return;
+      if (!_engineStatus.ready) {
+        _showGuideSnack(AppStrings.of(context).modelGuideStillMissingSnack);
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _recheckingModel = false);
+      }
     }
   }
 
@@ -732,7 +790,22 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
                           onSelect: _voices.length > 1 ? _openVoiceSheet : null,
                           onSettings: _openSettings,
                         ),
-                        Expanded(child: _buildReader(pal)),
+                        Expanded(
+                          child: !_loading && !_engineStatus.ready
+                              ? ModelPackSetupCard(
+                                  palette: pal,
+                                  compact: compact,
+                                  engineStatus: _engineStatus,
+                                  guide:
+                                      _modelGuideInfo ??
+                                      DeviceModelGuideInfo.fallback(),
+                                  rechecking: _recheckingModel,
+                                  onOpenDownload: _openModelGuideUrl,
+                                  onCopyLink: _copyModelGuideUrl,
+                                  onRecheck: _recheckModelPack,
+                                )
+                              : _buildReader(pal),
+                        ),
                         PlayerControls(
                           palette: pal,
                           compact: compact,
@@ -742,6 +815,8 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
                           showWaitHint: _showWaitHint,
                           engineStatus: _engineStatus,
                           prompt: _reading.prompt,
+                          hideMissingModelNotice:
+                              !_loading && !_engineStatus.ready,
                           onEdit: _openExcerptSheet,
                           onSettings: _openSettings,
                           onEnable: _enableReading,
