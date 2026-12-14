@@ -1269,6 +1269,87 @@ fn try_extract_cached_style_patches(
     Some((patches, encoder_normalized))
 }
 
+/// Resolve a WYSIWYG style preview cache hit, skipping `normalize_cached` iff the cached entry
+/// is already verified in-memory to be `AudioVaeEncoder` output (`encoder_normalized == true`).
+fn try_resolve_cached_style_patches<N>(
+    shared: &VoxCpmSharedCache,
+    style_key: &str,
+    pd: usize,
+    cancel: &CancelToken,
+    normalize_cached: N,
+) -> Result<Option<NormalizedPatches>, TtsError>
+where
+    N: FnOnce(Vec<Vec<f32>>, &CancelToken) -> Result<NormalizedPatches, TtsError>,
+{
+    let Some((patches, already_normalized)) =
+        try_extract_cached_style_patches(shared, style_key, pd)
+    else {
+        return Ok(None);
+    };
+    if already_normalized {
+        Ok(Some((patches, true)))
+    } else {
+        normalize_cached(patches, cancel).map(Some)
+    }
+}
+
+enum PermitOrCachedStyle<P> {
+    Permit(P),
+    Cached(NormalizedPatches),
+}
+
+/// Acquire a synthesis worker permit with bounded cancellable polling, re-checking the
+/// WYSIWYG preview cache on every retry iteration and once more immediately after acquiring
+/// the permit (closing the race where a stopping preview publishes just before releasing).
+#[allow(clippy::too_many_arguments)]
+fn acquire_style_anchor_permit_or_cached<P, A, N>(
+    shared: &VoxCpmSharedCache,
+    style_key: &str,
+    pd: usize,
+    cancel: &CancelToken,
+    deadline: Instant,
+    poll_interval: std::time::Duration,
+    mut try_acquire: A,
+    mut normalize_cached: N,
+) -> Result<PermitOrCachedStyle<P>, TtsError>
+where
+    A: FnMut() -> Result<P, TtsError>,
+    N: FnMut(Vec<Vec<f32>>, &CancelToken) -> Result<NormalizedPatches, TtsError>,
+{
+    let permit = loop {
+        if cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        if let Some(resolved) = try_resolve_cached_style_patches(
+            shared,
+            style_key,
+            pd,
+            cancel,
+            &mut normalize_cached,
+        )? {
+            return Ok(PermitOrCachedStyle::Cached(resolved));
+        }
+        match try_acquire() {
+            Ok(permit) => break permit,
+            Err(err) => {
+                if Instant::now() >= deadline {
+                    return Err(err);
+                }
+                std::thread::sleep(poll_interval);
+            }
+        }
+    };
+    if cancel.is_cancelled() {
+        return Err(TtsError::Cancelled);
+    }
+    if let Some(resolved) =
+        try_resolve_cached_style_patches(shared, style_key, pd, cancel, &mut normalize_cached)?
+    {
+        return Ok(PermitOrCachedStyle::Cached(resolved));
+    }
+    Ok(PermitOrCachedStyle::Permit(permit))
+}
+
 /// Core implementation of text-designed Voice Design anchor creation shared by
 /// `VoxCpm15Pipeline::create_voice_from_style` and unit tests.
 ///
@@ -1402,15 +1483,10 @@ where
     // normalized the patches into clean `-20 dBFS` `AudioVaeEncoder` latent space.
     let mut cache_hit = false;
     let (patches, cached_feat_embeds, encoder_normalized) =
-        if let Some((patches, already_normalized)) =
-            try_extract_cached_style_patches(shared, &style_key, pd)
+        if let Some((normalized, norm_flag)) =
+            try_resolve_cached_style_patches(shared, &style_key, pd, cancel, normalize_cached)?
         {
             cache_hit = true;
-            let (normalized, norm_flag) = if already_normalized {
-                (patches, true)
-            } else {
-                normalize_cached(patches, cancel)?
-            };
             // Drop pre-f16 embeddings so lazy LocEnc encoding matches exact stored f16 values.
             (normalized, None, norm_flag)
         } else {
@@ -1558,21 +1634,21 @@ fn load_builtin_anchors_into_cache(
                     patches.truncate(super::VOXCPM2_REF_PREFIX_MAX_PATCHES);
                 }
                 let patch_count = patches.len();
-                let already_same = shared.get_prompt_snapshot(&voice.voice_id).is_some_and(
-                    |(_, cur)| {
-                        cur.prompt_patches == patches
-                            && cur.prompt_text == prompt_text
-                            && cur.encoder_normalized == is_v2
-                    },
-                );
+                let already_same = shared
+                    .get_prompt_snapshot(&voice.voice_id)
+                    .is_some_and(|(_, cur)| {
+                        cur.prompt_patches == patches && cur.prompt_text == prompt_text
+                    });
                 if !already_same {
+                    // `.bbvoice` files do not persist encoder-normalization provenance; mark
+                    // disk-reloaded anchors `encoder_normalized: false` honestly.
                     shared.set_prompt(
                         &voice.voice_id,
                         VoxCpmVoicePrompt {
                             prompt_text,
                             prompt_patches: patches,
                             cached_feat_embeds: None,
-                            encoder_normalized: is_v2,
+                            encoder_normalized: false,
                         },
                     );
                 }
@@ -1596,6 +1672,49 @@ fn load_builtin_anchors_into_cache(
         }
     }
     loaded_count
+}
+
+/// Reload persisted custom VoxCPM2 `.bbvoice` records from `dir` into `shared` and `custom_voices`.
+///
+/// Disk-reloaded records always use `encoder_normalized: false` because `.bbvoice` does not encode
+/// whether the stored patches originally passed through `AudioVaeEncoder`.
+fn load_custom_voices_into_cache(
+    dir: &Path,
+    builtin_voices: &[VoiceInfo],
+    shared: &VoxCpmSharedCache,
+    custom_voices: &std::sync::RwLock<Vec<StoredVoiceMeta>>,
+    patch_size: usize,
+    feat_dim: usize,
+) -> usize {
+    let loaded = load_all_bbvoices(dir, VOICE_ARCH_VOXCPM2, patch_size, feat_dim);
+    let mut customs = custom_voices.write().unwrap_or_else(|e| e.into_inner());
+    // Purge previously loaded custom voice prompts before replacing from the new directory.
+    for old in customs.iter() {
+        shared.remove_prompt(&old.voice_id);
+    }
+    customs.clear();
+    for rec in loaded {
+        if builtin_voices
+            .iter()
+            .any(|v| v.voice_id == rec.meta.voice_id)
+        {
+            continue;
+        }
+        if customs.len() >= MAX_CUSTOM_VOICES {
+            break;
+        }
+        shared.set_prompt(
+            &rec.meta.voice_id,
+            VoxCpmVoicePrompt {
+                prompt_text: String::new(),
+                prompt_patches: rec.prompt_patches,
+                cached_feat_embeds: None,
+                encoder_normalized: false,
+            },
+        );
+        customs.push(rec.meta);
+    }
+    customs.len()
 }
 
 fn has_ascii_word(lower: &str, word: &str) -> bool {
@@ -2576,39 +2695,14 @@ impl VoicePipeline for VoxCpm15Pipeline {
         if !self.load_stats.dims.is_v2 {
             return Ok(());
         }
-        let loaded = load_all_bbvoices(
+        load_custom_voices_into_cache(
             dir,
-            VOICE_ARCH_VOXCPM2,
+            &self.voices,
+            &self.shared,
+            &self.custom_voices,
             self.load_stats.dims.patch_size,
             self.load_stats.dims.feat_dim,
         );
-        let mut customs = self
-            .custom_voices
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        // Purge previously loaded custom voice prompts before replacing from the new directory.
-        for old in customs.iter() {
-            self.shared.remove_prompt(&old.voice_id);
-        }
-        customs.clear();
-        for rec in loaded {
-            if self.voices.iter().any(|v| v.voice_id == rec.meta.voice_id) {
-                continue;
-            }
-            if customs.len() >= MAX_CUSTOM_VOICES {
-                break;
-            }
-            self.shared.set_prompt(
-                &rec.meta.voice_id,
-                VoxCpmVoicePrompt {
-                    prompt_text: String::new(),
-                    prompt_patches: rec.prompt_patches,
-                    cached_feat_embeds: None,
-                    encoder_normalized: true,
-                },
-            );
-            customs.push(rec.meta);
-        }
         Ok(())
     }
 
@@ -2814,68 +2908,42 @@ impl VoicePipeline for VoxCpm15Pipeline {
                 // re-checks the WYSIWYG cache in case the stopping preview just published it.
                 let permit_deadline = Instant::now()
                     + std::time::Duration::from_millis(STYLE_ANCHOR_PERMIT_WAIT_MS);
-                let _permit = loop {
-                    if cancel.is_cancelled() {
-                        return Err(TtsError::Cancelled);
-                    }
-                    if let Some((patches, already_normalized)) =
-                        try_extract_cached_style_patches(&self.shared, &style_key, pd)
-                    {
-                        let (normalized, norm_flag) = if already_normalized {
-                            (patches, true)
-                        } else {
-                            normalize_cached_style_patches(
-                                patches,
-                                &self.prepared,
-                                &self.profile,
-                                self.has_audio_encoder,
-                                cancel,
-                            )?
-                        };
-                        return Ok((normalized, None, norm_flag));
-                    }
-                    let max_concurrent = {
-                        let guard = self.prepared.read().unwrap_or_else(|e| e.into_inner());
-                        let (_, _, health) = guard.borrow_owner();
-                        if guard.borrow_dependent().execution_profile().offloads_lm()
-                            && (!health.is_poisoned() || self.npu_only)
-                        {
-                            1
-                        } else {
-                            2
-                        }
-                    };
-                    match WorkerPermit::acquire_with_cap(&status, max_concurrent) {
-                        Ok(permit) => break permit,
-                        Err(err) => {
-                            if Instant::now() >= permit_deadline {
-                                return Err(err);
+                let _permit = match acquire_style_anchor_permit_or_cached(
+                    &self.shared,
+                    &style_key,
+                    pd,
+                    cancel,
+                    permit_deadline,
+                    std::time::Duration::from_millis(STYLE_ANCHOR_PERMIT_POLL_MS),
+                    || {
+                        let max_concurrent = {
+                            let guard = self.prepared.read().unwrap_or_else(|e| e.into_inner());
+                            let (_, _, health) = guard.borrow_owner();
+                            if guard.borrow_dependent().execution_profile().offloads_lm()
+                                && (!health.is_poisoned() || self.npu_only)
+                            {
+                                1
+                            } else {
+                                2
                             }
-                            std::thread::sleep(std::time::Duration::from_millis(
-                                STYLE_ANCHOR_PERMIT_POLL_MS,
-                            ));
-                        }
-                    }
-                };
-                if cancel.is_cancelled() {
-                    return Err(TtsError::Cancelled);
-                }
-                if let Some((patches, already_normalized)) =
-                    try_extract_cached_style_patches(&self.shared, &style_key, pd)
-                {
-                    let (normalized, norm_flag) = if already_normalized {
-                        (patches, true)
-                    } else {
+                        };
+                        WorkerPermit::acquire_with_cap(&status, max_concurrent)
+                    },
+                    |patches, cancel| {
                         normalize_cached_style_patches(
                             patches,
                             &self.prepared,
                             &self.profile,
                             self.has_audio_encoder,
                             cancel,
-                        )?
-                    };
-                    return Ok((normalized, None, norm_flag));
-                }
+                        )
+                    },
+                )? {
+                    PermitOrCachedStyle::Cached((normalized, norm_flag)) => {
+                        return Ok((normalized, None, norm_flag));
+                    }
+                    PermitOrCachedStyle::Permit(permit) => permit,
+                };
                 let (resident, _reused) = recover_prepared_resident(
                     &self.prepared,
                     self.npu_only,
@@ -5398,5 +5466,240 @@ mod tests {
         assert_eq!(in_mem2.prompt_patches, expected_reencoded);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bbvoice_disk_roundtrip_reloads_builtin_and_custom_with_unknown_provenance() {
+        let dir = std::env::temp_dir().join(format!(
+            "bellbird_bbvoice_disk_provenance_{}_{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp voices dir");
+
+        let builtin = vec![VoiceInfo {
+            voice_id: "voxcpm_default".into(),
+            display_name: "VoxCPM2 默认音色 (48kHz)".into(),
+            language_tag: "zh-CN".into(),
+            preview_text: CANONICAL_BUILTIN_ANCHOR_TEXT.into(),
+        }];
+
+        // 1. Built-in anchor `.bbvoice` disk round-trip must reload with `encoder_normalized == false`.
+        let mut builtin_patches: Vec<Vec<f32>> = (0..12)
+            .map(|p| (0..256).map(|j| ((p * 256 + j) as f32 * 0.0019).sin()).collect())
+            .collect();
+        canonicalize_patches_f16(&mut builtin_patches);
+        let builtin_rec = StoredVoiceRecord {
+            meta: StoredVoiceMeta {
+                voice_id: "voxcpm_default".into(),
+                display_name: "VoxCPM2 默认音色 (48kHz)".into(),
+                language_tag: "zh-CN".into(),
+                preview_text: CANONICAL_BUILTIN_ANCHOR_TEXT.into(),
+                created_at_ms: now_epoch_ms(),
+            },
+            arch_tag: VOICE_ARCH_VOXCPM2,
+            patch_size: 4,
+            feat_dim: 64,
+            prompt_patches: builtin_patches.clone(),
+        };
+        save_builtin_anchor_atomic(&dir, &builtin_rec).expect("save builtin anchor");
+
+        let fresh_builtin_shared = tiny_shared_cache();
+        let loaded_builtins = load_builtin_anchors_into_cache(
+            &dir,
+            &builtin,
+            &fresh_builtin_shared,
+            VOICE_ARCH_VOXCPM2,
+            4,
+            64,
+            true,
+        );
+        assert_eq!(loaded_builtins, 1);
+        let reloaded_builtin = fresh_builtin_shared
+            .get_prompt("voxcpm_default")
+            .expect("reloaded builtin anchor in fresh cache");
+        assert!(
+            !reloaded_builtin.encoder_normalized,
+            "disk-reloaded built-in .bbvoice must honestly report encoder_normalized == false"
+        );
+        assert_eq!(reloaded_builtin.prompt_patches, builtin_patches);
+
+        // 2. Custom `.bbvoice` created in-memory with `encoder_normalized == true` must reload
+        //    from disk into a fresh process cache with `encoder_normalized == false`.
+        let origin_shared = tiny_shared_cache();
+        let voices_dir = std::sync::RwLock::new(Some(dir.clone()));
+        let origin_customs = std::sync::RwLock::new(Vec::<StoredVoiceMeta>::new());
+        let custom_voice_lock = std::sync::Mutex::new(());
+        let cancel = CancelToken::new();
+
+        let mut custom_patches: Vec<Vec<f32>> = (0..12)
+            .map(|p| (0..256).map(|j| ((p * 256 + j) as f32 * 0.0027).cos()).collect())
+            .collect();
+        canonicalize_patches_f16(&mut custom_patches);
+        let meta = create_voice_from_style_impl(
+            true,
+            4,
+            64,
+            &builtin,
+            &origin_shared,
+            &voices_dir,
+            &origin_customs,
+            &custom_voice_lock,
+            "磁盘复载测试角色",
+            "温和舒缓，自然清晰",
+            Some("zh-CN"),
+            &cancel,
+            |patches, _| Ok((patches, true)),
+            |_, _, _| Ok((custom_patches.clone(), None, true)),
+        )
+        .expect("save custom voice");
+        assert!(
+            origin_shared
+                .get_prompt(&meta.voice_id)
+                .expect("origin prompt")
+                .encoder_normalized,
+            "in-memory prompt created from verified encoder output starts encoder_normalized == true"
+        );
+
+        let fresh_custom_shared = tiny_shared_cache();
+        let fresh_customs = std::sync::RwLock::new(Vec::<StoredVoiceMeta>::new());
+        let loaded_customs = load_custom_voices_into_cache(
+            &dir,
+            &builtin,
+            &fresh_custom_shared,
+            &fresh_customs,
+            4,
+            64,
+        );
+        assert_eq!(loaded_customs, 1);
+        let reloaded_custom = fresh_custom_shared
+            .get_prompt(&meta.voice_id)
+            .expect("reloaded custom voice in fresh cache");
+        assert!(
+            !reloaded_custom.encoder_normalized,
+            "disk-reloaded custom .bbvoice must honestly report encoder_normalized == false"
+        );
+        assert_eq!(reloaded_custom.prompt_patches, custom_patches);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn style_anchor_permit_wait_cache_hit_paths_respect_encoder_normalized() {
+        let pd = 256usize;
+        let cancel = CancelToken::new();
+        let make_patches = |seed: f32| -> Vec<Vec<f32>> {
+            let mut p: Vec<Vec<f32>> = (0..12)
+                .map(|row| {
+                    (0..pd)
+                        .map(|col| ((row * pd + col) as f32 * 0.0017 + seed).sin())
+                        .collect()
+                })
+                .collect();
+            canonicalize_patches_f16(&mut p);
+            p
+        };
+
+        // Cover BOTH permit-wait cache-hit sites (inside retry loop & post-permit double-check)
+        // for BOTH `encoder_normalized == true` and `encoder_normalized == false`.
+        for publish_on_post_permit in [false, true] {
+            for already_normalized in [true, false] {
+                let shared = tiny_shared_cache();
+                let style_key = prompt_cache_key(
+                    "voxcpm_default",
+                    false,
+                    Some(if already_normalized {
+                        "清亮柔和"
+                    } else {
+                        "沉稳低沉"
+                    }),
+                );
+                let preview_patches = make_patches(if already_normalized { 0.3 } else { 1.1 });
+                let reencoded_patches = make_patches(2.7);
+
+                let mut acquire_calls = 0usize;
+                let mut normalize_calls = 0usize;
+                let outcome = acquire_style_anchor_permit_or_cached(
+                    &shared,
+                    &style_key,
+                    pd,
+                    &cancel,
+                    Instant::now() + std::time::Duration::from_secs(1),
+                    std::time::Duration::from_millis(1),
+                    || {
+                        acquire_calls += 1;
+                        shared
+                            .publish_prompt(
+                                &style_key,
+                                VoxCpmVoicePrompt {
+                                    prompt_text: String::new(),
+                                    prompt_patches: preview_patches.clone(),
+                                    cached_feat_embeds: None,
+                                    encoder_normalized: already_normalized,
+                                },
+                            )
+                            .expect("publish style preview during permit wait");
+                        if publish_on_post_permit {
+                            // Stopping preview published just before releasing permit -> post-permit hit.
+                            Ok(42usize)
+                        } else {
+                            // Still unwinding -> retry-loop iteration 2 hits cache before permit.
+                            Err(TtsError::Internal("preview unwinding".into()))
+                        }
+                    },
+                    |_patches, _| {
+                        normalize_calls += 1;
+                        Ok((reencoded_patches.clone(), true))
+                    },
+                )
+                .expect("permit-wait cache hit must succeed");
+
+                assert_eq!(acquire_calls, 1);
+                let expected_norm_calls = usize::from(!already_normalized);
+                assert_eq!(
+                    normalize_calls, expected_norm_calls,
+                    "post_permit={publish_on_post_permit} already_normalized={already_normalized}"
+                );
+                match outcome {
+                    PermitOrCachedStyle::Cached((patches, norm_flag)) => {
+                        assert!(norm_flag);
+                        let expected = if already_normalized {
+                            &preview_patches
+                        } else {
+                            &reencoded_patches
+                        };
+                        assert_eq!(
+                            &patches, expected,
+                            "post_permit={publish_on_post_permit} already_normalized={already_normalized}"
+                        );
+                    }
+                    PermitOrCachedStyle::Permit(_) => {
+                        panic!("expected cache hit for post_permit={publish_on_post_permit}")
+                    }
+                }
+            }
+        }
+
+        // Cache miss returns acquired permit without touching normalize_cached.
+        let shared = tiny_shared_cache();
+        let style_key = prompt_cache_key("voxcpm_default", false, Some("无缓存风格"));
+        let mut norm_calls = 0usize;
+        let outcome = acquire_style_anchor_permit_or_cached(
+            &shared,
+            &style_key,
+            pd,
+            &cancel,
+            Instant::now() + std::time::Duration::from_secs(1),
+            std::time::Duration::from_millis(1),
+            || Ok(7usize),
+            |p, _| {
+                norm_calls += 1;
+                Ok((p, true))
+            },
+        )
+        .expect("permit miss ok");
+        assert_eq!(norm_calls, 0);
+        assert!(matches!(outcome, PermitOrCachedStyle::Permit(7)));
     }
 }

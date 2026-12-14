@@ -1334,56 +1334,127 @@ fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
     a
 }
 
+const RESAMPLER_HALF_TAPS: usize = 8;
+const RESAMPLER_TAPS: usize = 2 * RESAMPLER_HALF_TAPS + 1;
 const POLYPHASE_MAX_PHASES: usize = 256;
 
+/// Compute raw (un-normalized) 17-tap Hann-windowed sinc weights in `f64` for fractional phase
+/// `frac in [0, 1)`, returning their exact `f64` sum `w_sum`.
+#[inline]
+fn compute_sinc_taps(cutoff: f64, frac: f64, taps_out: &mut [f64; RESAMPLER_TAPS]) -> f64 {
+    let win_radius = (RESAMPLER_HALF_TAPS as f64) + 1.0;
+    let ht = RESAMPLER_HALF_TAPS as isize;
+    let mut w_sum = 0.0f64;
+    for (tap_idx, k) in (-ht..=ht).enumerate() {
+        let dx = (k as f64) - frac;
+        if dx.abs() < win_radius {
+            let sinc = if dx.abs() < 1e-9 {
+                2.0 * cutoff
+            } else {
+                let a = 2.0 * std::f64::consts::PI * cutoff * dx;
+                a.sin() / (std::f64::consts::PI * dx)
+            };
+            let w_hann = 0.5 * (1.0 + (std::f64::consts::PI * dx / win_radius).cos());
+            let w = sinc * w_hann;
+            taps_out[tap_idx] = w;
+            w_sum += w;
+        } else {
+            taps_out[tap_idx] = 0.0;
+        }
+    }
+    w_sum
+}
+
+/// Convolve one output sample using raw `f64` taps and exact `f64` denominator `w_sum`,
+/// matching the legacy `f64` filter arithmetic bit-for-bit.
+#[inline(always)]
+fn convolve_resampler_sample(
+    history: &[f32],
+    sample_idx: usize,
+    w: &[f64],
+    w_sum: f64,
+) -> f32 {
+    let len = history.len();
+    let acc = if sample_idx >= RESAMPLER_HALF_TAPS && sample_idx + RESAMPLER_HALF_TAPS < len {
+        let slice =
+            &history[sample_idx - RESAMPLER_HALF_TAPS..sample_idx + RESAMPLER_HALF_TAPS + 1];
+        let mut sum = 0.0f64;
+        for (&s, &wk) in slice.iter().zip(w.iter()) {
+            sum += (s as f64) * wk;
+        }
+        sum
+    } else {
+        let center = sample_idx as isize;
+        let ht_i = RESAMPLER_HALF_TAPS as isize;
+        let mut sum = 0.0f64;
+        for (tap_idx, &wk) in w.iter().enumerate() {
+            let idx = center + (tap_idx as isize - ht_i);
+            if idx >= 0 && (idx as usize) < len {
+                sum += (history[idx as usize] as f64) * wk;
+            }
+        }
+        sum
+    };
+    let val = if w_sum.abs() > 1e-9 {
+        (acc / w_sum) as f32
+    } else {
+        0.0
+    };
+    val.clamp(-1.0, 1.0)
+}
+
 struct PolyphaseTable {
-    in_step: u64,
-    out_phases: usize,
-    taps: usize,
-    /// Pre-normalized `[out_phases, taps]` Hann-windowed sinc filter bank.
-    weights: Vec<f32>,
+    /// Raw (un-normalized) `[out_phases, RESAMPLER_TAPS]` Hann-windowed sinc filter bank in `f64`.
+    weights: Vec<f64>,
+    /// Exact `f64` denominator `w_sum` per phase (`[out_phases]`), preserving bit-exact
+    /// `(acc / w_sum) as f32` parity with the legacy `f64` filter arithmetic.
+    w_sums: Vec<f64>,
 }
 
 /// High-quality, click-free stateful streaming resampler from `44,100 Hz` / `48,000 Hz` -> `24,000 Hz`
-/// using a 17-tap Hann-windowed low-pass sinc kernel.
+/// (and arbitrary rational sample-rate ratios) using a 17-tap Hann-windowed low-pass sinc kernel.
 ///
-/// Uses an exact integer-phase precomputed polyphase filter bank whenever `out_rate / gcd(in, out) <= 256`
-/// (zero per-sample transcendentals, zero long-stream floating-point phase drift) and falls back to
-/// the generic `f64` kernel for arbitrary irrational/large-denominator ratios.
+/// Uses exact integer quotient/remainder stepping `(sample_idx, phase_rem, in_step, out_phases)`
+/// in BOTH cached (`out_phases <= 256`) and on-demand fallback (`out_phases > 256`) paths.
+/// Exact rational stepping intentionally eliminates legacy repeated-addition `pos += step` drift
+/// (for example, `44,100 -> 24,000` on 7,056 samples emits exact 3,840 samples, and
+/// `32,000 -> 44,100` on 32,000 samples emits exact 44,100 samples).
+///
+/// When `out_rate / gcd(in, out) <= 256`, raw `f64` taps and per-phase `f64` denominators `w_sum`
+/// are precomputed once (zero per-sample `sin()`/`cos()`, bit-exact `f64` accumulation).
 pub struct StreamingResampler {
     in_rate_u32: u32,
     out_rate_u32: u32,
-    step: f64,
+    in_step: u64,
+    out_phases: u64,
     cutoff: f64,
     half_taps: usize,
     polyphase: Option<PolyphaseTable>,
     sample_idx: usize,
-    phase_idx: usize,
-    pos: f64,
+    phase_rem: u64,
     history: Vec<f32>,
 }
 
 impl StreamingResampler {
     pub fn new(in_rate: u32, out_rate: u32) -> Self {
-        let half_taps = 8usize;
+        let half_taps = RESAMPLER_HALF_TAPS;
         if in_rate == 0 || out_rate == 0 {
             return Self {
                 in_rate_u32: in_rate,
                 out_rate_u32: out_rate,
-                step: 0.0,
+                in_step: 0,
+                out_phases: 0,
                 cutoff: 0.46,
                 half_taps,
                 polyphase: None,
                 sample_idx: 0,
-                phase_idx: 0,
-                pos: 0.0,
+                phase_rem: 0,
                 history: Vec::new(),
             };
         }
 
         let in_f = in_rate as f64;
         let out_f = out_rate as f64;
-        let step = in_f / out_f;
         // Cutoff slightly below Nyquist of output rate to suppress aliasing
         let cutoff = if out_f < in_f {
             0.46 * (out_f / in_f)
@@ -1391,53 +1462,22 @@ impl StreamingResampler {
             0.46
         };
 
-        let polyphase = if in_rate != out_rate {
-            let g = gcd_u64(u64::from(in_rate), u64::from(out_rate));
-            let in_step = u64::from(in_rate) / g;
-            let out_phases_u64 = u64::from(out_rate) / g;
-            if out_phases_u64 <= POLYPHASE_MAX_PHASES as u64 {
-                let out_phases = out_phases_u64 as usize;
-                let taps = 2 * half_taps + 1;
-                let win_radius = (half_taps as f64) + 1.0;
-                let ht = half_taps as isize;
-                let mut weights = vec![0.0f32; out_phases * taps];
-                let mut raw_w = vec![0.0f64; taps];
-                for p in 0..out_phases {
-                    let frac = (p as f64) / (out_phases as f64);
-                    let mut w_sum = 0.0f64;
-                    for (tap_idx, k) in (-ht..=ht).enumerate() {
-                        let dx = (k as f64) - frac;
-                        if dx.abs() < win_radius {
-                            let sinc = if dx.abs() < 1e-9 {
-                                2.0 * cutoff
-                            } else {
-                                let a = 2.0 * std::f64::consts::PI * cutoff * dx;
-                                a.sin() / (std::f64::consts::PI * dx)
-                            };
-                            let w_hann =
-                                0.5 * (1.0 + (std::f64::consts::PI * dx / win_radius).cos());
-                            let w = sinc * w_hann;
-                            raw_w[tap_idx] = w;
-                            w_sum += w;
-                        } else {
-                            raw_w[tap_idx] = 0.0;
-                        }
-                    }
-                    let inv_w = if w_sum.abs() > 1e-9 { 1.0 / w_sum } else { 0.0 };
-                    let row = &mut weights[p * taps..(p + 1) * taps];
-                    for (dst, &w) in row.iter_mut().zip(raw_w.iter()) {
-                        *dst = (w * inv_w) as f32;
-                    }
-                }
-                Some(PolyphaseTable {
-                    in_step,
-                    out_phases,
-                    taps,
-                    weights,
-                })
-            } else {
-                None
+        let g = gcd_u64(u64::from(in_rate), u64::from(out_rate));
+        let in_step = u64::from(in_rate) / g;
+        let out_phases = u64::from(out_rate) / g;
+
+        let polyphase = if in_rate != out_rate && out_phases <= POLYPHASE_MAX_PHASES as u64 {
+            let out_phases_usize = out_phases as usize;
+            let mut weights = vec![0.0f64; out_phases_usize * RESAMPLER_TAPS];
+            let mut w_sums = vec![0.0f64; out_phases_usize];
+            let mut tap_buf = [0.0f64; RESAMPLER_TAPS];
+            for (p, w_sum_slot) in w_sums.iter_mut().enumerate() {
+                let frac = (p as f64) / (out_phases as f64);
+                let w_sum = compute_sinc_taps(cutoff, frac, &mut tap_buf);
+                weights[p * RESAMPLER_TAPS..(p + 1) * RESAMPLER_TAPS].copy_from_slice(&tap_buf);
+                *w_sum_slot = w_sum;
             }
+            Some(PolyphaseTable { weights, w_sums })
         } else {
             None
         };
@@ -1445,13 +1485,13 @@ impl StreamingResampler {
         Self {
             in_rate_u32: in_rate,
             out_rate_u32: out_rate,
-            step,
+            in_step,
+            out_phases,
             cutoff,
             half_taps,
             polyphase,
             sample_idx: 0,
-            phase_idx: 0,
-            pos: 0.0,
+            phase_rem: 0,
             history: Vec::new(),
         }
     }
@@ -1460,8 +1500,7 @@ impl StreamingResampler {
     pub fn reset(&mut self) {
         self.history.clear();
         self.sample_idx = 0;
-        self.phase_idx = 0;
-        self.pos = 0.0;
+        self.phase_rem = 0;
     }
 
     /// Push a chunk of input samples and emit resampled output samples.
@@ -1487,129 +1526,63 @@ impl StreamingResampler {
             return Vec::new();
         }
 
-        if let Some(ref poly) = self.polyphase {
-            let safe_end_idx = if is_final {
-                len
-            } else {
-                len.saturating_sub(self.half_taps + 2)
-            };
-            if safe_end_idx <= self.sample_idx {
-                if is_final {
-                    self.reset();
-                }
-                return Vec::new();
-            }
-
-            let remaining = safe_end_idx - self.sample_idx;
-            let out_phases_u64 = poly.out_phases as u64;
-            let est = ((remaining as u64).saturating_mul(out_phases_u64) / poly.in_step.max(1))
-                as usize
-                + 2;
-            let mut out = Vec::with_capacity(est);
-            let ht = self.half_taps;
-            let ht_i = ht as isize;
-            let taps = poly.taps;
-            let weights = &poly.weights;
-            let history = &self.history;
-            let in_step = poly.in_step;
-
-            while self.sample_idx < safe_end_idx {
-                let w = &weights[self.phase_idx * taps..(self.phase_idx + 1) * taps];
-                let acc = if self.sample_idx >= ht && self.sample_idx + ht < len {
-                    let slice = &history[self.sample_idx - ht..self.sample_idx + ht + 1];
-                    let mut sum = 0.0f32;
-                    for (&s, &wk) in slice.iter().zip(w.iter()) {
-                        sum += s * wk;
-                    }
-                    sum
-                } else {
-                    let center = self.sample_idx as isize;
-                    let mut sum = 0.0f32;
-                    for (tap_idx, &wk) in w.iter().enumerate() {
-                        let idx = center + (tap_idx as isize - ht_i);
-                        if idx >= 0 && (idx as usize) < len {
-                            sum += history[idx as usize] * wk;
-                        }
-                    }
-                    sum
-                };
-                out.push(acc.clamp(-1.0, 1.0));
-
-                let next_num = (self.phase_idx as u64) + in_step;
-                self.sample_idx += (next_num / out_phases_u64) as usize;
-                self.phase_idx = (next_num % out_phases_u64) as usize;
-            }
-
-            // Trim consumed prefix while keeping `half_taps + 1` left context
-            let drop_n = self.sample_idx.saturating_sub(self.half_taps + 1);
-            if drop_n > 0 && drop_n <= self.history.len() {
-                self.history.drain(0..drop_n);
-                self.sample_idx -= drop_n;
-            }
-            if is_final {
-                self.reset();
-            }
-            return out;
-        }
-
-        let safe_end = if is_final {
-            len as f64
+        let safe_end_idx = if is_final {
+            len
         } else {
-            len.saturating_sub(self.half_taps + 2) as f64
+            len.saturating_sub(self.half_taps + 2)
         };
-        if safe_end <= self.pos {
+        if safe_end_idx <= self.sample_idx {
             if is_final {
                 self.reset();
             }
             return Vec::new();
         }
 
-        let est = ((safe_end - self.pos) / self.step).ceil() as usize + 1;
+        let remaining = safe_end_idx - self.sample_idx;
+        let in_step = self.in_step;
+        let out_phases = self.out_phases;
+        let est = ((remaining as u64).saturating_mul(out_phases) / in_step.max(1))
+            .min(usize::MAX as u64) as usize
+            + 2;
         let mut out = Vec::with_capacity(est);
-        let ht = self.half_taps as isize;
-        let win_radius = (self.half_taps as f64) + 1.0;
+        let history = &self.history;
 
-        while self.pos < safe_end {
-            let center = self.pos.floor() as isize;
-            let mut acc = 0.0f64;
-            let mut w_sum = 0.0f64;
-            for k in -ht..=ht {
-                let idx = center + k;
-                let sample = if idx < 0 {
-                    0.0
-                } else if (idx as usize) < len {
-                    self.history[idx as usize] as f64
-                } else {
-                    0.0
-                };
-                let dx = (idx as f64) - self.pos;
-                if dx.abs() < win_radius {
-                    let sinc = if dx.abs() < 1e-9 {
-                        2.0 * self.cutoff
-                    } else {
-                        let a = 2.0 * std::f64::consts::PI * self.cutoff * dx;
-                        a.sin() / (std::f64::consts::PI * dx)
-                    };
-                    let w_hann = 0.5 * (1.0 + (std::f64::consts::PI * dx / win_radius).cos());
-                    let w = sinc * w_hann;
-                    acc += sample * w;
-                    w_sum += w;
-                }
+        if let Some(ref poly) = self.polyphase {
+            let weights = &poly.weights;
+            let w_sums = &poly.w_sums;
+            while self.sample_idx < safe_end_idx {
+                let p = self.phase_rem as usize;
+                let w = &weights[p * RESAMPLER_TAPS..(p + 1) * RESAMPLER_TAPS];
+                let w_sum = w_sums[p];
+                out.push(convolve_resampler_sample(history, self.sample_idx, w, w_sum));
+
+                let next_num = self.phase_rem + in_step;
+                self.sample_idx += (next_num / out_phases) as usize;
+                self.phase_rem = next_num % out_phases;
             }
-            let val = if w_sum.abs() > 1e-9 {
-                (acc / w_sum) as f32
-            } else {
-                0.0
-            };
-            out.push(val.clamp(-1.0, 1.0));
-            self.pos += self.step;
+        } else {
+            let mut tap_buf = [0.0f64; RESAMPLER_TAPS];
+            while self.sample_idx < safe_end_idx {
+                let frac = (self.phase_rem as f64) / (out_phases as f64);
+                let w_sum = compute_sinc_taps(self.cutoff, frac, &mut tap_buf);
+                out.push(convolve_resampler_sample(
+                    history,
+                    self.sample_idx,
+                    &tap_buf,
+                    w_sum,
+                ));
+
+                let next_num = self.phase_rem + in_step;
+                self.sample_idx += (next_num / out_phases) as usize;
+                self.phase_rem = next_num % out_phases;
+            }
         }
 
         // Trim consumed prefix while keeping `half_taps + 1` left context
-        let drop_n = (self.pos.floor() as usize).saturating_sub(self.half_taps + 1);
+        let drop_n = self.sample_idx.saturating_sub(self.half_taps + 1);
         if drop_n > 0 && drop_n <= self.history.len() {
             self.history.drain(0..drop_n);
-            self.pos -= drop_n as f64;
+            self.sample_idx -= drop_n;
         }
         if is_final {
             self.reset();
@@ -1624,7 +1597,12 @@ mod tests {
     use voice_hal::quant::{f16_from_f32_finite, QuantDType};
     use voice_hal::{ClusterRole, DeviceProfile};
 
-    /// Exact f64 windowed-sinc reference matching the legacy `StreamingResampler` formula.
+    /// Exact f64 windowed-sinc reference matching the legacy `StreamingResampler` filter arithmetic
+    /// evaluated at exact rational positions `n * in_step / out_phases`.
+    ///
+    /// Note: Exact rational integer stepping intentionally fixes legacy repeated-addition `pos += step`
+    /// floating-point drift (for example, `44,100 -> 24,000` on 7,056 samples emits exact 3,840
+    /// samples instead of drifting across long streams).
     fn reference_resample_f64(input: &[f32], in_rate: u32, out_rate: u32) -> Vec<f32> {
         if in_rate == 0 || out_rate == 0 {
             return Vec::new();
@@ -1657,7 +1635,7 @@ mod tests {
             if sample_idx >= len {
                 break;
             }
-            let pos = (num as f64) / (out_phases as f64);
+            let frac = ((num % out_phases) as f64) / (out_phases as f64);
             let center = sample_idx as isize;
             let mut acc = 0.0f64;
             let mut w_sum = 0.0f64;
@@ -1668,7 +1646,7 @@ mod tests {
                 } else {
                     0.0
                 };
-                let dx = (idx as f64) - pos;
+                let dx = (k as f64) - frac;
                 if dx.abs() < win_radius {
                     let sinc = if dx.abs() < 1e-9 {
                         2.0 * cutoff
@@ -1693,6 +1671,12 @@ mod tests {
         out
     }
 
+    fn f32_sample_to_pcm16(sample: f32) -> i16 {
+        let mut bytes = [0u8; 2];
+        voice_hal::f32_to_pcm16_le(&[sample], &mut bytes);
+        i16::from_le_bytes(bytes)
+    }
+
     #[test]
     fn streaming_resampler_polyphase_matches_f64_reference_and_reset_parity() {
         let signal: Vec<f32> = (0..4096)
@@ -1702,7 +1686,7 @@ mod tests {
             })
             .collect();
 
-        // Cover polyphase ratios (<= 256 phases), passthrough (1:1), and generic f64 fallback (> 256 phases).
+        // Cover polyphase ratios (<= 256 phases), passthrough (1:1), and on-demand f64 fallback (> 256 phases).
         let cases = [
             (48_000u32, 24_000u32, true),
             (44_100u32, 24_000u32, true),
@@ -1726,14 +1710,16 @@ mod tests {
                 expected.len(),
                 "length mismatch for {in_sr}->{out_sr}"
             );
-            let max_diff = one_shot
-                .iter()
-                .zip(expected.iter())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0f32, f32::max);
             assert!(
-                max_diff < 1e-5,
-                "one-shot diverged from f64 reference for {in_sr}->{out_sr}: max_diff={max_diff}"
+                one_shot.iter().all(|v| v.is_finite()),
+                "non-finite output for {in_sr}->{out_sr}"
+            );
+            assert!(
+                one_shot
+                    .iter()
+                    .zip(expected.iter())
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "one-shot did not match exact f64 reference bit-for-bit for {in_sr}->{out_sr}"
             );
 
             // Multi-chunk streaming parity (varying chunk sizes including smaller than half_taps).
@@ -1754,14 +1740,12 @@ mod tests {
                 one_shot.len(),
                 "streaming length mismatch for {in_sr}->{out_sr}"
             );
-            let stream_diff = streamed
-                .iter()
-                .zip(one_shot.iter())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0f32, f32::max);
             assert!(
-                stream_diff < 1e-6,
-                "streaming vs one-shot diverged for {in_sr}->{out_sr}: max_diff={stream_diff}"
+                streamed
+                    .iter()
+                    .zip(one_shot.iter())
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "streaming vs one-shot was not bit-exact for {in_sr}->{out_sr}"
             );
 
             // reset() parity: feed partial state, reset, then re-run and assert exact match.
@@ -1781,6 +1765,106 @@ mod tests {
             assert!(rs.push(&signal[32..64], true).is_empty());
             rs.reset();
         }
+    }
+
+    #[test]
+    fn streaming_resampler_exact_pcm16_parity_and_rational_period_lengths() {
+        // Targeted PCM16 rounding-boundary parity check at 48,000 -> 24,000 (phase 0):
+        // Pre-normalizing taps in f32 drifted 1 LSB (2892 vs legacy f64 2893) on this impulse.
+        const BOUNDARY_SAMPLE: f32 = 6297.0 / 32768.0; // exact 0.192169189453125
+        assert_eq!(BOUNDARY_SAMPLE as f64, 0.192169189453125f64);
+        let impulse = [BOUNDARY_SAMPLE];
+        let legacy_out = reference_resample_f64(&impulse, 48_000, 24_000);
+        let mut rs = StreamingResampler::new(48_000, 24_000);
+        let fast_out = rs.push(&impulse, true);
+        assert_eq!(legacy_out.len(), 1);
+        assert_eq!(fast_out.len(), 1);
+        assert_eq!(fast_out[0].to_bits(), legacy_out[0].to_bits());
+        assert_eq!(f32_sample_to_pcm16(legacy_out[0]), 2893);
+        assert_eq!(f32_sample_to_pcm16(fast_out[0]), 2893);
+
+        // Verify exact PCM16 parity on a longer 48,000 -> 24,000 waveform containing the boundary value.
+        let mut sig48: Vec<f32> = (0..1024)
+            .map(|i| ((i as f32) * 0.137).sin() * 0.65)
+            .collect();
+        sig48[0] = BOUNDARY_SAMPLE;
+        sig48[128] = BOUNDARY_SAMPLE;
+        let ref48 = reference_resample_f64(&sig48, 48_000, 24_000);
+        let out48 = StreamingResampler::new(48_000, 24_000).push(&sig48, true);
+        assert_eq!(out48.len(), 512);
+        for (i, (&a, &b)) in out48.iter().zip(ref48.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "48k->24k sample {i} f32 bit mismatch"
+            );
+            assert_eq!(
+                f32_sample_to_pcm16(a),
+                f32_sample_to_pcm16(b),
+                "48k->24k sample {i} PCM16 mismatch"
+            );
+        }
+
+        // Exact rational integer stepping intentionally fixes legacy repeated-addition `pos += step`
+        // floating-point drift: 44,100 -> 24,000 over 7,056 samples (48 * 147 = 0.16s) emits exact 3,840.
+        let sig441: Vec<f32> = (0..7056)
+            .map(|i| ((i as f32) * 0.053).sin() * 0.5)
+            .collect();
+        let out441 = StreamingResampler::new(44_100, 24_000).push(&sig441, true);
+        assert_eq!(
+            out441.len(),
+            3840,
+            "44.1k->24k over 7056 samples must emit exact rational period count 3840"
+        );
+        let ref441 = reference_resample_f64(&sig441, 44_100, 24_000);
+        assert_eq!(out441.len(), ref441.len());
+        assert!(
+            out441
+                .iter()
+                .zip(ref441.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "44.1k->24k must match exact rational f64 reference bit-for-bit"
+        );
+    }
+
+    #[test]
+    fn streaming_resampler_fallback_large_denominator_exact_period_and_chunk_parity() {
+        // 32,000 -> 44,100 reduces to in_step=320, out_phases=441 (> POLYPHASE_MAX_PHASES=256),
+        // exercising the on-demand f64 fallback with unified exact integer stepping.
+        let signal: Vec<f32> = (0..32_000)
+            .map(|i| {
+                let t = i as f32;
+                0.5 * (t * 0.041).sin() + 0.25 * (t * 0.173).cos()
+            })
+            .collect();
+
+        let mut rs_one = StreamingResampler::new(32_000, 44_100);
+        assert!(
+            rs_one.polyphase.is_none(),
+            "32000->44100 has 441 phases > 256 and must use on-demand fallback"
+        );
+        let one_shot = rs_one.push(&signal, true);
+        assert_eq!(
+            one_shot.len(),
+            44_100,
+            "32000->44100 over 32000 samples must emit exact full-period count 44100"
+        );
+        assert!(one_shot.iter().all(|v| v.is_finite()));
+
+        let mut rs_chunked = StreamingResampler::new(32_000, 44_100);
+        let mut streamed = Vec::with_capacity(44_100);
+        for chunk in signal.chunks(257) {
+            streamed.extend_from_slice(&rs_chunked.push(chunk, false));
+        }
+        streamed.extend_from_slice(&rs_chunked.push(&[], true));
+        assert_eq!(streamed.len(), 44_100);
+        assert!(
+            streamed
+                .iter()
+                .zip(one_shot.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "32000->44100 chunked(257) + final flush must match one-shot bit-for-bit"
+        );
     }
 
     #[test]
@@ -1831,6 +1915,7 @@ mod tests {
             let mut hist = init_hist.clone();
             let mut out = vec![0.0f32; t_len * c];
             dw.forward_stateful(&pool, &input, t_len, &mut hist, &mut out);
+            assert!(out.iter().all(|v| v.is_finite()));
             let max_err = out
                 .iter()
                 .zip(ref_out.iter())
@@ -1877,6 +1962,7 @@ mod tests {
             let mut hist = init_hist.clone();
             let mut out = vec![0.0f32; t_len];
             fc.forward_stateful_tanh(&pool, &input, t_len, &mut hist, &mut out);
+            assert!(out.iter().all(|v| v.is_finite()));
             let max_err = out
                 .iter()
                 .zip(ref_out.iter())
@@ -1896,31 +1982,114 @@ mod tests {
         let cancel = CancelToken::new();
 
         // Build a complete miniature AudioVaeDecoder with 1 upsampling block (stride=2),
-        // sr_cond, Snake1d, CausalTransConv1d (F16 + W8A8), and a VaeResidualUnit so every
+        // sr_cond, Snake1d, CausalTransConv1d, and a VaeResidualUnit across all 4 weight/scratch
+        // paths (`PretransposedF16`, `Int8Smmla`, `RawF16TapFallback`, `Bf16Fallback`) so EVERY
         // grow-only scratch buffer (`buf_x`, `buf_y`, `buf_tmp1`, `buf_tmp2`, `a_q8_buf`,
-        // `a_sc_buf`, `w_f16_buf`, `w_f32_buf`) is exercised across shrinking/growing chunk sizes.
+        // `a_sc_buf`, `w_f16_buf`, `w_f32_buf`) is exercised and proven resilient to NaN/poison.
         let latent_dim = 16usize;
         let hid_dim = 32usize;
         let out_dim = 32usize;
         let stride = 2usize;
         let tc_k = 2 * stride;
 
-        let init_pw_f16: Vec<u16> = (0..hid_dim * latent_dim)
-            .map(|i| f16_from_f32_finite(((i as f32) * 0.09).sin() * 0.15))
+        let init_pw_f32: Vec<f32> = (0..hid_dim * latent_dim)
+            .map(|i| ((i as f32) * 0.09).sin() * 0.15)
             .collect();
-        let init_pw_bytes: Vec<u8> = init_pw_f16.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let init_pw_f16: Vec<u16> = init_pw_f32
+            .iter()
+            .map(|&v| f16_from_f32_finite(v))
+            .collect();
+        let init_pw_f16_bytes: Vec<u8> = init_pw_f16.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let init_pw_bf16_bytes: Vec<u8> = init_pw_f32
+            .iter()
+            .flat_map(|&v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+            .collect();
 
+        // Pre-transposed `[tc_k, out_dim, hid_dim]` taps + raw `[hid_dim, out_dim, tc_k]` layout.
         let tc_taps_f16: Vec<u16> = (0..tc_k * out_dim * hid_dim)
             .map(|i| f16_from_f32_finite(((i as f32) * 0.07).cos() * 0.12))
             .collect();
+        let mut tc_raw_f16 = vec![0u16; hid_dim * out_dim * tc_k];
+        let mut tc_raw_bf16 = vec![0u16; hid_dim * out_dim * tc_k];
+        for ic in 0..hid_dim {
+            for oc in 0..out_dim {
+                for k in 0..tc_k {
+                    let f16_bits = tc_taps_f16[(k * out_dim + oc) * hid_dim + ic];
+                    let raw_idx = (ic * out_dim + oc) * tc_k + k;
+                    tc_raw_f16[raw_idx] = f16_bits;
+                    tc_raw_bf16[raw_idx] = (f16_to_f32(f16_bits).to_bits() >> 16) as u16;
+                }
+            }
+        }
+        let tc_raw_f16_bytes: Vec<u8> = tc_raw_f16.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let tc_raw_bf16_bytes: Vec<u8> = tc_raw_bf16.iter().flat_map(|v| v.to_le_bytes()).collect();
 
-        let ru_pw_f16: Vec<u16> = (0..out_dim * out_dim)
-            .map(|i| f16_from_f32_finite(((i as f32) * 0.11).sin() * 0.1))
+        let ru_pw_f32: Vec<f32> = (0..out_dim * out_dim)
+            .map(|i| ((i as f32) * 0.11).sin() * 0.1)
             .collect();
-        let ru_pw_bytes: Vec<u8> = ru_pw_f16.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let ru_pw_f16: Vec<u16> = ru_pw_f32.iter().map(|&v| f16_from_f32_finite(v)).collect();
+        let ru_pw_f16_bytes: Vec<u8> = ru_pw_f16.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let ru_pw_bf16_bytes: Vec<u8> = ru_pw_f32
+            .iter()
+            .flat_map(|&v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+            .collect();
 
-        for use_int8 in [false, true] {
-            let init_pw_i8 = use_int8.then(|| pack_f16_matrix_to_i8_smmla(&init_pw_f16, hid_dim, latent_dim));
+        #[derive(Clone, Copy, Debug)]
+        enum ScratchPathMode {
+            PretransposedF16,
+            Int8Smmla,
+            RawF16TapFallback,
+            Bf16Fallback,
+        }
+
+        let poison_scratch = |st: &mut AudioVaeStreamState| {
+            for b in [
+                &mut st.buf_x,
+                &mut st.buf_y,
+                &mut st.buf_tmp1,
+                &mut st.buf_tmp2,
+                &mut st.w_f32_buf,
+                &mut st.a_sc_buf,
+            ] {
+                if b.is_empty() {
+                    b.resize(64, f32::NAN);
+                } else {
+                    b.fill(f32::NAN);
+                }
+            }
+            if st.a_q8_buf.is_empty() {
+                st.a_q8_buf.resize(64, 0x7f);
+            } else {
+                st.a_q8_buf.fill(0x7f);
+            }
+            if st.w_f16_buf.is_empty() {
+                st.w_f16_buf.resize(64, 0x7e00);
+            } else {
+                st.w_f16_buf.fill(0x7e00);
+            }
+        };
+
+        // Varying chunk sizes `[3, 1, 5, 2]` (total 11 frames) forces grow -> shrink -> grow -> shrink.
+        let chunks = [3usize, 1, 5, 2];
+        let total_frames: usize = chunks.iter().sum();
+        let expected_samples = total_frames * stride;
+        let latents: Vec<f32> = (0..total_frames * latent_dim)
+            .map(|i| ((i as f32) * 0.17).sin() * 0.4)
+            .collect();
+
+        let mut pretransposed_ref: Option<Vec<f32>> = None;
+
+        for mode in [
+            ScratchPathMode::PretransposedF16,
+            ScratchPathMode::Int8Smmla,
+            ScratchPathMode::RawF16TapFallback,
+            ScratchPathMode::Bf16Fallback,
+        ] {
+            let use_int8 = matches!(mode, ScratchPathMode::Int8Smmla);
+            let use_bf16 = matches!(mode, ScratchPathMode::Bf16Fallback);
+
+            let init_pw_i8 =
+                use_int8.then(|| pack_f16_matrix_to_i8_smmla(&init_pw_f16, hid_dim, latent_dim));
             let tc_i8 = CausalTransConv1d::pack_taps_i8_if_enabled(
                 &tc_taps_f16,
                 tc_k,
@@ -1928,7 +2097,36 @@ mod tests {
                 hid_dim,
                 use_int8,
             );
-            let ru_pw_i8 = use_int8.then(|| pack_f16_matrix_to_i8_smmla(&ru_pw_f16, out_dim, out_dim));
+            let ru_pw_i8 =
+                use_int8.then(|| pack_f16_matrix_to_i8_smmla(&ru_pw_f16, out_dim, out_dim));
+
+            let (tc_weight, tc_taps) = match mode {
+                ScratchPathMode::PretransposedF16 | ScratchPathMode::Int8Smmla => {
+                    (None, Some(tc_taps_f16.clone()))
+                }
+                ScratchPathMode::RawF16TapFallback => {
+                    let view = FloatWeightView {
+                        dtype: QuantDType::F16,
+                        bytes: &tc_raw_f16_bytes,
+                        shape: [hid_dim, out_dim, tc_k, 0],
+                        ndim: 3,
+                    };
+                    assert!(
+                        view.as_f16_slice().is_some(),
+                        "raw F16 fallback weight view must be 2-byte aligned"
+                    );
+                    (Some(view), None)
+                }
+                ScratchPathMode::Bf16Fallback => (
+                    Some(FloatWeightView {
+                        dtype: QuantDType::Bf16,
+                        bytes: &tc_raw_bf16_bytes,
+                        shape: [hid_dim, out_dim, tc_k, 0],
+                        ndim: 3,
+                    }),
+                    None,
+                ),
+            };
 
             let decoder = AudioVaeDecoder {
                 sample_rate: 48_000,
@@ -1946,8 +2144,16 @@ mod tests {
                 },
                 init_pw: PointwiseConv1d {
                     weight: FloatWeightView {
-                        dtype: QuantDType::F16,
-                        bytes: &init_pw_bytes,
+                        dtype: if use_bf16 {
+                            QuantDType::Bf16
+                        } else {
+                            QuantDType::F16
+                        },
+                        bytes: if use_bf16 {
+                            &init_pw_bf16_bytes
+                        } else {
+                            &init_pw_f16_bytes
+                        },
                         shape: [hid_dim, latent_dim, 1, 0],
                         ndim: 3,
                     },
@@ -1960,9 +2166,9 @@ mod tests {
                     sr_cond: Some((vec![1.05; hid_dim], vec![0.02; hid_dim])),
                     act: Snake1dParams::from_alpha(vec![0.8; hid_dim]),
                     transconv: CausalTransConv1d {
-                        weight: None,
+                        weight: tc_weight,
                         taps_mmap_f16: None,
-                        taps_f16: Some(tc_taps_f16.clone()),
+                        taps_f16: tc_taps,
                         taps_i8: tc_i8,
                         bias: vec![0.01; out_dim],
                         c_in: hid_dim,
@@ -1984,8 +2190,16 @@ mod tests {
                         act2: Snake1dParams::from_alpha(vec![0.9; out_dim]),
                         pw_conv: PointwiseConv1d {
                             weight: FloatWeightView {
-                                dtype: QuantDType::F16,
-                                bytes: &ru_pw_bytes,
+                                dtype: if use_bf16 {
+                                    QuantDType::Bf16
+                                } else {
+                                    QuantDType::F16
+                                },
+                                bytes: if use_bf16 {
+                                    &ru_pw_bf16_bytes
+                                } else {
+                                    &ru_pw_f16_bytes
+                                },
                                 shape: [out_dim, out_dim, 1, 0],
                                 ndim: 3,
                             },
@@ -2007,65 +2221,102 @@ mod tests {
                 },
             };
 
-            // Varying chunk sizes `[3, 1, 5, 2]` (total 11 frames) forces grow -> shrink -> grow -> shrink.
-            let chunks = [3usize, 1, 5, 2];
-            let total_frames: usize = chunks.iter().sum();
-            let latents: Vec<f32> = (0..total_frames * latent_dim)
-                .map(|i| ((i as f32) * 0.17).sin() * 0.4)
-                .collect();
-
             let full = decoder
                 .decode_full(&pool, &latents, total_frames, &cancel)
                 .expect("decode_full ok");
+            assert_eq!(full.len(), expected_samples, "{mode:?} decode_full len");
+            assert!(
+                full.iter().all(|v| v.is_finite()),
+                "{mode:?} decode_full produced non-finite output"
+            );
 
+            // Poison all scratch buffers BEFORE the first decode_chunk_stateful call.
             let mut state = decoder.new_stream_state();
-            let mut streamed = Vec::new();
+            poison_scratch(&mut state);
+            let mut streamed = Vec::with_capacity(expected_samples);
             let mut off = 0usize;
             for &ch in &chunks {
                 let slice = &latents[off * latent_dim..(off + ch) * latent_dim];
                 let part = decoder
                     .decode_chunk_stateful(&pool, &mut state, slice, ch, &cancel)
                     .expect("chunk ok");
+                assert_eq!(part.len(), ch * stride, "{mode:?} chunk len for ch={ch}");
+                assert!(
+                    part.iter().all(|v| v.is_finite()),
+                    "{mode:?} chunk ch={ch} produced non-finite output from poisoned scratch"
+                );
                 streamed.extend_from_slice(&part);
                 off += ch;
             }
-            assert_eq!(streamed.len(), full.len());
-            let max_err = streamed
-                .iter()
-                .zip(full.iter())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0f32, f32::max);
-            assert!(
-                max_err < 1e-5,
-                "varying-chunk stateful decode (use_int8={use_int8}) diverged from decode_full: {max_err}"
-            );
+            assert_eq!(streamed.len(), expected_samples, "{mode:?} streamed len");
+            assert!(streamed.iter().all(|v| v.is_finite()));
+            for (idx, (&a, &b)) in streamed.iter().zip(full.iter()).enumerate() {
+                assert!(
+                    (a - b).abs() < 1e-5,
+                    "{mode:?} varying-chunk sample {idx} diverged: {a} vs {b}"
+                );
+            }
 
-            // Reset retains scratch capacity and reproduces exact decode_full on a fresh utterance.
+            // Confirm each fallback path actually populated its dedicated scratch buffer.
+            match mode {
+                ScratchPathMode::PretransposedF16 => {
+                    pretransposed_ref = Some(full.clone());
+                }
+                ScratchPathMode::Int8Smmla => {
+                    assert!(state.a_q8_buf.len() >= 5 * out_dim);
+                    assert!(state.a_sc_buf.len() >= 5);
+                }
+                ScratchPathMode::RawF16TapFallback => {
+                    assert!(state.w_f16_buf.len() >= out_dim * hid_dim);
+                    let f16_ref = pretransposed_ref.as_ref().expect("pretransposed ref");
+                    for (idx, (&a, &b)) in streamed.iter().zip(f16_ref.iter()).enumerate() {
+                        assert!(
+                            (a - b).abs() < 1e-5,
+                            "RawF16TapFallback sample {idx} diverged from PretransposedF16: {a} vs {b}"
+                        );
+                    }
+                }
+                ScratchPathMode::Bf16Fallback => {
+                    assert!(state.w_f32_buf.len() >= out_dim * hid_dim);
+                }
+            }
+
+            // Reset retains scratch capacity; re-poison all grown scratch buffers and verify
+            // fresh utterance reproduces finite, exact decode_full output.
             let cap_x = state.buf_x.capacity();
             let cap_tmp1 = state.buf_tmp1.capacity();
             state.reset();
             assert!(state.buf_x.capacity() >= cap_x);
             assert!(state.buf_tmp1.capacity() >= cap_tmp1);
+            poison_scratch(&mut state);
 
-            let mut after_reset = Vec::new();
+            let mut after_reset = Vec::with_capacity(expected_samples);
             let mut off2 = 0usize;
             for &ch in &[2usize, 5, 1, 3] {
                 let slice = &latents[off2 * latent_dim..(off2 + ch) * latent_dim];
                 let part = decoder
                     .decode_chunk_stateful(&pool, &mut state, slice, ch, &cancel)
                     .expect("chunk after reset ok");
+                assert_eq!(part.len(), ch * stride, "{mode:?} post-reset chunk len");
+                assert!(
+                    part.iter().all(|v| v.is_finite()),
+                    "{mode:?} post-reset chunk ch={ch} produced non-finite output from poisoned scratch"
+                );
                 after_reset.extend_from_slice(&part);
                 off2 += ch;
             }
-            let reset_err = after_reset
-                .iter()
-                .zip(full.iter())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0f32, f32::max);
-            assert!(
-                reset_err < 1e-5,
-                "post-reset decode (use_int8={use_int8}) diverged from decode_full: {reset_err}"
+            assert_eq!(
+                after_reset.len(),
+                expected_samples,
+                "{mode:?} post-reset len"
             );
+            assert!(after_reset.iter().all(|v| v.is_finite()));
+            for (idx, (&a, &b)) in after_reset.iter().zip(full.iter()).enumerate() {
+                assert!(
+                    (a - b).abs() < 1e-5,
+                    "{mode:?} post-reset sample {idx} diverged: {a} vs {b}"
+                );
+            }
         }
     }
 }
