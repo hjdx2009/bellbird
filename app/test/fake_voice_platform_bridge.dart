@@ -29,8 +29,8 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
       targetTag: 'qnn:v79',
       hexagonArch: 'v79',
       supportTier: 'verified',
-      recommendedPackFilename: 'Bellbird-ModelPack-voxcpm2-npu-v79.apk',
-      downloadUrl: DeviceModelGuideInfo.defaultDownloadUrl,
+      recommendedPackFilename: 'bellbird-model-v1-sd8elite-v79.apk',
+      downloadUrl: 'https://keanji-x.github.io/bellbird/download.html?chip=v79',
     ),
   });
 

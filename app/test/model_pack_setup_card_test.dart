@@ -19,8 +19,8 @@ const _sd8EliteGuide = DeviceModelGuideInfo(
   targetTag: 'qnn:v79',
   hexagonArch: 'v79',
   supportTier: 'verified',
-  recommendedPackFilename: 'Bellbird-ModelPack-voxcpm2-npu-v79.apk',
-  downloadUrl: DeviceModelGuideInfo.defaultDownloadUrl,
+  recommendedPackFilename: 'bellbird-model-v1-sd8elite-v79.apk',
+  downloadUrl: 'https://keanji-x.github.io/bellbird/download.html?chip=v79',
 );
 
 const _sd8Gen3TabletGuide = DeviceModelGuideInfo(
@@ -33,8 +33,8 @@ const _sd8Gen3TabletGuide = DeviceModelGuideInfo(
   targetTag: 'qnn:v75',
   hexagonArch: 'v75',
   supportTier: 'compat',
-  recommendedPackFilename: 'Bellbird-ModelPack-voxcpm2-npu-v75.apk',
-  downloadUrl: DeviceModelGuideInfo.defaultDownloadUrl,
+  recommendedPackFilename: 'bellbird-model-v1-sd8gen3-v75.apk',
+  downloadUrl: 'https://keanji-x.github.io/bellbird/download.html?chip=v75',
 );
 
 const _unknownSocGuide = DeviceModelGuideInfo(
@@ -45,7 +45,7 @@ const _unknownSocGuide = DeviceModelGuideInfo(
   targetTag: 'unknown',
   supportTier: 'unknown',
   recommendedPackFilename: DeviceModelGuideInfo.detectApkFilename,
-  downloadUrl: DeviceModelGuideInfo.defaultDownloadUrl,
+  downloadUrl: 'https://keanji-x.github.io/bellbird/download.html?chip=other',
 );
 
 const _incompatiblePackGuide = DeviceModelGuideInfo(
@@ -58,8 +58,8 @@ const _incompatiblePackGuide = DeviceModelGuideInfo(
   targetTag: 'qnn:v75',
   hexagonArch: 'v75',
   supportTier: 'compat',
-  recommendedPackFilename: 'Bellbird-ModelPack-voxcpm2-npu-v75.apk',
-  downloadUrl: DeviceModelGuideInfo.defaultDownloadUrl,
+  recommendedPackFilename: 'bellbird-model-v1-sd8gen3-v75.apk',
+  downloadUrl: 'https://keanji-x.github.io/bellbird/download.html?chip=v75',
   installedPackCount: 1,
 );
 
@@ -111,7 +111,7 @@ void main() {
       expect(find.text('需要安装模型包'), findsOneWidget);
       expect(find.text('骁龙 8 至尊版 (SM8750 · v79)'), findsOneWidget);
       expect(
-        find.text('Bellbird-ModelPack-voxcpm2-npu-v79.apk'),
+        find.text('bellbird-model-v1-sd8elite-v79.apk'),
         findsOneWidget,
       );
       expect(find.textContaining('装完无桌面图标'), findsOneWidget);
@@ -119,25 +119,31 @@ void main() {
       expect(find.text('复制链接'), findsOneWidget);
       expect(find.text('我已安装，重新检测'), findsOneWidget);
 
-      // 1. Open external download page succeeds.
+      // 1. Open external download page succeeds with chip-specific deep link.
       await tester.tap(find.byKey(const Key('model_guide_open_url_btn')));
       await tester.pumpAndSettle();
       expect(fake.openedExternalUrls, [
-        DeviceModelGuideInfo.defaultDownloadUrl,
+        'https://keanji-x.github.io/bellbird/download.html?chip=v79',
       ]);
 
       // 2. Open external download page falls back gracefully when no browser is available.
       fake.openExternalUrlResult = false;
       await tester.tap(find.byKey(const Key('model_guide_open_url_btn')));
       await tester.pumpAndSettle();
-      expect(copiedClipboardText, DeviceModelGuideInfo.defaultDownloadUrl);
+      expect(
+        copiedClipboardText,
+        'https://keanji-x.github.io/bellbird/download.html?chip=v79',
+      );
       expect(find.text('未能打开系统浏览器，已复制下载链接'), findsOneWidget);
 
-      // 3. Copy link action copies download URL and shows feedback.
+      // 3. Copy link action copies chip-specific download URL and shows feedback.
       copiedClipboardText = null;
       await tester.tap(find.byKey(const Key('model_guide_copy_url_btn')));
       await tester.pumpAndSettle();
-      expect(copiedClipboardText, DeviceModelGuideInfo.defaultDownloadUrl);
+      expect(
+        copiedClipboardText,
+        'https://keanji-x.github.io/bellbird/download.html?chip=v79',
+      );
       expect(find.text('已复制下载引导页链接'), findsOneWidget);
 
       // 4. Recheck while still missing triggers re-init and stays on setup card.
@@ -193,7 +199,7 @@ void main() {
       expect(find.text('No built-in model (.qtts) found'), findsOneWidget);
       expect(find.text('Snapdragon 8 Gen 3 (SM8650Q · v75)'), findsOneWidget);
       expect(
-        find.text('Bellbird-ModelPack-voxcpm2-npu-v75.apk'),
+        find.text('bellbird-model-v1-sd8gen3-v75.apk'),
         findsOneWidget,
       );
       expect(find.text('Open Download Guide'), findsOneWidget);
@@ -382,8 +388,9 @@ void main() {
             'hexagonArch': 'v75',
             'supportTier': 'compat',
             'recommendedPackFilename':
-                'Bellbird-ModelPack-voxcpm2-npu-v75.apk',
-            'downloadUrl': DeviceModelGuideInfo.defaultDownloadUrl,
+                'bellbird-model-v1-sd8gen3-v75.apk',
+            'downloadUrl':
+                'https://keanji-x.github.io/bellbird/download.html?chip=v75',
             'installedPackCount': 0,
             'engineReady': false,
           };
@@ -404,15 +411,18 @@ void main() {
       expect(info.chipNameEn, 'Snapdragon 8 Gen 3');
       expect(
         info.recommendedPackFilename,
-        'Bellbird-ModelPack-voxcpm2-npu-v75.apk',
+        'bellbird-model-v1-sd8gen3-v75.apk',
       );
-      expect(info.downloadUrl, DeviceModelGuideInfo.defaultDownloadUrl);
+      expect(
+        info.downloadUrl,
+        'https://keanji-x.github.io/bellbird/download.html?chip=v75',
+      );
 
       expect(
-        await bridge.openExternalUrl(DeviceModelGuideInfo.defaultDownloadUrl),
+        await bridge.openExternalUrl(info.downloadUrl),
         isTrue,
       );
-      expect(lastOpenedUrl, DeviceModelGuideInfo.defaultDownloadUrl);
+      expect(lastOpenedUrl, info.downloadUrl);
       expect(await bridge.openExternalUrl('http://example.com'), isFalse);
     },
   );

@@ -573,8 +573,8 @@ void main() {
         targetTag: 'qnn:v75',
         hexagonArch: 'v75',
         supportTier: 'compat',
-        recommendedPackFilename: 'Bellbird-ModelPack-voxcpm2-npu-v75.apk',
-        downloadUrl: DeviceModelGuideInfo.defaultDownloadUrl,
+        recommendedPackFilename: 'bellbird-model-v1-sd8gen3-v75.apk',
+        downloadUrl: 'https://keanji-x.github.io/bellbird/download.html?chip=v75',
       ),
     );
     await tester.pumpWidget(

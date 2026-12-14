@@ -21,8 +21,8 @@ class DeviceModelGuideTest {
         assertEquals("qnn:v79", exact.targetTag)
         assertEquals("v79", exact.hexagonArch)
         assertEquals("verified", exact.supportTier)
-        assertEquals("Bellbird-ModelPack-voxcpm2-npu-v79.apk", exact.recommendedPackFilename)
-        assertEquals(MODEL_GUIDE_DOWNLOAD_URL, exact.downloadUrl)
+        assertEquals("bellbird-model-v1-sd8elite-v79.apk", exact.recommendedPackFilename)
+        assertEquals("https://keanji-x.github.io/bellbird/download.html?chip=v79", exact.downloadUrl)
 
         val suffixed = resolveDeviceModelGuideInfo(
             socModel = "SM8750-AB",
@@ -56,23 +56,32 @@ class DeviceModelGuideTest {
         assertEquals("qnn:v75", tablet.targetTag)
         assertEquals("v75", tablet.hexagonArch)
         assertEquals("compat", tablet.supportTier)
-        assertEquals("Bellbird-ModelPack-voxcpm2-npu-v75.apk", tablet.recommendedPackFilename)
+        assertEquals("bellbird-model-v1-sd8gen3-v75.apk", tablet.recommendedPackFilename)
+        assertEquals("https://keanji-x.github.io/bellbird/download.html?chip=v75", tablet.downloadUrl)
     }
 
     @Test
     fun resolvesOtherSupportedFlagshipSocs() {
         val v81 = resolveDeviceModelGuideInfo(socModel = "SM8850", hardware = "qcom", board = "")
         assertEquals("qnn:v81", v81.targetTag)
-        assertEquals("Bellbird-ModelPack-voxcpm2-npu-v81.apk", v81.recommendedPackFilename)
+        assertEquals(DETECT_APK_FILENAME, v81.recommendedPackFilename)
+        assertEquals(MODEL_GUIDE_OTHER_URL, v81.downloadUrl)
 
         val v73 = resolveDeviceModelGuideInfo(socModel = "SM8550", hardware = "qcom", board = "")
         assertEquals("qnn:v73", v73.targetTag)
-        assertEquals("Bellbird-ModelPack-voxcpm2-npu-v73.apk", v73.recommendedPackFilename)
+        assertEquals("bellbird-model-v1-sd8gen2-v73.apk", v73.recommendedPackFilename)
+        assertEquals("https://keanji-x.github.io/bellbird/download.html?chip=v73", v73.downloadUrl)
 
-        val v69 = resolveDeviceModelGuideInfo(socModel = "SM8475", hardware = "qcom", board = "")
+        val v69Plus = resolveDeviceModelGuideInfo(socModel = "SM8475", hardware = "qcom", board = "")
+        assertEquals("qnn:v69", v69Plus.targetTag)
+        assertEquals("verified", v69Plus.supportTier)
+        assertEquals("bellbird-model-v1-sd8g1-v69.apk", v69Plus.recommendedPackFilename)
+        assertEquals("https://keanji-x.github.io/bellbird/download.html?chip=v69", v69Plus.downloadUrl)
+
+        val v69 = resolveDeviceModelGuideInfo(socModel = "SM8450", hardware = "qcom", board = "")
         assertEquals("qnn:v69", v69.targetTag)
-        assertEquals("verified", v69.supportTier)
-        assertEquals("Bellbird-ModelPack-voxcpm2-npu-v69.apk", v69.recommendedPackFilename)
+        assertEquals("bellbird-model-v1-sd8g1-v69.apk", v69.recommendedPackFilename)
+        assertEquals("https://keanji-x.github.io/bellbird/download.html?chip=v69", v69.downloadUrl)
     }
 
     @Test
@@ -87,6 +96,7 @@ class DeviceModelGuideTest {
         assertEquals("qnn:v73", detectOnly.targetTag)
         assertEquals("detect_only", detectOnly.supportTier)
         assertEquals(DETECT_APK_FILENAME, detectOnly.recommendedPackFilename)
+        assertEquals(MODEL_GUIDE_OTHER_URL, detectOnly.downloadUrl)
 
         val mediatek = resolveDeviceModelGuideInfo(
             socModel = "MT6991",
@@ -99,6 +109,7 @@ class DeviceModelGuideTest {
         assertEquals("", mediatek.chipNameZh)
         assertEquals("", mediatek.chipNameEn)
         assertEquals(DETECT_APK_FILENAME, mediatek.recommendedPackFilename)
+        assertEquals(MODEL_GUIDE_OTHER_URL, mediatek.downloadUrl)
     }
 
     @Test
@@ -117,8 +128,12 @@ class DeviceModelGuideTest {
     @Test
     fun externalUrlAllowlistPermitsOnlyBellbirdHttpsUrls() {
         assertTrue(isAllowedExternalUrl("https://keanji-x.github.io/bellbird/download.html"))
+        assertTrue(isAllowedExternalUrl("https://keanji-x.github.io/bellbird/download.html?chip=v79"))
+        assertTrue(isAllowedExternalUrl("https://keanji-x.github.io/bellbird/download.html?chip=v75"))
+        assertTrue(isAllowedExternalUrl("https://keanji-x.github.io/bellbird/download.html?chip=v73"))
+        assertTrue(isAllowedExternalUrl("https://keanji-x.github.io/bellbird/download.html?chip=v69"))
+        assertTrue(isAllowedExternalUrl("https://keanji-x.github.io/bellbird/download.html?chip=other"))
         assertTrue(isAllowedExternalUrl("https://keanji-x.github.io/bellbird/"))
-        assertTrue(isAllowedExternalUrl("https://keanji-x.github.io/bellbird/download.html?target=qnn:v79"))
         assertTrue(isAllowedExternalUrl("https://github.com/keanji-x/bellbird/releases"))
         assertTrue(isAllowedExternalUrl("HTTPS://KEANJI-X.GITHUB.IO/bellbird/download.html"))
 

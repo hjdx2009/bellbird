@@ -6,7 +6,8 @@ import java.io.File
 import java.net.URI
 import java.util.Locale
 
-const val MODEL_GUIDE_DOWNLOAD_URL = "https://keanji-x.github.io/bellbird/download.html"
+const val MODEL_GUIDE_BASE_URL = "https://keanji-x.github.io/bellbird/download.html"
+const val MODEL_GUIDE_OTHER_URL = "$MODEL_GUIDE_BASE_URL?chip=other"
 const val DETECT_APK_FILENAME = "Bellbird-Detect.apk"
 
 /**
@@ -55,13 +56,11 @@ private data class SocGuideSpec(
     val targetTag: String,
     val hexagonArch: String,
     val supportTier: String,
+    val recommendedPackFilename: String = DETECT_APK_FILENAME,
+    val chipQueryParam: String = "other",
 ) {
-    val recommendedPackFilename: String
-        get() = if (supportTier == "verified" || supportTier == "compat") {
-            "Bellbird-ModelPack-voxcpm2-npu-$hexagonArch.apk"
-        } else {
-            DETECT_APK_FILENAME
-        }
+    val downloadUrl: String
+        get() = "$MODEL_GUIDE_BASE_URL?chip=$chipQueryParam"
 }
 
 /**
@@ -77,7 +76,9 @@ private val SOC_GUIDE_SPECS: List<SocGuideSpec> = listOf(
         chipNameEn = "Snapdragon 8 Elite Gen 5",
         targetTag = "qnn:v81",
         hexagonArch = "v81",
-        supportTier = "compat",
+        supportTier = "detect_only",
+        recommendedPackFilename = DETECT_APK_FILENAME,
+        chipQueryParam = "other",
     ),
     SocGuideSpec(
         canonicalCode = "SM8750",
@@ -88,6 +89,8 @@ private val SOC_GUIDE_SPECS: List<SocGuideSpec> = listOf(
         targetTag = "qnn:v79",
         hexagonArch = "v79",
         supportTier = "verified",
+        recommendedPackFilename = "bellbird-model-v1-sd8elite-v79.apk",
+        chipQueryParam = "v79",
     ),
     SocGuideSpec(
         canonicalCode = "SM8650",
@@ -98,6 +101,8 @@ private val SOC_GUIDE_SPECS: List<SocGuideSpec> = listOf(
         targetTag = "qnn:v75",
         hexagonArch = "v75",
         supportTier = "compat",
+        recommendedPackFilename = "bellbird-model-v1-sd8gen3-v75.apk",
+        chipQueryParam = "v75",
     ),
     SocGuideSpec(
         canonicalCode = "SM8550",
@@ -108,6 +113,8 @@ private val SOC_GUIDE_SPECS: List<SocGuideSpec> = listOf(
         targetTag = "qnn:v73",
         hexagonArch = "v73",
         supportTier = "compat",
+        recommendedPackFilename = "bellbird-model-v1-sd8gen2-v73.apk",
+        chipQueryParam = "v73",
     ),
     SocGuideSpec(
         canonicalCode = "SM8475",
@@ -118,6 +125,8 @@ private val SOC_GUIDE_SPECS: List<SocGuideSpec> = listOf(
         targetTag = "qnn:v69",
         hexagonArch = "v69",
         supportTier = "verified",
+        recommendedPackFilename = "bellbird-model-v1-sd8g1-v69.apk",
+        chipQueryParam = "v69",
     ),
     SocGuideSpec(
         canonicalCode = "SM8450",
@@ -128,6 +137,8 @@ private val SOC_GUIDE_SPECS: List<SocGuideSpec> = listOf(
         targetTag = "qnn:v69",
         hexagonArch = "v69",
         supportTier = "compat",
+        recommendedPackFilename = "bellbird-model-v1-sd8g1-v69.apk",
+        chipQueryParam = "v69",
     ),
     SocGuideSpec(
         canonicalCode = "SM8635",
@@ -307,7 +318,7 @@ internal fun resolveDeviceModelGuideInfo(
             hexagonArch = spec.hexagonArch,
             supportTier = spec.supportTier,
             recommendedPackFilename = spec.recommendedPackFilename,
-            downloadUrl = MODEL_GUIDE_DOWNLOAD_URL,
+            downloadUrl = spec.downloadUrl,
             installedPackCount = installedPackCount,
             engineReady = engineReady,
         )
@@ -324,7 +335,7 @@ internal fun resolveDeviceModelGuideInfo(
         hexagonArch = "",
         supportTier = "unknown",
         recommendedPackFilename = DETECT_APK_FILENAME,
-        downloadUrl = MODEL_GUIDE_DOWNLOAD_URL,
+        downloadUrl = MODEL_GUIDE_OTHER_URL,
         installedPackCount = installedPackCount,
         engineReady = engineReady,
     )

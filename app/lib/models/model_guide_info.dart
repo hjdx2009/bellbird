@@ -18,7 +18,7 @@ class DeviceModelGuideInfo {
   });
 
   static const String defaultDownloadUrl =
-      'https://keanji-x.github.io/bellbird/download.html';
+      'https://keanji-x.github.io/bellbird/download.html?chip=other';
   static const String detectApkFilename = 'Bellbird-Detect.apk';
 
   final String socModel;
