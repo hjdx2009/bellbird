@@ -484,6 +484,26 @@ pub struct VoxCpmVoicePrompt {
     /// Optional cached `feat_encoder` embeddings `[P_ref * hidden_size]` so subsequent sentences
     /// skip redundant `LocEnc` forward passes completely!
     pub cached_feat_embeds: Option<Vec<f32>>,
+    /// True iff `prompt_patches` already live in `AudioVaeEncoder` latent space (e.g. cloned audio,
+    /// persisted `.bbvoice`, or already re-encoded Voice Design preview/anchor), so downstream
+    /// callers can skip a redundant `AudioVAE -> preprocess -> AudioVaeEncoder` round-trip.
+    pub(crate) encoder_normalized: bool,
+}
+
+impl VoxCpmVoicePrompt {
+    /// Construct an un-normalized voice prompt from raw latent patches (e.g. CLI capture).
+    pub fn new(
+        prompt_text: String,
+        prompt_patches: Vec<Vec<f32>>,
+        cached_feat_embeds: Option<Vec<f32>>,
+    ) -> Self {
+        Self {
+            prompt_text,
+            prompt_patches,
+            cached_feat_embeds,
+            encoder_normalized: false,
+        }
+    }
 }
 
 /// Deterministic FNV-1a 64-bit fingerprint over reference audio patches + optional style control

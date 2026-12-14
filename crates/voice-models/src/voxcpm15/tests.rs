@@ -13,6 +13,7 @@ fn concurrent_prompt_publication_is_voice_local_and_first_writer_wins() {
         prompt_text: id.into(),
         prompt_patches: vec![vec![1.0]],
         cached_feat_embeds: None,
+        encoder_normalized: false,
     };
     std::thread::scope(|scope| {
         let a = scope.spawn(|| cache.publish_prompt("voice1", candidate("a")));
@@ -845,6 +846,7 @@ fn normal_synthesis_preserves_builtin_anchor_and_voice_design_preview_avoids_dou
         prompt_text: String::new(),
         prompt_patches: vec![vec![val; 8]; 12],
         cached_feat_embeds: None,
+        encoder_normalized: false,
     };
     shared
         .publish_prompt("voxcpm_default", make_prompt(0.25))
@@ -1122,7 +1124,7 @@ fn refine_preview_captured_patches_gates_health_reencodes_v2_and_handles_unvoice
         .collect();
     let mut expected_reencoded = reencoded_raw.clone();
     canonicalize_patches_f16(&mut expected_reencoded);
-    let refined = refine_preview_captured_patches_with(
+    let (refined, refined_normalized) = refine_preview_captured_patches_with(
         raw_patches.clone(),
         true,
         patch_size,
@@ -1135,13 +1137,14 @@ fn refine_preview_captured_patches_gates_health_reencodes_v2_and_handles_unvoice
     .expect("healthy v2 reencode must succeed")
     .expect("healthy v2 reencode must return refined patches");
     assert_eq!(refined, expected_reencoded);
+    assert!(refined_normalized);
 
     // 5. Healthy v2 capture without bundled encoder (`has_audio_encoder == false`) keeps
     //    health-checked raw patches (f16-canonicalized) and skips re-encode.
     let mut expected_raw = raw_patches.clone();
     canonicalize_patches_f16(&mut expected_raw);
     let mut reencode_without_enc = false;
-    let no_enc = refine_preview_captured_patches_with(
+    let (no_enc, no_enc_normalized) = refine_preview_captured_patches_with(
         raw_patches.clone(),
         true,
         patch_size,
@@ -1157,11 +1160,12 @@ fn refine_preview_captured_patches_gates_health_reencodes_v2_and_handles_unvoice
     .expect("healthy no-encoder v2 path must succeed")
     .expect("healthy no-encoder v2 path must return canonicalized patches");
     assert_eq!(no_enc, expected_raw);
+    assert!(!no_enc_normalized);
     assert!(!reencode_without_enc);
 
     // 6. Non-v2 (VoxCPM 1.5) skips v2 decode/reencode and returns f16-canonicalized patches.
     let mut decode_on_v15 = false;
-    let v15 = refine_preview_captured_patches_with(
+    let (v15, v15_normalized) = refine_preview_captured_patches_with(
         raw_patches.clone(),
         false,
         patch_size,
@@ -1177,6 +1181,7 @@ fn refine_preview_captured_patches_gates_health_reencodes_v2_and_handles_unvoice
     .expect("v1.5 path must succeed")
     .expect("v1.5 path must return canonicalized patches");
     assert_eq!(v15, expected_raw);
+    assert!(!v15_normalized);
     assert!(!decode_on_v15);
 
     // 7. Cancellation propagates cleanly before decode, during decode, and during re-encode.

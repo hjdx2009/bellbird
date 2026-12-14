@@ -539,7 +539,7 @@ impl VoxCpm15Pipeline {
             MAX_STORED_PATCHES
         };
         let t_anchor = Instant::now();
-        let (ref_patches, stopped) = synthesize_and_normalize_cold_anchor(
+        let (ref_patches, stopped, encoder_normalized) = synthesize_and_normalize_cold_anchor(
             &ref_text,
             None,
             CANONICAL_BUILTIN_ANCHOR_SEED,
@@ -565,6 +565,7 @@ impl VoxCpm15Pipeline {
             },
             prompt_patches: ref_patches,
             cached_feat_embeds: Some(cached_embeds),
+            encoder_normalized,
         };
         let Some((ver, mut winning_prompt, inserted)) =
             shared.publish_prompt_inserted(&voice.voice_id, vp)
@@ -723,6 +724,10 @@ fn try_reencode_anchor_waveform(
     Ok(Some(encoded))
 }
 
+/// Canonicalized latent patches paired with `encoder_normalized` (`true` iff the patches already
+/// passed through `AudioVaeEncoder` and do not need a redundant decode/re-encode round-trip).
+pub(crate) type NormalizedPatches = (Vec<Vec<f32>>, bool);
+
 /// Core decision helper for refining streaming Voice Design S1 captured patches before publishing.
 ///
 /// On VoxCPM2 (`is_v2 == true`), decodes `captured_patches`, checks acoustic health via
@@ -731,7 +736,9 @@ fn try_reencode_anchor_waveform(
 /// `AudioVaeEncoder` latent space (matching `synthesize_and_normalize_cold_anchor`).
 ///
 /// Returns:
-/// - `Ok(Some(canonical_patches))` when the anchor is healthy (and re-encoded if v2 + encoder).
+/// - `Ok(Some((canonical_patches, encoder_normalized)))` when the anchor is healthy (with
+///   `encoder_normalized == true` iff `is_v2 && has_audio_encoder` actually re-encoded via
+///   `AudioVaeEncoder`).
 /// - `Ok(None)` when the capture fails waveform health, decode fails non-fatally, or
 ///   `has_audio_encoder` is true and re-encoding finds no usable voiced speech (preventing S2..N
 ///   from locking onto an unvoiced/whispery/noisy S1).
@@ -746,7 +753,7 @@ pub(crate) fn refine_preview_captured_patches_with<FDecode, FReencode>(
     cancel: &CancelToken,
     decode_fn: FDecode,
     reencode_fn: FReencode,
-) -> Result<Option<Vec<Vec<f32>>>, TtsError>
+) -> Result<Option<NormalizedPatches>, TtsError>
 where
     FDecode: FnOnce(&[f32], usize, &CancelToken) -> Result<Vec<f32>, TtsError>,
     FReencode: FnOnce(&[f32], &CancelToken) -> Result<Option<Vec<Vec<f32>>>, TtsError>,
@@ -755,7 +762,7 @@ where
         return Err(TtsError::Cancelled);
     }
 
-    let mut ref_patches = if is_v2 {
+    let (mut ref_patches, encoder_normalized) = if is_v2 {
         let Some(pd) = patch_size.checked_mul(feat_dim) else {
             return Ok(None);
         };
@@ -829,7 +836,7 @@ where
                             reencoded.len()
                         )
                     });
-                    reencoded
+                    (reencoded, true)
                 }
                 Ok(None) => {
                     crate::diagnostics::log(|| {
@@ -852,14 +859,14 @@ where
                 }
             }
         } else {
-            captured_patches
+            (captured_patches, false)
         }
     } else {
-        captured_patches
+        (captured_patches, false)
     };
 
     canonicalize_patches_f16(&mut ref_patches);
-    Ok(Some(ref_patches))
+    Ok(Some((ref_patches, encoder_normalized)))
 }
 
 /// Decode, health-check, and (when bundled) `AudioVaeEncoder`-reencode streaming Voice Design S1
@@ -871,7 +878,7 @@ fn refine_preview_captured_patches(
     eng: &VoxCpm15Engine,
     ar_pool: &ClusterThreadPool,
     cancel: &CancelToken,
-) -> Result<Option<Vec<Vec<f32>>>, TtsError> {
+) -> Result<Option<NormalizedPatches>, TtsError> {
     refine_preview_captured_patches_with(
         captured_patches,
         eng.dims.is_v2,
@@ -887,31 +894,32 @@ fn refine_preview_captured_patches(
 /// Optionally align cached Voice Design preview patches into clean `-20 dBFS` `AudioVaeEncoder`
 /// latent space without holding any pipeline lock (`custom_voice_lock`, `custom_voices`, or
 /// `shared.prompts`). Falls back cleanly to `cached_patches` on any non-cancel failure.
+/// Returns `(patches, encoder_normalized)`.
 fn normalize_cached_style_patches(
     cached_patches: Vec<Vec<f32>>,
     prepared: &std::sync::RwLock<Arc<PreparedVox>>,
     profile: &DeviceProfile,
     has_audio_encoder: bool,
     cancel: &CancelToken,
-) -> Result<Vec<Vec<f32>>, TtsError> {
+) -> Result<NormalizedPatches, TtsError> {
     if cancel.is_cancelled() {
         return Err(TtsError::Cancelled);
     }
     if !has_audio_encoder || cached_patches.is_empty() {
-        return Ok(cached_patches);
+        return Ok((cached_patches, false));
     }
     let resident = Arc::clone(&prepared.read().unwrap_or_else(|e| e.into_inner()));
     let container = &resident.borrow_owner().0;
     let eng = resident.borrow_dependent();
     if !eng.dims.is_v2 {
-        return Ok(cached_patches);
+        return Ok((cached_patches, false));
     }
     let pd = eng.dims.patch_size * eng.dims.feat_dim;
     if !cached_patches
         .iter()
         .all(|p| p.len() == pd && p.iter().all(|v| v.is_finite()))
     {
-        return Ok(cached_patches);
+        return Ok((cached_patches, false));
     }
     let threads = profile.cooperative_mask(true).len().clamp(1, 4);
     let pool = ClusterThreadPool::for_role(profile, ClusterRole::PerfSteady, Some(threads));
@@ -927,7 +935,7 @@ fn normalize_cached_style_patches(
             crate::diagnostics::log(|| {
                 format!("stage=style_cache_normalize_skip reason=decode err={err}")
             });
-            return Ok(cached_patches);
+            return Ok((cached_patches, false));
         }
     };
     if let Some(mut reencoded) =
@@ -941,9 +949,9 @@ fn normalize_cached_style_patches(
                 reencoded.len()
             )
         });
-        Ok(reencoded)
+        Ok((reencoded, true))
     } else {
-        Ok(cached_patches)
+        Ok((cached_patches, false))
     }
 }
 
@@ -953,6 +961,7 @@ fn normalize_cached_style_patches(
 ///
 /// Shared by both `ensure_builtin_prompt_locked` (`style_control = None`) and
 /// `create_voice_from_style` cold synthesis (`style_control = Some(clean_control)`).
+/// Returns `(canonical_patches, stopped_by_head, encoder_normalized)`.
 #[allow(clippy::too_many_arguments)]
 fn synthesize_and_normalize_cold_anchor(
     ref_text: &str,
@@ -966,7 +975,7 @@ fn synthesize_and_normalize_cold_anchor(
     perf_hint: PerfHint,
     thermal_status: Option<&AtomicU8>,
     cancel: &CancelToken,
-) -> Result<(Vec<Vec<f32>>, bool), TtsError> {
+) -> Result<(Vec<Vec<f32>>, bool, bool), TtsError> {
     let pd = eng.dims.patch_size * eng.dims.feat_dim;
     // Cap VoxCPM2 AR generation directly at `max_lock_patches` (30) so cold-start anchoring
     // never wastes AR steps on tail patches that would be truncated anyway. On VoxCPM 1.5 the
@@ -1124,6 +1133,7 @@ fn synthesize_and_normalize_cold_anchor(
         )));
     };
 
+    let mut encoder_normalized = false;
     if eng.dims.is_v2 && has_audio_encoder {
         if let Some(ref pcm_native) = chosen_pcm {
             if let Some(reencoded) =
@@ -1137,12 +1147,13 @@ fn synthesize_and_normalize_cold_anchor(
                     )
                 });
                 chosen_patches = reencoded;
+                encoder_normalized = true;
             }
         }
     }
 
     canonicalize_patches_f16(&mut chosen_patches);
-    Ok((chosen_patches, stopped))
+    Ok((chosen_patches, stopped, encoder_normalized))
 }
 
 /// Maximum wait time when acquiring a `WorkerPermit` during cold-path Voice Design creation
@@ -1239,7 +1250,7 @@ fn try_extract_cached_style_patches(
     shared: &VoxCpmSharedCache,
     style_key: &str,
     pd: usize,
-) -> Option<Vec<Vec<f32>>> {
+) -> Option<NormalizedPatches> {
     let (_, cached) = shared.get_prompt_snapshot(style_key)?;
     if cached.prompt_patches.len() < MIN_BUILTIN_ANCHOR_PATCHES
         || !cached
@@ -1249,12 +1260,13 @@ fn try_extract_cached_style_patches(
     {
         return None;
     }
+    let encoder_normalized = cached.encoder_normalized;
     let mut patches = cached.prompt_patches;
     if patches.len() > super::VOXCPM2_REF_PREFIX_MAX_PATCHES {
         patches.truncate(super::VOXCPM2_REF_PREFIX_MAX_PATCHES);
     }
     canonicalize_patches_f16(&mut patches);
-    Some(patches)
+    Some((patches, encoder_normalized))
 }
 
 /// Core implementation of text-designed Voice Design anchor creation shared by
@@ -1295,8 +1307,11 @@ where
         control_prompt,
         language_tag,
         cancel,
-        |patches, _| Ok(patches),
-        synthesize_cold,
+        |patches, _| Ok((patches, false)),
+        |base, ctrl, tok| {
+            let (patches, embeds) = synthesize_cold(base, ctrl, tok)?;
+            Ok((patches, embeds, false))
+        },
     )
 }
 
@@ -1318,8 +1333,12 @@ fn create_voice_from_style_impl<N, F>(
     synthesize_cold: F,
 ) -> Result<StoredVoiceMeta, TtsError>
 where
-    N: FnOnce(Vec<Vec<f32>>, &CancelToken) -> Result<Vec<Vec<f32>>, TtsError>,
-    F: FnOnce(&VoiceInfo, &str, &CancelToken) -> Result<(Vec<Vec<f32>>, Option<Vec<f32>>), TtsError>,
+    N: FnOnce(Vec<Vec<f32>>, &CancelToken) -> Result<NormalizedPatches, TtsError>,
+    F: FnOnce(
+        &VoiceInfo,
+        &str,
+        &CancelToken,
+    ) -> Result<(Vec<Vec<f32>>, Option<Vec<f32>>, bool), TtsError>,
 {
     if cancel.is_cancelled() {
         return Err(TtsError::Cancelled);
@@ -1378,15 +1397,22 @@ where
         .filter(|&n| n > 0)
         .ok_or_else(|| TtsError::InvalidArgument("invalid patch dimensions".into()))?;
 
-    // WYSIWYG cache hit: reuse exact previewed style-keyed patches when valid, optionally
-    // aligning them into clean -20 dBFS AudioVaeEncoder latent space without holding locks.
+    // WYSIWYG cache hit: reuse exact previewed style-keyed patches when valid.
+    // Skip redundant `AudioVAE -> AudioVaeEncoder` round-trip when the preview already
+    // normalized the patches into clean `-20 dBFS` `AudioVaeEncoder` latent space.
     let mut cache_hit = false;
-    let (patches, cached_feat_embeds) =
-        if let Some(patches) = try_extract_cached_style_patches(shared, &style_key, pd) {
+    let (patches, cached_feat_embeds, encoder_normalized) =
+        if let Some((patches, already_normalized)) =
+            try_extract_cached_style_patches(shared, &style_key, pd)
+        {
             cache_hit = true;
-            let normalized = normalize_cached(patches, cancel)?;
+            let (normalized, norm_flag) = if already_normalized {
+                (patches, true)
+            } else {
+                normalize_cached(patches, cancel)?
+            };
             // Drop pre-f16 embeddings so lazy LocEnc encoding matches exact stored f16 values.
-            (normalized, None)
+            (normalized, None, norm_flag)
         } else {
             synthesize_cold(base_voice, &clean_control, cancel)?
         };
@@ -1468,6 +1494,7 @@ where
             prompt_text: String::new(),
             prompt_patches: patches,
             cached_feat_embeds,
+            encoder_normalized,
         },
     );
     customs.push(meta.clone());
@@ -1531,9 +1558,13 @@ fn load_builtin_anchors_into_cache(
                     patches.truncate(super::VOXCPM2_REF_PREFIX_MAX_PATCHES);
                 }
                 let patch_count = patches.len();
-                let already_same = shared
-                    .get_prompt_snapshot(&voice.voice_id)
-                    .is_some_and(|(_, cur)| cur.prompt_patches == patches && cur.prompt_text == prompt_text);
+                let already_same = shared.get_prompt_snapshot(&voice.voice_id).is_some_and(
+                    |(_, cur)| {
+                        cur.prompt_patches == patches
+                            && cur.prompt_text == prompt_text
+                            && cur.encoder_normalized == is_v2
+                    },
+                );
                 if !already_same {
                     shared.set_prompt(
                         &voice.voice_id,
@@ -1541,6 +1572,7 @@ fn load_builtin_anchors_into_cache(
                             prompt_text,
                             prompt_patches: patches,
                             cached_feat_embeds: None,
+                            encoder_normalized: is_v2,
                         },
                     );
                 }
@@ -2402,7 +2434,7 @@ impl VoxCpm15Pipeline {
                                         &ar_pool,
                                         &cancel_worker,
                                     ) {
-                                        Ok(Some(ref_patches)) => {
+                                        Ok(Some((ref_patches, encoder_normalized))) => {
                                             let preencode_perf_hint = if htp_offloaded
                                                 && level() < ThermalLevel::Moderate
                                             {
@@ -2430,6 +2462,7 @@ impl VoxCpm15Pipeline {
                                                 },
                                                 prompt_patches: ref_patches,
                                                 cached_feat_embeds: cached_embeds,
+                                                encoder_normalized,
                                             };
                                             if let Some(published) =
                                                 shared.publish_prompt(&prompt_key, vp)
@@ -2571,6 +2604,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
                     prompt_text: String::new(),
                     prompt_patches: rec.prompt_patches,
                     cached_feat_embeds: None,
+                    encoder_normalized: true,
                 },
             );
             customs.push(rec.meta);
@@ -2725,6 +2759,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
                 prompt_text: String::new(),
                 prompt_patches: patches,
                 cached_feat_embeds: None,
+                encoder_normalized: true,
             },
         );
         customs.push(meta.clone());
@@ -2783,17 +2818,21 @@ impl VoicePipeline for VoxCpm15Pipeline {
                     if cancel.is_cancelled() {
                         return Err(TtsError::Cancelled);
                     }
-                    if let Some(patches) =
+                    if let Some((patches, already_normalized)) =
                         try_extract_cached_style_patches(&self.shared, &style_key, pd)
                     {
-                        let normalized = normalize_cached_style_patches(
-                            patches,
-                            &self.prepared,
-                            &self.profile,
-                            self.has_audio_encoder,
-                            cancel,
-                        )?;
-                        return Ok((normalized, None));
+                        let (normalized, norm_flag) = if already_normalized {
+                            (patches, true)
+                        } else {
+                            normalize_cached_style_patches(
+                                patches,
+                                &self.prepared,
+                                &self.profile,
+                                self.has_audio_encoder,
+                                cancel,
+                            )?
+                        };
+                        return Ok((normalized, None, norm_flag));
                     }
                     let max_concurrent = {
                         let guard = self.prepared.read().unwrap_or_else(|e| e.into_inner());
@@ -2821,17 +2860,21 @@ impl VoicePipeline for VoxCpm15Pipeline {
                 if cancel.is_cancelled() {
                     return Err(TtsError::Cancelled);
                 }
-                if let Some(patches) =
+                if let Some((patches, already_normalized)) =
                     try_extract_cached_style_patches(&self.shared, &style_key, pd)
                 {
-                    let normalized = normalize_cached_style_patches(
-                        patches,
-                        &self.prepared,
-                        &self.profile,
-                        self.has_audio_encoder,
-                        cancel,
-                    )?;
-                    return Ok((normalized, None));
+                    let (normalized, norm_flag) = if already_normalized {
+                        (patches, true)
+                    } else {
+                        normalize_cached_style_patches(
+                            patches,
+                            &self.prepared,
+                            &self.profile,
+                            self.has_audio_encoder,
+                            cancel,
+                        )?
+                    };
+                    return Ok((normalized, None, norm_flag));
                 }
                 let (resident, _reused) = recover_prepared_resident(
                     &self.prepared,
@@ -2868,25 +2911,26 @@ impl VoicePipeline for VoxCpm15Pipeline {
                     PerfHint::from_thermal(lvl)
                 };
                 let ref_text = canonical_anchor_text(base_voice);
-                let (ref_patches, _stopped) = synthesize_and_normalize_cold_anchor(
-                    &ref_text,
-                    Some(clean_control),
-                    CANONICAL_BUILTIN_ANCHOR_SEED,
-                    super::VOXCPM2_REF_PREFIX_MAX_PATCHES,
-                    container,
-                    self.has_audio_encoder,
-                    eng,
-                    &ar_pool,
-                    perf_hint,
-                    Some(&status),
-                    cancel,
-                )?;
+                let (ref_patches, _stopped, encoder_normalized) =
+                    synthesize_and_normalize_cold_anchor(
+                        &ref_text,
+                        Some(clean_control),
+                        CANONICAL_BUILTIN_ANCHOR_SEED,
+                        super::VOXCPM2_REF_PREFIX_MAX_PATCHES,
+                        container,
+                        self.has_audio_encoder,
+                        eng,
+                        &ar_pool,
+                        perf_hint,
+                        Some(&status),
+                        cancel,
+                    )?;
                 let embeds =
                     eng.preencode_prompt_patches(&ar_pool, &ref_patches, perf_hint, cancel)?;
                 if cancel.is_cancelled() {
                     return Err(TtsError::Cancelled);
                 }
-                Ok((ref_patches, Some(embeds)))
+                Ok((ref_patches, Some(embeds), encoder_normalized))
             },
         )
     }
@@ -3908,6 +3952,7 @@ mod tests {
             prompt_text: String::new(),
             prompt_patches: vec![vec![0.25f32; 8]],
             cached_feat_embeds: None,
+            encoder_normalized: false,
         };
         assert!(shared
             .publish_prompt("voxcpm_default", candidate.clone())
@@ -3995,6 +4040,7 @@ mod tests {
             prompt_text: String::new(),
             prompt_patches: vec![vec![0.1f32; 8]],
             cached_feat_embeds: None,
+            encoder_normalized: false,
         };
         shared.set_prompt(custom_id, prompt_v1.clone());
         let (_, snap_opt1) = snapshot_voice_prompt(
@@ -4014,6 +4060,7 @@ mod tests {
             prompt_text: String::new(),
             prompt_patches: vec![vec![0.9f32; 8]],
             cached_feat_embeds: None,
+            encoder_normalized: false,
         };
         shared.set_prompt(custom_id, prompt_v2.clone());
 
@@ -4127,6 +4174,7 @@ mod tests {
             prompt_text: String::new(),
             prompt_patches: vec![vec![val; 8]],
             cached_feat_embeds: None,
+            encoder_normalized: false,
         };
 
         // Enroll custom voice and publish base neutral voice anchor.
@@ -4375,6 +4423,7 @@ mod tests {
             prompt_text: String::new(),
             prompt_patches: vec![vec![0.42f32; 8]],
             cached_feat_embeds: None,
+            encoder_normalized: false,
         };
         shared.set_prompt(custom_id, prompt_v1.clone());
         let (key_b4, snap_b4) = snapshot_voice_prompt(
@@ -4395,6 +4444,7 @@ mod tests {
             prompt_text: String::new(),
             prompt_patches: vec![vec![0.84f32; 8]],
             cached_feat_embeds: None,
+            encoder_normalized: false,
         };
         shared.set_prompt(custom_id, prompt_v2.clone());
         assert!(!shared.set_prompt_embeds_if_present(&key_b4, ver1, vec![1.0f32; 4]));
@@ -4623,11 +4673,13 @@ mod tests {
             prompt_text: String::new(),
             prompt_patches: vec![vec![1.0f32; 4]],
             cached_feat_embeds: Some(vec![10.0f32; 4]),
+            encoder_normalized: false,
         };
         let second = VoxCpmVoicePrompt {
             prompt_text: String::new(),
             prompt_patches: vec![vec![2.0f32; 4]],
             cached_feat_embeds: Some(vec![20.0f32; 4]),
+            encoder_normalized: false,
         };
 
         let (v1, p1, inserted1) = shared
@@ -4835,6 +4887,7 @@ mod tests {
                     prompt_text: String::new(),
                     prompt_patches: raw_patches.clone(),
                     cached_feat_embeds: Some(vec![9.9f32; 8]),
+                    encoder_normalized: false,
                 },
             )
             .expect("seed preview style cache");
@@ -5210,6 +5263,139 @@ mod tests {
         assert_eq!(on_disk.len(), 1);
         assert_eq!(on_disk[0].meta.voice_id, meta.voice_id);
         assert_eq!(on_disk[0].prompt_patches, expected_patches);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_voice_from_style_skips_normalize_when_preview_already_encoder_normalized() {
+        let dir = std::env::temp_dir().join(format!(
+            "bellbird_voice_design_skip_norm_{}_{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp voices dir");
+
+        let shared = tiny_shared_cache();
+        let builtin = vec![VoiceInfo {
+            voice_id: "voxcpm_default".into(),
+            display_name: "VoxCPM2 默认音色 (48kHz)".into(),
+            language_tag: "zh-CN".into(),
+            preview_text: CANONICAL_BUILTIN_ANCHOR_TEXT.into(),
+        }];
+        let voices_dir = std::sync::RwLock::new(Some(dir.clone()));
+        let custom_voices = std::sync::RwLock::new(Vec::<StoredVoiceMeta>::new());
+        let custom_voice_lock = std::sync::Mutex::new(());
+        let cancel = CancelToken::new();
+
+        // Case 1: Preview already ran `AudioVaeEncoder` (`encoder_normalized == true`).
+        // Saving MUST invoke `normalize_cached` 0 times and persist the exact preview patches.
+        let ctrl_norm = "清亮温柔女声，语速轻快";
+        let style_key_norm = prompt_cache_key("voxcpm_default", false, Some(ctrl_norm));
+        let mut preview_norm_patches: Vec<Vec<f32>> = (0..12)
+            .map(|p| (0..256).map(|j| ((p * 256 + j) as f32 * 0.0021).sin()).collect())
+            .collect();
+        canonicalize_patches_f16(&mut preview_norm_patches);
+        shared
+            .publish_prompt(
+                &style_key_norm,
+                VoxCpmVoicePrompt {
+                    prompt_text: String::new(),
+                    prompt_patches: preview_norm_patches.clone(),
+                    cached_feat_embeds: Some(vec![1.0f32; 8]),
+                    encoder_normalized: true,
+                },
+            )
+            .expect("seed already-normalized preview");
+
+        let mut norm_calls_case1 = 0usize;
+        let meta1 = create_voice_from_style_impl(
+            true,
+            4,
+            64,
+            &builtin,
+            &shared,
+            &voices_dir,
+            &custom_voices,
+            &custom_voice_lock,
+            "已规整角色",
+            ctrl_norm,
+            Some("zh-CN"),
+            &cancel,
+            |patches, _| {
+                norm_calls_case1 += 1;
+                Ok((patches, true))
+            },
+            |_, _, _| unreachable!("cache hit must not invoke cold synthesis"),
+        )
+        .expect("normalized preview cache hit must succeed");
+        assert_eq!(
+            norm_calls_case1, 0,
+            "already encoder-normalized preview must skip redundant normalize_cached"
+        );
+        let in_mem1 = shared
+            .get_prompt(&meta1.voice_id)
+            .expect("saved voice 1 in shared cache");
+        assert!(in_mem1.encoder_normalized);
+        assert_eq!(in_mem1.prompt_patches, preview_norm_patches);
+        let on_disk1 = load_all_bbvoices(&dir, VOICE_ARCH_VOXCPM2, 4, 64);
+        assert_eq!(on_disk1.len(), 1);
+        assert_eq!(on_disk1[0].prompt_patches, preview_norm_patches);
+
+        // Case 2: Preview holds raw un-normalized LocDiT patches (`encoder_normalized == false`).
+        // Saving MUST STILL invoke `normalize_cached` exactly 1 time and persist its output.
+        let ctrl_raw = "低沉克制播音男声";
+        let style_key_raw = prompt_cache_key("voxcpm_default", false, Some(ctrl_raw));
+        let raw_preview_patches: Vec<Vec<f32>> = (0..12)
+            .map(|p| (0..256).map(|j| ((p * 256 + j) as f32 * 0.0033).cos()).collect())
+            .collect();
+        let mut expected_reencoded: Vec<Vec<f32>> = (0..10)
+            .map(|p| (0..256).map(|j| -0.25 + ((p + j) as f32) * 0.0005).collect())
+            .collect();
+        canonicalize_patches_f16(&mut expected_reencoded);
+        shared
+            .publish_prompt(
+                &style_key_raw,
+                VoxCpmVoicePrompt {
+                    prompt_text: String::new(),
+                    prompt_patches: raw_preview_patches,
+                    cached_feat_embeds: None,
+                    encoder_normalized: false,
+                },
+            )
+            .expect("seed raw preview");
+
+        let mut norm_calls_case2 = 0usize;
+        let meta2 = create_voice_from_style_impl(
+            true,
+            4,
+            64,
+            &builtin,
+            &shared,
+            &voices_dir,
+            &custom_voices,
+            &custom_voice_lock,
+            "未规整角色",
+            ctrl_raw,
+            Some("zh-CN"),
+            &cancel,
+            |_patches, _| {
+                norm_calls_case2 += 1;
+                Ok((expected_reencoded.clone(), true))
+            },
+            |_, _, _| unreachable!("cache hit must not invoke cold synthesis"),
+        )
+        .expect("un-normalized preview cache hit must invoke normalize_cached");
+        assert_eq!(
+            norm_calls_case2, 1,
+            "un-normalized preview must still invoke normalize_cached once"
+        );
+        let in_mem2 = shared
+            .get_prompt(&meta2.voice_id)
+            .expect("saved voice 2 in shared cache");
+        assert!(in_mem2.encoder_normalized);
+        assert_eq!(in_mem2.prompt_patches, expected_reencoded);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

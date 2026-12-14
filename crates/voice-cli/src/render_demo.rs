@@ -415,11 +415,11 @@ fn run_native_48k(
                 sr,
                 t_a.elapsed().as_secs_f64() * 1000.0
             );
-            Some(VoxCpmVoicePrompt {
-                prompt_text: anchor_text.to_string(),
-                prompt_patches: patches,
-                cached_feat_embeds: Some(embeds),
-            })
+            Some(VoxCpmVoicePrompt::new(
+                anchor_text.to_string(),
+                patches,
+                Some(embeds),
+            ))
         } else {
             None
         };

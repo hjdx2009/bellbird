@@ -2008,11 +2008,11 @@ fn run_bench_vox2_batch(args: &[String]) {
                             &CancelToken::new(),
                         )
                         .ok();
-                    locked_prompt = Some(voice_models::voxcpm15::VoxCpmVoicePrompt {
-                        prompt_text: s.clone(),
-                        prompt_patches: ref_patches,
-                        cached_feat_embeds: cached_embeds,
-                    });
+                    locked_prompt = Some(voice_models::voxcpm15::VoxCpmVoicePrompt::new(
+                        s.clone(),
+                        ref_patches,
+                        cached_embeds,
+                    ));
                 }
                 per_sentence_prefill_ms.push(sstats.prefill_ms);
                 st.per_sentence_patches.push(sstats.patches_generated);
