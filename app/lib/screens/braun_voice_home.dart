@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../l10n/app_strings.dart';
 import '../models/passage_timeline.dart';
 import '../models/voice_models.dart';
 import '../models/reading_setup.dart';
@@ -35,6 +36,10 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   late final VoicePlatformBridge _bridge;
   late final RoleApi? _roleApi =
       widget.roleApi ?? (widget.bridge == null ? RoleApi() : null);
+  AppLanguageController? _ownedLanguageController;
+  AppLanguageController? _languageController;
+  int _languageRevision = 0;
+  bool? _lastIsZh;
   RoleCatalog? _catalog;
   bool _initialCleanup = true;
   StreamSubscription<PreviewPlaybackEvent>? _playbackSub;
@@ -84,15 +89,93 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     _voiceLoad = _hydrateFromNative();
   }
 
+  AppLanguageController get _effectiveLanguageController {
+    final existing = _languageController;
+    if (existing != null) return existing;
+    final owned = _ownedLanguageController ??= AppLanguageController();
+    _languageController = owned;
+    return owned;
+  }
+
+  bool _preferEnglishForContext() {
+    if (!mounted) return false;
+    final controller = _languageController;
+    final pref = controller?.preference ?? AppLanguage.system;
+    if (pref == AppLanguage.en) return true;
+    if (pref == AppLanguage.zh) return false;
+    return !AppStrings.of(context).isZh;
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final scoped = AppLanguageScope.maybeOf(context);
+    if (scoped != null && scoped != _languageController) {
+      _languageController?.removeListener(_onLanguageChanged);
+      _languageController = scoped;
+      scoped.addListener(_onLanguageChanged);
+    } else if (_languageController == null) {
+      final owned = _effectiveLanguageController;
+      owned.addListener(_onLanguageChanged);
+    }
+    _syncDefaultPassageForLocale(stopIfChanged: true);
+  }
+
+  void _onLanguageChanged() {
+    if (!mounted) return;
+    setState(() {
+      _syncDefaultPassageForLocale(stopIfChanged: true);
+    });
+  }
+
+  void _syncDefaultPassageForLocale({bool stopIfChanged = false}) {
+    final isZh = AppStrings.of(context).isZh;
+    final previous = _lastIsZh;
+    _lastIsZh = isZh;
+    if (previous == null || previous == isZh) return;
+    if (!_passage.isCustom) {
+      final expected = SamplePassage.defaultForVoice(
+        _currentVoice.voiceId,
+        preferEnglish: !isZh,
+      );
+      if (expected.id != _passage.id) {
+        _timeline = PassageTimeline(expected);
+        _progress = 0.0;
+        _recomputeEstimatedSeconds();
+        if (stopIfChanged && _phase.active) {
+          unawaited(_stopPreview());
+        }
+      }
+    }
+  }
+
+  Future<void> _selectAppLanguage(AppLanguage next) async {
+    _languageRevision++;
+    _effectiveLanguageController.setPreference(next);
+    await _bridge.setAppLanguage(next.storageKey);
+  }
+
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _languageController?.removeListener(_onLanguageChanged);
+    _ownedLanguageController?.dispose();
     _confirmationTimer?.cancel();
     _hintTimer?.cancel();
     _playbackSub?.cancel();
     _playback.dispose();
     _bridge.stopPreview();
     super.dispose();
+  }
+
+  @override
+  void didChangeLocales(List<Locale>? locales) {
+    if (!mounted) return;
+    if (_effectiveLanguageController.preference == AppLanguage.system) {
+      setState(() {
+        _syncDefaultPassageForLocale(stopIfChanged: true);
+      });
+    }
   }
 
   @override
@@ -156,20 +239,29 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
 
   Future<void> _hydrateFromNative() async {
     final revision = _refreshRevision;
+    final langRevision = _languageRevision;
     final (
       engineStatus,
       loadedVoices,
       setup,
       savedDefaultVoiceId,
       catalog,
+      savedLanguage,
     ) = await (
       _bridge.getEngineStatus(),
       _bridge.listVoices(),
       _bridge.readingSetup(),
       _bridge.getDefaultVoiceId(),
       _readRoles(),
+      _bridge.getAppLanguage(),
     ).wait;
     if (!mounted) return;
+
+    if (langRevision == _languageRevision) {
+      _effectiveLanguageController.setPreference(
+        AppLanguage.fromStorageKey(savedLanguage),
+      );
+    }
 
     final voices =
         catalog?.voices ??
@@ -179,6 +271,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     );
     final initialIdx = matchedIdx >= 0 ? matchedIdx : 0;
     final activeVoice = voices[initialIdx];
+    final preferEnglish = _preferEnglishForContext();
 
     setState(() {
       if (revision == _refreshRevision) {
@@ -198,7 +291,10 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       _fromPalette = activeVoice.palette;
       if (!_passage.isCustom) {
         _timeline = PassageTimeline(
-          SamplePassage.defaultForVoice(activeVoice.voiceId),
+          SamplePassage.defaultForVoice(
+            activeVoice.voiceId,
+            preferEnglish: preferEnglish,
+          ),
         );
       }
       _recomputeEstimatedSeconds();
@@ -261,6 +357,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         final proceed = await showReadingGuide(
           context: context,
           palette: _currentVoice.palette,
+          languageController: _effectiveLanguageController,
         );
         if (!mounted || proceed != true) return;
       }
@@ -277,6 +374,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
           context: context,
           palette: _currentVoice.palette,
           fallback: route,
+          languageController: _effectiveLanguageController,
         );
         if (retry != true) return;
         general = route == SettingsDestination.manual;
@@ -318,8 +416,9 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       }
     } on PlatformException {
       if (mounted && revision == _selectionRevision) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('未能切换音色，请重试')));
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(AppStrings.of(context).switchVoiceFailedSnack)),
+        );
       }
       return;
     } finally {
@@ -339,6 +438,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       PreviewPhase.queued || PreviewPhase.generating => _retryProgress,
       _ => _timeline.startOf(_activeLineIndex()),
     };
+    final preferEnglish = _preferEnglishForContext();
     setState(() {
       _fromPalette = _currentVoice.palette;
       if (_catalog case final catalog?) {
@@ -352,7 +452,10 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       _progress = 0;
       if (!keep) {
         _timeline = PassageTimeline(
-          SamplePassage.defaultForVoice(voice.voiceId),
+          SamplePassage.defaultForVoice(
+            voice.voiceId,
+            preferEnglish: preferEnglish,
+          ),
         );
       }
       _recomputeEstimatedSeconds();
@@ -456,6 +559,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         manage = voice;
         Navigator.pop(context);
       },
+      languageController: _effectiveLanguageController,
     );
     if (!mounted || catalog == null || (!create && manage == null)) return;
     await _manageRole(manage);
@@ -464,9 +568,14 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   Future<void> _manageRole(VoiceItem? voice) async {
     final api = _roleApi!;
     final catalog = _catalog!;
+    final langController = _effectiveLanguageController;
     final action = voice == null
         ? RoleAction.edit
-        : await showRoleMenu(context, voice);
+        : await showRoleMenu(
+            context,
+            voice,
+            languageController: langController,
+          );
     if (!mounted || action == null) return;
     final deleting = action == RoleAction.delete;
     if (deleting &&
@@ -474,6 +583,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
           context,
           voice!,
           voice.voiceId == _currentVoice.voiceId,
+          languageController: langController,
         )) {
       return;
     }
@@ -487,14 +597,17 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         final saved = await Navigator.push<bool>(
           context,
           MaterialPageRoute(
-            builder: (_) => RoleEditor(
-              api: api,
-              bridge: _bridge,
-              palette: voice?.palette ?? _currentVoice.palette,
-              catalog: catalog,
-              initial: voice,
-              copy: action == RoleAction.duplicate,
-              sentence: _passage.lines[_activeLineIndex()],
+            builder: (_) => AppLanguageScope(
+              controller: langController,
+              child: RoleEditor(
+                api: api,
+                bridge: _bridge,
+                palette: voice?.palette ?? _currentVoice.palette,
+                catalog: catalog,
+                initial: voice,
+                copy: action == RoleAction.duplicate,
+                sentence: _passage.lines[_activeLineIndex()],
+              ),
             ),
           ),
         );
@@ -515,8 +628,9 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       });
     } on PlatformException {
       if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('角色更新失败，请重试')));
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(AppStrings.of(context).updateRoleFailedSnack)),
+        );
       }
     } finally {
       await api.cleanup();
@@ -528,6 +642,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       context: context,
       palette: _currentVoice.palette,
       currentPassage: _passage,
+      languageController: _effectiveLanguageController,
       onSelectPassage: (passage) {
         setState(() {
           _timeline = PassageTimeline(passage);
@@ -547,6 +662,8 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       openBattery: _bridge.openHyperOsBatterySettings,
       openAutoStart: _bridge.openHyperOsAutoStartSettings,
       bridge: _bridge,
+      languageController: _effectiveLanguageController,
+      onSelectLanguage: _selectAppLanguage,
     );
     if (!mounted || action == null) return;
     await _enableReading(showGuide: action == ReadingSettingsAction.guide);
@@ -573,7 +690,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   @override
   Widget build(BuildContext context) {
     final targetPalette = _currentVoice.palette;
-    return TweenAnimationBuilder<MorandiPalette>(
+    final content = TweenAnimationBuilder<MorandiPalette>(
       tween: MorandiPaletteTween(begin: _fromPalette, end: targetPalette),
       duration: const Duration(milliseconds: 450),
       curve: Curves.easeOutCubic,
@@ -644,6 +761,11 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
           ),
         );
       },
+    );
+    if (AppLanguageScope.maybeOf(context) != null) return content;
+    return AppLanguageScope(
+      controller: _effectiveLanguageController,
+      child: content,
     );
   }
 

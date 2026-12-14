@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../l10n/app_strings.dart';
 import '../models/voice_models.dart';
 import '../models/reading_setup.dart';
 import '../theme/morandi_palettes.dart';
@@ -43,34 +44,33 @@ class PlayerControls extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final s = AppStrings.of(context);
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        if (!engineStatus.ready && !_busy) _modelNotice(),
+        if (!engineStatus.ready && !_busy) _modelNotice(s),
         SizedBox(
           height: compact ? 66 : 110,
           child: Center(
             child: FractionallySizedBox(
-              widthFactor: 0.6,
+              widthFactor: 0.78,
               child: AnimatedSwitcher(
                 duration: const Duration(milliseconds: 240),
-                child: _setupPrompt(),
+                child: _setupPrompt(s),
               ),
             ),
           ),
         ),
-        _buildBottomControlDeck(palette),
+        _buildBottomControlDeck(palette, s),
       ],
     );
   }
 
-  Widget _modelNotice() {
-    final error = engineStatus.error?.trim();
-    final message = error == null || error.isEmpty ? '未找到内置模型文件（.qtts）' : error;
+  Widget _modelNotice(AppStrings s) {
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 26),
       child: Text(
-        '$message · 请安装含模型版本或放入 models/ 目录',
+        s.missingModelNotice(engineStatus.error),
         key: const Key('missing_model_notice_bar'),
         style: TextStyle(color: palette.ink, fontSize: 12.5),
         maxLines: 2,
@@ -80,17 +80,20 @@ class PlayerControls extends StatelessWidget {
     );
   }
 
-  Widget _setupPrompt() {
+  Widget _setupPrompt(AppStrings s) {
     if (_busy) {
       if (!showWaitHint) return const SizedBox.shrink();
       return Semantics(
         liveRegion: true,
-        child: Text(
-          '正在准备声音',
-          style: TextStyle(
-            fontSize: 13,
-            color: palette.inkSecondary,
-            letterSpacing: 0.6,
+        child: FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Text(
+            s.preparingVoice,
+            style: TextStyle(
+              fontSize: 13,
+              color: palette.inkSecondary,
+              letterSpacing: 0.6,
+            ),
           ),
         ),
       );
@@ -105,11 +108,14 @@ class PlayerControls extends StatelessWidget {
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              const Text('暂时无法播放', style: TextStyle(fontSize: 13)),
+              Text(s.playbackFailed, style: const TextStyle(fontSize: 13)),
               const SizedBox(width: 12),
               Icon(Icons.refresh_rounded, size: 17, color: palette.accent),
               const SizedBox(width: 2),
-              Text('重试', style: TextStyle(color: palette.accent, fontSize: 13)),
+              Text(
+                s.retry,
+                style: TextStyle(color: palette.accent, fontSize: 13),
+              ),
             ],
           ),
         ),
@@ -129,8 +135,8 @@ class PlayerControls extends StatelessWidget {
               Icon(Icons.check_rounded, size: 17, color: palette.accent),
               const SizedBox(width: 4),
               Text(
-                '已设置',
-                semanticsLabel: '已将 Bellbird 设为手机朗读引擎',
+                s.systemTtsEnabledShort,
+                semanticsLabel: s.systemTtsEnabledSemantics,
                 style: TextStyle(
                   color: palette.ink,
                   fontSize: 14,
@@ -143,9 +149,9 @@ class PlayerControls extends StatelessWidget {
       );
     }
     final title = switch (prompt) {
-      ReadingPrompt.resume => '继续设置朗读引擎',
-      ReadingPrompt.unknown => '未能确认 · 重新检测',
-      _ => '设为手机朗读引擎',
+      ReadingPrompt.resume => s.setupPromptResume,
+      ReadingPrompt.unknown => s.setupPromptUnknown,
+      _ => s.setupPromptEnable,
     };
     return Center(
       key: const Key('enable_system_tts_bar'),
@@ -196,21 +202,21 @@ class PlayerControls extends StatelessWidget {
     );
   }
 
-  Widget _editButton(Color color) => IconButton(
+  Widget _editButton(Color color, AppStrings s) => IconButton(
     key: const Key('excerpt_editor_trigger'),
-    tooltip: '编辑试听文本',
+    tooltip: s.editAuditionTextTooltip,
     onPressed: onEdit,
     icon: PlayerIcon(PlayerSymbol.edit, color: color),
   );
 
-  Widget _buildBottomControlDeck(MorandiPalette pal) {
+  Widget _buildBottomControlDeck(MorandiPalette pal, AppStrings s) {
     final secondary = pal.ink.withValues(alpha: 0.8);
     final (label, icon) = switch (phase) {
       PreviewPhase.queued ||
-      PreviewPhase.generating => ('取消试听', Icons.stop_rounded),
-      PreviewPhase.playing => ('暂停试听', Icons.pause_rounded),
-      PreviewPhase.failed => ('重试', Icons.play_arrow_rounded),
-      _ => ('开始试听', Icons.play_arrow_rounded),
+      PreviewPhase.generating => (s.cancelPreviewLabel, Icons.stop_rounded),
+      PreviewPhase.playing => (s.pausePreviewLabel, Icons.pause_rounded),
+      PreviewPhase.failed => (s.retry, Icons.play_arrow_rounded),
+      _ => (s.startPreviewLabel, Icons.play_arrow_rounded),
     };
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -218,12 +224,12 @@ class PlayerControls extends StatelessWidget {
         height: 60,
         child: Row(
           children: [
-            Expanded(child: _editButton(pal.inkSecondary)),
+            Expanded(child: _editButton(pal.inkSecondary, s)),
             if (!singleVoice)
               Expanded(
                 child: TransportKey(
                   key: const Key('prev_voice_btn'),
-                  label: roleMode ? '上一个角色' : '上一个音色',
+                  label: roleMode ? s.prevRoleLabel : s.prevVoiceLabel,
                   icon: Icons.skip_previous_rounded,
                   color: secondary,
                   onTap: () => onSkip(-1),
@@ -244,7 +250,7 @@ class PlayerControls extends StatelessWidget {
               Expanded(
                 child: TransportKey(
                   key: const Key('next_voice_btn'),
-                  label: roleMode ? '下一个角色' : '下一个音色',
+                  label: roleMode ? s.nextRoleLabel : s.nextVoiceLabel,
                   icon: Icons.skip_next_rounded,
                   color: secondary,
                   onTap: () => onSkip(1),
@@ -254,7 +260,7 @@ class PlayerControls extends StatelessWidget {
               child: singleVoice
                   ? IconButton(
                       key: const Key('system_settings_btn'),
-                      tooltip: '系统语音与息屏设置',
+                      tooltip: s.systemSettingsTooltip,
                       onPressed: onSettings,
                       icon: PlayerIcon(
                         PlayerSymbol.settings,
@@ -263,7 +269,9 @@ class PlayerControls extends StatelessWidget {
                     )
                   : IconButton(
                       key: const Key('voice_list_btn'),
-                      tooltip: roleMode ? '切换角色' : '切换音色',
+                      tooltip: roleMode
+                          ? s.switchRoleTooltip
+                          : s.switchVoiceTooltip,
                       onPressed: onVoices,
                       icon: PlayerIcon(
                         PlayerSymbol.list,

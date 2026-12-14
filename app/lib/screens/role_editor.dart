@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../l10n/app_strings.dart';
 import '../models/voice_models.dart';
 import '../services/role_api.dart';
 import '../services/tts_platform_channel.dart';
@@ -40,8 +41,9 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
   static int _nextId = 0;
   int? _request;
   StreamSubscription<PreviewPlaybackEvent>? _events;
-  late final TextEditingController _name;
+  late final TextEditingController _name = TextEditingController();
   late final TextEditingController _prompt;
+  bool _didInitName = false;
   static String _sanitizePrompt(String raw) => raw
       .replaceAll(RegExp(r'[()（）<>|\s\x00-\x1f\x7f-\x9f]+'), ' ')
       .trim();
@@ -64,20 +66,15 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
   bool get _hasReferenceMedia => _source.isNotEmpty && !_designed;
   bool get _hasMatchingDesignedAnchor =>
       _designed && _source.isNotEmpty && _description == _designedPrompt;
-  String get _title =>
-      _name.text.trim().isEmpty ? widget.catalog.nextName() : _name.text.trim();
+  String _resolvedTitle(AppStrings s) => _name.text.trim().isEmpty
+      ? widget.catalog.nextName(format: s.newRoleName)
+      : _name.text.trim();
   String get _description => _sanitizePrompt(_prompt.text);
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    final original = widget.initial?.title ?? '';
-    _name = TextEditingController(
-      text: widget.copy
-          ? '${String.fromCharCodes(original.runes.take(20))} 副本'
-          : original,
-    );
     _prompt = TextEditingController(text: widget.initial?.style?.prompt ?? '');
     _events = widget.bridge.playbackEvents.listen(
       (event) {
@@ -101,6 +98,19 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
         }
       },
     );
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_didInitName) {
+      _didInitName = true;
+      final s = AppStrings.of(context);
+      final original = widget.initial == null
+          ? ''
+          : s.voiceTitle(widget.initial!);
+      _name.text = widget.copy ? s.copyRoleName(original) : original;
+    }
   }
 
   @override
@@ -132,18 +142,6 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
     if (active) await widget.bridge.stopPreview();
   }
 
-  static const List<String> _designExamples = [
-    '年轻甜美少女，嗓音清脆软萌，轻快俏皮',
-    '沉稳中年男声，低沉磁性，语速舒缓',
-    '青年女声，清亮自然，语速偏快利落',
-  ];
-
-  static const List<String> _cloneStyleExamples = [
-    '语速很快，紧凑利落',
-    '语速偏快，语调轻快上扬',
-    '温柔舒缓，娓娓道来',
-  ];
-
   void _changed(String value) {
     unawaited(_stop());
     setState(() {
@@ -160,22 +158,23 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
     _changed(sample);
   }
 
-  String? get _validation {
+  String? _validation(AppStrings s) {
+    final title = _resolvedTitle(s);
     if (_prompt.text.trim().isNotEmpty && _description.isEmpty) {
-      return '请用文字描述说话风格';
+      return s.roleValidationInvalidPrompt;
     }
-    if (_title.runes.length > 24) return '名称最多 24 个字';
-    if (_prompt.text.runes.length > 32) return '说话风格最多 32 个字';
+    if (title.runes.length > 24) return s.roleValidationNameTooLong;
+    if (_prompt.text.runes.length > 32) return s.roleValidationPromptTooLong;
     if (widget.catalog.voices.any(
       (v) =>
-          v.title == _title &&
+          (v.title == title || s.voiceTitle(v) == title) &&
           (!_editing || v.voiceId != widget.initial!.voiceId),
     )) {
-      return '这个名称已被使用';
+      return s.roleValidationDuplicateName;
     }
     if (!_editing &&
         widget.catalog.voices.where((v) => v.style!.custom).length >= 24) {
-      return '已保存 24 个角色，请先删除不再使用的角色';
+      return s.roleValidationMaxRoles;
     }
     return null;
   }
@@ -224,23 +223,34 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
         title,
         detail,
         action,
+        languageController: AppLanguageScope.maybeOf(context),
       );
 
   Future<void> _close() async {
     if (_saving) return;
     await _stop();
     if (!mounted) return;
-    if (_dirty && !await _confirm('放弃修改？', '未保存的内容会丢失。', '放弃')) return;
+    final s = AppStrings.of(context);
+    if (_dirty &&
+        !await _confirm(
+          s.discardChangesTitle,
+          s.discardChangesDetail,
+          s.discardAction,
+        )) {
+      return;
+    }
     if (mounted) Navigator.of(context).pop();
   }
 
   Future<void> _save() async {
+    final s = AppStrings.of(context);
     if (_saving ||
         _picking ||
-        _validation != null ||
+        _validation(s) != null ||
         (!_hasReferenceMedia && _description.isEmpty)) {
       return;
     }
+    final title = _resolvedTitle(s);
     setState(() {
       _saving = true;
       _error = null;
@@ -257,7 +267,7 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
         saveSource = _source;
         saveDesigned = true;
       } else {
-        final designedSource = await widget.api.design(_description, _title);
+        final designedSource = await widget.api.design(_description, title);
         if (!mounted) return;
         if (designedSource != null && designedSource.isNotEmpty) {
           saveSource = designedSource;
@@ -272,7 +282,7 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
       }
       await widget.api.save(
         id: _editing ? widget.initial!.voiceId : null,
-        name: _title,
+        name: title,
         prompt: _description,
         source: saveSource,
         designed: saveDesigned,
@@ -284,7 +294,7 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
       if (mounted) {
         setState(() {
           _saving = false;
-          _error = '没有保存成功，内容已保留，请重试';
+          _error = AppStrings.of(context).saveRoleFailedError;
         });
       }
     }
@@ -303,49 +313,65 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
     await _stop();
     if (!mounted) return;
     setState(() {});
+    final langController = AppLanguageScope.maybeOf(context);
     String text = _sentence;
     final value = await showModalBottomSheet<String>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       useSafeArea: true,
-      builder: (ctx) => Padding(
-        padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(ctx).bottom),
-        child: SheetContainer(
-          tint: widget.palette.surfaceFlat,
-          title: '换一句',
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              _selectionTheme(
-                TextFormField(
-                  key: const Key('role_sentence_field'),
-                  initialValue: text,
-                  autofocus: true,
-                  maxLines: 3,
-                  onChanged: (v) => text = v,
-                  decoration: const InputDecoration(
-                    hintText: '输入朗读句子',
-                    border: InputBorder.none,
+      builder: (ctx) {
+        Widget buildSheet(BuildContext sheetCtx) {
+          final s = AppStrings.of(sheetCtx);
+          return Padding(
+            padding: EdgeInsets.only(
+              bottom: MediaQuery.viewInsetsOf(sheetCtx).bottom,
+            ),
+            child: SheetContainer(
+              tint: widget.palette.surfaceFlat,
+              title: s.editLineTitle,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  _selectionTheme(
+                    TextFormField(
+                      key: const Key('role_sentence_field'),
+                      initialValue: text,
+                      autofocus: true,
+                      maxLines: 3,
+                      onChanged: (v) => text = v,
+                      decoration: InputDecoration(
+                        hintText: s.editLineHint,
+                        border: InputBorder.none,
+                      ),
+                    ),
                   ),
-                ),
-              ),
-              Align(
-                alignment: Alignment.centerRight,
-                child: TextButton(
-                  style: TextButton.styleFrom(
-                    foregroundColor: widget.palette.accent,
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: TextButton(
+                      style: TextButton.styleFrom(
+                        foregroundColor: widget.palette.accent,
+                      ),
+                      onPressed: () {
+                        if (text.trim().isNotEmpty) {
+                          Navigator.pop(sheetCtx, text.trim());
+                        }
+                      },
+                      child: Text(s.doneAction),
+                    ),
                   ),
-                  onPressed: () {
-                    if (text.trim().isNotEmpty) Navigator.pop(ctx, text.trim());
-                  },
-                  child: const Text('完成'),
-                ),
+                ],
               ),
-            ],
-          ),
-        ),
-      ),
+            ),
+          );
+        }
+
+        if (langController == null) return buildSheet(ctx);
+        return AppLanguageScope(
+          controller: langController,
+          child: Builder(builder: buildSheet),
+        );
+      },
     );
     if (value != null && mounted) setState(() => _sentence = value);
   }
@@ -355,32 +381,47 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
     await _stop();
     if (!mounted) return;
     setState(() {});
+    final langController = AppLanguageScope.maybeOf(context);
     final replace = await showModalBottomSheet<bool>(
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
       backgroundColor: Colors.transparent,
-      builder: (ctx) => SheetContainer(
-        title: '参考声音',
-        tint: widget.palette.surfaceFlat,
-        child: Material(
-          color: Colors.transparent,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              for (final (label, icon, replace) in [
-                ('重新截取', Icons.content_cut_rounded, false),
-                ('更换文件', Icons.folder_open_rounded, true),
-              ])
-                ListTile(
-                  leading: Icon(icon, color: widget.palette.accent),
-                  title: Text(label, style: const TextStyle(color: sheetInk)),
-                  onTap: () => Navigator.pop(ctx, replace),
-                ),
-            ],
-          ),
-        ),
-      ),
+      builder: (ctx) {
+        Widget buildSheet(BuildContext sheetCtx) {
+          final s = AppStrings.of(sheetCtx);
+          return SheetContainer(
+            title: s.referenceAudioTitle,
+            tint: widget.palette.surfaceFlat,
+            child: Material(
+              color: Colors.transparent,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  for (final (label, icon, replace) in [
+                    (s.retrimAction, Icons.content_cut_rounded, false),
+                    (s.replaceFileAction, Icons.folder_open_rounded, true),
+                  ])
+                    ListTile(
+                      leading: Icon(icon, color: widget.palette.accent),
+                      title: Text(
+                        label,
+                        style: const TextStyle(color: sheetInk),
+                      ),
+                      onTap: () => Navigator.pop(sheetCtx, replace),
+                    ),
+                ],
+              ),
+            ),
+          );
+        }
+
+        if (langController == null) return buildSheet(ctx);
+        return AppLanguageScope(
+          controller: langController,
+          child: Builder(builder: buildSheet),
+        );
+      },
     );
     if (mounted && replace != null) await _import(replace: replace);
   }
@@ -388,6 +429,8 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
   Future<void> _import({bool replace = false}) async {
     if (_picking) return;
     FocusScope.of(context).unfocus();
+    final langController = AppLanguageScope.maybeOf(context);
+    final resolvedTitle = _resolvedTitle(AppStrings.of(context));
     setState(() {
       _picking = true;
       _error = null;
@@ -407,13 +450,18 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
       final result = await Navigator.push<ImportedVoice>(
         context,
         MaterialPageRoute(
-          builder: (_) => RoleTrim(
-            api: widget.api,
-            palette: widget.palette,
-            clip: clip!,
-            initial: replace ? null : old,
-            name: _title,
-          ),
+          builder: (_) {
+            final page = RoleTrim(
+              api: widget.api,
+              palette: widget.palette,
+              clip: clip!,
+              initial: replace ? null : old,
+              name: resolvedTitle,
+            );
+            return langController == null
+                ? page
+                : AppLanguageScope(controller: langController, child: page);
+          },
         ),
       );
       if (!mounted || result == null) return;
@@ -427,10 +475,11 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
       if (replace && old != null) await widget.api.release(old.clip);
     } on PlatformException catch (e) {
       if (mounted && e.code != 'CANCELLED') {
+        final s = AppStrings.of(context);
         setState(() {
           _error = e.code == 'NO_SPEECH'
-              ? '请选一段更长、更清晰的人声'
-              : '无法读取声音，请选择带声音的视频或音频';
+              ? s.importNoSpeechError
+              : s.importReadFailedError;
         });
       }
     } finally {
@@ -440,7 +489,15 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
   }
 
   Future<void> _detach() async {
-    if (!await _confirm('移除参考声音？', '保留名称和描述，改用内置音色。', '移除') || !mounted) return;
+    final s = AppStrings.of(context);
+    if (!await _confirm(
+          s.removeReferenceTitle,
+          s.removeReferenceDetail,
+          s.removeAction,
+        ) ||
+        !mounted) {
+      return;
+    }
     await _stop();
     if (!mounted) return;
     final clip = _region?.clip;
@@ -454,15 +511,15 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
     if (clip != null) await widget.api.release(clip);
   }
 
-  Widget _promptGuide(MorandiPalette palette) {
+  Widget _promptGuide(MorandiPalette palette, AppStrings s) {
     final hasSource = _hasReferenceMedia;
     final formula = hasSource
-        ? '已锁定原声线，只需写语速、情绪或腔调'
-        : '写法：性别年龄 · 音色质感 · 语气情绪 · 语速';
-    final examples = hasSource ? _cloneStyleExamples : _designExamples;
+        ? s.roleGuideCloneFormula
+        : s.roleGuideDesignFormula;
+    final examples = hasSource ? s.roleCloneExamples : s.roleDesignExamples;
     final boundary = hasSource
-        ? '无需重复写性别音色，避免与原声冲突；只控腔调，不改正文。'
-        : '只描述「怎么说」，不会改写正文或自动加口癖（如句尾加「喵」）。';
+        ? s.roleGuideCloneBoundary
+        : s.roleGuideDesignBoundary;
     final subtle = palette.ink.withValues(alpha: .54);
     final caption = palette.ink.withValues(alpha: .46);
 
@@ -523,7 +580,7 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
     );
   }
 
-  Widget _attachment() {
+  Widget _attachment(AppStrings s) {
     final color = widget.palette.accent;
     final clip = _region;
     if (!_hasReferenceMedia) {
@@ -537,7 +594,7 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
         onPressed: _picking || _saving ? null : _import,
         icon: const Icon(Icons.attach_file_rounded, size: 20),
         label: Text(
-          _picking ? '正在读取…' : '导入视频或音频',
+          _picking ? s.importLoadingLabel : s.importAudioVideoLabel,
           style: const TextStyle(fontSize: 14),
         ),
       );
@@ -558,7 +615,9 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
             ),
             child: Text(
               clip?.clip.name ??
-                  (widget.catalog.canImport ? '更换参考声音' : '已保存的声音'),
+                  (widget.catalog.canImport
+                      ? s.replaceReferenceLabel
+                      : s.savedVoiceLabel),
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
             ),
@@ -566,11 +625,11 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
         ),
         if (clip != null)
           Text(
-            '  ${(clip.duration / 1000).toStringAsFixed(1)} 秒',
+            s.clipDurationLabel((clip.duration / 1000).toStringAsFixed(1)),
             style: TextStyle(fontSize: 12, color: color),
           ),
         IconButton(
-          tooltip: '移除参考声音',
+          tooltip: s.removeReferenceTooltip,
           onPressed: _picking || _saving ? null : _detach,
           icon: Icon(Icons.close_rounded, size: 18, color: color),
         ),
@@ -580,11 +639,13 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
+    final s = AppStrings.of(context);
     final palette = widget.palette;
     final length = _prompt.text.runes.length;
-    final message = _validation ?? _error;
+    final validationError = _validation(s);
+    final message = validationError ?? _error;
     final canSave =
-        _validation == null &&
+        validationError == null &&
         !_saving &&
         !_picking &&
         (_hasReferenceMedia || _description.isNotEmpty);
@@ -607,11 +668,11 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
                     child: Row(
                       children: [
                         SizedBox(
-                          width: 56,
+                          width: 68,
                           child: Align(
                             alignment: Alignment.centerLeft,
                             child: IconButton(
-                              tooltip: '返回',
+                              tooltip: s.backTooltip,
                               onPressed: _close,
                               icon: const Icon(
                                 Icons.arrow_back_ios_new_rounded,
@@ -622,8 +683,10 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
                         ),
                         Expanded(
                           child: Text(
-                            _editing ? '编辑角色' : '新建角色',
+                            _editing ? s.editRoleTitle : s.newRoleTitle,
                             textAlign: TextAlign.center,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                               fontSize: 15,
                               color: palette.ink.withValues(alpha: .86),
@@ -632,7 +695,7 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
                           ),
                         ),
                         SizedBox(
-                          width: 56,
+                          width: 68,
                           child: TextButton(
                             key: const Key('role_save'),
                             onPressed: canSave ? _save : null,
@@ -646,12 +709,15 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
                                     child: CircularProgressIndicator(
                                       color: palette.accent,
                                       strokeWidth: 2,
-                                      semanticsLabel: '保存中',
+                                      semanticsLabel: s.savingSemantics,
                                     ),
                                   )
-                                : const Text(
-                                    '保存',
-                                    style: TextStyle(fontSize: 16),
+                                : FittedBox(
+                                    fit: BoxFit.scaleDown,
+                                    child: Text(
+                                      s.saveAction,
+                                      style: const TextStyle(fontSize: 16),
+                                    ),
                                   ),
                           ),
                         ),
@@ -691,7 +757,7 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
                                       color: palette.ink,
                                     ),
                                     decoration: InputDecoration(
-                                      hintText: '名称',
+                                      hintText: s.roleNameHint,
                                       hintStyle: TextStyle(color: hint),
                                       border: InputBorder.none,
                                       contentPadding: EdgeInsets.zero,
@@ -714,15 +780,15 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
                                     ),
                                     decoration: InputDecoration(
                                       hintText: !_hasReferenceMedia
-                                          ? '写音色、情绪和语速，如「甜美软萌少女，轻快俏皮」'
-                                          : '写语速或腔调，如「语速偏快，语调轻快上扬」（可选）',
+                                          ? s.rolePromptDesignHint
+                                          : s.rolePromptCloneHint,
                                       hintStyle: TextStyle(color: hint),
                                       border: InputBorder.none,
                                       contentPadding: EdgeInsets.zero,
                                     ),
                                   ),
                                   if (_prompt.text.trim().isEmpty)
-                                    _promptGuide(palette),
+                                    _promptGuide(palette, s),
                                   if (length >= 25)
                                     Align(
                                       alignment: Alignment.centerRight,
@@ -735,7 +801,7 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
                                       ),
                                     ),
                                   const SizedBox(height: 16),
-                                  _attachment(),
+                                  _attachment(s),
                                   if (message != null)
                                     Text(
                                       message,
@@ -800,7 +866,7 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
                                     ),
                                     if (_phase == PreviewPhase.failed)
                                       Text(
-                                        '暂时无法播放，轻点波形重试',
+                                        s.rolePreviewFailedHint,
                                         style: TextStyle(
                                           color: palette.inkSecondary,
                                         ),

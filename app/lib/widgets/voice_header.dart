@@ -1,6 +1,7 @@
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../l10n/app_strings.dart';
 import '../models/voice_models.dart';
 import '../theme/morandi_palettes.dart';
 import 'braun_speaker_grille.dart';
@@ -30,6 +31,7 @@ class VoiceHeader extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final s = AppStrings.of(context);
     final showSettings = onSelect != null;
     const backendWidth = 64.0;
     final backendRight = showSettings ? 80.0 : 26.0;
@@ -65,7 +67,7 @@ class VoiceHeader extends StatelessWidget {
               height: 48,
               width: backendWidth,
               child: Tooltip(
-                message: active ? '当前引擎使用 NPU 加速' : '当前引擎使用 CPU',
+                message: active ? s.npuActiveTooltip : s.cpuActiveTooltip,
                 triggerMode: TooltipTriggerMode.tap,
                 child: FittedBox(
                   fit: BoxFit.scaleDown,
@@ -98,7 +100,7 @@ class VoiceHeader extends StatelessWidget {
               top: settingsTop,
               child: IconButton(
                 key: const Key('system_settings_btn'),
-                tooltip: '系统语音与息屏设置',
+                tooltip: s.systemSettingsTooltip,
                 onPressed: onSettings,
                 constraints: const BoxConstraints.tightFor(
                   width: 48,
@@ -114,21 +116,22 @@ class VoiceHeader extends StatelessWidget {
             left: 27,
             right: trailingWidth + 8,
             top: settingsTop,
-            child: _title(),
+            child: _title(s),
           ),
         ],
       ),
     );
   }
 
-  Widget _title() {
+  Widget _title(AppStrings s) {
+    final displayTitle = s.voiceTitle(voice);
     return Semantics(
       button: onSelect != null,
       hint: onSelect == null
           ? null
           : voice.style != null
-          ? '选择角色'
-          : '选择音色',
+          ? s.chooseRoleHint
+          : s.chooseVoiceHint,
       child: GestureDetector(
         key: onSelect == null ? null : const Key('voice_title_picker_trigger'),
         behavior: HitTestBehavior.opaque,
@@ -147,7 +150,7 @@ class VoiceHeader extends StatelessWidget {
                 child: AnimatedSwitcher(
                   duration: const Duration(milliseconds: 240),
                   child: Text(
-                    voice.title,
+                    displayTitle,
                     key: ValueKey('voice_title_${voice.voiceId}'),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,

@@ -7,10 +7,16 @@ import 'package:qwen_voice/theme/morandi_palettes.dart';
 
 import 'fake_voice_platform_bridge.dart';
 
+void _useZhLocale(WidgetTester tester) {
+  tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
+  addTearDown(tester.platformDispatcher.clearLocaleTestValue);
+}
+
 void main() {
   testWidgets('The whole row selects, saves and plays; a second tap pauses', (
     tester,
   ) async {
+    _useZhLocale(tester);
     final fake = FakeVoicePlatformBridge();
     await tester.pumpWidget(MaterialApp(home: BraunVoiceHome(bridge: fake)));
     await tester.pumpAndSettle();
@@ -56,6 +62,7 @@ void main() {
   testWidgets('A home swipe persists the voice across a fresh home instance', (
     tester,
   ) async {
+    _useZhLocale(tester);
     final fake = FakeVoicePlatformBridge();
     await tester.pumpWidget(MaterialApp(home: BraunVoiceHome(bridge: fake)));
     await tester.pumpAndSettle();
@@ -75,6 +82,7 @@ void main() {
   testWidgets('Same-language voice switches replay the selected line', (
     tester,
   ) async {
+    _useZhLocale(tester);
     tester.view.physicalSize = const Size(784, 1744);
     tester.view.devicePixelRatio = 2;
     addTearDown(tester.view.reset);
@@ -98,6 +106,7 @@ void main() {
   testWidgets(
     'Renders Braun Vertical Vernier Home with unenabled TTS bar and switches voices',
     (WidgetTester tester) async {
+      _useZhLocale(tester);
       tester.view.physicalSize = const Size(1200, 2670);
       tester.view.devicePixelRatio = 3.0;
       addTearDown(tester.view.reset);
@@ -165,6 +174,7 @@ void main() {
   testWidgets(
     'Custom audition text editor sheet & HyperOS anti-kill sheet work cleanly',
     (WidgetTester tester) async {
+      _useZhLocale(tester);
       tester.view.physicalSize = const Size(1200, 2670);
       tester.view.devicePixelRatio = 3.0;
       addTearDown(tester.view.reset);
@@ -326,6 +336,7 @@ void main() {
   testWidgets(
     'Empty shell APK shows subtle missing-model notice and guards play button',
     (WidgetTester tester) async {
+      _useZhLocale(tester);
       tester.view.physicalSize = const Size(1200, 2670);
       tester.view.devicePixelRatio = 3.0;
       addTearDown(tester.view.reset);

@@ -47,12 +47,13 @@ class RoleCatalog {
     );
   }
 
-  String nextName() {
+  String nextName({String Function(int index)? format}) {
+    final make = format ?? (index) => '新角色 $index';
     var index = 1;
-    while (voices.any((v) => v.title == '新角色 $index')) {
+    while (voices.any((v) => v.title == make(index))) {
       index++;
     }
-    return '新角色 $index';
+    return make(index);
   }
 }
 

@@ -142,6 +142,8 @@ void main() {
   testWidgets('Render real Flutter UI snapshots for visual audit', (
     tester,
   ) async {
+    tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
+    addTearDown(tester.platformDispatcher.clearLocaleTestValue);
     await _loadRealFonts();
 
     tester.view.physicalSize = const Size(784, 1744); // 392x872 dp @ 2.0x
@@ -393,6 +395,8 @@ void main() {
   testWidgets('Role editor, source trimming and role selection screenshots', (
     tester,
   ) async {
+    tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
+    addTearDown(tester.platformDispatcher.clearLocaleTestValue);
     await _loadRealFonts();
     tester.view.physicalSize = const Size(784, 1744);
     tester.view.devicePixelRatio = 2;
@@ -498,5 +502,56 @@ void main() {
     await tester.pumpAndSettle();
     expect(roles.active, 'natural');
     expect(find.text('标准自然'), findsOneWidget);
+  });
+
+  testWidgets('Render English UI snapshots for visual audit', (tester) async {
+    tester.platformDispatcher.localesTestValue = const [Locale('en', 'US')];
+    tester.platformDispatcher.localeTestValue = const Locale('en', 'US');
+    addTearDown(() {
+      tester.platformDispatcher.clearLocalesTestValue();
+      tester.platformDispatcher.clearLocaleTestValue();
+    });
+    await _loadRealFonts();
+    tester.view.physicalSize = const Size(784, 1744);
+    tester.view.devicePixelRatio = 2.0;
+    addTearDown(tester.view.reset);
+
+    final boundary = GlobalKey();
+    final roles = FakeRoles()..active = 'natural';
+    final bridge = FakeVoicePlatformBridge(
+      systemDefaultTts: false,
+      engineStatus: const EngineStatus(ready: true, htpActive: true),
+    );
+    await tester.pumpWidget(
+      RepaintBoundary(
+        key: boundary,
+        child: MaterialApp(
+          debugShowCheckedModeBanner: false,
+          theme: ThemeData(
+            useMaterial3: true,
+            brightness: Brightness.dark,
+            fontFamily: 'NotoSansCJK',
+          ),
+          builder: _phone,
+          home: BraunVoiceHome(bridge: bridge, roleApi: roles),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await _saveRepaintBoundary(tester, boundary, 'en/01_home.png');
+
+    await tester.tap(find.byKey(const Key('system_settings_btn')));
+    await tester.pumpAndSettle();
+    await _saveRepaintBoundary(tester, boundary, 'en/02_settings.png');
+    await tester.tapAt(const Offset(20, 40));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('voice_list_btn')));
+    await tester.pumpAndSettle();
+    await _saveRepaintBoundary(tester, boundary, 'en/03_roles.png');
+
+    await tester.tap(find.byKey(const Key('create_role')));
+    await tester.pumpAndSettle();
+    await _saveRepaintBoundary(tester, boundary, 'en/04_role_editor.png');
   });
 }

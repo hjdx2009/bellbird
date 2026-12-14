@@ -26,6 +26,8 @@ void main() {
   testWidgets('Early next resolves against the saved voice, not the fallback', (
     tester,
   ) async {
+    tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
+    addTearDown(tester.platformDispatcher.clearLocaleTestValue);
     final fake = _DelayedPreferences();
     await tester.pumpWidget(MaterialApp(home: BraunVoiceHome(bridge: fake)));
     await tester.tap(find.byKey(const Key('next_voice_btn')));
@@ -66,6 +68,8 @@ void main() {
   testWidgets(
     'Narrow phone with large text keeps the setup and voice controls usable',
     (tester) async {
+      tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
+      addTearDown(tester.platformDispatcher.clearLocaleTestValue);
       tester.view.physicalSize = const Size(640, 1280);
       tester.view.devicePixelRatio = 2;
       addTearDown(tester.view.reset);

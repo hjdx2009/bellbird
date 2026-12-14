@@ -137,6 +137,7 @@ class SamplePassage {
     required this.lines,
     this.preferredVoiceId,
     this.isCustom = false,
+    this.isEnglish = false,
   });
 
   final String id;
@@ -144,11 +145,12 @@ class SamplePassage {
   final List<String> lines;
   final String? preferredVoiceId;
   final bool isCustom;
+  final bool isEnglish;
 
   String get fullText => lines.join('\n');
 
   /// Split user-edited free text cleanly into readable lyric lines.
-  factory SamplePassage.custom(String rawText) {
+  factory SamplePassage.custom(String rawText, {String title = '自定义试听'}) {
     final cleaned = rawText.trim();
     if (cleaned.isEmpty) {
       return curatedPassages.first;
@@ -186,7 +188,7 @@ class SamplePassage {
 
     return SamplePassage(
       id: 'custom_text',
-      title: '自定义试听',
+      title: title,
       lines: expanded.isEmpty ? [cleaned] : expanded,
       isCustom: true,
     );
@@ -239,6 +241,7 @@ class SamplePassage {
       id: 'harbor_dawn',
       title: 'Harbor Dawn',
       preferredVoiceId: 'en_narrator_studio',
+      isEnglish: true,
       lines: [
         'Across the quiet harbor at dawn,',
         'the first morning light touched the sails.',
@@ -249,13 +252,41 @@ class SamplePassage {
         'and a new chapter to begin at sea.',
       ],
     ),
+    SamplePassage(
+      id: 'autumn_express',
+      title: 'Autumn Express',
+      isEnglish: true,
+      lines: [
+        'Outside the window, golden maples drifted past,',
+        'as the evening train curved along the ridge.',
+        'Raindrops traced quiet silver paths on the glass,',
+        'while warm lamplight settled across the aisle.',
+        'Somewhere beyond the dark hills ahead,',
+        'a small station waited in the mist,',
+        'with the kettle already humming on the stove.',
+      ],
+    ),
   ];
 
-  static SamplePassage defaultForVoice(String voiceId) {
+  static SamplePassage get englishDefault =>
+      curatedPassages.firstWhere((p) => p.isEnglish);
+
+  static SamplePassage defaultForVoice(
+    String voiceId, {
+    bool preferEnglish = false,
+  }) {
     for (final p in curatedPassages) {
       if (p.preferredVoiceId == voiceId) return p;
     }
-    return curatedPassages.first;
+    return preferEnglish ? englishDefault : curatedPassages.first;
+  }
+
+  static List<SamplePassage> curatedForLanguage({required bool preferEnglish}) {
+    if (!preferEnglish) return curatedPassages;
+    return [
+      ...curatedPassages.where((p) => p.isEnglish),
+      ...curatedPassages.where((p) => !p.isEnglish),
+    ];
   }
 }
 

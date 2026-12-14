@@ -9,6 +9,8 @@ import 'package:qwen_voice/screens/braun_voice_home.dart';
 import 'fake_voice_platform_bridge.dart';
 
 Future<void> _open(WidgetTester tester, FakeVoicePlatformBridge fake) async {
+  tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
+  addTearDown(tester.platformDispatcher.clearLocaleTestValue);
   tester.view.physicalSize = const Size(784, 1744);
   tester.view.devicePixelRatio = 2;
   addTearDown(tester.view.reset);

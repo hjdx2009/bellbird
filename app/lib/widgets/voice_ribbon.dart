@@ -2,6 +2,7 @@ import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
+import '../l10n/app_strings.dart';
 import '../models/voice_models.dart';
 import '../theme/morandi_palettes.dart';
 
@@ -21,12 +22,13 @@ class VoiceRibbon extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final s = AppStrings.of(context);
     final playing = phase == PreviewPhase.playing;
     final label = phase.waiting
-        ? '取消生成'
+        ? s.cancelGenerationLabel
         : playing
-        ? '暂停播放'
-        : '播放这句话';
+        ? s.pausePlaybackLabel
+        : s.playThisLineLabel;
     return Semantics(
       label: label,
       button: true,

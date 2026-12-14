@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
+import '../l10n/app_strings.dart';
 import '../models/voice_models.dart';
 import '../theme/morandi_palettes.dart';
 import 'sheet_container.dart';
@@ -11,19 +12,25 @@ Future<void> showExcerptEditorSheet({
   required MorandiPalette palette,
   required SamplePassage currentPassage,
   required ValueChanged<SamplePassage> onSelectPassage,
+  AppLanguageController? languageController,
 }) {
   return showModalBottomSheet<void>(
     context: context,
     backgroundColor: Colors.transparent,
     isScrollControlled: true,
-    builder: (ctx) => _ExcerptEditorSheetContent(
-      palette: palette,
-      currentPassage: currentPassage,
-      onSelectPassage: (p) {
-        onSelectPassage(p);
-        Navigator.of(ctx).pop();
-      },
-    ),
+    builder: (ctx) {
+      final sheet = _ExcerptEditorSheetContent(
+        palette: palette,
+        currentPassage: currentPassage,
+        onSelectPassage: (p) {
+          onSelectPassage(p);
+          Navigator.of(ctx).pop();
+        },
+      );
+      return languageController == null
+          ? sheet
+          : AppLanguageScope(controller: languageController, child: sheet);
+    },
   );
 }
 
@@ -67,17 +74,21 @@ class _ExcerptEditorSheetContentState
     final text = _controller.text.trim();
     if (text.isEmpty) return;
     HapticFeedback.lightImpact();
-    widget.onSelectPassage(SamplePassage.custom(text));
+    widget.onSelectPassage(
+      SamplePassage.custom(text, title: AppStrings.of(context).customPassageTitle),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
+    final s = AppStrings.of(context);
     final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+    final curated = SamplePassage.curatedForLanguage(preferEnglish: !s.isZh);
     return Padding(
       padding: EdgeInsets.only(bottom: bottomInset),
       child: SheetContainer(
         tint: widget.palette.surfaceFlat,
-        title: '试听文本',
+        title: s.excerptSheetTitle,
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -104,7 +115,7 @@ class _ExcerptEditorSheetContentState
                       height: 1.5,
                     ),
                     decoration: InputDecoration(
-                      hintText: '输入或粘贴文字',
+                      hintText: s.excerptInputHint,
                       hintStyle: TextStyle(
                         color: sheetMuted.withValues(alpha: 0.72),
                         fontSize: 14,
@@ -139,7 +150,7 @@ class _ExcerptEditorSheetContentState
                             fontWeight: FontWeight.w600,
                           ),
                         ),
-                        child: const Text('试听'),
+                        child: Text(s.excerptPreviewAction),
                       ),
                     ],
                   ),
@@ -147,18 +158,18 @@ class _ExcerptEditorSheetContentState
               ),
             ),
             const SizedBox(height: 16),
-            const Padding(
-              padding: EdgeInsets.only(left: 2, bottom: 8),
+            Padding(
+              padding: const EdgeInsets.only(left: 2, bottom: 8),
               child: Text(
-                '精选片段',
-                style: TextStyle(
+                s.curatedPassagesTitle,
+                style: const TextStyle(
                   color: sheetMuted,
                   fontSize: 12.5,
                   fontWeight: FontWeight.w500,
                 ),
               ),
             ),
-            for (final passage in SamplePassage.curatedPassages) ...[
+            for (final passage in curated) ...[
               _PassageRow(
                 passage: passage,
                 isSelected:

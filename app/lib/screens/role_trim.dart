@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 
+import '../l10n/app_strings.dart';
 import '../services/role_api.dart';
 import '../theme/morandi_palettes.dart';
 
@@ -82,7 +83,7 @@ class _RoleTrimState extends State<RoleTrim> with WidgetsBindingObserver {
       if (mounted && token == revision) {
         setState(() {
           playing = false;
-          error = '原声播放失败，请重新选择片段';
+          error = AppStrings.of(context).trimPlayError;
         });
       }
     }
@@ -108,7 +109,9 @@ class _RoleTrimState extends State<RoleTrim> with WidgetsBindingObserver {
         authorized = false;
       });
     } on Exception {
-      if (mounted) setState(() => error = '无法读取这一段，请换一个位置');
+      if (mounted) {
+        setState(() => error = AppStrings.of(context).trimSeekError);
+      }
     } finally {
       if (mounted) setState(() => loading = false);
     }
@@ -132,7 +135,7 @@ class _RoleTrimState extends State<RoleTrim> with WidgetsBindingObserver {
       if (mounted) {
         setState(() {
           busy = false;
-          error = '未能提取声音，请换一段清晰的独白';
+          error = AppStrings.of(context).trimEnrollError;
         });
       }
     }
@@ -150,20 +153,20 @@ class _RoleTrimState extends State<RoleTrim> with WidgetsBindingObserver {
   String _time(int ms) =>
       '${(ms ~/ 60000).toString().padLeft(2, '0')}:${((ms ~/ 1000) % 60).toString().padLeft(2, '0')}.${ms ~/ 100 % 10}';
 
-  Widget _edge(bool left) {
+  Widget _edge(bool left, AppStrings s) {
     void nudge(int delta) =>
         left ? _set(start + delta, end) : _set(start, end + delta);
     return Column(
       children: [
         Text(
-          left ? '起点' : '终点',
+          left ? s.trimStartLabel : s.trimEndLabel,
           style: TextStyle(color: widget.palette.inkSecondary, fontSize: 12),
         ),
         Row(
           mainAxisSize: MainAxisSize.min,
           children: [
             IconButton(
-              tooltip: '提前 0.1 秒',
+              tooltip: s.trimEarlierTooltip,
               onPressed: () => nudge(-100),
               icon: const Icon(Icons.remove, size: 16),
             ),
@@ -175,7 +178,7 @@ class _RoleTrimState extends State<RoleTrim> with WidgetsBindingObserver {
               ),
             ),
             IconButton(
-              tooltip: '延后 0.1 秒',
+              tooltip: s.trimLaterTooltip,
               onPressed: () => nudge(100),
               icon: const Icon(Icons.add, size: 16),
             ),
@@ -187,6 +190,7 @@ class _RoleTrimState extends State<RoleTrim> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
+    final s = AppStrings.of(context);
     final p = widget.palette;
     final length = clip.durationMs;
     return Scaffold(
@@ -196,14 +200,14 @@ class _RoleTrimState extends State<RoleTrim> with WidgetsBindingObserver {
         backgroundColor: Colors.transparent,
         centerTitle: true,
         leading: IconButton(
-          tooltip: '返回',
+          tooltip: s.backTooltip,
           icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 19),
           onPressed: () => Navigator.maybePop(context),
         ),
         foregroundColor: p.ink,
         surfaceTintColor: Colors.transparent,
         title: Text(
-          busy ? '克隆声音' : '截取人声',
+          busy ? s.cloningVoiceTitle : s.trimVoiceTitle,
           style: const TextStyle(fontSize: 16),
         ),
       ),
@@ -222,10 +226,10 @@ class _RoleTrimState extends State<RoleTrim> with WidgetsBindingObserver {
                         strokeWidth: 2,
                       ),
                       const SizedBox(height: 22),
-                      const Text('正在准备声音'),
+                      Text(s.preparingVoice),
                       TextButton(
                         onPressed: () => Navigator.pop(context),
-                        child: const Text('取消处理'),
+                        child: Text(s.cancelProcessingAction),
                       ),
                     ],
                   ),
@@ -247,16 +251,16 @@ class _RoleTrimState extends State<RoleTrim> with WidgetsBindingObserver {
                           Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
-                              const Text(
-                                '选一段清晰的独白',
-                                style: TextStyle(
+                              Text(
+                                s.trimHeading,
+                                style: const TextStyle(
                                   fontSize: 23,
                                   fontWeight: FontWeight.w500,
                                 ),
                               ),
                               const SizedBox(height: 10),
                               Text(
-                                '拖动两端，选取只有一个人说话的片段。',
+                                s.trimSubheading,
                                 style: TextStyle(
                                   color: p.inkSecondary,
                                   height: 1.6,
@@ -292,7 +296,7 @@ class _RoleTrimState extends State<RoleTrim> with WidgetsBindingObserver {
                                 Row(
                                   children: [
                                     IconButton(
-                                      tooltip: '上一段',
+                                      tooltip: s.trimPrevSegmentTooltip,
                                       onPressed: clip.offsetMs > 100
                                           ? () => _seek(
                                               (clip.offsetMs - 25000).clamp(
@@ -322,7 +326,7 @@ class _RoleTrimState extends State<RoleTrim> with WidgetsBindingObserver {
                                       ),
                                     ),
                                     IconButton(
-                                      tooltip: '下一段',
+                                      tooltip: s.trimNextSegmentTooltip,
                                       onPressed:
                                           clip.offsetMs + length <
                                               clip.totalMs - 100
@@ -339,7 +343,9 @@ class _RoleTrimState extends State<RoleTrim> with WidgetsBindingObserver {
                                 ),
                               const SizedBox(height: 28),
                               Text(
-                                '已选 ${(region.duration / 1000).toStringAsFixed(1)} 秒',
+                                s.trimSelectedDuration(
+                                  (region.duration / 1000).toStringAsFixed(1),
+                                ),
                                 style: const TextStyle(fontSize: 15),
                               ),
                               const SizedBox(height: 18),
@@ -405,12 +411,14 @@ class _RoleTrimState extends State<RoleTrim> with WidgetsBindingObserver {
                                   Expanded(
                                     child: FittedBox(
                                       fit: BoxFit.scaleDown,
-                                      child: _edge(true),
+                                      child: _edge(true, s),
                                     ),
                                   ),
                                   IconButton.filledTonal(
                                     key: const Key('raw_play'),
-                                    tooltip: playing ? '停止原声' : '播放原声',
+                                    tooltip: playing
+                                        ? s.stopOriginalTooltip
+                                        : s.playOriginalTooltip,
                                     style: IconButton.styleFrom(
                                       backgroundColor: p.accent.withValues(
                                         alpha: .16,
@@ -428,7 +436,7 @@ class _RoleTrimState extends State<RoleTrim> with WidgetsBindingObserver {
                                   Expanded(
                                     child: FittedBox(
                                       fit: BoxFit.scaleDown,
-                                      child: _edge(false),
+                                      child: _edge(false, s),
                                     ),
                                   ),
                                 ],
@@ -454,7 +462,7 @@ class _RoleTrimState extends State<RoleTrim> with WidgetsBindingObserver {
                                 activeColor: p.accent,
                                 checkColor: p.surfaceBottom,
                                 title: Text(
-                                  '这是我的声音，或已获本人授权',
+                                  s.voiceConsentLabel,
                                   style: TextStyle(
                                     fontSize: 13,
                                     color: p.inkSecondary,
@@ -475,7 +483,7 @@ class _RoleTrimState extends State<RoleTrim> with WidgetsBindingObserver {
                                   ),
                                   minimumSize: const Size.fromHeight(52),
                                 ),
-                                child: const Text('使用这段声音'),
+                                child: Text(s.useThisClipAction),
                               ),
                             ],
                           ),

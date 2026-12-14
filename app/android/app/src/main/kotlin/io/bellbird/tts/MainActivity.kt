@@ -121,6 +121,14 @@ class MainActivity : FlutterActivity() {
                         VoicePreferences.setSpeechRate(applicationContext, rate)
                         result.success(null)
                     }
+                    "getAppLanguage" -> {
+                        result.success(VoicePreferences.getAppLanguage(applicationContext))
+                    }
+                    "setAppLanguage" -> {
+                        val language = call.argument<String>("language")
+                        VoicePreferences.setAppLanguage(applicationContext, language)
+                        result.success(null)
+                    }
                     "listStylePresets" -> {
                         Thread({
                             try {
