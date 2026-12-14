@@ -52,6 +52,14 @@ inline bool file_readable_regular(const std::string& path) {
     return true;
 }
 
+inline bool file_nonempty_regular(const std::string& path) {
+    struct stat st {};
+    int fd = open_regular_nofollow(path, &st);
+    if (fd < 0) return false;
+    ::close(fd);
+    return st.st_size > 0;
+}
+
 inline std::string join_path_simple(const std::string& dir, const std::string& name) {
     if (dir.empty()) return name;
     if (dir.back() == '/') return dir + name;
@@ -1265,6 +1273,72 @@ inline bool validate_tensor_spec(
         expected_dims.data(),
         expected_dims.size(),
         expected_numel);
+}
+
+// Compute the exact dirty KV slot range to clear before writing at `pos` on an LM shard.
+// Returns `false` if `pos > valid_len || pos >= max_seq` (or any out pointer is NULL).
+inline bool compute_lm_kv_clear_range(
+    uint32_t  pos,
+    uint32_t  valid_len,
+    uint32_t  dirty_len,
+    uint32_t  max_seq,
+    uint32_t* out_clear_start,
+    uint32_t* out_clear_count,
+    uint32_t* out_new_valid,
+    uint32_t* out_new_dirty
+) {
+    if (out_clear_start == nullptr || out_clear_count == nullptr ||
+        out_new_valid == nullptr || out_new_dirty == nullptr) {
+        return false;
+    }
+    if (pos > valid_len || pos >= max_seq) {
+        return false;
+    }
+    const uint32_t dirty = std::min(dirty_len, max_seq);
+    if (pos == 0u) {
+        *out_clear_start = 0u;
+        *out_clear_count = dirty;
+        *out_new_valid = 0u;
+        *out_new_dirty = 0u;
+    } else if (pos < valid_len) {
+        *out_clear_start = pos;
+        *out_clear_count = (dirty > pos) ? (dirty - pos) : 0u;
+        *out_new_valid = pos;
+        *out_new_dirty = std::min(dirty, pos);
+    } else {
+        *out_clear_start = pos;
+        *out_clear_count = 0u;
+        *out_new_valid = valid_len;
+        *out_new_dirty = dirty;
+    }
+    return true;
+}
+
+// Resolve an explicit CLI online-compile source `.onnx` path strictly within `cdir`.
+// Never silently falls back to `rdir` when `cdir != rdir` (isolated cache directory).
+inline bool resolve_online_source_onnx(
+    const std::string& rdir,
+    const std::string& cdir,
+    const std::string& sg,
+    std::string*       out_path
+) {
+    if (out_path == nullptr || cdir.empty() || sg.empty()) {
+        return false;
+    }
+    const std::string fname = sg + ".onnx";
+    if (!is_safe_manifest_filename(fname)) {
+        out_path->clear();
+        return false;
+    }
+    const std::string cdir_onnx = join_path_simple(cdir, fname);
+    if (file_nonempty_regular(cdir_onnx)) {
+        *out_path = cdir_onnx;
+        return true;
+    }
+    // Only when `!isolated_cache_dir` (`cdir == rdir`) is `rdir` eligible, which is `cdir_onnx` above.
+    (void)rdir;
+    out_path->clear();
+    return false;
 }
 
 }  // namespace voice_qnn

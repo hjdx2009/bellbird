@@ -382,6 +382,79 @@ int main() {
             true, true, {1, 16, 2048}, std::vector<int64_t>{1, 16, 2048}, 2048u));
     }
 
+    // 5. Dirty-KV rewind clear-range helper (`compute_lm_kv_clear_range`)
+    {
+        uint32_t cs = 999u, cc = 999u, nv = 999u, nd = 999u;
+
+        // 5a. Fresh init (`valid=0, dirty=0, pos=0`) -> 0 slots cleared.
+        assert(voice_qnn::compute_lm_kv_clear_range(0u, 0u, 0u, 256u, &cs, &cc, &nv, &nd));
+        assert(cs == 0u && cc == 0u && nv == 0u && nd == 0u);
+
+        // 5b. Sequential advance (`valid=45, dirty=45, pos=45`) -> 0 slots cleared.
+        assert(voice_qnn::compute_lm_kv_clear_range(45u, 45u, 45u, 256u, &cs, &cc, &nv, &nd));
+        assert(cs == 45u && cc == 0u && nv == 45u && nd == 45u);
+
+        // 5c. Warm rewind (`valid=90, dirty=90, pos=45`) -> clears exact [45..90) (45 slots).
+        assert(voice_qnn::compute_lm_kv_clear_range(45u, 90u, 90u, 256u, &cs, &cc, &nv, &nd));
+        assert(cs == 45u && cc == 45u && nv == 45u && nd == 45u);
+
+        // 5d. Repeated rewind to same boundary (`valid=45, dirty=45, pos=45`) -> 0 slots cleared.
+        assert(voice_qnn::compute_lm_kv_clear_range(45u, 45u, 45u, 256u, &cs, &cc, &nv, &nd));
+        assert(cs == 45u && cc == 0u && nv == 45u && nd == 45u);
+
+        // 5e. Deeper rewind (`valid=45, dirty=45, pos=12`) -> clears exact [12..45) (33 slots).
+        assert(voice_qnn::compute_lm_kv_clear_range(12u, 45u, 45u, 256u, &cs, &cc, &nv, &nd));
+        assert(cs == 12u && cc == 33u && nv == 12u && nd == 12u);
+
+        // 5f. Full reset (`valid=90, dirty=90, pos=0`) -> clears exact [0..90).
+        assert(voice_qnn::compute_lm_kv_clear_range(0u, 90u, 90u, 256u, &cs, &cc, &nv, &nd));
+        assert(cs == 0u && cc == 90u && nv == 0u && nd == 0u);
+
+        // 5g. Post-error conservative recovery (`valid=0, dirty=256, pos=0`) -> clears full [0..256).
+        assert(voice_qnn::compute_lm_kv_clear_range(0u, 0u, 256u, 256u, &cs, &cc, &nv, &nd));
+        assert(cs == 0u && cc == 256u && nv == 0u && nd == 0u);
+
+        // 5h. Dirty > max_seq clamped safely to max_seq.
+        assert(voice_qnn::compute_lm_kv_clear_range(0u, 0u, 999u, 256u, &cs, &cc, &nv, &nd));
+        assert(cs == 0u && cc == 256u && nv == 0u && nd == 0u);
+
+        // 5i. Out-of-order jump (`pos > valid_len`), `pos >= max_seq`, or NULL outputs MUST be rejected.
+        assert(!voice_qnn::compute_lm_kv_clear_range(46u, 45u, 90u, 256u, &cs, &cc, &nv, &nd));
+        assert(!voice_qnn::compute_lm_kv_clear_range(1u, 0u, 256u, 256u, &cs, &cc, &nv, &nd));
+        assert(!voice_qnn::compute_lm_kv_clear_range(256u, 256u, 256u, 256u, &cs, &cc, &nv, &nd));
+        assert(!voice_qnn::compute_lm_kv_clear_range(0u, 0u, 0u, 256u, nullptr, &cc, &nv, &nd));
+    }
+
+    // 6. Strict `cdir` scoping for CLI online source `.onnx` (`resolve_online_source_onnx`)
+    {
+        const std::string o_rdir = tmp + "/online_rdir";
+        const std::string o_cdir = tmp + "/online_cdir";
+        assert(::mkdir(o_rdir.c_str(), 0755) == 0);
+        assert(::mkdir(o_cdir.c_str(), 0755) == 0);
+
+        const std::string osg = "voxcpm2.locenc.b1";
+        write_file(o_rdir + "/" + osg + ".onnx", "STALE_RUNTIME_DIR_ONNX");
+
+        // 6a. Isolated `cdir != rdir` MUST ignore `rdir/<sg>.onnx` even when present!
+        std::string resolved = "sentinel";
+        assert(!voice_qnn::resolve_online_source_onnx(o_rdir, o_cdir, osg, &resolved));
+        assert(resolved.empty());
+
+        // 6b. When `cdir == rdir`, finds `<cdir>/<sg>.onnx` cleanly.
+        assert(voice_qnn::resolve_online_source_onnx(o_rdir, o_rdir, osg, &resolved));
+        assert(resolved == o_rdir + "/" + osg + ".onnx");
+
+        // 6c. When `cdir != rdir` and `cdir/<sg>.onnx` exists, resolves ONLY `cdir/<sg>.onnx`.
+        write_file(o_cdir + "/" + osg + ".onnx", "EXPLICIT_CDIR_ONNX");
+        assert(voice_qnn::resolve_online_source_onnx(o_rdir, o_cdir, osg, &resolved));
+        assert(resolved == o_cdir + "/" + osg + ".onnx");
+
+        // 6d. Empty `cdir`, unsafe `sg`, or NULL `out_path` MUST be rejected.
+        assert(!voice_qnn::resolve_online_source_onnx(o_rdir, "", osg, &resolved));
+        assert(!voice_qnn::resolve_online_source_onnx(o_rdir, o_cdir, "../escape", &resolved));
+        assert(!voice_qnn::resolve_online_source_onnx(o_rdir, o_cdir, osg, nullptr));
+    }
+
     // Cleanup temp files
     std::string rm_cmd = "rm -rf " + tmp;
     (void)std::system(rm_cmd.c_str());

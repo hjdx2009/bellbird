@@ -67,6 +67,10 @@ constexpr size_t kMuElems = 2 * kHiddenDim;            // 2048
 constexpr size_t kVelElems = 2 * kPatchElems;          // 512 (pos[256], neg[256])
 constexpr uint32_t kMaxBatch = 4u;
 
+static_assert(VOICE_PERF_BURST == 0u && VOICE_PERF_SUSTAINED == 1u &&
+                  VOICE_PERF_BALANCED == 2u && VOICE_PERF_ECO == 3u,
+              "VOICE_PERF_* enum values must match run_opts_by_perf indices 0..3");
+
 constexpr const char* kLocDiTInputNames[5] = {
     "x_in",
     "mu_in",
@@ -552,6 +556,12 @@ struct QnnPluginHandle {
 
     std::unique_ptr<Ort::Session> session;
     Ort::MemoryInfo mem_info{nullptr};
+    std::array<Ort::RunOptions, 4> run_opts_by_perf{
+        Ort::RunOptions{nullptr},
+        Ort::RunOptions{nullptr},
+        Ort::RunOptions{nullptr},
+        Ort::RunOptions{nullptr},
+    };
 
     // Pre-allocated LocDiT scratch buffers (zero heap allocation in voice_accel_run!)
     std::vector<float> x_buf;       // B * 256
@@ -569,6 +579,7 @@ struct QnnPluginHandle {
     uint32_t lm_layers = 0u;
     bool lm_has_rope = false;
     uint32_t lm_kv_valid_len = 0u;
+    uint32_t lm_kv_dirty_len = 0u;
     std::vector<float> lm_x_in_buf;    // 2048
     std::vector<float> lm_x_out_buf;   // 2048
     std::vector<float> lm_mask_buf;    // MAX_SEQ + 1 (257)
@@ -813,6 +824,12 @@ int32_t run_locdit(
             "voice_accel_run_v3(" + h->subgraph_id + "): non-finite input tensor element");
     }
 
+    if (params->perf_hint >= h->run_opts_by_perf.size()) {
+        return set_handle_error(
+            h, VOICE_ACCEL_ERR_INVALID,
+            "voice_accel_run_v3: invalid perf_hint=" + std::to_string(params->perf_hint));
+    }
+
     std::lock_guard<std::mutex> lock(h->run_mu);
 
     std::memcpy(h->x_buf.data(), t_x->data, copy_x * sizeof(float));
@@ -827,9 +844,7 @@ int32_t run_locdit(
     }
 
     try {
-        Ort::RunOptions run_opts;
-        const char* perf_mode = resolve_perf_mode(params->perf_hint);
-        run_opts.AddConfigEntry(kOrtRunOptionsConfigQnnPerfMode, perf_mode);
+        const Ort::RunOptions& run_opts = h->run_opts_by_perf[params->perf_hint];
 
         h->session->Run(
             run_opts,
@@ -894,6 +909,12 @@ int32_t run_locenc(
         return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "voice_accel_run_v3: non-finite LocEnc input");
     }
 
+    if (params->perf_hint >= h->run_opts_by_perf.size()) {
+        return set_handle_error(
+            h, VOICE_ACCEL_ERR_INVALID,
+            "voice_accel_run_v3: invalid perf_hint=" + std::to_string(params->perf_hint));
+    }
+
     std::lock_guard<std::mutex> lock(h->run_mu);
 
     std::memcpy(h->enc_in_buf.data(), t_patch->data, active_in * sizeof(float));
@@ -902,9 +923,7 @@ int32_t run_locenc(
     }
 
     try {
-        Ort::RunOptions run_opts;
-        const char* perf_mode = resolve_perf_mode(params->perf_hint);
-        run_opts.AddConfigEntry(kOrtRunOptionsConfigQnnPerfMode, perf_mode);
+        const Ort::RunOptions& run_opts = h->run_opts_by_perf[params->perf_hint];
 
         h->session->Run(
             run_opts,
@@ -1016,39 +1035,51 @@ int32_t run_lm_shard(
         }
     }
 
+    if (params->perf_hint >= h->run_opts_by_perf.size()) {
+        return set_handle_error(
+            h, VOICE_ACCEL_ERR_INVALID,
+            "voice_accel_run_v3: invalid perf_hint=" + std::to_string(params->perf_hint));
+    }
+
     std::lock_guard<std::mutex> lock(h->run_mu);
 
-    // Clear stale KV positions at or after `pos`.
-    // - `pos == 0`: full reset (guarantees zero cross-utterance leakage).
-    // - `0 < pos < lm_kv_valid_len`: in-place rewind to a verified prefix boundary (preserves KV[0..pos]!).
+    // Clear ONLY dirty stale KV positions at or after `pos`.
+    // - `pos == 0`: clear `[0..dirty)` (guarantees zero cross-utterance leakage).
+    // - `0 < pos < lm_kv_valid_len`: in-place rewind to verified prefix boundary, clearing `[pos..dirty)`.
     // - `pos > lm_kv_valid_len`: reject out-of-order jump so unpopulated KV slots are never attended.
-    if (pos == 0u) {
-        for (uint32_t li = 0; li < h->lm_layers; ++li) {
-            std::memset(h->lm_k_in_bufs[li].data(), 0, h->lm_k_in_bufs[li].size() * sizeof(float));
-            std::memset(h->lm_v_in_bufs[li].data(), 0, h->lm_v_in_bufs[li].size() * sizeof(float));
-        }
-        h->lm_kv_valid_len = 0u;
-    } else if (pos < h->lm_kv_valid_len) {
-        const size_t clear_bytes = (kLmMaxSeq - static_cast<size_t>(pos)) * kLmHeadDim * sizeof(float);
-        for (uint32_t li = 0; li < h->lm_layers; ++li) {
-            for (size_t head = 0; head < kLmKvHeads; ++head) {
-                const size_t off = (head * kLmMaxSeq + static_cast<size_t>(pos)) * kLmHeadDim;
-                std::memset(h->lm_k_in_bufs[li].data() + off, 0, clear_bytes);
-                std::memset(h->lm_v_in_bufs[li].data() + off, 0, clear_bytes);
-            }
-        }
-        h->lm_kv_valid_len = pos;
-    } else if (pos > h->lm_kv_valid_len) {
+    uint32_t clear_start = 0u;
+    uint32_t clear_count = 0u;
+    uint32_t new_valid = 0u;
+    uint32_t new_dirty = 0u;
+    if (!voice_qnn::compute_lm_kv_clear_range(
+            pos,
+            h->lm_kv_valid_len,
+            h->lm_kv_dirty_len,
+            static_cast<uint32_t>(kLmMaxSeq),
+            &clear_start,
+            &clear_count,
+            &new_valid,
+            &new_dirty)) {
         return set_handle_error(
             h, VOICE_ACCEL_ERR_INVALID,
             "voice_accel_run(" + h->subgraph_id + "): pos=" + std::to_string(pos) +
                 " exceeds valid KV prefix len=" + std::to_string(h->lm_kv_valid_len));
     }
+    if (clear_count > 0u) {
+        const size_t clear_bytes = static_cast<size_t>(clear_count) * kLmHeadDim * sizeof(float);
+        for (uint32_t li = 0; li < h->lm_layers; ++li) {
+            for (size_t head = 0; head < kLmKvHeads; ++head) {
+                const size_t off = (head * kLmMaxSeq + static_cast<size_t>(clear_start)) * kLmHeadDim;
+                std::memset(h->lm_k_in_bufs[li].data() + off, 0, clear_bytes);
+                std::memset(h->lm_v_in_bufs[li].data() + off, 0, clear_bytes);
+            }
+        }
+    }
+    h->lm_kv_valid_len = new_valid;
+    h->lm_kv_dirty_len = new_dirty;
 
     try {
-        Ort::RunOptions run_opts;
-        const char* perf_mode = resolve_perf_mode(params->perf_hint);
-        run_opts.AddConfigEntry(kOrtRunOptionsConfigQnnPerfMode, perf_mode);
+        const Ort::RunOptions& run_opts = h->run_opts_by_perf[params->perf_hint];
 
         if (seq_len >= 2u && h->lm_pf16_session != nullptr) {
             // Fast weight-shared m=16 causal chunked prefill path.
@@ -1168,13 +1199,16 @@ int32_t run_lm_shard(
         }
 
         h->lm_kv_valid_len = pos + seq_len;
+        h->lm_kv_dirty_len = std::max(h->lm_kv_dirty_len, h->lm_kv_valid_len);
         h->last_error[0] = '\0';
         return VOICE_ACCEL_OK;
     } catch (const std::exception& e) {
         h->lm_kv_valid_len = 0u;
+        h->lm_kv_dirty_len = static_cast<uint32_t>(kLmMaxSeq);
         return set_handle_error_cstr(h, VOICE_ACCEL_ERR_RUNTIME, e.what());
     } catch (...) {
         h->lm_kv_valid_len = 0u;
+        h->lm_kv_dirty_len = static_cast<uint32_t>(kLmMaxSeq);
         return set_handle_error_cstr(h, VOICE_ACCEL_ERR_RUNTIME, "voice_accel_run_v3: unknown LM exception");
     }
 }
@@ -1428,15 +1462,9 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
                 set_global_error("voice_accel_open_v3(" + sg + "): no manifest-verified precompiled context found (set VOICE_QNN_ALLOW_ONLINE_COMPILE=1 for explicit CLI source .onnx)");
                 return VOICE_ACCEL_ERR_IO;
             }
-            const std::string rt_onnx = join_path(rdir, sg + ".onnx");
-            const std::string cdir_onnx = cdir.empty() ? std::string() : join_path(cdir, sg + ".onnx");
             std::string src_onnx;
-            if (file_nonempty(rt_onnx)) {
-                src_onnx = rt_onnx;
-            } else if (!cdir_onnx.empty() && file_nonempty(cdir_onnx)) {
-                src_onnx = cdir_onnx;
-            } else {
-                set_global_error("voice_accel_open_v3(" + sg + "): no source ONNX or precompiled context found");
+            if (!voice_qnn::resolve_online_source_onnx(rdir, cdir, sg, &src_onnx)) {
+                set_global_error("voice_accel_open_v3(" + sg + "): no source ONNX in cache_dir or precompiled context found");
                 return VOICE_ACCEL_ERR_IO;
             }
             const std::string graph_id = voice_qnn::compute_graph_export_identity(
@@ -1541,6 +1569,16 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
             h->session = std::make_unique<Ort::Session>(get_ort_env(), load_path.c_str(), opts);
         }
         h->mem_info = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+        for (uint32_t perf = 0u; perf < h->run_opts_by_perf.size(); ++perf) {
+            Ort::RunOptions opts;
+            const char* perf_mode = resolve_perf_mode(perf);
+            if (perf_mode == nullptr) {
+                set_global_error_cstr("voice_accel_open_v3: internal perf_mode resolution failure");
+                return VOICE_ACCEL_ERR_RUNTIME;
+            }
+            opts.AddConfigEntry(kOrtRunOptionsConfigQnnPerfMode, perf_mode);
+            h->run_opts_by_perf[perf] = std::move(opts);
+        }
 
         const size_t B = static_cast<size_t>(h->static_batch);
         const int64_t expected_in0 = static_cast<int64_t>(B * kPatchElems);
