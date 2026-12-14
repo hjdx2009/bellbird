@@ -1,9 +1,8 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../l10n/app_strings.dart';
-import '../models/prosody_models.dart';
 import '../models/reading_setup.dart';
-import '../services/tts_platform_channel.dart';
 import '../theme/morandi_palettes.dart';
 import 'sheet_container.dart';
 
@@ -20,7 +19,6 @@ Future<ReadingSettingsAction?> showReadingSettings({
   required ReadingSetup setup,
   required Future<bool> Function() openBattery,
   required Future<bool> Function() openAutoStart,
-  VoicePlatformBridge? bridge,
   AppLanguageController? languageController,
   ValueChanged<AppLanguage>? onSelectLanguage,
 }) {
@@ -28,6 +26,7 @@ Future<ReadingSettingsAction?> showReadingSettings({
     context: context,
     backgroundColor: Colors.transparent,
     isScrollControlled: true,
+    useSafeArea: true,
     builder: (ctx) {
       Widget buildSheet(BuildContext sheetCtx) {
         final s = AppStrings.of(sheetCtx);
@@ -52,9 +51,23 @@ Future<ReadingSettingsAction?> showReadingSettings({
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              if (onSelectLanguage != null) ...[
+                _LanguageSwitcherBar(
+                  selected: activeLang,
+                  accent: accent,
+                  onSelect: onSelectLanguage,
+                ),
+                const SizedBox(height: 14),
+              ],
               Material(
                 color: accent.withValues(alpha: 0.10),
-                borderRadius: BorderRadius.circular(18),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(18),
+                  side: BorderSide(
+                    color: accent.withValues(alpha: 0.16),
+                    width: 0.8,
+                  ),
+                ),
                 child: InkWell(
                   borderRadius: BorderRadius.circular(18),
                   onTap: () =>
@@ -62,7 +75,7 @@ Future<ReadingSettingsAction?> showReadingSettings({
                   child: Padding(
                     padding: const EdgeInsets.symmetric(
                       horizontal: 16,
-                      vertical: 17,
+                      vertical: 16,
                     ),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -79,12 +92,15 @@ Future<ReadingSettingsAction?> showReadingSettings({
                                 ),
                               ),
                             ),
-                            if (setup.enabled == true)
+                            const SizedBox(width: 8),
+                            if (setup.enabled == true) ...[
                               Icon(
                                 Icons.check_rounded,
                                 size: 17,
                                 color: accent,
                               ),
+                              const SizedBox(width: 4),
+                            ],
                             Text(
                               switch (setup.enabled) {
                                 true => s.systemTtsEnabledShort,
@@ -122,28 +138,29 @@ Future<ReadingSettingsAction?> showReadingSettings({
                   ),
                 ),
               ),
+              const SizedBox(height: 4),
               Align(
                 alignment: Alignment.centerLeft,
                 child: TextButton.icon(
                   onPressed: () =>
                       Navigator.pop(sheetCtx, ReadingSettingsAction.guide),
-                  style: TextButton.styleFrom(foregroundColor: accent),
+                  style: TextButton.styleFrom(
+                    foregroundColor: accent,
+                    padding: const EdgeInsets.fromLTRB(4, 8, 10, 8),
+                    minimumSize: const Size(48, 38),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
                   icon: const Icon(Icons.help_outline_rounded, size: 16),
                   label: Text(s.viewSetupSteps),
                 ),
               ),
-              if (bridge != null) ...[
-                Divider(height: 20, color: sheetInk.withValues(alpha: 0.10)),
-                _ProsodySettingsCard(
-                  bridge: bridge,
-                  accent: accent,
-                  ink: palette.ink,
-                  inkSecondary: palette.inkSecondary,
-                ),
-              ],
-              Divider(height: 20, color: sheetInk.withValues(alpha: 0.10)),
+              Divider(
+                height: 24,
+                thickness: 0.8,
+                color: sheetInk.withValues(alpha: 0.09),
+              ),
               Padding(
-                padding: const EdgeInsets.only(top: 2, bottom: 10),
+                padding: const EdgeInsets.only(left: 2, bottom: 10),
                 child: Text(
                   s.lockScreenSectionTitle,
                   style: const TextStyle(color: sheetMuted, fontSize: 13),
@@ -157,7 +174,7 @@ Future<ReadingSettingsAction?> showReadingSettings({
                 onTap: () => openHelp(openBattery),
               ),
               if (setup.autoStart) ...[
-                const SizedBox(height: 9),
+                const SizedBox(height: 10),
                 _SettingsRow(
                   icon: Icons.power_settings_new_rounded,
                   title: s.autoStartTitle,
@@ -166,19 +183,16 @@ Future<ReadingSettingsAction?> showReadingSettings({
                   onTap: () => openHelp(openAutoStart),
                 ),
               ],
-              if (onSelectLanguage != null) ...[
-                Divider(height: 20, color: sheetInk.withValues(alpha: 0.10)),
-                _LanguageSwitcherCard(
-                  selected: activeLang,
-                  accent: accent,
-                  onSelect: onSelectLanguage,
-                ),
-              ],
-              const SizedBox(height: 16),
-              const Center(
+              const SizedBox(height: 18),
+              Center(
                 child: Text(
                   'Bellbird $kBellbirdDisplayVersion',
-                  style: TextStyle(color: sheetMuted, fontSize: 11.5),
+                  style: TextStyle(
+                    color: sheetMuted.withValues(alpha: 0.72),
+                    fontSize: 11.5,
+                    letterSpacing: 0.25,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
                 ),
               ),
             ],
@@ -208,6 +222,7 @@ Future<bool?> showReadingGuide({
     context: context,
     backgroundColor: Colors.transparent,
     isScrollControlled: true,
+    useSafeArea: true,
     builder: (ctx) {
       Widget buildGuide(BuildContext guideCtx) {
         final s = AppStrings.of(guideCtx);
@@ -320,8 +335,8 @@ Future<bool?> showReadingGuide({
   );
 }
 
-class _LanguageSwitcherCard extends StatelessWidget {
-  const _LanguageSwitcherCard({
+class _LanguageSwitcherBar extends StatelessWidget {
+  const _LanguageSwitcherBar({
     required this.selected,
     required this.accent,
     required this.onSelect,
@@ -339,66 +354,83 @@ class _LanguageSwitcherCard extends StatelessWidget {
       (AppLanguage.en, 'English', 'language_option_en'),
       (AppLanguage.zh, '简体中文', 'language_option_zh'),
     ];
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Padding(
-          padding: const EdgeInsets.only(top: 4, bottom: 10),
-          child: Row(
-            children: [
-              Icon(Icons.translate_rounded, size: 15, color: sheetMuted),
-              const SizedBox(width: 6),
-              Text(
-                s.languageSectionTitle,
-                style: const TextStyle(color: sheetMuted, fontSize: 13),
-              ),
-            ],
+    return Semantics(
+      label: s.languageSectionTitle,
+      container: true,
+      child: Container(
+        key: const Key('language_switcher'),
+        padding: const EdgeInsets.all(4),
+        decoration: BoxDecoration(
+          color: sheetInk.withValues(alpha: 0.055),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(
+            color: sheetInk.withValues(alpha: 0.08),
+            width: 0.8,
           ),
         ),
-        Container(
-          key: const Key('language_switcher'),
-          padding: const EdgeInsets.all(4),
-          decoration: BoxDecoration(
-            color: sheetCardBg,
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: sheetInk.withValues(alpha: 0.07)),
-          ),
-          child: Row(
-            children: [
-              for (final (lang, label, keyName) in options)
-                Expanded(
-                  child: Semantics(
-                    selected: selected == lang,
-                    button: true,
-                    child: Material(
-                      color: selected == lang
-                          ? accent.withValues(alpha: 0.18)
-                          : Colors.transparent,
+        child: Row(
+          children: [
+            Tooltip(
+              message: s.languageSectionTitle,
+              child: Padding(
+                padding: const EdgeInsets.only(left: 8, right: 7),
+                child: Icon(
+                  Icons.translate_rounded,
+                  size: 16,
+                  color: sheetMuted.withValues(alpha: 0.88),
+                ),
+              ),
+            ),
+            Container(
+              width: 0.8,
+              height: 16,
+              margin: const EdgeInsets.only(right: 4),
+              color: sheetInk.withValues(alpha: 0.12),
+            ),
+            for (final (lang, label, keyName) in options)
+              Expanded(
+                child: Semantics(
+                  selected: selected == lang,
+                  button: true,
+                  child: Material(
+                    color: selected == lang
+                        ? accent.withValues(alpha: 0.18)
+                        : Colors.transparent,
+                    shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(10),
-                      child: InkWell(
-                        key: Key(keyName),
-                        borderRadius: BorderRadius.circular(10),
-                        onTap: () => onSelect(lang),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 6,
-                            vertical: 9,
-                          ),
-                          child: Center(
-                            child: FittedBox(
-                              fit: BoxFit.scaleDown,
-                              child: Text(
-                                label,
-                                maxLines: 1,
-                                style: TextStyle(
-                                  color: selected == lang
-                                      ? accent
-                                      : sheetMuted,
-                                  fontSize: 13,
-                                  fontWeight: selected == lang
-                                      ? FontWeight.w600
-                                      : FontWeight.w400,
-                                ),
+                      side: selected == lang
+                          ? BorderSide(
+                              color: accent.withValues(alpha: 0.30),
+                              width: 0.8,
+                            )
+                          : BorderSide.none,
+                    ),
+                    child: InkWell(
+                      key: Key(keyName),
+                      borderRadius: BorderRadius.circular(10),
+                      onTap: () {
+                        if (selected != lang) {
+                          HapticFeedback.selectionClick();
+                        }
+                        onSelect(lang);
+                      },
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 8,
+                        ),
+                        child: Center(
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: Text(
+                              label,
+                              maxLines: 1,
+                              style: TextStyle(
+                                color: selected == lang ? accent : sheetMuted,
+                                fontSize: 13,
+                                fontWeight: selected == lang
+                                    ? FontWeight.w600
+                                    : FontWeight.w400,
                               ),
                             ),
                           ),
@@ -407,10 +439,10 @@ class _LanguageSwitcherCard extends StatelessWidget {
                     ),
                   ),
                 ),
-            ],
-          ),
+              ),
+          ],
         ),
-      ],
+      ),
     );
   }
 }
@@ -482,410 +514,6 @@ class _SettingsRow extends StatelessWidget {
                 size: 20,
                 color: sheetMuted.withValues(alpha: 0.75),
               ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _ProsodySettingsCard extends StatefulWidget {
-  const _ProsodySettingsCard({
-    required this.bridge,
-    required this.accent,
-    required this.ink,
-    required this.inkSecondary,
-  });
-
-  final VoicePlatformBridge bridge;
-  final Color accent;
-  final Color ink;
-  final Color inkSecondary;
-
-  @override
-  State<_ProsodySettingsCard> createState() => _ProsodySettingsCardState();
-}
-
-class _ProsodySettingsCardState extends State<_ProsodySettingsCard> {
-  ProsodyStatus _status = const ProsodyStatus();
-  bool _busy = false;
-  String? _message;
-  int _reqSeq = 0;
-
-  @override
-  void initState() {
-    super.initState();
-    _refresh();
-  }
-
-  Future<void> _refresh() async {
-    final seq = ++_reqSeq;
-    final st = await widget.bridge.getProsodyStatus();
-    if (!mounted || seq != _reqSeq) return;
-    setState(() {
-      _status = st;
-      if (st.lastError != null && st.lastError!.isNotEmpty) {
-        _message = st.lastError;
-      }
-    });
-  }
-
-  Future<void> _applyConfig({
-    required int mode,
-    required int intensity,
-    String? modelPath,
-  }) async {
-    final seq = ++_reqSeq;
-    setState(() {
-      _busy = true;
-      _message = null;
-    });
-    final st = await widget.bridge.setProsodyConfig(
-      mode: mode,
-      intensity: intensity,
-      modelPath: modelPath,
-    );
-    if (!mounted || seq != _reqSeq) return;
-    setState(() {
-      _busy = false;
-      _status = st;
-      _message = st.lastError;
-    });
-  }
-
-  Future<void> _importModel() async {
-    final seq = ++_reqSeq;
-    final s = AppStrings.of(context);
-    setState(() {
-      _busy = true;
-      _message = s.prosodyImportingMsg;
-    });
-    final res = await widget.bridge.importProsodyModel();
-    if (!mounted || seq != _reqSeq) return;
-    final currentStrings = AppStrings.of(context);
-    setState(() {
-      _busy = false;
-      if (res.status != null) {
-        _status = res.status!;
-      }
-      if (res.cancelled) {
-        _message = null;
-      } else if (!res.ok) {
-        _message = res.error ?? currentStrings.prosodyImportFailed;
-      } else {
-        _message = currentStrings.prosodyImportSuccess;
-      }
-    });
-  }
-
-  Future<void> _deleteModel(ProsodyModelItem item) async {
-    final seq = ++_reqSeq;
-    setState(() {
-      _busy = true;
-      _message = null;
-    });
-    final res = await widget.bridge.deleteProsodyModel(item.path);
-    if (!mounted || seq != _reqSeq) return;
-    final s = AppStrings.of(context);
-    setState(() {
-      _busy = false;
-      if (res.status != null) {
-        _status = res.status!;
-      }
-      if (!res.ok) {
-        _message = res.error ?? s.prosodyDeleteFailed;
-      }
-    });
-  }
-
-  String _stateBadge(AppStrings s) {
-    if (_busy) return s.prosodyBusy;
-    if (_status.state == 'error') return s.prosodyError;
-    if (_status.state == 'unloading') return s.prosodyUnloading;
-    if (!_status.isEnabled) return s.prosodyOff;
-    if (_status.mode == 1) return s.prosodyRulesReady;
-    return switch (_status.state) {
-      'ready' => s.prosodyAiReady,
-      'loading' => s.prosodyLoading,
-      _ => _status.models.isEmpty ? s.prosodyImportNeeded : s.prosodyPending,
-    };
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final s = AppStrings.of(context);
-    final enabled = _status.isEnabled;
-    final accent = widget.accent;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-      decoration: BoxDecoration(
-        color: sheetInk.withValues(alpha: 0.04),
-        borderRadius: BorderRadius.circular(16),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
-            children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 2,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
-                        Text(
-                          s.prosodyTitle,
-                          style: const TextStyle(
-                            color: sheetInk,
-                            fontSize: 15,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        Text(
-                          _stateBadge(s),
-                          style: TextStyle(
-                            color: accent,
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w500,
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      s.prosodySubtitle,
-                      style: const TextStyle(color: sheetMuted, fontSize: 12),
-                    ),
-                  ],
-                ),
-              ),
-              Switch(
-                value: enabled,
-                activeTrackColor: accent.withValues(alpha: 0.45),
-                activeThumbColor: accent,
-                onChanged: _busy
-                    ? null
-                    : (on) {
-                        final targetMode = on
-                            ? (_status.models.isNotEmpty ? 2 : 1)
-                            : 0;
-                        _applyConfig(
-                          mode: targetMode,
-                          intensity: _status.intensity,
-                          modelPath: _status.selectedModelPath,
-                        );
-                      },
-              ),
-            ],
-          ),
-          if (enabled) ...[
-            const SizedBox(height: 10),
-            Wrap(
-              spacing: 6,
-              runSpacing: 6,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                _modeChip(s.prosodyModeAi, 2, accent),
-                _modeChip(s.prosodyModeRules, 1, accent),
-                for (final (idx, label) in [
-                  (0, s.prosodyIntensitySubtle),
-                  (1, s.prosodyIntensityStandard),
-                  (2, s.prosodyIntensityDramatic),
-                ])
-                  _intensityChip(label, idx, accent),
-              ],
-            ),
-            if (_status.mode == 2) ...[
-              const SizedBox(height: 10),
-              if (_status.models.isEmpty)
-                Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 6),
-                  child: Text(
-                    s.prosodyNoModelHint,
-                    style: const TextStyle(color: sheetMuted, fontSize: 12),
-                  ),
-                )
-              else
-                for (final item in _status.models)
-                  _buildModelRow(item, accent, s),
-              const SizedBox(height: 4),
-              Align(
-                alignment: Alignment.centerLeft,
-                child: TextButton.icon(
-                  onPressed: _busy ? null : _importModel,
-                  style: TextButton.styleFrom(
-                    foregroundColor: accent,
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 4,
-                    ),
-                  ),
-                  icon: const Icon(Icons.file_upload_outlined, size: 17),
-                  label: Text(
-                    s.prosodyImportButton,
-                    style: const TextStyle(fontSize: 12.5),
-                  ),
-                ),
-              ),
-            ],
-          ],
-          if (_message != null && _message!.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.only(top: 6),
-              child: Text(
-                _message!,
-                style: TextStyle(
-                  color: _status.lastError != null
-                      ? const Color(0xFFB44C43)
-                      : sheetMuted,
-                  fontSize: 11.5,
-                ),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-
-  Widget _modeChip(String label, int mode, Color accent) {
-    final selected = _status.mode == mode;
-    return InkWell(
-      borderRadius: BorderRadius.circular(10),
-      onTap: _busy || selected
-          ? null
-          : () => _applyConfig(
-                mode: mode,
-                intensity: _status.intensity,
-                modelPath: _status.selectedModelPath,
-              ),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
-        decoration: BoxDecoration(
-          color: selected
-              ? accent.withValues(alpha: 0.16)
-              : sheetInk.withValues(alpha: 0.05),
-          borderRadius: BorderRadius.circular(10),
-        ),
-        child: Text(
-          label,
-          style: TextStyle(
-            color: selected ? accent : sheetMuted,
-            fontSize: 12,
-            fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _intensityChip(String label, int intensity, Color accent) {
-    final selected = _status.intensity == intensity;
-    return InkWell(
-      borderRadius: BorderRadius.circular(8),
-      onTap: _busy || selected
-          ? null
-          : () => _applyConfig(
-                mode: _status.mode,
-                intensity: intensity,
-                modelPath: _status.selectedModelPath,
-              ),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
-        decoration: BoxDecoration(
-          color: selected
-              ? accent.withValues(alpha: 0.16)
-              : Colors.transparent,
-          borderRadius: BorderRadius.circular(8),
-        ),
-        child: Text(
-          label,
-          style: TextStyle(
-            color: selected ? accent : sheetMuted,
-            fontSize: 11.5,
-            fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildModelRow(ProsodyModelItem item, Color accent, AppStrings s) {
-    final isSelected = _status.selectedModelPath == item.path;
-    final isLoadedReady = _status.activePath == item.path && _status.state == 'ready';
-    // Allow tapping even the selected row when it is NOT ready (e.g. failed load -> retry).
-    final disableTap = _busy || isLoadedReady;
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 3),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(10),
-        onTap: disableTap
-            ? null
-            : () => _applyConfig(
-                  mode: 2,
-                  intensity: _status.intensity,
-                  modelPath: item.path,
-                ),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-          decoration: BoxDecoration(
-            color: (isSelected || isLoadedReady)
-                ? accent.withValues(alpha: 0.10)
-                : sheetInk.withValues(alpha: 0.03),
-            borderRadius: BorderRadius.circular(10),
-          ),
-          child: Row(
-            children: [
-              Icon(
-                isLoadedReady
-                    ? Icons.radio_button_checked_rounded
-                    : isSelected
-                        ? Icons.error_outline_rounded
-                        : Icons.radio_button_unchecked_rounded,
-                size: 17,
-                color: isLoadedReady
-                    ? accent
-                    : isSelected
-                        ? const Color(0xFFB44C43)
-                        : sheetMuted,
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      s.prosodyModelDisplayName(item.displayName),
-                      style: const TextStyle(
-                        color: sheetInk,
-                        fontSize: 13,
-                        fontWeight: FontWeight.w500,
-                      ),
-                    ),
-                    Text(
-                      s.prosodyModelMeta(
-                        item.quant,
-                        item.sizeLabel,
-                        item.labelCount,
-                      ),
-                      style: const TextStyle(color: sheetMuted, fontSize: 11),
-                    ),
-                  ],
-                ),
-              ),
-              if (item.removable)
-                IconButton(
-                  icon: Icon(
-                    Icons.delete_outline_rounded,
-                    size: 18,
-                    color: sheetMuted.withValues(alpha: 0.8),
-                  ),
-                  visualDensity: VisualDensity.compact,
-                  onPressed: _busy ? null : () => _deleteModel(item),
-                ),
             ],
           ),
         ),

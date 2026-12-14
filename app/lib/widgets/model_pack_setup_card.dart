@@ -370,12 +370,12 @@ class _SpecField extends StatelessWidget {
           key: valueKey,
           style: TextStyle(
             color: accentValue ? palette.accent : palette.ink,
-            fontSize: technical ? 12.5 : 13.5,
+            fontSize: technical ? 12.5 : 13.0,
             fontWeight: FontWeight.w600,
             fontFeatures: technical
                 ? const [FontFeature.tabularFigures()]
                 : null,
-            letterSpacing: technical ? 0.1 : null,
+            letterSpacing: technical ? 0.1 : -0.1,
             height: 1.3,
           ),
         ),

@@ -5,11 +5,11 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:qwen_voice/l10n/app_strings.dart';
 import 'package:qwen_voice/main.dart';
-import 'package:qwen_voice/models/prosody_models.dart';
 import 'package:qwen_voice/models/reading_setup.dart';
 import 'package:qwen_voice/models/voice_models.dart';
 import 'package:qwen_voice/services/role_api.dart';
 import 'package:qwen_voice/services/tts_platform_channel.dart';
+import 'package:qwen_voice/widgets/reading_settings_sheet.dart';
 
 import 'fake_roles.dart';
 import 'fake_voice_platform_bridge.dart';
@@ -173,25 +173,40 @@ void main() {
     expect(find.text('Natural'), findsOneWidget);
     expect(find.text('Set as system TTS'), findsOneWidget);
 
-    // Open Voice Settings and switch from System (English) -> 简体中文.
+    // Open Voice Settings: compact language switcher sits immediately at the top,
+    // Expressive Prosody is hidden, and troubleshooting stays at the bottom.
     await tester.tap(find.byKey(const Key('system_settings_btn')));
     await tester.pumpAndSettle();
     expect(find.text('Voice Settings'), findsOneWidget);
-    expect(find.text('Language'), findsOneWidget);
+    expect(find.byKey(const Key('language_switcher')), findsOneWidget);
+    expect(find.byIcon(Icons.translate_rounded), findsOneWidget);
     expect(find.text('System'), findsOneWidget);
     expect(find.text('English'), findsOneWidget);
     expect(find.text('简体中文'), findsOneWidget);
+    expect(find.text('Expressive Prosody'), findsNothing);
+    expect(find.text('智能情感朗读'), findsNothing);
+    expect(
+      tester.getTopLeft(find.byKey(const Key('language_switcher'))).dy,
+      lessThan(tester.getTopLeft(find.text('System TTS Engine')).dy),
+    );
+    expect(
+      tester.getTopLeft(find.text('System TTS Engine')).dy,
+      lessThan(tester.getTopLeft(find.text('Battery settings')).dy),
+    );
 
     final zhOption = find.byKey(const Key('language_option_zh'));
-    await tester.ensureVisible(zhOption);
     await tester.tap(zhOption);
     await tester.pumpAndSettle();
 
     // Settings sheet updates immediately in place and persists 'zh'.
     expect(bridge.appLanguage, 'zh');
     expect(find.text('语音设置'), findsOneWidget);
-    expect(find.text('界面语言'), findsOneWidget);
     expect(find.text('跟随系统'), findsOneWidget);
+    expect(find.text('智能情感朗读'), findsNothing);
+    expect(
+      tester.getTopLeft(find.byKey(const Key('language_switcher'))).dy,
+      lessThan(tester.getTopLeft(find.text('手机朗读引擎')).dy),
+    );
 
     // Dismiss settings and verify Home updated to Chinese including default passage.
     await tester.tapAt(const Offset(10, 20));
@@ -291,24 +306,6 @@ void main() {
         systemDefaultTts: false,
         autoPlay: false,
         engineStatus: const EngineStatus(ready: true, htpActive: true),
-      )..prosodyStatus = const ProsodyStatus(
-        mode: 2,
-        intensity: 1,
-        selectedModelPath: '/models/prosody.qtts',
-        activePath: '/models/prosody.qtts',
-        state: 'ready',
-        models: [
-          ProsodyModelItem(
-            path: '/models/prosody.qtts',
-            modelId: 'director_v1',
-            displayName: 'Qwen3 Director 0.6B',
-            backbone: 'qwen3',
-            quant: 'q8_0',
-            fileSizeBytes: 482344960,
-            labelCount: 6,
-            removable: true,
-          ),
-        ],
       );
 
       await tester.pumpWidget(
@@ -368,13 +365,29 @@ void main() {
       Navigator.of(tester.element(find.text("Couldn't open settings"))).pop();
       await tester.pumpAndSettle();
 
-      // 3. Voice Settings Sheet (with expanded Prosody, Battery, AutoStart, Language switcher).
+      // 3. Voice Settings Sheet (top compact Language switcher, TTS engine, Battery, AutoStart; no Prosody).
       await tester.tap(find.byKey(const Key('system_settings_btn')));
       await tester.pumpAndSettle();
       expect(find.text('Voice Settings'), findsOneWidget);
-      expect(find.text('Expressive Prosody'), findsOneWidget);
-      expect(find.text('AI director ready'), findsOneWidget);
-      expect(find.text('Language'), findsOneWidget);
+      expect(find.byKey(const Key('language_switcher')), findsOneWidget);
+      expect(find.text('Expressive Prosody'), findsNothing);
+      expect(find.text('Bellbird $kBellbirdDisplayVersion'), findsOneWidget);
+      expect(
+        tester.getTopLeft(find.byKey(const Key('language_switcher'))).dy,
+        lessThan(tester.getTopLeft(find.text('System TTS Engine')).dy),
+      );
+      expect(tester.takeException(), isNull);
+
+      // Switch to Chinese inside narrow 320dp @ 1.35x sheet and verify zero overflow too.
+      await tester.tap(find.byKey(const Key('language_option_zh')));
+      await tester.pumpAndSettle();
+      expect(find.text('语音设置'), findsOneWidget);
+      expect(find.text('智能情感朗读'), findsNothing);
+      expect(tester.takeException(), isNull);
+
+      await tester.tap(find.byKey(const Key('language_option_system')));
+      await tester.pumpAndSettle();
+      expect(find.text('Voice Settings'), findsOneWidget);
       expect(tester.takeException(), isNull);
       Navigator.of(tester.element(find.text('Voice Settings'))).pop();
       await tester.pumpAndSettle();

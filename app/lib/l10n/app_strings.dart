@@ -214,7 +214,7 @@ class AppStrings {
   String get modelGuideRecommendedDetectLabel =>
       isZh ? '建议先检测' : 'Recommended Tool';
   String get modelGuideStep1Supported => isZh
-      ? '前往下载引导页，下载并安装上方对应模型包'
+      ? '前往下载引导页，下载并安装对应模型包'
       : 'Open the download guide and install the matching pack above';
   String get modelGuideStep2Supported => isZh
       ? '装完无桌面图标，回到这里点击「重新检测」即可自动识别'
@@ -325,50 +325,6 @@ class AppStrings {
       isZh ? '在朗读设置中选择系统语音' : 'Choose system TTS in its read-aloud settings';
   String get guideActionManual => isZh ? '打开系统设置首页' : 'Open System Settings';
   String get guideActionDefault => isZh ? '前往系统设置' : 'Open TTS Settings';
-
-  // --- Prosody Settings Card ---
-  String get prosodyTitle => isZh ? '智能情感朗读' : 'Expressive Prosody';
-  String get prosodySubtitle => isZh
-      ? '逐句自动识别小说语气与停顿，关闭即释放全部内存'
-      : 'Auto-detect tone & pauses per sentence; frees all RAM when off';
-  String get prosodyBusy => isZh ? '处理中…' : 'Working…';
-  String get prosodyError => isZh ? '加载异常' : 'Load error';
-  String get prosodyUnloading => isZh ? '正在释放内存…' : 'Releasing memory…';
-  String get prosodyOff => isZh ? '已关闭（零占用）' : 'Off (0 RAM)';
-  String get prosodyRulesReady => isZh ? '轻量规则就绪' : 'Light rules ready';
-  String get prosodyAiReady => isZh ? 'AI 导演就绪' : 'AI director ready';
-  String get prosodyLoading => isZh ? '正在加载…' : 'Loading…';
-  String get prosodyImportNeeded => isZh ? '请导入导演模型' : 'Import director model';
-  String get prosodyPending => isZh ? '待加载' : 'Not loaded';
-  String get prosodyModeAi => isZh ? 'AI 模型' : 'AI Model';
-  String get prosodyModeRules => isZh ? '轻量规则 (0MB)' : 'Light Rules (0 MB)';
-  String get prosodyIntensitySubtle => isZh ? '克制' : 'Subtle';
-  String get prosodyIntensityStandard => isZh ? '标准' : 'Standard';
-  String get prosodyIntensityDramatic => isZh ? '戏剧' : 'Dramatic';
-  String get prosodyNoModelHint => isZh
-      ? '尚未安装导演模型（.qtts），可点击下方导入本地模型，或切换至「轻量规则」。'
-      : 'No director model (.qtts) installed. Import one below or switch to Light Rules.';
-  String get prosodyImportButton =>
-      isZh ? '导入 / 替换导演模型 (.qtts)' : 'Import / Replace Model (.qtts)';
-  String get prosodyImportingMsg =>
-      isZh ? '正在校验并导入模型…' : 'Verifying and importing model…';
-  String get prosodyImportFailed => isZh ? '导入失败' : 'Import failed';
-  String get prosodyImportSuccess =>
-      isZh ? '模型已导入并通过校验' : 'Model imported and verified';
-  String get prosodyDeleteFailed => isZh ? '删除失败' : 'Delete failed';
-  String get unknownModelName => isZh ? '未知模型' : 'Unknown Model';
-
-  String prosodyModelMeta(String quant, String sizeLabel, int labelCount) => isZh
-      ? '${quant.toUpperCase()} · $sizeLabel · $labelCount 类语气'
-      : '${quant.toUpperCase()} · $sizeLabel · $labelCount tones';
-
-  String prosodyModelDisplayName(String raw) {
-    final trimmed = raw.trim();
-    if (trimmed.isEmpty || (!isZh && trimmed == '未知模型')) {
-      return unknownModelName;
-    }
-    return trimmed;
-  }
 
   // --- Excerpt Editor Sheet ---
   String get excerptSheetTitle => isZh ? '试听文本' : 'Audition Text';

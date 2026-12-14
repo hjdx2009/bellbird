@@ -632,5 +632,55 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('model_pack_setup_card')), findsOneWidget);
     await _saveRepaintBoundary(tester, boundary, '05_model_pack_guide_zh.png');
+
+    // Narrow 320dp @ 1.35x text scale Voice Settings audit (EN & ZH).
+    tester.view.physicalSize = const Size(640, 1280); // 320x640 dp @ 2.0x
+    tester.view.devicePixelRatio = 2.0;
+    tester.platformDispatcher.localesTestValue = const [Locale('en', 'US')];
+    tester.platformDispatcher.localeTestValue = const Locale('en', 'US');
+    final narrowBridge = FakeVoicePlatformBridge(
+      systemDefaultTts: true,
+      engineStatus: const EngineStatus(ready: true, htpActive: true),
+    );
+    await tester.pumpWidget(
+      RepaintBoundary(
+        key: boundary,
+        child: MaterialApp(
+          key: const ValueKey('narrow_settings_app'),
+          debugShowCheckedModeBanner: false,
+          theme: ThemeData(
+            useMaterial3: true,
+            brightness: Brightness.dark,
+            fontFamily: 'NotoSansCJK',
+          ),
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context).copyWith(
+              padding: const EdgeInsets.only(top: 40, bottom: 24),
+              viewPadding: const EdgeInsets.only(top: 40, bottom: 24),
+              textScaler: const TextScaler.linear(1.35),
+            ),
+            child: child!,
+          ),
+          home: BraunVoiceHome(
+            key: const ValueKey('narrow_settings_home'),
+            bridge: narrowBridge,
+            roleApi: FakeRoles()..active = 'natural',
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('system_settings_btn')));
+    await tester.pumpAndSettle();
+    expect(find.text('Expressive Prosody'), findsNothing);
+    expect(find.byKey(const Key('language_switcher')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await _saveRepaintBoundary(tester, boundary, 'en/06_settings_narrow_320dp.png');
+
+    await tester.tap(find.byKey(const Key('language_option_zh')));
+    await tester.pumpAndSettle();
+    expect(find.text('智能情感朗读'), findsNothing);
+    expect(tester.takeException(), isNull);
+    await _saveRepaintBoundary(tester, boundary, '06_settings_narrow_320dp_zh.png');
   });
 }
