@@ -1026,11 +1026,21 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
         if getattr(args, "release_naming", None) is not None
         else bool(prof.get("release_naming", False))
     )
-    raw_release_slug = (
-        getattr(args, "release_slug", None)
-        or str(prof.get("release_slug", "")).strip()
-        or profile_id
-    )
+    raw_vendor_slug = str(prof.get("release_vendor_slug", "")).strip()
+    if not raw_vendor_slug and is_universal_core:
+        raw_vendor_slug = "qcom"
+    is_vendor_core = bool(raw_vendor_slug)
+
+    cli_release_slug = getattr(args, "release_slug", None)
+    if mode == "core" and is_vendor_core:
+        raw_release_slug = cli_release_slug or raw_vendor_slug
+    else:
+        raw_release_slug = (
+            cli_release_slug
+            or str(prof.get("release_chip_slug", "")).strip()
+            or str(prof.get("release_slug", "")).strip()
+            or profile_id
+        )
     release_slug = sanitize_release_slug(raw_release_slug)
     if bundle_prosody and "director" not in release_slug.split("-"):
         release_slug = f"{release_slug}-director"
@@ -1040,8 +1050,8 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
         build_name = f"{ver_clean}-{core_suffix}"
         if release_naming:
             ver_rel = sanitize_release_version(version_tag)
-            if is_universal_core:
-                artifact_name = f"bellbird-{ver_rel}-arm64.apk"
+            if is_vendor_core:
+                artifact_name = f"bellbird-{ver_rel}-{release_slug}-arm64.apk"
             else:
                 artifact_name = f"bellbird-core-{ver_rel}-{release_slug}-arm64.apk"
         else:
@@ -1053,7 +1063,7 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
         build_name = f"{ver_clean}-{pack_suffix}"
         if release_naming:
             ver_rel = sanitize_release_version(version_tag)
-            artifact_name = f"bellbird-model-{ver_rel}-{release_slug}-arm64.apk"
+            artifact_name = f"bellbird-model-{ver_rel}-{release_slug}.apk"
         else:
             artifact_name = f"Bellbird-ModelPack-{profile_id}-{version_tag}.apk"
         package_name = sanitize_model_pack_package_name(profile_id)
@@ -2942,14 +2952,14 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--mode",
         choices=list(BUILD_MODES),
         default=None,
-        help="Packaging mode: all-in-one (default for chip profiles), core (default for universal core), or model-pack (zero-code companion data APK).",
+        help="Packaging mode: all-in-one (default for chip profiles), core (default for voxcpm2-core-qcom), or model-pack (zero-code companion data APK).",
     )
     p.add_argument(
         "--release-naming",
         dest="release_naming",
         action="store_true",
         default=None,
-        help="Use standardized lowercase hyphenated release artifact naming (bellbird-<ver>-arm64.apk / bellbird-model-<ver>-<slug>-arm64.apk).",
+        help="Use standardized lowercase hyphenated release artifact naming (bellbird-<ver>-qcom-arm64.apk / bellbird-model-<ver>-<chip>-<arch>.apk).",
     )
     p.add_argument(
         "--no-release-naming",
@@ -2960,7 +2970,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument(
         "--release-slug",
         default=None,
-        help="Override lowercase hyphenated slug used with --release-naming (e.g. sd8elite, v79).",
+        help="Override lowercase hyphenated vendor/chip slug used with --release-naming (e.g. qcom, cpu, mtk, sd8elite-v79, sd8gen2-v73).",
     )
     p.add_argument("--config", "-c", default=None, help="Explicit path to a profile TOML file.")
     p.add_argument("--local-config", default=None, help="Override path to local TOML (default: build/local.toml).")

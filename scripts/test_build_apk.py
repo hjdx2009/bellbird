@@ -905,15 +905,15 @@ def test_all_five_real_profiles_resolve_from_templates_and_soc_registry():
     assert "_voxcpm2_qnn_full" not in ids
     assert set(ids) == {
         "shell",
-        "voxcpm2-core-universal",
+        "voxcpm2-core-qcom",
         "voxcpm2-npu-v69",
         "voxcpm2-npu-v75",
         "voxcpm2-npu-v79",
         "voxcpm2-npu-v81",
     }
     by_id = {p["id"]: p for p in profs}
-    assert by_id["voxcpm2-core-universal"]["target_tag"] == "qnn:universal"
-    assert by_id["voxcpm2-core-universal"]["default_mode"] == "core"
+    assert by_id["voxcpm2-core-qcom"]["target_tag"] == "qnn:universal"
+    assert by_id["voxcpm2-core-qcom"]["default_mode"] == "core"
     assert by_id["voxcpm2-npu-v69"]["target_tag"] == "qnn:v69"
     assert by_id["voxcpm2-npu-v75"]["target_tag"] == "qnn:v75"
     assert by_id["voxcpm2-npu-v79"]["target_tag"] == "qnn:v79"
@@ -1370,12 +1370,12 @@ backend = "none"
         MOD.resolve_plan(MOD.parse_args(["--config", "ext_child.toml", "--no-local-config"]))
 
 
-def test_universal_core_profile_multi_arch_discovery_staging_and_doctor(tmp_path: Path):
-    # 1. Built-in voxcpm2-core-universal profile resolves cleanly in default core mode
+def test_qcom_core_profile_multi_arch_discovery_staging_and_doctor(tmp_path: Path):
+    # 1. Built-in voxcpm2-core-qcom profile resolves cleanly in default core mode
     plan = MOD.resolve_plan(
-        MOD.parse_args(["--profile", "voxcpm2-core-universal", "--no-local-config"])
+        MOD.parse_args(["--profile", "voxcpm2-core-qcom", "--no-local-config"])
     )
-    assert plan.profile_id == "voxcpm2-core-universal"
+    assert plan.profile_id == "voxcpm2-core-qcom"
     assert plan.mode == "core"
     assert plan.is_universal_core is True
     assert plan.package_name == "io.bellbird.tts"
@@ -1383,7 +1383,8 @@ def test_universal_core_profile_multi_arch_discovery_staging_and_doctor(tmp_path
     assert plan.hexagon_arch == "universal"
     assert plan.target_tag == "qnn:universal"
     assert plan.release_naming is True
-    assert plan.artifact_name == "bellbird-v0.2.0-arm64.apk"
+    assert plan.release_slug == "qcom"
+    assert plan.artifact_name == "bellbird-v0.2.0-qcom-arm64.apk"
     assert plan.required_runtime_libs == [
         "libonnxruntime.so",
         "libQnnHtp.so",
@@ -1405,12 +1406,12 @@ def test_universal_core_profile_multi_arch_discovery_staging_and_doctor(tmp_path
     assert plan.require_release_keystore is True
     assert set(MOD.DEFAULT_FORBID_PERMISSIONS) <= set(plan.forbid_permissions)
 
-    # Reject non-core modes on Universal Core profile
+    # Reject non-core modes on Qualcomm multi-arch Core profile
     for bad_mode in ("all-in-one", "model-pack"):
         with pytest.raises(ValueError, match="only supports --mode core"):
             MOD.resolve_plan(
                 MOD.parse_args(
-                    ["--profile", "voxcpm2-core-universal", "--mode", bad_mode, "--no-local-config"]
+                    ["--profile", "voxcpm2-core-qcom", "--mode", bad_mode, "--no-local-config"]
                 )
             )
 
@@ -1457,7 +1458,7 @@ def test_universal_core_profile_multi_arch_discovery_staging_and_doctor(tmp_path
         MOD.parse_args(
             [
                 "--profile",
-                "voxcpm2-core-universal",
+                "voxcpm2-core-qcom",
                 "--no-local-config",
                 "--runtime-libs-dir",
                 str(rt_partial),
@@ -1495,7 +1496,7 @@ def test_universal_core_profile_multi_arch_discovery_staging_and_doctor(tmp_path
         MOD.parse_args(
             [
                 "--profile",
-                "voxcpm2-core-universal",
+                "voxcpm2-core-qcom",
                 "--no-local-config",
                 "--runtime-libs-dir",
                 str(rt_common_only),
@@ -1523,7 +1524,7 @@ def test_universal_core_profile_multi_arch_discovery_staging_and_doctor(tmp_path
         MOD.parse_args(
             [
                 "--profile",
-                "voxcpm2-core-universal",
+                "voxcpm2-core-qcom",
                 "--no-local-config",
                 "--runtime-libs-dir",
                 str(rt_half),
@@ -1557,7 +1558,7 @@ def test_universal_core_profile_multi_arch_discovery_staging_and_doctor(tmp_path
         MOD.parse_args(
             [
                 "--profile",
-                "voxcpm2-core-universal",
+                "voxcpm2-core-qcom",
                 "--no-local-config",
                 "--runtime-libs-dir",
                 str(rt_sym),
@@ -1604,6 +1605,7 @@ schema_version = 1
 [profile]
 id = "auto-uni"
 default_mode = "core"
+release_naming = true
 [accel]
 backend = "qnn"
 hexagon_arch = "universal"
@@ -1611,10 +1613,13 @@ hexagon_arch = "universal"
         + "\n",
         encoding="utf-8",
     )
-    plan_auto = MOD.resolve_plan(MOD.parse_args(["--config", str(auto_uni), "--no-local-config"]))
+    plan_auto = MOD.resolve_plan(
+        MOD.parse_args(["--config", str(auto_uni), "--version", "v0.2.0", "--no-local-config"])
+    )
     assert plan_auto.required_runtime_libs == list(MOD.COMMON_QNN_RUNTIME_LIBS)
     assert len(plan_auto.optional_arch_runtime_libs) >= 10
     assert "libQnnHtpV79Stub.so" in plan_auto.optional_arch_runtime_libs
+    assert plan_auto.artifact_name == "bellbird-v0.2.0-qcom-arm64.apk"
 
     bad_unreg = tmp_path / "bad_unreg_uni.toml"
     bad_unreg.write_text(
@@ -1688,21 +1693,28 @@ optional_arch_runtime_libs = ["libQnnHtpV75Stub.so", "libQnnHtpV75Skel.so"]
         MOD.resolve_plan(MOD.parse_args(["--config", str(bad_single_opt), "--no-local-config"]))
 
 
-def test_release_naming_and_universal_core_zip_audit(tmp_path: Path):
-    # 1. Universal Core default lowercase hyphenated naming & legacy opt-out
-    p_uni = MOD.resolve_plan(
+def test_release_naming_and_qcom_core_zip_audit(tmp_path: Path):
+    # 1. Vendor Core naming: qcom (default on voxcpm2-core-qcom), cpu (shell --mode core), mtk (override), legacy opt-out
+    p_qcom = MOD.resolve_plan(
         MOD.parse_args(
-            ["--profile", "voxcpm2-core-universal", "--version", "v0.2.0-beta.1", "--no-local-config"]
+            ["--profile", "voxcpm2-core-qcom", "--version", "v0.2.0", "--no-local-config"]
         )
     )
-    assert p_uni.artifact_name == "bellbird-v0.2.0-beta.1-arm64.apk"
-    assert p_uni.release_naming is True
+    assert p_qcom.artifact_name == "bellbird-v0.2.0-qcom-arm64.apk"
+    assert p_qcom.release_naming is True
 
-    p_uni_legacy = MOD.resolve_plan(
+    p_qcom_beta = MOD.resolve_plan(
+        MOD.parse_args(
+            ["--profile", "voxcpm2-core-qcom", "--version", "v0.2.0-beta.1", "--no-local-config"]
+        )
+    )
+    assert p_qcom_beta.artifact_name == "bellbird-v0.2.0-beta.1-qcom-arm64.apk"
+
+    p_qcom_legacy = MOD.resolve_plan(
         MOD.parse_args(
             [
                 "--profile",
-                "voxcpm2-core-universal",
+                "voxcpm2-core-qcom",
                 "--version",
                 "v0.2.0",
                 "--no-release-naming",
@@ -1710,17 +1722,16 @@ def test_release_naming_and_universal_core_zip_audit(tmp_path: Path):
             ]
         )
     )
-    assert p_uni_legacy.artifact_name == "Bellbird-Core-voxcpm2-core-universal-v0.2.0.apk"
-    assert p_uni_legacy.release_naming is False
+    assert p_qcom_legacy.artifact_name == "Bellbird-Core-voxcpm2-core-qcom-v0.2.0.apk"
+    assert p_qcom_legacy.release_naming is False
 
-    # 2. ModelPack release naming (default slug from profile_id, custom --release-slug, and --bundle-prosody)
-    p_pack_rel = MOD.resolve_plan(
+    p_cpu = MOD.resolve_plan(
         MOD.parse_args(
             [
                 "--profile",
-                "voxcpm2-npu-v79",
+                "shell",
                 "--mode",
-                "model-pack",
+                "core",
                 "--release-naming",
                 "--version",
                 "v0.2.0",
@@ -1728,7 +1739,49 @@ def test_release_naming_and_universal_core_zip_audit(tmp_path: Path):
             ]
         )
     )
-    assert p_pack_rel.artifact_name == "bellbird-model-v0.2.0-voxcpm2-npu-v79-arm64.apk"
+    assert p_cpu.artifact_name == "bellbird-v0.2.0-cpu-arm64.apk"
+
+    p_mtk = MOD.resolve_plan(
+        MOD.parse_args(
+            [
+                "--profile",
+                "shell",
+                "--mode",
+                "core",
+                "--release-naming",
+                "--release-slug",
+                "mtk",
+                "--version",
+                "v0.2.0",
+                "--no-local-config",
+            ]
+        )
+    )
+    assert p_mtk.artifact_name == "bellbird-v0.2.0-mtk-arm64.apk"
+
+    # 2. ModelPack release naming: bellbird-model-<ver>-<chip>-<arch>.apk (no -arm64 suffix)
+    expected_pack_names = [
+        ("voxcpm2-npu-v79", "bellbird-model-v1-sd8elite-v79.apk"),
+        ("voxcpm2-npu-v75", "bellbird-model-v1-sd8gen3-v75.apk"),
+        ("voxcpm2-npu-v69", "bellbird-model-v1-sd8g1-v69.apk"),
+        ("voxcpm2-npu-v81", "bellbird-model-v1-sd8eliteg5-v81.apk"),
+    ]
+    for prof_id, expected_name in expected_pack_names:
+        p_pack_rel = MOD.resolve_plan(
+            MOD.parse_args(
+                [
+                    "--profile",
+                    prof_id,
+                    "--mode",
+                    "model-pack",
+                    "--release-naming",
+                    "--version",
+                    "v1",
+                    "--no-local-config",
+                ]
+            )
+        )
+        assert p_pack_rel.artifact_name == expected_name
 
     p_pack_slug = MOD.resolve_plan(
         MOD.parse_args(
@@ -1739,14 +1792,14 @@ def test_release_naming_and_universal_core_zip_audit(tmp_path: Path):
                 "model-pack",
                 "--release-naming",
                 "--release-slug",
-                "v75",
+                "sd8gen2-v73",
                 "--version",
-                "v0.2.0",
+                "v1",
                 "--no-local-config",
             ]
         )
     )
-    assert p_pack_slug.artifact_name == "bellbird-model-v0.2.0-v75-arm64.apk"
+    assert p_pack_slug.artifact_name == "bellbird-model-v1-sd8gen2-v73.apk"
 
     p_pack_dir = MOD.resolve_plan(
         MOD.parse_args(
@@ -1758,12 +1811,12 @@ def test_release_naming_and_universal_core_zip_audit(tmp_path: Path):
                 "--release-naming",
                 "--bundle-prosody",
                 "--version",
-                "v0.2.0",
+                "v1",
                 "--no-local-config",
             ]
         )
     )
-    assert p_pack_dir.artifact_name == "bellbird-model-v0.2.0-voxcpm2-npu-v79-director-arm64.apk"
+    assert p_pack_dir.artifact_name == "bellbird-model-v1-sd8elite-v79-director.apk"
 
     # 3. Single-chip Core & All-in-One with --release-naming
     p_core_rel = MOD.resolve_plan(
@@ -1780,7 +1833,7 @@ def test_release_naming_and_universal_core_zip_audit(tmp_path: Path):
             ]
         )
     )
-    assert p_core_rel.artifact_name == "bellbird-core-v0.2.0-voxcpm2-npu-v79-arm64.apk"
+    assert p_core_rel.artifact_name == "bellbird-core-v0.2.0-sd8elite-v79-arm64.apk"
 
     p_aio_rel = MOD.resolve_plan(
         MOD.parse_args(
@@ -1802,18 +1855,18 @@ def test_release_naming_and_universal_core_zip_audit(tmp_path: Path):
     with pytest.raises(ValueError, match="Invalid version tag"):
         MOD.resolve_plan(
             MOD.parse_args(
-                ["--profile", "voxcpm2-core-universal", "--version", "../evil", "--no-local-config"]
+                ["--profile", "voxcpm2-core-qcom", "--version", "../evil", "--no-local-config"]
             )
         )
 
-    # 5. Universal Core ZIP audit verifies multi-arch libs and blocks stray .ctx.onnx / .ctx_*.bin
+    # 5. Qualcomm Core ZIP audit verifies multi-arch libs and blocks stray .ctx.onnx / .ctx_*.bin
     def _make_zip(path: Path, entries: list[str]) -> Path:
         with zipfile.ZipFile(path, "w") as zf:
             for e in entries:
                 zf.writestr(e, b"stub")
         return path
 
-    expected_uni_libs = [
+    expected_qcom_libs = [
         "libonnxruntime.so",
         "libQnnHtp.so",
         "libQnnSystem.so",
@@ -1822,20 +1875,20 @@ def test_release_naming_and_universal_core_zip_audit(tmp_path: Path):
         "libQnnHtpV79Stub.so",
         "libQnnHtpV79Skel.so",
     ]
-    good_uni_apk = _make_zip(
-        tmp_path / "good_uni.apk",
+    good_qcom_apk = _make_zip(
+        tmp_path / "good_qcom.apk",
         [
             "AndroidManifest.xml",
             "lib/arm64-v8a/libvoice_engine.so",
             "lib/arm64-v8a/libvoice_jni.so",
             "lib/arm64-v8a/libvoice_plugin_qnn.so",
-            *(f"lib/arm64-v8a/{lib}" for lib in expected_uni_libs),
+            *(f"lib/arm64-v8a/{lib}" for lib in expected_qcom_libs),
         ],
     )
     MOD.audit_core_apk_zip(
-        good_uni_apk,
+        good_qcom_apk,
         accel_backend="qnn",
-        required_runtime_libs=expected_uni_libs,
+        required_runtime_libs=expected_qcom_libs,
     )
 
     missing_skel_apk = _make_zip(
@@ -1843,14 +1896,14 @@ def test_release_naming_and_universal_core_zip_audit(tmp_path: Path):
         [
             "AndroidManifest.xml",
             "lib/arm64-v8a/libvoice_plugin_qnn.so",
-            *(f"lib/arm64-v8a/{lib}" for lib in expected_uni_libs[:-1]),
+            *(f"lib/arm64-v8a/{lib}" for lib in expected_qcom_libs[:-1]),
         ],
     )
     with pytest.raises(RuntimeError, match="missing expected accelerator libraries"):
         MOD.audit_core_apk_zip(
             missing_skel_apk,
             accel_backend="qnn",
-            required_runtime_libs=expected_uni_libs,
+            required_runtime_libs=expected_qcom_libs,
         )
 
     for stray_graph in ("assets/voxcpm2.locdit.b1.ctx.onnx", "assets/voxcpm2.base_lm.p0.ctx_qnn.bin"):
@@ -1859,7 +1912,7 @@ def test_release_naming_and_universal_core_zip_audit(tmp_path: Path):
             [
                 "AndroidManifest.xml",
                 "lib/arm64-v8a/libvoice_plugin_qnn.so",
-                *(f"lib/arm64-v8a/{lib}" for lib in expected_uni_libs),
+                *(f"lib/arm64-v8a/{lib}" for lib in expected_qcom_libs),
                 stray_graph,
             ],
         )
@@ -1867,5 +1920,5 @@ def test_release_naming_and_universal_core_zip_audit(tmp_path: Path):
             MOD.audit_core_apk_zip(
                 bad_graph_apk,
                 accel_backend="qnn",
-                required_runtime_libs=expected_uni_libs,
+                required_runtime_libs=expected_qcom_libs,
             )

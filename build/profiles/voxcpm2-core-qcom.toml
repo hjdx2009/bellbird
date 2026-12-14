@@ -1,24 +1,26 @@
-# Bellbird APK Build Profile — Universal Core App (All Hexagon NPU Generations + CPU Fallback)
-# Builds the single universal arm64-v8a Core APK (~35-65 MB) containing:
+# Bellbird APK Build Profile — Qualcomm Multi-Arch Core App (All Hexagon NPU Generations + CPU Fallback)
+# Builds the single Qualcomm arm64-v8a Core APK (~35-65 MB) containing:
 #   - libvoice_engine.so + libvoice_jni.so (frozen C-ABI, 16 KB aligned)
 #   - ABI v3 libvoice_plugin_qnn.so
 #   - Required common QNN/ORT runtime libs (libonnxruntime.so, libQnnHtp.so, libQnnSystem.so)
 #   - Available multi-arch Hexagon Stub/Skel pairs (v69/v73/v75/v79/v81) found in runtime_libs_dir
 # Zero .qtts weights and zero .ctx.onnx graphs; pairs with zero-code Companion ModelPack APKs.
+# Parallel vendor tracks (`-cpu`, `-mtk`) remain cleanly separated so closed-source vendor SDKs never mix.
 #
 # Usage:
-#   python3 scripts/build-apk.py --profile voxcpm2-core-universal --doctor
-#   python3 scripts/build-apk.py --profile voxcpm2-core-universal --version v0.2.0 --build-number 20
+#   python3 scripts/build-apk.py --profile voxcpm2-core-qcom --doctor
+#   python3 scripts/build-apk.py --profile voxcpm2-core-qcom --version v0.2.0 --build-number 20
 extends = "_base"
 
 [profile]
-id = "voxcpm2-core-universal"
-name = "Bellbird Universal Core (All Hexagon NPU · arm64-v8a)"
-description = "Single universal Core APK (~35-65 MB) bundling ABI v3 QNN plugin + multi-arch Hexagon Stub/Skel libs (v69/v73/v75/v79/v81); pairs with zero-code ModelPack APKs."
+id = "voxcpm2-core-qcom"
+name = "Bellbird Qualcomm Core (All Hexagon NPU · arm64-v8a)"
+description = "Qualcomm multi-arch Core APK (~35-65 MB) bundling ABI v3 QNN plugin + multi-arch Hexagon Stub/Skel libs (v69/v73/v75/v79/v81); pairs with zero-code ModelPack APKs."
 default_mode = "core"
 release_naming = true
-version_suffix = "universal"
-artifact_stem = "universal"
+release_vendor_slug = "qcom"
+version_suffix = "qcom"
+artifact_stem = "qcom"
 default_version = "v0.2.0"
 default_build_number = 20
 
@@ -31,7 +33,7 @@ require_voice_cloning = false
 backend = "qnn"
 hexagon_arch = "universal"
 target_tag = "qnn:universal"
-runtime_libs_dir = "target/qnn-runtime/universal"
+runtime_libs_dir = "target/qnn-runtime/qcom"
 required_runtime_libs = [
     "libonnxruntime.so",
     "libQnnHtp.so",

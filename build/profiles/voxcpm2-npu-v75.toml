@@ -7,6 +7,7 @@ name = "VoxCPM2 2.0B Full-NPU (Hexagon v75 · Snapdragon 8 Gen 3)"
 description = "Full 5-subgraph Hexagon v75 W4A16 NPU offload with zero-shot voice cloning."
 version_suffix = "voxcpm2-fullnpu-v75"
 artifact_stem = "VoxCPM2-FullNPU-v75"
+release_chip_slug = "sd8gen3-v75"
 default_version = "v1.0.0-beta.7"
 default_build_number = 7
 
