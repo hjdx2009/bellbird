@@ -122,7 +122,7 @@ pub struct NpuCapability {
 - 上层模型仅调用整块求解意图 `solve_patches`（支持 `batch >= 1`、`steps`、未来 1–2 步 MeanFlow/CFG 蒸馏零改动）；
 - 扩散调度数学（Sway 时间表、`CFG-Zero*` 缩放、Euler 积分）**全部由 Rust 持有**（见 `PluginLocDiTSolver`），C++ 插件仅作为纯单步静态张量图执行器，彻底杜绝 Rust/C++ 双写数学漂移；
 - 统一使用安全的宿主 `&[f32]` / `&mut [f32]` 切片传参（经 `TensorIn` / `TensorOut` 边界长度校验），不保留无调用方的空设备句柄枚举；
-- 暴露 `PerfHint`，由 `runtime/thermal.rs` 的 `ThermalLevel`（`Moderate+` 自动降为 `Eco`）与 `HtpOffloadConfig::initial_perf_hint` 驱动（不按播放缓冲水位动态切档）。
+- 暴露 `PerfHint`，由 `runtime/thermal.rs` 的 `ThermalLevel`（`Moderate+` 自动降为 `Eco`）与 `AccelOffloadConfig::initial_perf_hint`（搭配类型化 `AccelPolicy`，见 `docs/CONFIG_ARCHITECTURE.md`）驱动（不按播放缓冲水位动态切档）。
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -335,7 +335,7 @@ int32_t voice_accel_prepare_cache_v3(
 | 预编译图清单或 SHA-256 校验失败 / 截断 / 损坏 | Android 端 `EngineBridge.kt` **fail-closed 切至独立空 `cpu_fallback` 目录使原生层降级 `CpuOnly`**（若原生层仅可选 LM 分片打开失败则保持 `HybridAccel`；不在线重建缓存）；**若 `cpu_fallback` 隔离目录自身也无法安全创建/清理，则中止初始化（返回 `false` 并记录 `lastInitError`）而非带着脏目录冒险运行**；非 Android CLI 仅在 `VOICE_QNN_ALLOW_ONLINE_COMPILE=1` 时走源图缓存构建 | 零崩溃 / 绝不误用脏图 |
 | 推理中途 `CancelToken` 触发 | `LocDiT` 块边界或步边界检查取消，立即中止释放 | 毫秒级响应切章/暂停 |
 | NPU 返回错误 / 超时 / `NaN` 输出 | **当前流明确报错终止**（不在有状态流半途脏切换），同时毒化 `AccelBackendHealth`，下次请求自动重建回 CPU | 不出爆音、不卡死 |
-| 息屏长听与发热（`ThermalLevel >= Moderate`） | VoxCPM2 HTP 稳态默认采用 `PerfHint::Balanced`（可由 `HtpOffloadConfig::initial_perf_hint` 覆盖）；温控进入 `Moderate+` 时由 `PerfHint::from_thermal` 自动降至 `PerfHint::Eco` | K60 实测 `Balanced` 30/30 轮 **0 尖峰**、`+0.0°C` |
+| 息屏长听与发热（`ThermalLevel >= Moderate`） | VoxCPM2 HTP 稳态默认采用 `PerfHint::Balanced`（可由 `AccelOffloadConfig::initial_perf_hint` 覆盖）；温控进入 `Moderate+` 时由 `PerfHint::from_thermal` 自动降至 `PerfHint::Eco` | K60 实测 `Balanced` 30/30 轮 **0 尖峰**、`+0.0°C` |
 
 ### 6.2 统一验收门禁（复用 `main` 的 `bench-stage`）
 * 新增 `voice-cli bench-stage --stage locdit --qtts <vox2.qtts> [--plugin-dir <dir>]`：固定输入、固定噪声 `seed`、输出与现有 `bench-stage` 完全一致的 JSON（`p50_ms`、`p95_ms`、`first_call_ms`、`checksum`、`peak_rss_mb`）；
