@@ -288,11 +288,21 @@ fn normalize_linear_to_i16(pcm: &[f32], target_peak: f32) -> Vec<i16> {
         .collect()
 }
 
+fn parse_render_demo_accel_config(args: &[String]) -> Result<AccelOffloadConfig, String> {
+    let has_plugin_dir = args.iter().any(|a| a == "--plugin-dir");
+    let default_policy = if has_plugin_dir {
+        AccelPolicy::FullAccel
+    } else {
+        AccelPolicy::CpuOnly
+    };
+    super::parse_accel_offload_config(args, default_policy, PerfHint::Sustained, None)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_native_48k(
     qtts_path: &str,
     repack_dir: &str,
-    plugin_dir: Option<PathBuf>,
+    accel_cfg: AccelOffloadConfig,
     prosody_qtts: Option<String>,
     intensity: ProsodyIntensity,
     simple_controls: bool,
@@ -308,16 +318,7 @@ fn run_native_48k(
         .expect("repack");
     let shared = VoxCpmSharedCache::from_qtts(&container).expect("shared cache");
     let dims = VoxCpm15Dims::from_qtts(&container).expect("dims");
-    let accel_cfg = AccelOffloadConfig {
-        policy: if plugin_dir.is_some() {
-            AccelPolicy::FullAccel
-        } else {
-            AccelPolicy::CpuOnly
-        },
-        plugin_dir,
-        graph_dir: None,
-        initial_perf_hint: PerfHint::Sustained,
-    };
+    let perf_hint = accel_cfg.initial_perf_hint;
     let bundle = resolve_voxcpm_accel_bundle(
         &profile,
         Path::new(repack_dir),
@@ -383,7 +384,7 @@ fn run_native_48k(
                 inference_timesteps: steps,
                 retry_badcase: true,
                 seed: base_seed,
-                perf_hint: PerfHint::Sustained,
+                perf_hint,
                 prompt: None,
                 style_control: Some(desc.to_string()),
                 ..Default::default()
@@ -403,7 +404,7 @@ fn run_native_48k(
                 .preencode_prompt_patches(
                     &ar_pool,
                     &patches,
-                    PerfHint::Sustained,
+                    perf_hint,
                     &CancelToken::new(),
                 )
                 .expect("preencode native anchor patches");
@@ -483,7 +484,7 @@ fn run_native_48k(
                 inference_timesteps: steps,
                 retry_badcase: true,
                 seed: base_seed.wrapping_add(17).wrapping_add(j as u64),
-                perf_hint: PerfHint::Sustained,
+                perf_hint,
                 prompt: prompt.clone(),
                 style_control: ctrl.clone(),
                 ..Default::default()
@@ -575,7 +576,10 @@ pub fn run(args: &[String]) {
     let repack_dir = flag_str(args, "--repack-dir").expect("--repack-dir required");
     let manifest_path = flag_str(args, "--manifest").expect("--manifest required");
     let out_dir = PathBuf::from(flag_str(args, "--out-dir").expect("--out-dir required"));
-    let plugin_dir = flag_str(args, "--plugin-dir").map(PathBuf::from);
+    let accel_cfg = parse_render_demo_accel_config(args).unwrap_or_else(|e| {
+        eprintln!("render-demo: {e}");
+        std::process::exit(2);
+    });
     let prosody_qtts = flag_str(args, "--prosody-qtts");
     let native_48k = args.iter().any(|a| a == "--native-48k");
     let simple_controls = args.iter().any(|a| a == "--simple-controls");
@@ -597,7 +601,7 @@ pub fn run(args: &[String]) {
         run_native_48k(
             &qtts_path,
             &repack_dir,
-            plugin_dir,
+            accel_cfg,
             prosody_qtts,
             intensity,
             simple_controls,
@@ -610,16 +614,7 @@ pub fn run(args: &[String]) {
     let profile = DeviceProfile::probe();
     let load_cfg = ModelLoadConfig {
         vocoder_precision: Some(VocoderPrecision::Auto),
-        accel: AccelOffloadConfig {
-            policy: if plugin_dir.is_some() {
-                AccelPolicy::FullAccel
-            } else {
-                AccelPolicy::CpuOnly
-            },
-            plugin_dir,
-            graph_dir: None,
-            initial_perf_hint: PerfHint::Sustained,
-        },
+        accel: accel_cfg,
     };
 
     let t0 = Instant::now();
@@ -817,4 +812,53 @@ pub fn run(args: &[String]) {
     }
 
     svc_prosody::global_prosody().unload();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn svec(s: &str) -> Vec<String> {
+        s.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn render_demo_uses_shared_accel_config_and_honors_overrides() {
+        // 1. No --plugin-dir -> CpuOnly + Sustained default
+        let c_cpu = parse_render_demo_accel_config(&svec("--qtts m.qtts")).unwrap();
+        assert_eq!(c_cpu.policy, AccelPolicy::CpuOnly);
+        assert_eq!(c_cpu.initial_perf_hint, PerfHint::Sustained);
+        assert!(c_cpu.plugin_dir.is_none());
+
+        // 2. --plugin-dir without explicit policy/perf -> FullAccel + Sustained default
+        let c_npu = parse_render_demo_accel_config(&svec("--plugin-dir /p")).unwrap();
+        assert_eq!(c_npu.policy, AccelPolicy::FullAccel);
+        assert_eq!(c_npu.initial_perf_hint, PerfHint::Sustained);
+        assert_eq!(c_npu.plugin_dir.as_deref(), Some(Path::new("/p")));
+
+        // 3. Explicit --accel-policy cpu overrides default even when --plugin-dir is present
+        let c_force_cpu =
+            parse_render_demo_accel_config(&svec("--plugin-dir /p --accel-policy cpu")).unwrap();
+        assert_eq!(c_force_cpu.policy, AccelPolicy::CpuOnly);
+        assert_eq!(c_force_cpu.plugin_dir.as_deref(), Some(Path::new("/p")));
+
+        // 4. Explicit --accel-policy, --graph-dir, and --accel-perf honored
+        let c_custom = parse_render_demo_accel_config(&svec(
+            "--plugin-dir /p --graph-dir /g --accel-policy hybrid-b4 --accel-perf balanced",
+        ))
+        .unwrap();
+        assert_eq!(
+            c_custom.policy,
+            AccelPolicy::Hybrid {
+                prefer_batch4: true,
+                offload_locenc: true,
+            }
+        );
+        assert_eq!(c_custom.graph_dir.as_deref(), Some(Path::new("/g")));
+        assert_eq!(c_custom.initial_perf_hint, PerfHint::Balanced);
+
+        // 5. Invalid/contradictory flags rejected
+        assert!(parse_render_demo_accel_config(&svec("--accel-policy full --no-htp-lm")).is_err());
+        assert!(parse_render_demo_accel_config(&svec("--accel-policy invalid")).is_err());
+    }
 }

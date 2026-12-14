@@ -819,8 +819,8 @@ id = "sym-test"
 qtts = "real_model.qtts"
 [accel]
 backend = "qnn"
+hexagon_arch = "v79"
 subgraphs = ["voxcpm2.locdit.b1"]
-required_runtime_libs = ["libQnnHtp.so"]
 """.strip()
         + "\n",
         encoding="utf-8",
@@ -1135,31 +1135,142 @@ subgraphs = [
     with pytest.raises(ValueError, match="native_w4a16=false"):
         MOD.resolve_plan(MOD.parse_args(["--config", str(v69_slim_toml), "--no-local-config"]))
 
-    # 4. slim_npu=true on native_w4a16 arch (v79) missing any of the 3 LM shards MUST fail fast
-    missing_lm_toml = tmp_path / "v79_missing_lm.toml"
-    missing_lm_toml.write_text(
-        """
+    # 4. slim_npu=true on native_w4a16 arch (v79) missing ANY of the 5 Full-NPU subgraphs MUST fail fast
+    missing_cases = [
+        (
+            "v79_missing_lm.toml",
+            ["voxcpm2.base_lm.p0", "voxcpm2.locdit.b1", "voxcpm2.locenc.b1"],
+            "voxcpm2.base_lm.p1",
+        ),
+        (
+            "v79_missing_locdit.toml",
+            ["voxcpm2.base_lm.p0", "voxcpm2.base_lm.p1", "voxcpm2.res_lm", "voxcpm2.locenc.b1"],
+            "voxcpm2.locdit.b1",
+        ),
+        (
+            "v79_missing_locenc.toml",
+            ["voxcpm2.base_lm.p0", "voxcpm2.base_lm.p1", "voxcpm2.res_lm", "voxcpm2.locdit.b1"],
+            "voxcpm2.locenc.b1",
+        ),
+    ]
+    for fname, sgs, expected_missing in missing_cases:
+        toml_path = tmp_path / fname
+        sgs_str = ", ".join(f'"{sg}"' for sg in sgs)
+        toml_path.write_text(
+            f"""
 schema_version = 1
 [profile]
-id = "v79-missing-lm"
+id = "{toml_path.stem}"
 [model]
 slim_npu = true
 [accel]
 backend = "qnn"
 hexagon_arch = "v79"
+subgraphs = [{sgs_str}]
+""".strip()
+            + "\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match=f"requires all 5 Full-NPU subgraphs.*{re.escape(expected_missing)}"):
+            MOD.resolve_plan(MOD.parse_args(["--config", str(toml_path), "--no-local-config"]))
+
+    # 5. Empty hexagon_arch with qnn backend (even when target_tag="qnn:v69") MUST fail cleanly
+    for slim_flag in ("false", "true"):
+        no_arch = tmp_path / f"qnn_no_arch_slim_{slim_flag}.toml"
+        no_arch.write_text(
+            f"""
+schema_version = 1
+[profile]
+id = "qnn-no-arch-{slim_flag}"
+[model]
+slim_npu = {slim_flag}
+[accel]
+backend = "qnn"
+target_tag = "qnn:v69"
 subgraphs = [
     "voxcpm2.base_lm.p0",
+    "voxcpm2.base_lm.p1",
+    "voxcpm2.res_lm",
     "voxcpm2.locdit.b1",
     "voxcpm2.locenc.b1",
+]
+""".strip()
+            + "\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="requires a registered accel.hexagon_arch"):
+            MOD.resolve_plan(MOD.parse_args(["--config", str(no_arch), "--no-local-config"]))
+
+    # 6. Empty required_runtime_libs on QNN MUST fail cleanly
+    empty_libs = tmp_path / "v79_empty_libs.toml"
+    empty_libs.write_text(
+        """
+schema_version = 1
+[profile]
+id = "v79-empty-libs"
+[accel]
+backend = "qnn"
+hexagon_arch = "v79"
+subgraphs = ["voxcpm2.locdit.b1"]
+required_runtime_libs = []
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="missing baseline QNN runtime library"):
+        MOD.resolve_plan(MOD.parse_args(["--config", str(empty_libs), "--no-local-config"]))
+
+    # 7. Wrong-arch runtime libs (V69 on v79) MUST fail cleanly (both replacement and extra)
+    wrong_arch_libs = tmp_path / "v79_wrong_v69_libs.toml"
+    wrong_arch_libs.write_text(
+        """
+schema_version = 1
+[profile]
+id = "v79-wrong-v69"
+[accel]
+backend = "qnn"
+hexagon_arch = "v79"
+subgraphs = ["voxcpm2.locdit.b1"]
+required_runtime_libs = [
+    "libonnxruntime.so",
+    "libQnnHtp.so",
+    "libQnnHtpV69Skel.so",
+    "libQnnHtpV69Stub.so",
+    "libQnnSystem.so",
 ]
 """.strip()
         + "\n",
         encoding="utf-8",
     )
-    with pytest.raises(ValueError, match="requires all 3 Full-NPU LM subgraphs"):
-        MOD.resolve_plan(MOD.parse_args(["--config", str(missing_lm_toml), "--no-local-config"]))
+    with pytest.raises(ValueError, match="wrong-generation QNN library"):
+        MOD.resolve_plan(MOD.parse_args(["--config", str(wrong_arch_libs), "--no-local-config"]))
 
-    # 5. Explicit required_runtime_libs overrides auto-derived list when provided
+    extra_wrong_arch = tmp_path / "v79_mixed_v69_libs.toml"
+    extra_wrong_arch.write_text(
+        """
+schema_version = 1
+[profile]
+id = "v79-mixed-v69"
+[accel]
+backend = "qnn"
+hexagon_arch = "v79"
+subgraphs = ["voxcpm2.locdit.b1"]
+required_runtime_libs = [
+    "libonnxruntime.so",
+    "libQnnHtp.so",
+    "libQnnHtpV79Skel.so",
+    "libQnnHtpV79Stub.so",
+    "libQnnSystem.so",
+    "libQnnHtpV69Stub.so",
+]
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="wrong-generation QNN library"):
+        MOD.resolve_plan(MOD.parse_args(["--config", str(extra_wrong_arch), "--no-local-config"]))
+
+    # 8. Explicit required_runtime_libs containing all 5 baseline libs + extra libs is allowed
     custom_libs = tmp_path / "v79_custom_libs.toml"
     custom_libs.write_text(
         """
@@ -1170,11 +1281,87 @@ id = "v79-custom-libs"
 backend = "qnn"
 hexagon_arch = "v79"
 subgraphs = ["voxcpm2.locdit.b1"]
-required_runtime_libs = ["libonnxruntime.so", "libQnnHtp.so"]
+required_runtime_libs = [
+    "libonnxruntime.so",
+    "libQnnHtp.so",
+    "libQnnHtpV79Skel.so",
+    "libQnnHtpV79Stub.so",
+    "libQnnSystem.so",
+    "libQnnHtpPrepare.so",
+]
 """.strip()
         + "\n",
         encoding="utf-8",
     )
     plan_custom = MOD.resolve_plan(MOD.parse_args(["--config", str(custom_libs), "--no-local-config"]))
     assert plan_custom.target_tag == "qnn:v79"
-    assert plan_custom.required_runtime_libs == ["libonnxruntime.so", "libQnnHtp.so"]
+    assert "libQnnHtpPrepare.so" in plan_custom.required_runtime_libs
+    assert len(plan_custom.required_runtime_libs) == 6
+
+
+def test_config_relative_to_cwd_and_profile_ancestor_symlink_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # 1. `--config <relpath>` MUST resolve relative to Path.cwd(), NOT REPO_ROOT!
+    fake_repo = tmp_path / "fake_repo"
+    fake_repo.mkdir()
+    outside_cwd = tmp_path / "user_workdir"
+    sub_dir = outside_cwd / "configs"
+    sub_dir.mkdir(parents=True)
+    rel_cfg = sub_dir / "my_shell.toml"
+    rel_cfg.write_text(
+        """
+schema_version = 1
+[profile]
+id = "cwd-rel-shell"
+[accel]
+backend = "none"
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(MOD, "REPO_ROOT", fake_repo)
+    monkeypatch.chdir(outside_cwd)
+    plan = MOD.resolve_plan(MOD.parse_args(["--config", "configs/my_shell.toml", "--no-local-config"]))
+    assert plan.profile_id == "cwd-rel-shell"
+    assert plan.profile_path == rel_cfg.resolve()
+
+    # 2. Ancestor symlink between REPO_ROOT and build/profiles/ MUST be rejected for --profile AND extends!
+    real_build_dir = tmp_path / "real_build_dir"
+    real_profiles = real_build_dir / "profiles"
+    real_profiles.mkdir(parents=True)
+    (real_profiles / "_base.toml").write_text(
+        "schema_version = 1\n[accel]\nbackend = 'none'\n", encoding="utf-8"
+    )
+    (real_profiles / "demo.toml").write_text(
+        'extends = "_base"\n[profile]\nid = "demo"\n', encoding="utf-8"
+    )
+
+    # Case 2a: `REPO_ROOT/build` is a symlink -> `build/profiles/demo.toml` has an ancestor symlink!
+    sym_repo_a = tmp_path / "sym_repo_a"
+    sym_repo_a.mkdir()
+    (sym_repo_a / "build").symlink_to(real_build_dir)
+    monkeypatch.setattr(MOD, "REPO_ROOT", sym_repo_a)
+    monkeypatch.setattr(MOD, "PROFILES_DIR", sym_repo_a / "build" / "profiles")
+
+    with pytest.raises(ValueError, match="symlink"):
+        MOD.resolve_plan(MOD.parse_args(["--profile", "demo", "--no-local-config"]))
+
+    # Also reject `extends` referencing a parent inside symlinked `build/profiles` from an external `--config`
+    ext_child = outside_cwd / "ext_child.toml"
+    ext_child.write_text('extends = "_base"\n[profile]\nid = "ext-child"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="symlink"):
+        MOD.resolve_plan(MOD.parse_args(["--config", "ext_child.toml", "--no-local-config"]))
+
+    # Case 2b: `REPO_ROOT/build` is a real dir, `REPO_ROOT/build/profiles` is a symlink!
+    sym_repo_b = tmp_path / "sym_repo_b"
+    (sym_repo_b / "build").mkdir(parents=True)
+    (sym_repo_b / "build" / "profiles").symlink_to(real_profiles)
+    monkeypatch.setattr(MOD, "REPO_ROOT", sym_repo_b)
+    monkeypatch.setattr(MOD, "PROFILES_DIR", sym_repo_b / "build" / "profiles")
+
+    with pytest.raises(ValueError, match="symlink"):
+        MOD.resolve_plan(MOD.parse_args(["--profile", "demo", "--no-local-config"]))
+    with pytest.raises(ValueError, match="symlink"):
+        MOD.resolve_plan(MOD.parse_args(["--config", "ext_child.toml", "--no-local-config"]))

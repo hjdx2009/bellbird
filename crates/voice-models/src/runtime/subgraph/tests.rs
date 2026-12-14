@@ -2466,3 +2466,177 @@ const char* voice_accel_last_error_v3(void* a) {{ (void)a; return "mock"; }}
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[cfg(all(unix, not(target_os = "android")))]
+#[test]
+fn accel_manifest_missing_locdit_b1_skips_open_and_max_batch_1_skips_b4() {
+    use std::process::Command;
+
+    let root = std::env::temp_dir().join(format!(
+        "voice_models_accel_manifest_caps_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let plugin_dir = root.join("plugins");
+    let outer_cache = root.join("outer_repack");
+    let backend_dir = root.join("backend_bundle");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::create_dir_all(&outer_cache).unwrap();
+    std::fs::create_dir_all(&backend_dir).unwrap();
+
+    let open_log = root.join("open_calls.log");
+    let include_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("voice-hal")
+        .join("include");
+    let src = root.join("mock_qnn_maxb1.c");
+    let so = plugin_dir.join("libvoice_plugin_qnn.so");
+    // Mock QNN plugin reporting `max_batch = 1` and logging every `voice_accel_open_v3` subgraph name.
+    std::fs::write(
+        &src,
+        format!(
+            r#"
+#include "voice_accel_plugin.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+int32_t voice_accel_probe_v3(const char* d, const char* req, VoiceAccelInfo* out) {{
+    (void)d; (void)req;
+    memset(out, 0, sizeof(*out));
+    out->abi_version = VOICE_ACCEL_ABI_VERSION;
+    out->max_batch = 1;
+    out->flags = VOICE_ACCEL_FLAG_BALANCED | VOICE_ACCEL_FLAG_NATIVE_W4A16;
+    strcpy(out->backend_id, "qnn");
+    strcpy(out->target_tag, "qnn:v79");
+    strcpy(out->backend_name, "mock-qnn-b1only");
+    return VOICE_ACCEL_OK;
+}}
+int32_t voice_accel_open_v3(
+    const char* rdir, const char* cdir, const uint8_t fp[16], const char* sg,
+    const VoiceAccelOpenConfig* cfg, void** out) {{
+    (void)rdir; (void)fp; (void)cfg;
+    *out = NULL;
+    if (!cdir || !sg) return VOICE_ACCEL_ERR_INVALID;
+    FILE* logf = fopen("{}", "a");
+    if (logf) {{ fprintf(logf, "%s\n", sg); fclose(logf); }}
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.ctx.onnx", cdir, sg);
+    FILE* f = fopen(path, "rb");
+    if (!f) return VOICE_ACCEL_ERR_IO;
+    fclose(f);
+    *out = malloc(8);
+    return *out ? VOICE_ACCEL_OK : VOICE_ACCEL_ERR_RUNTIME;
+}}
+int32_t voice_accel_run_v3(void* a, const VoiceAccelRunParams* b, const VoiceTensorIn* c, uint32_t d, const VoiceTensorOut* e, uint32_t f) {{
+    (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; return VOICE_ACCEL_OK;
+}}
+void voice_accel_close_v3(void* a) {{ free(a); }}
+const char* voice_accel_last_error_v3(void* a) {{ (void)a; return "mock"; }}
+"#,
+            open_log.display()
+        ),
+    )
+    .unwrap();
+    let st = Command::new("cc")
+        .args(["-shared", "-fPIC", "-I"])
+        .arg(&include_dir)
+        .arg(&src)
+        .arg("-o")
+        .arg(&so)
+        .status()
+        .expect("compile mock_qnn_maxb1");
+    assert!(st.success());
+
+    let profile = DeviceProfile::probe().with_npu(NpuCapability::qualcomm(79, true));
+    let fp = [0x55u8; 16];
+    let target_v79 = AccelTarget::from_tag("qnn:v79").unwrap();
+
+    for sg in [
+        "voxcpm2.locdit.b1",
+        "voxcpm2.locdit.b4",
+        "voxcpm2.locenc.b1",
+        "voxcpm2.locenc.b4",
+    ] {
+        std::fs::write(backend_dir.join(format!("{sg}.ctx.onnx")), b"ctx").unwrap();
+    }
+
+    let make_cfg = |policy: AccelPolicy| AccelOffloadConfig {
+        policy,
+        plugin_dir: Some(plugin_dir.clone()),
+        graph_dir: Some(backend_dir.clone()),
+        initial_perf_hint: PerfHint::Balanced,
+    };
+
+    // 1. Valid manifest omitting `voxcpm2.locdit.b1` MUST skip candidate BEFORE calling open(locdit.b1)
+    std::fs::write(
+        backend_dir.join("accel_bundle_manifest.json"),
+        r#"{"schema_version":1,"subgraphs":["voxcpm2.locenc.b1","voxcpm2.locdit.b4"]}"#,
+    )
+    .unwrap();
+    for policy in [
+        AccelPolicy::Auto,
+        AccelPolicy::Hybrid {
+            prefer_batch4: true,
+            offload_locenc: true,
+        },
+        AccelPolicy::FullAccel,
+    ] {
+        let b = resolve_voxcpm_accel_bundle(
+            &profile,
+            &outer_cache,
+            fp,
+            true,
+            false,
+            &make_cfg(policy),
+            None,
+        );
+        assert_eq!(b.profile, ExecutionProfile::CpuOnly);
+        assert!(b.loc_dit_b1.is_none());
+    }
+    assert!(
+        !open_log.exists(),
+        "voice_accel_open_v3 must not be called when manifest omits required locdit.b1"
+    );
+
+    // 2. Manifest declaring B1 + B4 subgraphs with plugin `max_batch == 1`:
+    //    MUST open B1 subgraphs cleanly and skip `locdit.b4` / `locenc.b4` without calling open on them!
+    std::fs::write(
+        backend_dir.join("accel_bundle_manifest.json"),
+        r#"{"schema_version":1,"subgraphs":["voxcpm2.locdit.b1","voxcpm2.locdit.b4","voxcpm2.locenc.b1","voxcpm2.locenc.b4"]}"#,
+    )
+    .unwrap();
+    for policy in [
+        AccelPolicy::Auto,
+        AccelPolicy::Hybrid {
+            prefer_batch4: true,
+            offload_locenc: true,
+        },
+    ] {
+        let _ = std::fs::remove_file(&open_log);
+        let b = resolve_voxcpm_accel_bundle(
+            &profile,
+            &outer_cache,
+            fp,
+            true,
+            false,
+            &make_cfg(policy),
+            None,
+        );
+        assert_eq!(b.profile, ExecutionProfile::HybridAccel(target_v79));
+        assert!(b.loc_dit_b1.is_some());
+        assert!(b.loc_enc_b1.is_some());
+        assert!(
+            b.loc_dit_b4.is_none() && b.loc_enc_b4.is_none(),
+            "plugin with max_batch=1 must skip B4 subgraphs"
+        );
+        let calls = std::fs::read_to_string(&open_log).unwrap_or_default();
+        assert!(calls.contains("voxcpm2.locdit.b1"));
+        assert!(calls.contains("voxcpm2.locenc.b1"));
+        assert!(
+            !calls.contains("voxcpm2.locdit.b4") && !calls.contains("voxcpm2.locenc.b4"),
+            "voice_accel_open_v3 must not be called for B4 subgraphs when max_batch < 4; got:\n{calls}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}

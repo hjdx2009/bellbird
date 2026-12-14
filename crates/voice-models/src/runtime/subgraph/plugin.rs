@@ -1267,14 +1267,17 @@ pub fn resolve_voxcpm_accel_bundle(
     let prefix = if is_v2 { "voxcpm2" } else { "voxcpm15" };
     let locdit_b1_id = format!("{prefix}.locdit.b1");
 
+    struct CommittedPlugin {
+        lib: Arc<AccelPluginLibrary>,
+        loc_dit_b1_handle: AccelSubgraphHandle,
+        ep: ExecutionProfile,
+        backend_cache_dir: std::path::PathBuf,
+        manifest_subgraphs: Option<Vec<String>>,
+    }
+
     // Candidate discovery loop: try plugins in priority order and commit ONLY after BOTH
     // `voice_accel_probe_v3` AND required `locdit.b1` `voice_accel_open_v3` succeed.
-    let mut committed: Option<(
-        Arc<AccelPluginLibrary>,
-        AccelSubgraphHandle,
-        ExecutionProfile,
-        std::path::PathBuf,
-    )> = None;
+    let mut committed: Option<CommittedPlugin> = None;
 
     for (backend_id, so_path) in candidates {
         let staged_gen_dir: Option<&std::path::PathBuf> =
@@ -1355,6 +1358,22 @@ pub fn resolve_voxcpm_accel_bundle(
             }
         };
 
+        // Single authoritative manifest inspection scoped strictly to `backend_cache_dir`.
+        // If a valid manifest is present and omits required `locdit.b1`, skip this candidate
+        // cleanly BEFORE calling `voice_accel_open_v3`.
+        let manifest_subgraphs = read_bundle_manifest_subgraphs(&backend_cache_dir);
+        if let Some(ref declared) = manifest_subgraphs {
+            if !declared.iter().any(|s| s == &locdit_b1_id) {
+                crate::diagnostics::log(|| {
+                    format!(
+                        "[voice-hetero] candidate `{backend_id}` manifest in {} does not declare required `{locdit_b1_id}`; trying next",
+                        backend_cache_dir.display()
+                    )
+                });
+                continue;
+            }
+        }
+
         match AccelSubgraphHandle::open_with_perf(
             Arc::clone(&lib),
             dir,
@@ -1364,7 +1383,13 @@ pub fn resolve_voxcpm_accel_bundle(
             init_perf,
         ) {
             Ok(handle) => {
-                committed = Some((lib, handle, ep, backend_cache_dir));
+                committed = Some(CommittedPlugin {
+                    lib,
+                    loc_dit_b1_handle: handle,
+                    ep,
+                    backend_cache_dir,
+                    manifest_subgraphs,
+                });
                 break;
             }
             Err(err) => {
@@ -1377,7 +1402,14 @@ pub fn resolve_voxcpm_accel_bundle(
         }
     }
 
-    let Some((lib, loc_dit_b1_handle, ep, backend_cache_dir)) = committed else {
+    let Some(CommittedPlugin {
+        lib,
+        loc_dit_b1_handle,
+        ep,
+        backend_cache_dir,
+        manifest_subgraphs,
+    }) = committed
+    else {
         return VoxCpmHtpBundle::cpu_only();
     };
 
@@ -1417,8 +1449,7 @@ pub fn resolve_voxcpm_accel_bundle(
         Arc::clone(&health),
     ));
 
-    // Single authoritative bundle inspection scoped strictly to `backend_cache_dir`.
-    let manifest_subgraphs = read_bundle_manifest_subgraphs(&backend_cache_dir);
+    // Reuse the authoritative manifest read for `backend_cache_dir` from candidate selection.
     let has_onnx_graphs_on_disk = bundle_has_graph_file(&backend_cache_dir, &locdit_b1_id);
     let in_bundle = |sg_id: &str| -> bool {
         if let Some(ref declared) = manifest_subgraphs {
@@ -1451,6 +1482,7 @@ pub fn resolve_voxcpm_accel_bundle(
         true
     };
     let native_w4a16 = lib.info().supports_native_w4a16() && hal_allows_w4a16;
+    let plugin_supports_b4 = lib.info().max_batch >= 4;
 
     let try_open_loc_enc_b1 = |enabled: bool| -> Option<Arc<dyn PatchEncoder>> {
         open_optional(enabled, &locenc_b1_id, "LocEnc stays on CPU").map(|h| {
@@ -1467,6 +1499,18 @@ pub fn resolve_voxcpm_accel_bundle(
         Option<Arc<dyn PatchEncoder>>,
     );
     let try_open_b4 = |want_dit_b4: bool, want_enc_b4: bool, has_enc_b1: bool| -> Batch4Handles {
+        if !plugin_supports_b4 {
+            if want_dit_b4 || want_enc_b4 {
+                crate::diagnostics::log(|| {
+                    format!(
+                        "[voice-hetero] plugin `{}` reports max_batch={} (< 4); skipping B=4 subgraphs",
+                        lib.info().backend_name,
+                        lib.info().max_batch
+                    )
+                });
+            }
+            return (None, None);
+        }
         let dit_b4 = open_optional(want_dit_b4, &locdit_b4_id, "B=4 will loop B=1").map(|h| {
             Arc::new(PluginLocDiTSolver::with_options(
                 h,

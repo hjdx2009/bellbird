@@ -20,7 +20,7 @@ use voice_models::voxcpm15::{
     VoxCpm15Engine, VoxCpmGenerateConfig, VoxCpmSharedCache,
 };
 
-pub const USAGE: &str = "voice-cli bench-stage --stage frontend|qwen-ar|vox-ar|locdit|code2wav|audiovae|resample|sonic [--qtts PATH] [--repack-dir DIR (required for AR/locdit)] [--plugin-dir DIR] [--graph-dir DIR] [--accel-policy auto|cpu|hybrid|hybrid-b4|full] [--accel-perf burst|sustained|balanced|eco] [--vocoder-precision fp16|auto] [--timesteps 1..64] [--warmup 0..100] [--rounds 1..1000] [--frames 1..256] [--threads 1..64]";
+pub const USAGE: &str = "voice-cli bench-stage --stage frontend|qwen-ar|vox-ar|locdit|code2wav|audiovae|resample|sonic (only `locdit` supports accelerator offload; frontend, qwen-ar, vox-ar, code2wav, audiovae, resample, sonic are CPU-only) [--qtts PATH] [--repack-dir DIR (required for AR/locdit)] [--plugin-dir DIR (locdit only)] [--graph-dir DIR (locdit only)] [--accel-policy auto|cpu|hybrid|hybrid-b4|full (locdit only; CPU-only stages accept only `cpu`)] [--accel-perf burst|sustained|balanced|eco (locdit only)] [--vocoder-precision fp16|auto] [--timesteps 1..64] [--warmup 0..100] [--rounds 1..1000] [--frames 1..256] [--threads 1..64]";
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 struct Options<'a> {
@@ -37,16 +37,12 @@ struct Options<'a> {
 }
 
 fn parse(args: &[String]) -> Result<Options<'_>> {
-    let default_policy = AccelPolicy::Hybrid {
-        prefer_batch4: false,
-        offload_locenc: false,
-    };
     let mut opts = Options {
         stage: "",
         qtts: None,
         repack: None,
         accel: AccelOffloadConfig {
-            policy: default_policy,
+            policy: AccelPolicy::CpuOnly,
             initial_perf_hint: PerfHint::Sustained,
             ..AccelOffloadConfig::default()
         },
@@ -94,6 +90,14 @@ fn parse(args: &[String]) -> Result<Options<'_>> {
         }
         i += 2;
     }
+    let default_policy = if opts.stage == "locdit" {
+        AccelPolicy::Hybrid {
+            prefer_batch4: false,
+            offload_locenc: false,
+        }
+    } else {
+        AccelPolicy::CpuOnly
+    };
     opts.accel = super::parse_accel_offload_config(args, default_policy, PerfHint::Sustained, None)
         .map_err(std::io::Error::other)?;
     if opts.warmup > 100
@@ -106,13 +110,53 @@ fn parse(args: &[String]) -> Result<Options<'_>> {
     }
     match opts.stage {
         "qwen-ar" | "vox-ar" | "locdit" if opts.repack.is_none() || opts.qtts.is_none() => {
-            Err("AR/locdit requires --qtts and --repack-dir".into())
+            return Err("AR/locdit requires --qtts and --repack-dir".into());
         }
-        "code2wav" | "audiovae" if opts.qtts.is_none() => Err("decoder requires --qtts".into()),
+        "code2wav" | "audiovae" if opts.qtts.is_none() => {
+            return Err("decoder requires --qtts".into());
+        }
         "code2wav" | "audiovae" | "frontend" | "sonic" | "resample" | "qwen-ar" | "vox-ar"
-        | "locdit" => Ok(opts),
-        _ => Err("missing or unsupported stage".into()),
+        | "locdit" => {}
+        _ => return Err("missing or unsupported stage".into()),
     }
+    if opts.stage != "locdit" {
+        let stage = opts.stage;
+        if opts.accel.plugin_dir.is_some() {
+            return Err(format!(
+                "stage `{stage}` is CPU-only and does not accept --plugin-dir (only `--stage locdit` supports accelerator offload)"
+            )
+            .into());
+        }
+        if opts.accel.graph_dir.is_some() {
+            return Err(format!(
+                "stage `{stage}` is CPU-only and does not accept --graph-dir (only `--stage locdit` supports accelerator offload)"
+            )
+            .into());
+        }
+        if seen.contains("--no-htp-lm")
+            || seen.contains("--htp-lm")
+            || seen.contains("--no-locenc-htp")
+        {
+            return Err(format!(
+                "stage `{stage}` is CPU-only and does not accept legacy HTP offload flags (only `--stage locdit` supports accelerator offload)"
+            )
+            .into());
+        }
+        if seen.contains("--accel-perf") || seen.contains("--htp-perf") {
+            return Err(format!(
+                "stage `{stage}` is CPU-only and does not accept --accel-perf / --htp-perf (only `--stage locdit` supports accelerator offload)"
+            )
+            .into());
+        }
+        if opts.accel.policy != AccelPolicy::CpuOnly {
+            return Err(format!(
+                "stage `{stage}` is CPU-only and rejects --accel-policy `{}` (only `cpu` is allowed; only `--stage locdit` supports accelerator offload)",
+                opts.accel.policy
+            )
+            .into());
+        }
+    }
+    Ok(opts)
 }
 
 // FNV-1a over little-endian float bits or NUL-separated UTF-8 sentences.
@@ -478,9 +522,27 @@ mod tests {
             "--stage locdit --qtts f --repack-dir c --timesteps 0",
             "--stage locdit --qtts f --repack-dir c --timesteps 65",
             "--stage code2wav --qtts f --vocoder-precision bf16",
+            // Fixed CPU-only stages MUST reject accelerator flags instead of silently ignoring them
+            "--stage vox-ar --qtts f --repack-dir c --plugin-dir /tmp/p",
+            "--stage vox-ar --qtts f --repack-dir c --graph-dir /tmp/g",
+            "--stage vox-ar --qtts f --repack-dir c --accel-policy auto",
+            "--stage vox-ar --qtts f --repack-dir c --accel-policy full",
+            "--stage vox-ar --qtts f --repack-dir c --accel-policy hybrid",
+            "--stage vox-ar --qtts f --repack-dir c --accel-perf balanced",
+            "--stage vox-ar --qtts f --repack-dir c --htp-lm",
+            "--stage qwen-ar --qtts f --repack-dir c --plugin-dir /tmp/p",
+            "--stage code2wav --qtts f --accel-policy auto",
+            "--stage audiovae --qtts f --graph-dir /tmp/g",
+            "--stage sonic --accel-perf eco",
         ] {
             assert!(parse(&args(input)).is_err(), "{input}");
         }
+        // CPU-only stages explicitly accept `--accel-policy cpu`
+        let vox_ar_args =
+            args("--stage vox-ar --qtts f.qtts --repack-dir /tmp/c --accel-policy cpu");
+        let vox_ar_cpu = parse(&vox_ar_args).unwrap();
+        assert_eq!(vox_ar_cpu.stage, "vox-ar");
+        assert_eq!(vox_ar_cpu.accel.policy, AccelPolicy::CpuOnly);
         let locdit_args = args(
             "--stage locdit --qtts f.qtts --repack-dir /tmp/c --plugin-dir /tmp/p --htp-perf balanced --timesteps 8 --rounds 3",
         );

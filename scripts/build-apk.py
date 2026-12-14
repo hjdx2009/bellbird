@@ -55,10 +55,18 @@ MODEL_PACK_MAX_PACKAGE_LEN = 128
 MAX_PROFILE_EXTENDS_DEPTH = 4
 PROFILE_STEM_REGEX = re.compile(r"^[A-Za-z0-9_-]+$")
 HEXAGON_ARCH_REGEX = re.compile(r"^[vV]?([0-9]+)$")
+QNN_ARCH_LIB_REGEX = re.compile(r"^libQnnHtpV([0-9]+)(Skel|Stub)\.so$")
 FULL_NPU_LM_SUBGRAPHS = (
     "voxcpm2.base_lm.p0",
     "voxcpm2.base_lm.p1",
     "voxcpm2.res_lm",
+)
+FULL_NPU_SUBGRAPHS = (
+    "voxcpm2.base_lm.p0",
+    "voxcpm2.base_lm.p1",
+    "voxcpm2.res_lm",
+    "voxcpm2.locdit.b1",
+    "voxcpm2.locenc.b1",
 )
 BACKEND_ID_REGEX = re.compile(r"^[a-z0-9_]{1,23}$")
 SAFE_BASENAME_REGEX = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -290,6 +298,7 @@ def _load_profile_with_extends(
             f"Profile extends depth exceeds maximum ({MAX_PROFILE_EXTENDS_DEPTH}) at {profile_path}"
         )
     effective_profiles_dir = PROFILES_DIR if profiles_dir is None else profiles_dir
+    _assert_no_symlink_in_path(profile_path, stop_at=REPO_ROOT, label="profile")
     _assert_direct_regular_file(profile_path)
     resolved = profile_path.resolve()
     seen = () if _seen is None else _seen
@@ -305,9 +314,10 @@ def _load_profile_with_extends(
     if not isinstance(extends_raw, str):
         raise ValueError(f"Profile 'extends' must be a string stem in {profile_path}")
     parent_stem = _validate_profile_stem(extends_raw.strip(), label="extends profile")
+    _assert_no_symlink_in_path(effective_profiles_dir, stop_at=REPO_ROOT, label="profiles dir")
     _assert_non_symlink_dir(effective_profiles_dir)
     parent_path = effective_profiles_dir / f"{parent_stem}.toml"
-    _assert_no_symlink_in_path(parent_path, stop_at=effective_profiles_dir, label="extends profile")
+    _assert_no_symlink_in_path(parent_path, stop_at=REPO_ROOT, label="extends profile")
     if not parent_path.exists():
         raise FileNotFoundError(
             f"Parent profile '{parent_stem}' referenced by {profile_path.name} not found at {parent_path}"
@@ -366,7 +376,7 @@ def _resolve_qnn_soc_fields(
     accel: Dict[str, Any],
     *,
     registry_path: Optional[Path] = None,
-) -> Tuple[str, List[str], Optional[Dict[str, Any]], str]:
+) -> Tuple[str, List[str], Dict[str, Any], str]:
     """Validate & auto-derive QNN `target_tag` and `required_runtime_libs` from `soc_registry.toml`."""
     hexagon_arch = str(accel.get("hexagon_arch", "")).strip()
     explicit_tag = str(accel.get("target_tag", "")).strip()
@@ -374,7 +384,10 @@ def _resolve_qnn_soc_fields(
     explicit_libs = [validate_so_basename(str(lib)) for lib in accel.get("required_runtime_libs", [])]
 
     if not hexagon_arch:
-        return explicit_tag, explicit_libs, None, ""
+        raise ValueError(
+            "accel.backend='qnn' requires a registered accel.hexagon_arch "
+            "(e.g. 'v69', 'v75', 'v79', 'v81') from crates/voice-hal/soc_registry.toml"
+        )
 
     arch_num = _parse_hexagon_arch_num(hexagon_arch)
     arches = _load_soc_registry_hexagon_arches(registry_path)
@@ -391,12 +404,33 @@ def _resolve_qnn_soc_fields(
             f"(soc_registry.toml specifies {derived_tag!r})"
         )
     target_tag = explicit_tag or derived_tag
-    runtime_libs = explicit_libs if has_explicit_libs else _default_qnn_runtime_libs(arch_num)
+    baseline_libs = _default_qnn_runtime_libs(arch_num)
+    if has_explicit_libs:
+        wrong_arch_libs = []
+        for lib in explicit_libs:
+            m = QNN_ARCH_LIB_REGEX.fullmatch(lib)
+            if m and int(m.group(1)) != arch_num:
+                wrong_arch_libs.append(lib)
+        if wrong_arch_libs:
+            raise ValueError(
+                f"accel.required_runtime_libs contains wrong-generation QNN library(s) "
+                f"{wrong_arch_libs} for hexagon_arch='v{arch_num}'"
+            )
+        missing_libs = [lib for lib in baseline_libs if lib not in explicit_libs]
+        if missing_libs:
+            raise ValueError(
+                f"accel.required_runtime_libs for hexagon_arch='v{arch_num}' is missing "
+                f"baseline QNN runtime library(s): {missing_libs}"
+            )
+        runtime_libs = explicit_libs
+    else:
+        runtime_libs = baseline_libs
     return target_tag, runtime_libs, arch_info, f"v{arch_num}"
 
 
 def list_profiles(profiles_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
     effective_dir = PROFILES_DIR if profiles_dir is None else profiles_dir
+    _assert_no_symlink_in_path(effective_dir, stop_at=REPO_ROOT, label="profiles dir")
     if not effective_dir.is_dir():
         return []
     out: List[Dict[str, Any]] = []
@@ -620,7 +654,7 @@ def _resolve_java_home(java_override: Optional[str]) -> Optional[Path]:
 def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
     # 1. Locate profile TOML (defaults to Full-NPU v79 profile when omitted)
     if args.config:
-        raw_profile_path = _resolve_lexical_path(args.config)
+        raw_profile_path = _resolve_lexical_path(args.config, base=Path.cwd())
         assert raw_profile_path is not None
         _assert_no_symlink_in_path(raw_profile_path, stop_at=REPO_ROOT, label="profile")
         profile_path = raw_profile_path.resolve()
@@ -633,8 +667,9 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
                 f"Profile '{prof_name}' is an internal template and cannot be selected directly. "
                 f"Available profiles: {avail or '(none)'}"
             )
+        _assert_no_symlink_in_path(PROFILES_DIR, stop_at=REPO_ROOT, label="profiles dir")
         cand = PROFILES_DIR / f"{prof_name}.toml"
-        _assert_no_symlink_in_path(cand, stop_at=PROFILES_DIR, label="profile")
+        _assert_no_symlink_in_path(cand, stop_at=REPO_ROOT, label="profile")
         if not cand.is_file():
             avail = ", ".join(p["id"] for p in list_profiles())
             raise FileNotFoundError(
@@ -789,16 +824,21 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
         normalized_hexagon_arch = str(accel.get("hexagon_arch", "")).strip()
 
     if slim_npu:
-        if qnn_arch_info is not None and not bool(qnn_arch_info.get("native_w4a16", False)):
+        if accel_backend == "none":
             raise ValueError(
-                f"slim_npu=true is incompatible with hexagon_arch={str(accel.get('hexagon_arch', ''))!r}: "
-                f"crates/voice-hal/soc_registry.toml declares native_w4a16=false"
+                f"slim_npu=true requires a Full-NPU accel backend (profile '{profile_id}' has backend='none')"
             )
-        missing_lm = [sg for sg in FULL_NPU_LM_SUBGRAPHS if sg not in subgraphs]
-        if missing_lm:
+        if accel_backend == "qnn":
+            if qnn_arch_info is None or not bool(qnn_arch_info.get("native_w4a16", False)):
+                raise ValueError(
+                    f"slim_npu=true is incompatible with hexagon_arch={normalized_hexagon_arch!r}: "
+                    f"crates/voice-hal/soc_registry.toml declares native_w4a16=false"
+                )
+        missing_full = [sg for sg in FULL_NPU_SUBGRAPHS if sg not in subgraphs]
+        if missing_full:
             raise ValueError(
-                f"slim_npu=true requires all 3 Full-NPU LM subgraphs {list(FULL_NPU_LM_SUBGRAPHS)}; "
-                f"missing {missing_lm} in profile '{profile_id}'"
+                f"slim_npu=true requires all 5 Full-NPU subgraphs {list(FULL_NPU_SUBGRAPHS)}; "
+                f"missing {missing_full} in profile '{profile_id}'"
             )
 
     runtime_libs_raw = (

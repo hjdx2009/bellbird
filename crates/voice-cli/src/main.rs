@@ -255,14 +255,7 @@ pub(crate) fn parse_accel_offload_config(
         AccelPolicy::parse(&raw).map_err(|e| format!("Invalid --accel-policy: {e}"))?
     } else if has_legacy_policy {
         if htp_lm {
-            if legacy_prefer_batch4 == Some(true) {
-                AccelPolicy::Hybrid {
-                    prefer_batch4: true,
-                    offload_locenc: true,
-                }
-            } else {
-                AccelPolicy::FullAccel
-            }
+            AccelPolicy::FullAccel
         } else {
             AccelPolicy::Hybrid {
                 prefer_batch4: legacy_prefer_batch4.unwrap_or(false),
@@ -1750,6 +1743,86 @@ fn run_stream_sim(args: &[String]) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Vox2BatchExecPlan {
+    requested_batch: usize,
+    effective_batch: usize,
+    offloads_lm: bool,
+    use_single_sentence_loop: bool,
+}
+
+fn parse_vox2_batch_config(args: &[String]) -> Result<(usize, AccelOffloadConfig), String> {
+    let requested_batch = parse_usize_flag(args, "--batch-size", 4).clamp(1, 4);
+    let default_batch_policy = AccelPolicy::Hybrid {
+        prefer_batch4: requested_batch > 1,
+        offload_locenc: true,
+    };
+    let accel_cfg = parse_accel_offload_config(
+        args,
+        default_batch_policy,
+        PerfHint::Sustained,
+        Some(requested_batch > 1),
+    )?;
+    if requested_batch > 1 && matches!(accel_cfg.policy, AccelPolicy::FullAccel) {
+        return Err(format!(
+            "Conflicting flags: --batch-size {requested_batch} cannot be combined with Full-Accel LM (--htp-lm / --accel-policy full). \
+             Full-Accel LM currently only supports B=1; use --accel-policy hybrid-b4 for multi-sentence B>1 or --batch-size 1 for Full-Accel LM."
+        ));
+    }
+    Ok((requested_batch, accel_cfg))
+}
+
+fn plan_vox2_batch_execution(
+    requested_batch: usize,
+    exec_profile: voice_models::runtime::subgraph::ExecutionProfile,
+    lock_voice: bool,
+) -> Vox2BatchExecPlan {
+    let offloads_lm = exec_profile.offloads_lm();
+    let use_single_sentence_loop = offloads_lm || (requested_batch == 1 && lock_voice);
+    let effective_batch = if use_single_sentence_loop {
+        1
+    } else {
+        requested_batch
+    };
+    Vox2BatchExecPlan {
+        requested_batch,
+        effective_batch,
+        offloads_lm,
+        use_single_sentence_loop,
+    }
+}
+
+fn format_vox2_power_loop_header(
+    rounds: usize,
+    pace_rate: f64,
+    plan: Vox2BatchExecPlan,
+) -> String {
+    format!(
+        "=== Steady-State Power Loop Summary (rounds={}, pace={:.2}x, requested_batch={}, effective_batch={}, htp_lm={}) ===",
+        rounds,
+        pace_rate,
+        plan.requested_batch,
+        plan.effective_batch,
+        plan.offloads_lm,
+    )
+}
+
+fn format_vox2_benchmark_header(
+    model_label: &str,
+    backend_name: &str,
+    isa_tier: voice_hal::IsaTier,
+    plan: Vox2BatchExecPlan,
+    execution_profile: &str,
+    accel_perf: PerfHint,
+) -> String {
+    format!(
+        "{model_label} Multi-Sentence Batch Benchmark [backend={backend_name} isa={isa_tier:?} requested_batch={} effective_batch={} execution_profile={execution_profile} htp_lm={} accel_perf={accel_perf}]",
+        plan.requested_batch,
+        plan.effective_batch,
+        plan.offloads_lm,
+    )
+}
+
 fn run_bench_vox2_batch(args: &[String]) {
     let qtts_path = parse_string_flag(args, "--qtts").unwrap_or_else(|| {
         eprintln!("Missing required --qtts <voxcpm2.qtts>");
@@ -1758,18 +1831,7 @@ fn run_bench_vox2_batch(args: &[String]) {
     let repack_dir = parse_string_flag(args, "--repack-dir")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp/qtts_repack"));
-    let batch_size = parse_usize_flag(args, "--batch-size", 4).clamp(1, 4);
-    let default_batch_policy = AccelPolicy::Hybrid {
-        prefer_batch4: batch_size > 1,
-        offload_locenc: true,
-    };
-    let accel_cfg = parse_accel_offload_config(
-        args,
-        default_batch_policy,
-        PerfHint::Sustained,
-        Some(batch_size > 1),
-    )
-    .unwrap_or_else(|e| {
+    let (requested_batch, accel_cfg) = parse_vox2_batch_config(args).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(2);
     });
@@ -1882,12 +1944,21 @@ fn run_bench_vox2_batch(args: &[String]) {
     let mut total_vae_ms = 0.0f64;
     let t_session = Instant::now();
 
-    let use_htp_lm_loop = vox.execution_profile().offloads_lm()
-        || (batch_size == 1 && matches!(accel_cfg.policy, AccelPolicy::FullAccel));
+    let exec_plan = plan_vox2_batch_execution(requested_batch, vox.execution_profile(), lock_voice);
+    if exec_plan.requested_batch != exec_plan.effective_batch {
+        eprintln!(
+            "  [bench-vox2-batch] note: policy `{}` resolved to `{}` (offloads_lm={}); running effective_batch={} (requested_batch={})",
+            accel_cfg.policy,
+            vox.execution_profile(),
+            exec_plan.offloads_lm,
+            exec_plan.effective_batch,
+            exec_plan.requested_batch,
+        );
+    }
 
     for round_idx in 0..rounds {
         let t_round = Instant::now();
-        let (pcm_f32, stats) = if use_htp_lm_loop {
+        let (pcm_f32, stats) = if exec_plan.use_single_sentence_loop {
             let mut all_pcm = Vec::new();
             let mut st = voice_models::voxcpm15::VoxCpmBatchStats {
                 sentences: sentences.len(),
@@ -1979,7 +2050,7 @@ fn run_bench_vox2_batch(args: &[String]) {
         } else {
             vox.synthesize_sentences_batch(
                 &sentences,
-                batch_size,
+                exec_plan.effective_batch,
                 &vox_cfg,
                 &profile,
                 ar_threads_override,
@@ -2008,9 +2079,12 @@ fn run_bench_vox2_batch(args: &[String]) {
         total_vae_ms += stats.vae_ms;
         if rounds > 1 {
             println!(
-                "  [round {:02}/{}] audio={:.2}s | active={:.2}s | sleep={:.2}s | rtf={:.4} | lm={:.0}ms dit={:.0}ms enc={:.0}ms pre={:.0}ms",
+                "  [round {:02}/{}] requested_batch={} effective_batch={} htp_lm={} | audio={:.2}s | active={:.2}s | sleep={:.2}s | rtf={:.4} | lm={:.0}ms dit={:.0}ms enc={:.0}ms pre={:.0}ms",
                 round_idx + 1,
                 rounds,
+                exec_plan.requested_batch,
+                stats.batch_size,
+                exec_plan.offloads_lm,
                 stats.audio_sec,
                 round_active_ms / 1000.0,
                 round_sleep_ms / 1000.0,
@@ -2032,14 +2106,11 @@ fn run_bench_vox2_batch(args: &[String]) {
         } else {
             0.0
         };
+        let power_hdr = format_vox2_power_loop_header(rounds, pace_rate, exec_plan);
         println!(
-            "\n=== Steady-State Power Loop Summary (rounds={}, pace={:.2}x, batch={}, htp_lm={}) ===\n  \
+            "\n{power_hdr}\n  \
              session_wall={:.2}s | active={:.2}s ({:.1}% duty) | sleep={:.2}s | total_audio={:.2}s | avg_rtf={:.4}\n  \
              sum_ms: prefill={:.0} lm={:.0} locdit={:.0} locenc={:.0} vae={:.0} | peak_rss={:.1} MB",
-            rounds,
-            pace_rate,
-            batch_size,
-            use_htp_lm_loop,
             session_wall_sec,
             total_active_ms / 1000.0,
             duty_pct,
@@ -2065,15 +2136,15 @@ fn run_bench_vox2_batch(args: &[String]) {
     } else {
         "VoxCPM 1.5"
     };
-    println!(
-        "\n{} Multi-Sentence Batch Benchmark [backend={} isa={:?} batch_size={} execution_profile={} htp_perf={}]",
+    let bench_hdr = format_vox2_benchmark_header(
         model_label,
         vox.backend_name(),
         profile.isa_tier,
-        stats.batch_size,
-        stats.execution_profile,
+        exec_plan,
+        &stats.execution_profile,
         htp_perf,
     );
+    println!("\n{bench_hdr}");
     for (i, s) in sentences.iter().enumerate() {
         println!(
             "  [{:02}] patches={:3} text={:?}",
@@ -2306,5 +2377,107 @@ mod probe_device_tests {
                 "expected error for: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn vox2_batch_rejects_full_accel_conflicts_and_reports_effective_batch_truthfully() {
+        use super::{
+            format_vox2_benchmark_header, format_vox2_power_loop_header, parse_vox2_batch_config,
+            plan_vox2_batch_execution,
+        };
+        use voice_hal::IsaTier;
+        use voice_models::runtime::subgraph::{
+            AccelPolicy, AccelTarget, ExecutionProfile, PerfHint,
+        };
+
+        // 1. Explicit B>1 (or default B=4) + Full-Accel LM MUST fail before model load
+        for bad in [
+            "--batch-size 4 --htp-lm",
+            "--batch-size 2 --htp-lm",
+            "--htp-lm",
+            "--batch-size 4 --accel-policy full",
+            "--batch-size 2 --accel-policy full-accel",
+            "--accel-policy full",
+        ] {
+            let err = parse_vox2_batch_config(&svec(bad)).unwrap_err();
+            assert!(
+                err.contains("B=1") && err.contains("hybrid-b4"),
+                "unexpected error for `{bad}`: {err}"
+            );
+        }
+
+        // 2. Valid combinations parse cleanly
+        let (b1_full, c_b1_full) = parse_vox2_batch_config(&svec("--batch-size 1 --htp-lm")).unwrap();
+        assert_eq!(b1_full, 1);
+        assert_eq!(c_b1_full.policy, AccelPolicy::FullAccel);
+
+        let (b1_full2, c_b1_full2) =
+            parse_vox2_batch_config(&svec("--batch-size 1 --accel-policy full")).unwrap();
+        assert_eq!(b1_full2, 1);
+        assert_eq!(c_b1_full2.policy, AccelPolicy::FullAccel);
+
+        let (b4_auto, c_b4_auto) =
+            parse_vox2_batch_config(&svec("--batch-size 4 --accel-policy auto")).unwrap();
+        assert_eq!(b4_auto, 4);
+        assert_eq!(c_b4_auto.policy, AccelPolicy::Auto);
+
+        let (b4_def, c_b4_def) = parse_vox2_batch_config(&svec("--batch-size 4")).unwrap();
+        assert_eq!(b4_def, 4);
+        assert_eq!(
+            c_b4_def.policy,
+            AccelPolicy::Hybrid {
+                prefer_batch4: true,
+                offload_locenc: true,
+            }
+        );
+
+        // 3. Summary truth: Auto + requested_batch=4 resolving to FullAccel executes B=1 and reports BOTH
+        let target_v79 = AccelTarget::from_tag("qnn:v79").unwrap();
+        let p_auto_full =
+            plan_vox2_batch_execution(4, ExecutionProfile::FullAccel(target_v79), false);
+        assert_eq!(p_auto_full.requested_batch, 4);
+        assert_eq!(p_auto_full.effective_batch, 1);
+        assert!(p_auto_full.offloads_lm);
+        assert!(p_auto_full.use_single_sentence_loop);
+        let loop_hdr = format_vox2_power_loop_header(4, 1.5, p_auto_full);
+        assert!(loop_hdr.contains("requested_batch=4"));
+        assert!(loop_hdr.contains("effective_batch=1"));
+        assert!(loop_hdr.contains("htp_lm=true"));
+        let bench_hdr = format_vox2_benchmark_header(
+            "VoxCPM2",
+            "voxcpm2",
+            IsaTier::ArmI8mm,
+            p_auto_full,
+            "full-accel:qnn:v79",
+            PerfHint::Sustained,
+        );
+        assert!(bench_hdr.contains("requested_batch=4"));
+        assert!(bench_hdr.contains("effective_batch=1"));
+        assert!(bench_hdr.contains("htp_lm=true"));
+
+        // 4. Summary truth: B=1 + FullAccel falling back to CpuOnly / HybridAccel MUST report htp_lm=false!
+        let p_fallback_cpu = plan_vox2_batch_execution(1, ExecutionProfile::CpuOnly, true);
+        assert_eq!(p_fallback_cpu.requested_batch, 1);
+        assert_eq!(p_fallback_cpu.effective_batch, 1);
+        assert!(!p_fallback_cpu.offloads_lm);
+        assert!(p_fallback_cpu.use_single_sentence_loop);
+        let fb_loop = format_vox2_power_loop_header(2, 1.0, p_fallback_cpu);
+        assert!(fb_loop.contains("htp_lm=false"));
+        let fb_bench = format_vox2_benchmark_header(
+            "VoxCPM2",
+            "voxcpm2",
+            IsaTier::ArmI8mm,
+            p_fallback_cpu,
+            "cpu-only",
+            PerfHint::Balanced,
+        );
+        assert!(fb_bench.contains("htp_lm=false"));
+
+        // 5. Hybrid B4 executes B=4 and reports requested=4, effective=4, htp_lm=false
+        let p_hyb4 = plan_vox2_batch_execution(4, ExecutionProfile::HybridAccel(target_v79), false);
+        assert_eq!(p_hyb4.requested_batch, 4);
+        assert_eq!(p_hyb4.effective_batch, 4);
+        assert!(!p_hyb4.offloads_lm);
+        assert!(!p_hyb4.use_single_sentence_loop);
     }
 }
