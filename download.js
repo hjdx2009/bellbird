@@ -39,7 +39,7 @@ const RELEASE_CONFIG = {
   //   "aio"   -> Highlight current all-in-one APK (v0.1.0-beta.1), preview upcoming v0.2.0-qcom + model-v1.
   //   "split" -> Highlight v0.2.0-qcom Core + chip-specific model-v1 ModelPack.
   chipMode: {
-    v79: "aio",
+    v79: "split",
     v75: "split",
     v73: "split",
     v69: "split",
@@ -85,15 +85,19 @@ const RELEASE_CONFIG = {
     // --- Track 1: Core App APKs (by hardware vendor track) ---
     core_qcom: {
       id: "core_qcom",
-      status: "upcoming", // Flip to "available" when v0.2.0-qcom ships
+      status: "available",
       kind: "core",
       version: "v0.2.0",
       fileName: "bellbird-v0.2.0-qcom-arm64.apk",
-      size: "~35 MiB",
-      sha256: "",
-      sha256Url: "",
-      releaseUrl: "https://github.com/keanji-x/bellbird/releases",
-      downloadUrl: "",
+      size: "42.3 MiB",
+      sha256:
+        "eb5d351e836e3de843f58762b1e5b85a6d17f4def8e3252547bea1150bc78281",
+      sha256Url:
+        "https://github.com/keanji-x/bellbird/releases/download/v0.2.0/SHA256SUMS.txt",
+      releaseUrl:
+        "https://github.com/keanji-x/bellbird/releases/tag/v0.2.0",
+      downloadUrl:
+        "https://github.com/keanji-x/bellbird/releases/download/v0.2.0/bellbird-v0.2.0-qcom-arm64.apk",
       mirrors: [
         {
           id: "quark",
@@ -147,15 +151,19 @@ const RELEASE_CONFIG = {
     // --- Track 2: Zero-Code Pure-Data ModelPack APKs (model-v1) ---
     model_v79: {
       id: "model_v79",
-      status: "upcoming", // Flip to "available" when model-v1 (v79) ships
+      status: "available",
       kind: "model",
       version: "model-v1",
       fileName: "bellbird-model-v1-sd8elite-v79.apk",
-      size: "~1.55 GiB",
-      sha256: "",
-      sha256Url: "",
-      releaseUrl: "https://github.com/keanji-x/bellbird/releases",
-      downloadUrl: "",
+      size: "1.57 GiB",
+      sha256:
+        "cba17ceac5c3a0e6d9d0f3f90f18df2f1917576ae0933adf88df1e002340bba3",
+      sha256Url:
+        "https://github.com/keanji-x/bellbird/releases/download/model-v1/SHA256SUMS.txt",
+      releaseUrl:
+        "https://github.com/keanji-x/bellbird/releases/tag/model-v1",
+      downloadUrl:
+        "https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8elite-v79.apk",
       mirrors: [
         {
           id: "quark",
@@ -178,15 +186,19 @@ const RELEASE_CONFIG = {
 
     model_v75: {
       id: "model_v75",
-      status: "upcoming", // Flip to "available" when model-v1 (v75) ships
+      status: "available",
       kind: "model",
       version: "model-v1",
       fileName: "bellbird-model-v1-sd8gen3-v75.apk",
-      size: "~1.55 GiB",
-      sha256: "",
-      sha256Url: "",
-      releaseUrl: "https://github.com/keanji-x/bellbird/releases",
-      downloadUrl: "",
+      size: "1.50 GiB",
+      sha256:
+        "20082f9cbea790811405a10cabe871b09c94cfc7078b80d5e5051b24bceb45fb",
+      sha256Url:
+        "https://github.com/keanji-x/bellbird/releases/download/model-v1/SHA256SUMS.txt",
+      releaseUrl:
+        "https://github.com/keanji-x/bellbird/releases/tag/model-v1",
+      downloadUrl:
+        "https://github.com/keanji-x/bellbird/releases/download/model-v1/bellbird-model-v1-sd8gen3-v75.apk",
       mirrors: [
         {
           id: "quark",
@@ -361,7 +373,7 @@ const COPY = {
     step1Sub: "Bellbird 按高通 Hexagon NPU 架构匹配，同一芯片不限手机品牌。",
     step2Title: "下载为你匹配的安装包",
     step2Sub:
-      "仅高亮当前所选芯片需要的文件，清楚区分现有一体包、即将上线的三轨道分级包与硬件探测工具。",
+      "仅高亮当前所选芯片需要的文件：高通全系主程序 + 对应芯片零代码模型包。",
     step3Title: "装好后 1 分钟开始听书",
     step3SubOther: "用 2.6 MB 零权限探测工具确认芯片，或帮社区点亮新机型",
     step3SubReady: "无需电脑、无需联网，直接接入系统朗读",
@@ -424,17 +436,17 @@ const COPY = {
       v79Aio:
         "骁龙 8 至尊版（SM8750 / v79）现已可一键下载 v0.1.0-beta.1 一体包（小米 15 真机 48 kHz Full-NPU 验证，1.60× 实时 / 232 ms 首包）。后续 v0.2.0 将拆分为高通通用主程序（bellbird-v0.2.0-qcom-arm64.apk）+ v79 纯数据模型包。",
       v79Split:
-        "骁龙 8 至尊版（SM8750 / v79）已切换至 v0.2.0 分级包：请依次安装高通主程序与 v79 模型包，升级主程序时无需重下大模型。",
+        "骁龙 8 至尊版（SM8750 / v79）已完成小米 15 真机 48 kHz Full-NPU 验证（1.60× 实时 / 232 ms 首包）：请依次安装 42.3 MiB 高通主程序与 v79 模型包，后续升级主程序无需重下大模型。",
       v75Upcoming:
-        "SM8650 / SM8650Q（含联想小新 Pad Pro GT TB710FU）已合入芯片注册表，qnn:v75 离线编译模型包将随 v0.2.0-qcom 分级包上线。请勿安装面向 v79 的 v0.1.0-beta.1 一体包；可先运行 Bellbird-Detect 确认芯片并关注 Releases。",
+        "SM8650 / SM8650Q（含联想小新 Pad Pro GT TB710FU）已合入芯片注册表，请先运行 Bellbird-Detect 确认芯片并关注 Releases。",
       v75Split:
-        "骁龙 8 Gen 3 / SM8650Q（qnn:v75）分级包已就绪：请依次安装高通主程序与 v75 模型包。",
+        "骁龙 8 Gen 3 / SM8650Q（qnn:v75，含联想小新 Pad Pro GT TB710FU）已发布社区测试模型包（QNN 2.48.0 离线编译）：请依次安装高通主程序与 v75 模型包，欢迎回传真机测试反馈点亮 Verified！",
       v73Upcoming:
-        "骁龙 8 Gen 2（SM8550 / qnn:v73）已内置兼容配置，正等待首台真机提交 Detect 报告并随 v0.2.0-qcom + model-v1 发布。请勿安装 v79 专用一体包，欢迎先跑 Bellbird-Detect 帮社区点亮！",
+        "骁龙 8 Gen 2（SM8550 / qnn:v73）已内置兼容配置，正等待首台真机提交 Detect 报告并编译对应模型包，欢迎先跑 Bellbird-Detect 帮社区点亮！",
       v73Split:
         "骁龙 8 Gen 2（SM8550 / qnn:v73）分级包已就绪：请依次安装高通主程序与 v73 模型包。",
       v69Upcoming:
-        "骁龙 8+ Gen 1（SM8475 / qnn:v69）已在红米 K60 完成实机 Hybrid HTP 验证，v69 独立模型包（bellbird-model-v1-sd8g1-v69.apk）将随 v0.2.0-qcom 分级架构上线。请勿安装 v79 专用一体包，可先收藏本页或用 Detect 核对机型。",
+        "骁龙 8+ Gen 1（SM8475 / qnn:v69）已在红米 K60 完成实机 Hybrid HTP 验证，v69 独立模型包（bellbird-model-v1-sd8g1-v69.apk）即将上架，可先用 Detect 核对机型并关注 Releases。",
       v69Split:
         "骁龙 8+ / 8 Gen 1（SM8475 / qnn:v69）分级包已就绪：请依次安装高通主程序与 v69 模型包。",
       other:
@@ -447,7 +459,7 @@ const COPY = {
       },
       core_qcom: {
         title: "Bellbird Core · 高通通用主程序",
-        desc: "高通骁龙全系（v79 / v75 / v73 / v69）统一主程序（约 35 MiB），仅含高通运行时、暗色 UI 与原生系统 TTS 服务，与联发科 / CPU 轨道解耦无 SDK 污染。",
+        desc: "高通骁龙全系（v69–v81）统一主程序（42.3 MiB），仅含高通运行时、极简暗色 UI 与原生系统 TTS 服务，与联发科 / CPU 轨道解耦无 SDK 污染。",
       },
       core_mtk: {
         title: "Bellbird Core · 联发科主程序（预留轨道）",
@@ -593,7 +605,7 @@ const COPY = {
       "Bellbird matches by Qualcomm Hexagon NPU architecture, regardless of phone brand.",
     step2Title: "Download your matched package(s)",
     step2Sub:
-      "Only the files needed for your selected chipset are highlighted—clearly separating the current all-in-one build, upcoming three-track split packages, and Bellbird-Detect.",
+      "Only the files needed for your selected chipset are highlighted: Qualcomm Core app + matching zero-code ModelPack.",
     step3Title: "Start reading in 1 minute",
     step3SubOther:
       "Verify your chip with the 2.6 MB zero-permission detector or help unlock your device",
@@ -664,17 +676,17 @@ const COPY = {
       v79Aio:
         "Snapdragon 8 Elite (SM8750 / v79) is ready today with the v0.1.0-beta.1 all-in-one APK (verified on Xiaomi 15 at 48 kHz Full-NPU, 1.60× realtime / 232 ms first chunk). Upcoming v0.2.0 splits into the unified Qualcomm Core (bellbird-v0.2.0-qcom-arm64.apk) + v79 data ModelPack.",
       v79Split:
-        "Snapdragon 8 Elite (SM8750 / v79) now uses v0.2.0 split packages: install the Qualcomm Core app plus the v79 ModelPack so future app updates stay tiny.",
+        "Snapdragon 8 Elite (SM8750 / v79) is verified on Xiaomi 15 (48 kHz Full-NPU, 1.60× realtime / 232 ms first chunk): install the 42.3 MiB Qualcomm Core app plus the v79 ModelPack so future app updates stay tiny.",
       v75Upcoming:
-        "SM8650 / SM8650Q (including Lenovo Xiaoxin Pad Pro GT TB710FU) is registered in Bellbird HAL. Offline-compiled qnn:v75 packs arrive with v0.2.0-qcom—do not install the v79-only v0.1.0-beta.1 APK. Run Bellbird-Detect meanwhile and watch GitHub Releases.",
+        "SM8650 / SM8650Q (including Lenovo Xiaoxin Pad Pro GT TB710FU) is registered in Bellbird HAL. Run Bellbird-Detect and watch GitHub Releases.",
       v75Split:
-        "Snapdragon 8 Gen 3 / SM8650Q (qnn:v75) split packages are ready: install the Qualcomm Core app and the v75 ModelPack.",
+        "Snapdragon 8 Gen 3 / SM8650Q (qnn:v75, including Lenovo Xiaoxin Pad Pro GT TB710FU) community-test ModelPack is live (offline-compiled with QNN 2.48.0): install the Qualcomm Core app and the v75 ModelPack, and share your test result to promote it to Verified!",
       v73Upcoming:
-        "Snapdragon 8 Gen 2 (SM8550 / qnn:v73) compatibility is built into HAL and awaiting real-device Detect reports ahead of v0.2.0-qcom + model-v1. Do not install the v79-only beta APK—run Bellbird-Detect to help verify your device.",
+        "Snapdragon 8 Gen 2 (SM8550 / qnn:v73) compatibility is built into HAL and awaiting real-device Detect reports ahead of its ModelPack build. Run Bellbird-Detect to help verify your device.",
       v73Split:
         "Snapdragon 8 Gen 2 (SM8550 / qnn:v73) split packages are ready: install the Qualcomm Core app and the v73 ModelPack.",
       v69Upcoming:
-        "Snapdragon 8+ Gen 1 (SM8475 / qnn:v69) is real-device verified on Redmi K60 (Hybrid HTP). Its standalone ModelPack (bellbird-model-v1-sd8g1-v69.apk) arrives with v0.2.0-qcom. Do not install the v79-only beta APK.",
+        "Snapdragon 8+ Gen 1 (SM8475 / qnn:v69) is real-device verified on Redmi K60 (Hybrid HTP). Its standalone ModelPack (bellbird-model-v1-sd8g1-v69.apk) is coming soon.",
       v69Split:
         "Snapdragon 8+ / 8 Gen 1 (SM8475 / qnn:v69) split packages are ready: install the Qualcomm Core app and the v69 ModelPack.",
       other:
@@ -687,7 +699,7 @@ const COPY = {
       },
       core_qcom: {
         title: "Bellbird Core · Unified Qualcomm App",
-        desc: "One Core APK (~35 MiB) for all supported Snapdragon tiers (v79 / v75 / v73 / v69)—dark UI, native Android TTS service, and Qualcomm runtime isolated from other vendor SDKs.",
+        desc: "One Core APK (42.3 MiB) for all supported Snapdragon tiers (v69–v81)—dark UI, native Android TTS service, and Qualcomm runtime isolated from other vendor SDKs.",
       },
       core_mtk: {
         title: "Bellbird Core · MediaTek Track (Reserved)",
