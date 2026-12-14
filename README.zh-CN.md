@@ -23,9 +23,7 @@
 
 Bellbird 是免费开源的安卓离线 AI 听书引擎，聚焦 **2.0B [VoxCPM2](https://github.com/OpenBMB/VoxCPM)（原生 48 kHz）** 手机端侧 NPU 极致优化。无需联网、零 `INTERNET` 权限，直接接入阅读（Legado）、静读天下、微信读书等支持系统朗读的阅读器。
 
-**[先听《秋风旧信》（48 kHz 原声）](https://keanji-x.github.io/bellbird/?track=0#listen)** · [English samples](https://keanji-x.github.io/bellbird/en.html) · **[🗺️ 设备与芯片支持地图](#设备与芯片支持地图)** · **[⬇️ 下载主应用 Beta (`v1.0.0-beta.12` · 骁龙 8 Elite)](https://github.com/keanji-x/bellbird/releases/tag/v1.0.0-beta.12)** · **[🔍 硬件检测 APK (`v0.2.0`)](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)**
-
-VoxCPM2 2.0B Full-NPU 主应用首版测试包 [`v1.0.0-beta.12`](https://github.com/keanji-x/bellbird/releases/tag/v1.0.0-beta.12)（`1.59 GiB`，适配骁龙 8 Elite / Hexagon `v79`）与零权限硬件检测工具 `Bellbird-Detect.apk` 均已发布至 GitHub Releases。
+**[🎧 在线试听](https://keanji-x.github.io/bellbird/?track=0#listen)** · **[⬇️ 下载主应用 Beta (`v0.1.0-beta.1` · 骁龙 8 至尊版)](https://github.com/keanji-x/bellbird/releases/tag/v0.1.0-beta.1)** · **[🔍 检测你的手机 (`Bellbird-Detect.apk`)](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)** · **[🗺️ 支持地图](#设备与芯片支持地图)**
 
 ---
 
@@ -46,24 +44,70 @@ VoxCPM2 2.0B Full-NPU 主应用首版测试包 [`v1.0.0-beta.12`](https://github
 
 - **极致自然的 48 kHz 广播级人声。** 告别机械电子音——`2.0B` 语音大模型原生理解语境，端侧直出 48 kHz 高解析度人声，音色稳如磐石、气口停顿自然，听长篇小说久听不累。
 - **随心克隆与创建角色。** 导入几秒钟参考音频即可在手机本地克隆任意声音，也可以直接用文字描述“捏”出新声线并保存到专属角色库，给不同的书配上最贴合的播讲声音。
-- **后台稳播、零泄漏、100% 离线。** 纯原生 Kotlin 服务在后台静默接管安卓系统朗读（阅读/Legado、静读天下等），息屏连听 2 小时零卡顿，停播即回落至 `0.15 W` 零后台耗电；全程 **100% 离线、零 `INTERNET` 权限**（当前正在持续推进 2-step 蒸馏与 `B=4` 批量深睡进一步降功耗）。
+- **后台稳播、零泄漏、100% 离线。** 纯原生 Kotlin 服务在后台静默接管安卓系统朗读（阅读/Legado、静读天下等），息屏连听 2 小时零卡顿，停播即回落至 `0.15 W` 零后台耗电；全程 **100% 离线、零 `INTERNET` 权限**。
 
 ---
 
-## 关键真机数据（小米 15 · VoxCPM2 2.0B · 48 kHz）
+## 关键真机数据（小米 15 · 当前主应用默认 `B=1` Full-NPU）
 
 | 指标 | 拔电真机实测结果 |
 | :--- | :--- |
-| **速度与首包** | Full-NPU `B=1` **`1.60×` 实时**（**`232 ms`** 首包）· `B=4` 合批 **`2.67×` 实时** |
+| **速度与首包** | **`1.60×` 实时**（`RTF 0.625`）· **`232 ms`** 首包延迟 |
 | **内存占用** | 完整 2.0B 模型峰值仅 **`717 MB` RSS**（Slim W4 + 原地 KV 前缀缓存） |
 | **语音质量** | SenseVoice 盲测 **`0.00%` CER / `0.00%` 拼音 SER**（0 吞字、0 欠载、48 kHz） |
-| **整机功耗** | 阅读（Legado）`1.2×` 熄屏实测 **`3.6–4.4 W`**（停播 **`0.15 W`** 零泄漏）· 批量 `B=4` 深睡 **`2.50 W`**（`-40%`） |
+| **听书功耗** | 阅读（Legado）`1.2×` 熄屏实测 **`3.6–4.4 W`**（约 `21%/h`）· 停播 **`0.15 W`**（零后台泄漏） |
 
-> 完整各机型测试明细（含红米 K60 `v69` 与社区机型实测表）已独立维护于 **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)**，欢迎社区提交自己的设备数据！
+> **说明：** 实验性 `B=4` 批量深睡可进一步压至 **`2.67×` 实时 / `2.50 W`**（头图卡片数据），团队当前正推进 2-step MeanFlow 蒸馏与 `Full-NPU B=4` 以将日常阅读功耗继续压入 `1.5–2.0 W`。各机型详细测试表（含红米 K60 `v69` 与社区机型）见 **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)**。
 
 ---
 
-## 整体架构
+## 下载与安装
+
+- **骁龙 8 至尊版（`SM8750`）机型**（小米 15、一加 13、iQOO 13 等）：直接下载安装 **[`bellbird-v0.1.0-beta.1-sd8elite-arm64.apk`（`1.59 GiB`）](https://github.com/keanji-x/bellbird/releases/tag/v0.1.0-beta.1)**。装好后点击底部 **「设为手机朗读引擎」** 将 Bellbird 设为系统首选 TTS，即可在阅读（Legado）等软件里离线听书。
+- **其他机型**：花 1 分钟运行下方的 2.5 MB 零权限 [`Bellbird-Detect.apk`](https://github.com/keanji-x/bellbird/releases/tag/detect-v0.2.0)，帮我们尽快点亮你的芯片！
+
+---
+
+## 设备与芯片支持地图
+
+> **所有 64 位（`arm64-v8a`）安卓手机均已支持离线 CPU 朗读（Arm KleidiAI 加速）。**
+> 下表记录各芯片的 **NPU 硬件加速** 适配与社区点亮进度（Bellbird 按芯片匹配，同一芯片不限手机品牌；真源同步自 [`soc_registry.toml`](crates/voice-hal/soc_registry.toml)）：
+
+**图例**：🟢 `已实机验证`（NPU 加速可用） · 🟡 `已内置兼容`（**急需真机点亮**） · 🔍 `仅识别`（默认走 CPU，待实测解锁） · ⚪ `欢迎点亮`（CPU 可用，待收录 / 跨厂商插件）
+
+| 芯片阵营 / 型号 | 芯片代号 | 加速目标 | 当前状态 | 实测机型 / 点亮进度 |
+| :--- | :--- | :--- | :---: | :--- |
+| **高通 骁龙 8 至尊版** | `SM8750` | `qnn:v79` | 🟢 已验证 | 小米 15（VoxCPM2 2.0B Full-NPU + Detect）· [下载 Beta APK](https://github.com/keanji-x/bellbird/releases/tag/v0.1.0-beta.1) |
+| **高通 骁龙 8+ Gen 1** | `SM8475` | `qnn:v69` | 🟢 已验证 | 红米 K60（VoxCPM2 2.0B Hybrid HTP + Detect 沙箱） |
+| **高通 骁龙 8 Elite Gen 5** | `SM8850` | `qnn:v81` | 🟡 待点亮 | 兼容配置已内置，等待首台真机提交报告 |
+| **高通 骁龙 8 Gen 3** | `SM8650` | `qnn:v75` | 🟡 待点亮 | 兼容配置已内置，等待首台真机提交报告 |
+| **高通 骁龙 8 Gen 2** | `SM8550` | `qnn:v73` | 🟡 待点亮 | 兼容配置已内置，等待首台真机提交报告 |
+| **高通 骁龙 8 Gen 1** | `SM8450` | `qnn:v69` | 🟡 待点亮 | 兼容配置已内置，等待首台真机提交报告 |
+| **高通 骁龙 8s Gen 4 / 8s Gen 3** | `SM8735` / `SM8635` | `qnn:v73` | 🔍 仅识别 | CPU 离线可用；等待社区实测与 `soc_id` 补录 |
+| **高通 骁龙 7+ Gen 3 / 7+ Gen 2** | `SM7675` / `SM7475` | `qnn:v73` / `v69` | 🔍 仅识别 | CPU 离线可用；等待社区实测与 `soc_id` 补录 |
+| **高通 骁龙 7 Gen 3 / 7s Gen 3 / 7 Gen 1** | `SM7550` / `SM7635` / `SM7450` | `qnn:v69` | 🔍 仅识别 | CPU 离线可用；等待社区实测与 `soc_id` 补录 |
+| **联发科 天玑 / Helio** | `MT*` | 独立插件通道 | ⚪ 欢迎点亮 | 已测 Detect：Redmi Note 11 Pro (`MT6781`)、三星 Galaxy A12；开放跨厂商插件 |
+| **三星 Exynos / Google Tensor / 华为麒麟** | — | 独立插件通道 | ⚪ 欢迎点亮 | CPU 离线可用；欢迎提交 `Bellbird-Detect` 硬件档案与跨厂商插件 |
+| **旧款骁龙（如 骁龙 865 等）** | `SM8250` 等 | CPU 回退 | ⚪ CPU 可用 | 已测 Detect：小米 10；自动安全回退 CPU 离线朗读 |
+
+### 1 分钟帮我们适配你的手机（不用写代码、不用电脑）
+
+- **方式一：最省心 — 直接扔给 AI 帮你搞定（有手就行）**
+  把下面这段话发给任意 AI（**豆包、DeepSeek、ChatGPT、Claude、Cursor、Claude Code、Codex、Antigravity** 等），AI 会一步步带你操作：
+  ```text
+  请阅读这份 Bellbird AI 领航手册并一步步帮我完成我手机的硬件检测与适配：
+  https://raw.githubusercontent.com/keanji-x/bellbird/main/docs/AI_ONBOARDING.zh-CN.md
+  ```
+  *（如果 AI 提示打不开链接，点进 [`docs/AI_ONBOARDING.zh-CN.md`](docs/AI_ONBOARDING.zh-CN.md) 复制全文发给它即可。）*
+
+- **方式二：纯手机 1 分钟手动完成**
+  1. 下载安装 **[`Bellbird-Detect.apk`（v0.2.0 直链，~2.6 MB）](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)**（[发布页与 SHA-256 校验](https://github.com/keanji-x/bellbird/releases/tag/detect-v0.2.0) · 0 权限独立工具，不会覆盖主应用）。
+  2. 打开后点 **运行硬件检测**（约 2 秒完成；结果里出现 `denied` 或 `not_found` 属正常现象）。
+  3. 点 **复制报告**，粘贴提交到 **[设备硬件报告表单](https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml)** 即可！
+
+---
+
+## 整体架构与源码构建
 
 ```text
 app/  （极简深色莫兰迪 Flutter UI  +  纯原生 Kotlin BellbirdTtsService · 后台零唤醒 Flutter）
@@ -87,13 +131,7 @@ libvoice_engine.so  （~1.8 MB arm64-v8a · 仅依赖 Bionic · Android 15+ 16KB
 | `tools/eval-bench/` | 五层 SenseVoice 盲测吞字与真机播放稳定性评测链 |
 | `app/` | 极简单页 Flutter UI、纯原生 Android 系统 TTS 壳（`io.bellbird.tts`）与 C-JNI 零拷贝桥 |
 | `site/` | 中英双语在线试听官网，部署于 [keanji-x.github.io/bellbird](https://keanji-x.github.io/bellbird/) |
-| [`docs/`](docs/README.md) | [机型实测性能表](docs/BENCHMARKS.md)、[NPU 贡献指南](docs/CONTRIBUTING_NPU.zh-CN.md)、[异构加速架构](docs/HETEROGENEOUS_ARCHITECTURE.md)与[容器格式](docs/QTTS_FORMAT.md) |
-
----
-
-## 快速构建
-
-只需测试 Rust 内核或验证插件，可从[开发导航](docs/README.md)开始。完整构建需要 Rust、Android NDK r29、Android SDK 与 Python 3.11+（`numpy`、`pytest`）。
+| [`docs/`](docs/README.md) | [机型性能表](docs/BENCHMARKS.md)、[APK 打包指南](docs/BUILD_APK.zh-CN.md)、[配置架构](docs/CONFIG_ARCHITECTURE.md)、[NPU 贡献指南](docs/CONTRIBUTING_NPU.zh-CN.md)、[异构架构](docs/HETEROGENEOUS_ARCHITECTURE.md)、[容器格式](docs/QTTS_FORMAT.md) |
 
 ```bash
 # 1. 运行打包器和 Rust 测试，并交叉编译 arm64 libvoice_engine.so（KleidiAI）
@@ -104,8 +142,8 @@ PYTHONPATH=tools/qtts-packer python3 -m qtts_packer.cli pack \
   --input /path/to/VoxCPM2 \
   --output target/models/voxcpm2.qtts
 
-# 3. 配置化一键打包 Full-NPU 精简 APK（详见 docs/BUILD_APK.zh-CN.md）
-python3 scripts/build-apk.py --doctor
+# 3. 环境体检并配置化一键打包 Full-NPU 精简 APK（详见 docs/BUILD_APK.zh-CN.md）
+python3 scripts/build-apk.py --profile voxcpm2-npu-v79 --doctor
 python3 scripts/build-apk.py --profile voxcpm2-npu-v79
 
 # 4. 编译零权限 Bellbird-Detect.apk 或验收独立 ABI v3 NPU 插件
@@ -113,60 +151,8 @@ python3 scripts/build-apk.py --profile voxcpm2-npu-v79
 cargo run -p voice-cli -- verify-plugin target/plugins/host/libvoice_plugin_template.so --execute
 ```
 
-安装 APK 后，点击底部 **「设为手机朗读引擎」** 将 **Bellbird** 设为系统首选文字转语音引擎，再到支持系统朗读的阅读器中启用该功能。
-
----
-
-## 设备与芯片支持地图
-
-> **所有 64 位（`arm64-v8a`）安卓手机均已支持离线 CPU 朗读（Arm KleidiAI 加速）。**
-> 下表记录各芯片的 **NPU 硬件加速** 适配与社区点亮进度（Bellbird 按芯片匹配，同一芯片不限手机品牌；真源同步自 [`soc_registry.toml`](crates/voice-hal/soc_registry.toml)）：
-
-**图例**：🟢 `已实机验证`（NPU 加速可用） · 🟡 `已内置兼容`（**急需真机点亮**） · 🔍 `仅识别`（默认走 CPU，待实测解锁） · ⚪ `欢迎点亮`（CPU 可用，待收录 / 跨厂商插件）
-
-| 芯片阵营 / 型号 | 芯片代号 | 加速目标 | 当前状态 | 实测机型 / 点亮进度 |
-| :--- | :--- | :--- | :---: | :--- |
-| **高通 骁龙 8 至尊版** | `SM8750` | `qnn:v79` | 🟢 已验证 | 小米 15（VoxCPM2 2.0B Full-NPU + Detect） |
-| **高通 骁龙 8+ Gen 1** | `SM8475` | `qnn:v69` | 🟢 已验证 | 红米 K60（VoxCPM2 2.0B Hybrid HTP + Detect 沙箱） |
-| **高通 骁龙 8 Elite Gen 5** | `SM8850` | `qnn:v81` | 🟡 待点亮 | 兼容配置已内置，等待首台真机提交报告 |
-| **高通 骁龙 8 Gen 3** | `SM8650` | `qnn:v75` | 🟡 待点亮 | 兼容配置已内置，等待首台真机提交报告 |
-| **高通 骁龙 8 Gen 2** | `SM8550` | `qnn:v73` | 🟡 待点亮 | 兼容配置已内置，等待首台真机提交报告 |
-| **高通 骁龙 8 Gen 1** | `SM8450` | `qnn:v69` | 🟡 待点亮 | 兼容配置已内置，等待首台真机提交报告 |
-| **高通 骁龙 8s Gen 4 / 8s Gen 3** | `SM8735` / `SM8635` | `qnn:v73` | 🔍 仅识别 | CPU 离线可用；等待社区实测与 `soc_id` 补录 |
-| **高通 骁龙 7+ Gen 3 / 7+ Gen 2** | `SM7675` / `SM7475` | `qnn:v73` / `v69` | 🔍 仅识别 | CPU 离线可用；等待社区实测与 `soc_id` 补录 |
-| **高通 骁龙 7 Gen 3 / 7s Gen 3 / 7 Gen 1** | `SM7550` / `SM7635` / `SM7450` | `qnn:v69` | 🔍 仅识别 | CPU 离线可用；等待社区实测与 `soc_id` 补录 |
-| **联发科 天玑 / Helio** | `MT*` | 独立插件通道 | ⚪ 欢迎点亮 | 已测 Detect：Redmi Note 11 Pro (`MT6781`)、三星 Galaxy A12；CPU 可用，开放跨厂商插件 |
-| **三星 Exynos / Google Tensor / 华为麒麟** | — | 独立插件通道 | ⚪ 欢迎点亮 | CPU 离线可用；欢迎提交 `Bellbird-Detect` 硬件档案与跨厂商插件 |
-| **旧款骁龙（如 骁龙 865 等）** | `SM8250` 等 | CPU 回退 | ⚪ CPU 可用 | 已测 Detect：小米 10；自动安全回退 CPU 离线朗读 |
-
-> **你的芯片还是 🟡 / 🔍 / ⚪，或者同芯片但不同品牌（如一加、OPPO、vivo、iQOO、荣耀、三星）？**
-> 只需要 1 分钟就能帮社区点亮它！
-
----
-
-## 帮我们适配你的手机
-
-不懂代码、没有电脑也能参与！只需要帮我们收集一份**不含任何隐私**的手机芯片报告（0 权限、不连网）：
-
-### 方式一：最省心 — 直接扔给 AI 帮你搞定（有手就行）
-
-把下面这段话复制发给任意 AI（**豆包、DeepSeek、ChatGPT、Claude、Cursor、Claude Code、Codex、Antigravity** 等），AI 会像朋友一样一步步带你操作，有电脑还能直接帮你连手机和提交：
-
-```text
-请阅读这份 Bellbird AI 领航手册并一步步帮我完成我手机的硬件检测与适配：
-https://raw.githubusercontent.com/keanji-x/bellbird/main/docs/AI_ONBOARDING.zh-CN.md
-```
-
-> 如果你的 AI 回复“打不开链接”，点进 [`docs/AI_ONBOARDING.zh-CN.md`](docs/AI_ONBOARDING.zh-CN.md) 复制全文（或下载文件）直接发给它就行。
-
-### 方式二：纯手机 1 分钟手动完成（不用电脑、不用开 ADB）
-
-1. 在手机上直接下载安装 **[`Bellbird-Detect.apk`（v0.2.0 直链，~2.6 MB）](https://github.com/keanji-x/bellbird/releases/download/detect-v0.2.0/Bellbird-Detect.apk)**（[发布页与 SHA-256 校验](https://github.com/keanji-x/bellbird/releases/tag/detect-v0.2.0) · 独立小工具，0 权限，不会覆盖主应用）。
-2. 打开后点 **运行硬件检测**（英文系统为 `Run Hardware Detect`，约 2 秒完成；结果里看到 `denied` 或 `not_found` 完全正常，不是报错）。
-3. 点 **复制报告**（英文为 `Copy MD`，一键复制 Markdown + 折叠 JSON），粘贴提交到 **[设备硬件报告表单](https://github.com/keanji-x/bellbird/issues/new?template=device_report.yml)** 即可！
-
 <details>
-<summary><strong>开发者通道</strong>：新增芯片配置（12 行 PR）、真机 NPU 验收或编写独立加速插件</summary>
+<summary><strong>开发者与 AI Agent 入口</strong>：新增芯片配置（12 行 PR）、真机 NPU 验收或编写独立加速插件</summary>
 
 - 3 分钟新增芯片配置 / 完整验收与插件开发指南：[`docs/CONTRIBUTING_NPU.zh-CN.md`](docs/CONTRIBUTING_NPU.zh-CN.md)（[English](docs/CONTRIBUTING_NPU.md)）
 - 单一芯片注册表：[`crates/voice-hal/soc_registry.toml`](crates/voice-hal/soc_registry.toml)
