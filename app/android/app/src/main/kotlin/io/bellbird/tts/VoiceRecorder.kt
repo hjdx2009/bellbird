@@ -100,12 +100,14 @@ class VoiceRecorder(
         val thread: Thread?
         synchronized(lock) {
             if (!recording && activeThread == null) {
-                return if (capturedLength > 0) {
+                return if (!cancelled.get() && capturedLength > 0) {
                     val out = capturedSamples.copyOf(capturedLength)
                     capturedLength = 0
                     capturedSamples = ShortArray(0)
                     DecodedPcm(out, SAMPLE_RATE)
                 } else {
+                    capturedLength = 0
+                    capturedSamples = ShortArray(0)
                     null
                 }
             }
@@ -251,6 +253,9 @@ class VoiceRecorder(
 
                 val currentLen: Int
                 synchronized(lock) {
+                    if (cancelled.get()) {
+                        break
+                    }
                     val spaceLeft = MAX_SAMPLES - capturedLength
                     val toCopy = read.coerceAtMost(spaceLeft)
                     if (toCopy > 0) {

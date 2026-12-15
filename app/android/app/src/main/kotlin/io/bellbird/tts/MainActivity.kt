@@ -39,7 +39,7 @@ class MainActivity : FlutterActivity() {
 
     private var eventSink: EventChannel.EventSink? = null
     private var recordingEventSink: EventChannel.EventSink? = null
-    private val roleMedia by lazy { RoleMedia(this) }
+    private lateinit var roleMedia: RoleMedia
     private lateinit var previewPlayer: PreviewPlayer
     private lateinit var voiceRecorder: VoiceRecorder
     private var pendingRecordStartResult: MethodChannel.Result? = null
@@ -51,7 +51,6 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        roleMedia.register(flutterEngine.dartExecutor.binaryMessenger)
         // Warm up native .qtts mmap + serialized optional prosody config off the Android UI thread.
         Thread({
             EngineBridge.ensureInitialized(applicationContext)
@@ -64,6 +63,13 @@ class MainActivity : FlutterActivity() {
         voiceRecorder = VoiceRecorder { payload ->
             recordingEventSink?.success(payload)
         }
+        roleMedia = RoleMedia(
+            activity = this,
+            voiceRecorder = voiceRecorder,
+            stopPreview = { previewPlayer.stop(emitIdle = true) },
+            openAppSettings = { launchFirstResolvable(listOf(appDetailsIntent())) },
+        )
+        roleMedia.register(flutterEngine.dartExecutor.binaryMessenger)
 
         EventChannel(flutterEngine.dartExecutor.binaryMessenger, EVENT_CHANNEL)
             .setStreamHandler(object : EventChannel.StreamHandler {
@@ -622,6 +628,9 @@ class MainActivity : FlutterActivity() {
         permissions: Array<out String>,
         grantResults: IntArray,
     ) {
+        if (::roleMedia.isInitialized && roleMedia.onRequestPermissionsResult(requestCode, grantResults)) {
+            return
+        }
         if (requestCode == REQUEST_CODE_RECORD_AUDIO) {
             val pending = pendingRecordStartResult
             pendingRecordStartResult = null
@@ -700,7 +709,7 @@ class MainActivity : FlutterActivity() {
             }, "BellbirdSaveSelfCheck").start()
             return
         }
-        if (roleMedia.onResult(requestCode, resultCode, data)) return
+        if (::roleMedia.isInitialized && roleMedia.onResult(requestCode, resultCode, data)) return
         if (requestCode == REQUEST_CODE_PICK_AUDIO) {
             val pending = pendingAudioPick
             pendingAudioPick = null
@@ -749,7 +758,9 @@ class MainActivity : FlutterActivity() {
 
     override fun onPause() {
         super.onPause()
-        roleMedia.stop()
+        if (::roleMedia.isInitialized) {
+            roleMedia.stop()
+        }
         if (::previewPlayer.isInitialized) {
             previewPlayer.stop(emitIdle = true)
         }
@@ -771,16 +782,17 @@ class MainActivity : FlutterActivity() {
                 EngineBridge.nativeCancel(tok)
             }
         }
-        roleMedia.destroy()
+        if (::roleMedia.isInitialized) {
+            roleMedia.destroy()
+        } else if (::voiceRecorder.isInitialized) {
+            voiceRecorder.cancelAsync()
+        }
         pendingRecordStartResult?.error("CANCELLED", "Activity destroyed", null)
         pendingRecordStartResult = null
         pendingAudioPick?.result?.error("CANCELLED", "Activity destroyed", null)
         pendingAudioPick = null
         pendingImportResult?.success(mapOf("ok" to false, "cancelled" to true))
         pendingImportResult = null
-        if (::voiceRecorder.isInitialized) {
-            voiceRecorder.cancelAsync()
-        }
         if (::previewPlayer.isInitialized) {
             previewPlayer.stop(emitIdle = false)
         }

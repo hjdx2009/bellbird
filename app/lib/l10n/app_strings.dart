@@ -892,24 +892,24 @@ class AppStrings {
   String get saveAction => _pick(en: 'Save', es: 'Guardar', zh: '保存');
   String get roleNameHint => _pick(en: 'Name', es: 'Nombre', zh: '名称');
   String get rolePromptDesignHint => _pick(
-    en: 'Describe timbre, mood & pace, e.g. "Warm female, calm"',
-    es: 'Describe timbre, tono y ritmo, p. ej. «Mujer cálida, serena»',
-    zh: '写音色、情绪和语速，如「甜美软萌少女，轻快俏皮」',
+    en: 'Describe voice, mood, or pace',
+    es: 'Describe voz, tono o ritmo',
+    zh: '描述声音、情绪或语速',
   );
   String get rolePromptCloneHint => _pick(
-    en: 'Describe pace or tone, e.g. "Brisk, upbeat" (optional)',
-    es: 'Describe ritmo o tono, p. ej. «Ágil y alegre» (opcional)',
-    zh: '写语速或腔调，如「语速偏快，语调轻快上扬」（可选）',
+    en: 'Add tone or pace (optional)',
+    es: 'Añade tono o ritmo (opcional)',
+    zh: '补充语气或语速（可选）',
   );
   String get roleGuideDesignFormula => _pick(
-    en: 'Format: voice · timbre · mood · pace',
-    es: 'Formato: voz · timbre · ánimo · ritmo',
-    zh: '写法：性别年龄 · 音色质感 · 语气情绪 · 语速',
+    en: 'Voice · mood · pace',
+    es: 'Voz · tono · ritmo',
+    zh: '音色 · 情绪 · 语速',
   );
   String get roleGuideCloneFormula => _pick(
-    en: 'Voice locked — only describe pace, mood, or tone',
-    es: 'Voz fijada: describe solo ritmo, ánimo o tono',
-    zh: '已锁定原声线，只需写语速、情绪或腔调',
+    en: 'Voice locked · tap to adjust tone',
+    es: 'Voz fijada · toca para ajustar el tono',
+    zh: '原声已锁定 · 轻点微调腔调',
   );
   List<String> get roleDesignExamples => switch (languageCode) {
     'zh' => const [
@@ -941,16 +941,6 @@ class AppStrings {
       'Warm, gentle, unhurried',
     ],
   };
-  String get roleGuideDesignBoundary => _pick(
-    en: "Describes how it sounds only — won't rewrite text or add catchphrases.",
-    es: 'Solo describe cómo suena; no reescribe el texto ni añade muletillas.',
-    zh: '只描述「怎么说」，不会改写正文或自动加口癖（如句尾加「喵」）。',
-  );
-  String get roleGuideCloneBoundary => _pick(
-    en: 'No need to repeat voice timbre; controls delivery only.',
-    es: 'No repitas el timbre; solo controla la entonación y el ritmo.',
-    zh: '无需重复写性别音色，避免与原声冲突；只控腔调，不改正文。',
-  );
   String get roleValidationInvalidPrompt => _pick(
     en: 'Describe the speaking style in words',
     es: 'Describe el estilo de habla con palabras',
@@ -1017,6 +1007,71 @@ class AppStrings {
     en: 'Choose another file',
     es: 'Elegir otro archivo',
     zh: '更换文件',
+  );
+  String get recordVoiceAction => _pick(
+    en: 'Record voice',
+    es: 'Grabar voz',
+    zh: '录制声音',
+  );
+  String get rerecordVoiceAction => _pick(
+    en: 'Record again',
+    es: 'Grabar de nuevo',
+    zh: '重新录制',
+  );
+  String get recordingInProgressLabel => _pick(
+    en: 'Recording',
+    es: 'Grabando',
+    zh: '正在录音',
+  );
+  String get recordingHintLine => _pick(
+    en: 'Read for 3–10 s: “The evening breeze feels calm and clear.”',
+    es: 'Lee 3–10 s: «La brisa de la tarde es suave y serena.»',
+    zh: '自然读 3–10 秒：「今天风很轻，适合慢慢读完一本书。」',
+  );
+  String get recordingConsentNote => _pick(
+    en: 'Offline · Own or authorized voice only',
+    es: 'Sin conexión · Solo tu voz o con permiso',
+    zh: '本地离线 · 仅限本人或已授权声音',
+  );
+  String get recordingMinDurationHint => _pick(
+    en: 'Keep speaking…',
+    es: 'Sigue hablando…',
+    zh: '再说一会儿…',
+  );
+  String get recordingFinishAndCloneAction => _pick(
+    en: 'Done & clone',
+    es: 'Listo y clonar',
+    zh: '完成并克隆',
+  );
+  String get recordingCloningLabel => _pick(
+    en: 'Cloning your voice…',
+    es: 'Clonando tu voz…',
+    zh: '正在提取音色…',
+  );
+  String get recordingDefaultClipName => _pick(
+    en: 'Local recording',
+    es: 'Grabación local',
+    zh: '本地录音',
+  );
+  String get recordingPermissionDeniedError => _pick(
+    en: 'Microphone permission is required to record your voice.',
+    es: 'Se necesita permiso de micrófono para grabar tu voz.',
+    zh: '需要麦克风权限才能录制声音',
+  );
+  String get openSettingsAction => _pick(
+    en: 'Open Settings',
+    es: 'Abrir ajustes',
+    zh: '前往设置',
+  );
+  String get recordingNoSpeechError => _pick(
+    en: 'Recording is too short or quiet. Move closer and try again.',
+    es: 'La grabación es muy corta o baja. Acércate e inténtalo de nuevo.',
+    zh: '声音太短或太轻，请靠近麦克风重试',
+  );
+  String get recordingFailedError => _pick(
+    en: 'Could not record audio. Check microphone access and try again.',
+    es: 'No se pudo grabar. Comprueba el micrófono e inténtalo de nuevo.',
+    zh: '录音失败，请检查麦克风后重试',
   );
   String get importLoadingLabel => _pick(
     en: 'Loading…',
