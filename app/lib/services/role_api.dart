@@ -65,12 +65,43 @@ class ReferenceClip {
     this.peaks, {
     this.offsetMs = 0,
     this.totalMs = 0,
+    this.isRecording = false,
   });
   final int offsetMs, totalMs;
   final int id;
   final String name;
   final int durationMs;
   final List<double> peaks;
+  final bool isRecording;
+}
+
+class VoiceRecordingEvent {
+  const VoiceRecordingEvent({
+    required this.state,
+    required this.elapsedMs,
+    this.maxDurationMs = 15000,
+    this.rmsDb = -60.0,
+    this.peak = 0.0,
+    this.limitReached = false,
+  });
+
+  final String state;
+  final int elapsedMs;
+  final int maxDurationMs;
+  final double rmsDb;
+  final double peak;
+  final bool limitReached;
+
+  factory VoiceRecordingEvent.fromMap(Map<dynamic, dynamic> data) {
+    return VoiceRecordingEvent(
+      state: data['state'] as String? ?? 'recording',
+      elapsedMs: (data['elapsedMs'] as num?)?.toInt() ?? 0,
+      maxDurationMs: (data['maxDurationMs'] as num?)?.toInt() ?? 15000,
+      rmsDb: (data['rmsDb'] as num?)?.toDouble() ?? -60.0,
+      peak: (data['peak'] as num?)?.toDouble() ?? 0.0,
+      limitReached: data['limitReached'] == true,
+    );
+  }
 }
 
 class VoiceRegion {
@@ -89,6 +120,16 @@ class VoiceRegion {
 class RoleApi {
   static const _tts = MethodChannel('io.bellbird.tts/tts');
   static const _media = MethodChannel('io.bellbird.tts/role_media');
+  static const _recordingEventsChannel = EventChannel(
+    'io.bellbird.tts/voice_recording_events',
+  );
+  Stream<VoiceRecordingEvent>? _cachedRecordingEvents;
+
+  Stream<VoiceRecordingEvent> get recordingEvents => _cachedRecordingEvents ??=
+      _recordingEventsChannel
+          .receiveBroadcastStream()
+          .where((event) => event is Map)
+          .map((event) => VoiceRecordingEvent.fromMap(event as Map));
 
   Future<RoleCatalog?> load() async {
     try {
@@ -153,7 +194,37 @@ class RoleApi {
       (data['peaks'] as List).cast<double>(),
       offsetMs: data['offsetMs'] as int? ?? 0,
       totalMs: data['totalMs'] as int? ?? 0,
+      isRecording: data['isRecording'] == true,
     );
+  }
+
+  Future<int> startRecording() async {
+    final data = await _media.invokeMapMethod<String, dynamic>('recordStart');
+    return (data?['maxDurationMs'] as num?)?.toInt() ?? 15000;
+  }
+
+  Future<ReferenceClip?> stopRecording({String? name}) async {
+    final data = await _media.invokeMapMethod<String, dynamic>('recordStop', {
+      if (name != null && name.trim().isNotEmpty) 'name': name.trim(),
+    });
+    if (data == null) return null;
+    return _clip(data);
+  }
+
+  Future<void> cancelRecording() async {
+    try {
+      await _media.invokeMethod<void>('recordCancel');
+    } on MissingPluginException {
+      // No-op on unsupported hosts.
+    }
+  }
+
+  Future<void> openAppSettings() async {
+    try {
+      await _media.invokeMethod<void>('openAppSettings');
+    } on MissingPluginException {
+      // No-op on unsupported hosts.
+    }
   }
 
   Future<bool> play(VoiceRegion region) async =>

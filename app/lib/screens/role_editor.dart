@@ -8,10 +8,13 @@ import '../models/voice_models.dart';
 import '../services/role_api.dart';
 import '../services/tts_platform_channel.dart';
 import '../theme/morandi_palettes.dart';
+import '../widgets/inline_voice_recorder.dart';
 import '../widgets/voice_ribbon.dart';
 import '../widgets/role_menu.dart';
 import '../widgets/sheet_container.dart';
 import 'role_trim.dart';
+
+enum _AttachmentAction { retrim, rerecord, replaceFile }
 
 class RoleEditor extends StatefulWidget {
   const RoleEditor({
@@ -61,8 +64,12 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
   double _amplitude = 0;
   bool _saving = false;
   bool _picking = false;
+  late final InlineVoiceRecordingController _recorder;
+  bool _playingRaw = false;
+  int _rawPlayToken = 0;
   String? _error;
   bool get _editing => widget.initial != null && !widget.copy;
+  bool get _busyMedia => _picking || _recorder.active;
   bool get _hasReferenceMedia => _source.isNotEmpty && !_designed;
   bool get _hasMatchingDesignedAnchor =>
       _designed && _source.isNotEmpty && _description == _designedPrompt;
@@ -76,6 +83,12 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _prompt = TextEditingController(text: widget.initial?.style?.prompt ?? '');
+    _recorder = InlineVoiceRecordingController(
+      api: widget.api,
+      resolveRoleName: () => _resolvedTitle(AppStrings.of(context)),
+      resolveClipName: () => AppStrings.of(context).recordingDefaultClipName,
+      onEnrolled: _applyRecordedVoice,
+    )..addListener(_onRecorderChanged);
     _events = widget.bridge.playbackEvents.listen(
       (event) {
         if (!mounted || event.requestId != _request) return;
@@ -113,12 +126,41 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
     }
   }
 
+  void _onRecorderChanged() {
+    if (mounted) setState(() {});
+  }
+
+  void _applyRecordedVoice(String source, VoiceRegion region) {
+    if (!mounted) {
+      unawaited(widget.api.release(region.clip));
+      return;
+    }
+    final old = _region;
+    setState(() {
+      _region = region;
+      _source = source;
+      _designed = false;
+      _designedPrompt = '';
+      _dirty = true;
+      _error = null;
+    });
+    if (old != null && old.clip != region.clip) {
+      unawaited(widget.api.release(old.clip));
+    }
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.paused && _phase.active) {
-      setState(() {
-        unawaited(_stop());
-      });
+    if (state == AppLifecycleState.paused) {
+      if (_phase.active) {
+        setState(() {
+          unawaited(_stop());
+        });
+      }
+      if (_playingRaw) _stopRaw();
+      if (_recorder.phase == InlineRecordPhase.recording) {
+        unawaited(_recorder.cancel());
+      }
     }
   }
 
@@ -126,12 +168,63 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _events?.cancel();
+    _recorder.removeListener(_onRecorderChanged);
+    _recorder.dispose();
+    if (_playingRaw) unawaited(widget.api.stop());
     if (_saving) unawaited(widget.api.cancel());
     if (_region case final region?) unawaited(widget.api.release(region.clip));
     unawaited(_stop());
     _name.dispose();
     _prompt.dispose();
     super.dispose();
+  }
+
+  void _stopRaw() {
+    _rawPlayToken++;
+    if (_playingRaw) {
+      setState(() => _playingRaw = false);
+      unawaited(widget.api.stop());
+    }
+  }
+
+  Future<void> _toggleRawPlayback() async {
+    final region = _region;
+    if (region == null || _busyMedia || _saving) return;
+    if (_playingRaw) {
+      _stopRaw();
+      return;
+    }
+    final token = ++_rawPlayToken;
+    _recorder.clearError();
+    setState(() {
+      _playingRaw = true;
+      _error = null;
+    });
+    await _stop();
+    if (!mounted || token != _rawPlayToken) return;
+    try {
+      await widget.api.play(region);
+      if (mounted && token == _rawPlayToken) {
+        setState(() => _playingRaw = false);
+      }
+    } on Exception {
+      if (mounted && token == _rawPlayToken) {
+        setState(() {
+          _playingRaw = false;
+          _error = AppStrings.of(context).trimPlayError;
+        });
+      }
+    }
+  }
+
+  Future<void> _startRecording() async {
+    if (_busyMedia || _saving) return;
+    FocusScope.of(context).unfocus();
+    _stopRaw();
+    setState(() => _error = null);
+    await _stop();
+    if (!mounted) return;
+    await _recorder.start();
   }
 
   Future<void> _stop() async {
@@ -144,6 +237,8 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
 
   void _changed(String value) {
     unawaited(_stop());
+    _stopRaw();
+    _recorder.clearError();
     setState(() {
       _dirty = true;
       _error = null;
@@ -181,6 +276,7 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
 
   Future<void> _listen() async {
     FocusScope.of(context).unfocus();
+    _stopRaw();
     if (_phase.active) {
       final stop = _stop();
       setState(() {});
@@ -228,6 +324,11 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
 
   Future<void> _close() async {
     if (_saving) return;
+    if (_recorder.active) {
+      await _recorder.cancel();
+      if (!mounted) return;
+    }
+    _stopRaw();
     await _stop();
     if (!mounted) return;
     final s = AppStrings.of(context);
@@ -245,12 +346,14 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
   Future<void> _save() async {
     final s = AppStrings.of(context);
     if (_saving ||
-        _picking ||
+        _busyMedia ||
         _validation(s) != null ||
         (!_hasReferenceMedia && _description.isEmpty)) {
       return;
     }
     final title = _resolvedTitle(s);
+    _stopRaw();
+    _recorder.clearError();
     setState(() {
       _saving = true;
       _error = null;
@@ -310,6 +413,8 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
   );
 
   Future<void> _editSentence() async {
+    if (_busyMedia || _saving) return;
+    _stopRaw();
     await _stop();
     if (!mounted) return;
     setState(() {});
@@ -377,12 +482,13 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
   }
 
   Future<void> _attachmentOptions() async {
-    if (_region == null) return _import();
+    _stopRaw();
     await _stop();
     if (!mounted) return;
     setState(() {});
     final langController = AppLanguageScope.maybeOf(context);
-    final replace = await showModalBottomSheet<bool>(
+    final hasClip = _region != null;
+    final action = await showModalBottomSheet<_AttachmentAction>(
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
@@ -390,6 +496,24 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
       builder: (ctx) {
         Widget buildSheet(BuildContext sheetCtx) {
           final s = AppStrings.of(sheetCtx);
+          final options = [
+            if (hasClip)
+              (
+                s.retrimAction,
+                Icons.content_cut_rounded,
+                _AttachmentAction.retrim,
+              ),
+            (
+              hasClip ? s.rerecordVoiceAction : s.recordVoiceAction,
+              Icons.mic_none_rounded,
+              _AttachmentAction.rerecord,
+            ),
+            (
+              s.replaceFileAction,
+              Icons.folder_open_rounded,
+              _AttachmentAction.replaceFile,
+            ),
+          ];
           return SheetContainer(
             title: s.referenceAudioTitle,
             tint: widget.palette.surfaceFlat,
@@ -398,17 +522,14 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  for (final (label, icon, replace) in [
-                    (s.retrimAction, Icons.content_cut_rounded, false),
-                    (s.replaceFileAction, Icons.folder_open_rounded, true),
-                  ])
+                  for (final (label, icon, act) in options)
                     ListTile(
                       leading: Icon(icon, color: widget.palette.accent),
                       title: Text(
                         label,
                         style: const TextStyle(color: sheetInk),
                       ),
-                      onTap: () => Navigator.pop(sheetCtx, replace),
+                      onTap: () => Navigator.pop(sheetCtx, act),
                     ),
                 ],
               ),
@@ -423,14 +544,24 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
         );
       },
     );
-    if (mounted && replace != null) await _import(replace: replace);
+    if (!mounted || action == null) return;
+    switch (action) {
+      case _AttachmentAction.retrim:
+        await _import(replace: false);
+      case _AttachmentAction.rerecord:
+        await _startRecording();
+      case _AttachmentAction.replaceFile:
+        await _import(replace: true);
+    }
   }
 
   Future<void> _import({bool replace = false}) async {
-    if (_picking) return;
+    if (_busyMedia) return;
     FocusScope.of(context).unfocus();
+    _stopRaw();
     final langController = AppLanguageScope.maybeOf(context);
     final resolvedTitle = _resolvedTitle(AppStrings.of(context));
+    _recorder.clearError();
     setState(() {
       _picking = true;
       _error = null;
@@ -499,6 +630,7 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
       return;
     }
     await _stop();
+    _stopRaw();
     if (!mounted) return;
     final clip = _region?.clip;
     setState(() {
@@ -517,11 +649,7 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
         ? s.roleGuideCloneFormula
         : s.roleGuideDesignFormula;
     final examples = hasSource ? s.roleCloneExamples : s.roleDesignExamples;
-    final boundary = hasSource
-        ? s.roleGuideCloneBoundary
-        : s.roleGuideDesignBoundary;
-    final subtle = palette.ink.withValues(alpha: .54);
-    final caption = palette.ink.withValues(alpha: .46);
+    final subtle = palette.ink.withValues(alpha: .52);
 
     return Padding(
       key: const Key('role_prompt_guide'),
@@ -531,7 +659,7 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
         children: [
           Text(
             formula,
-            style: TextStyle(fontSize: 12.5, height: 1.5, color: subtle),
+            style: TextStyle(fontSize: 12.5, height: 1.4, color: subtle),
           ),
           const SizedBox(height: 8),
           Wrap(
@@ -546,16 +674,12 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
                     onTap: _saving ? null : () => _applyExample(sample),
                     child: Container(
                       padding: const EdgeInsets.symmetric(
-                        horizontal: 11,
+                        horizontal: 12,
                         vertical: 6,
                       ),
                       decoration: BoxDecoration(
-                        color: palette.ink.withValues(alpha: .07),
+                        color: palette.ink.withValues(alpha: .075),
                         borderRadius: BorderRadius.circular(14),
-                        border: Border.all(
-                          color: palette.ink.withValues(alpha: .14),
-                          width: .8,
-                        ),
                       ),
                       child: Text(
                         sample,
@@ -570,70 +694,155 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
                 ),
             ],
           ),
-          const SizedBox(height: 8),
-          Text(
-            boundary,
-            style: TextStyle(fontSize: 12, height: 1.45, color: caption),
-          ),
         ],
       ),
     );
   }
 
   Widget _attachment(AppStrings s) {
-    final color = widget.palette.accent;
+    final palette = widget.palette;
+    final color = palette.accent;
     final clip = _region;
-    if (!_hasReferenceMedia) {
-      if (!widget.catalog.canImport) return const SizedBox.shrink();
-      return TextButton.icon(
-        key: const Key('role_import'),
-        style: TextButton.styleFrom(
-          padding: EdgeInsets.zero,
-          foregroundColor: color,
-        ),
-        onPressed: _picking || _saving ? null : _import,
-        icon: const Icon(Icons.attach_file_rounded, size: 20),
-        label: Text(
-          _picking ? s.importLoadingLabel : s.importAudioVideoLabel,
-          style: const TextStyle(fontSize: 14),
-        ),
+    if (_recorder.visible) {
+      return InlineVoiceRecorderCard(
+        palette: palette,
+        cloning: _recorder.phase == InlineRecordPhase.cloning,
+        elapsedMs: _recorder.elapsedMs,
+        maxDurationMs: _recorder.maxDurationMs,
+        levels: _recorder.levels,
+        onCancel: _recorder.cancel,
+        onFinish: _recorder.canFinish ? _recorder.finish : null,
       );
     }
-    return Row(
-      children: [
-        Icon(Icons.graphic_eq_rounded, size: 18, color: color),
-        const SizedBox(width: 7),
-        Flexible(
-          child: TextButton(
-            key: const Key('role_attachment'),
-            onPressed: widget.catalog.canImport && !_picking && !_saving
-                ? _attachmentOptions
-                : null,
+    if (!_hasReferenceMedia) {
+      if (!widget.catalog.canImport) return const SizedBox.shrink();
+      return Wrap(
+        spacing: 10,
+        runSpacing: 8,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          TextButton.icon(
+            key: const Key('role_record'),
             style: TextButton.styleFrom(
-              padding: EdgeInsets.zero,
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+              backgroundColor: color.withValues(alpha: 0.14),
               foregroundColor: color,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(14),
+              ),
             ),
-            child: Text(
-              clip?.clip.name ??
-                  (widget.catalog.canImport
-                      ? s.replaceReferenceLabel
-                      : s.savedVoiceLabel),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
+            onPressed: _busyMedia || _saving ? null : _startRecording,
+            icon: const Icon(Icons.mic_none_rounded, size: 19),
+            label: Text(
+              s.recordVoiceAction,
+              style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
             ),
           ),
-        ),
-        if (clip != null)
-          Text(
-            s.clipDurationLabel((clip.duration / 1000).toStringAsFixed(1)),
-            style: TextStyle(fontSize: 12, color: color),
+          TextButton.icon(
+            key: const Key('role_import'),
+            style: TextButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+              foregroundColor: color.withValues(alpha: 0.9),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(14),
+              ),
+            ),
+            onPressed: _busyMedia || _saving ? null : _import,
+            icon: const Icon(Icons.attach_file_rounded, size: 19),
+            label: Text(
+              _picking ? s.importLoadingLabel : s.importAudioVideoLabel,
+              style: const TextStyle(fontSize: 14),
+            ),
           ),
-        IconButton(
-          tooltip: s.removeReferenceTooltip,
-          onPressed: _picking || _saving ? null : _detach,
-          icon: Icon(Icons.close_rounded, size: 18, color: color),
-        ),
-      ],
+        ],
+      );
+    }
+    return Container(
+      padding: const EdgeInsets.fromLTRB(14, 4, 4, 4),
+      decoration: BoxDecoration(
+        color: palette.ink.withValues(alpha: 0.075),
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            clip?.clip.isRecording == true
+                ? Icons.mic_rounded
+                : Icons.graphic_eq_rounded,
+            size: 18,
+            color: color,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton(
+                key: const Key('role_attachment'),
+                onPressed: widget.catalog.canImport && !_busyMedia && !_saving
+                    ? _attachmentOptions
+                    : null,
+                style: TextButton.styleFrom(
+                  padding: EdgeInsets.zero,
+                  minimumSize: const Size(0, 38),
+                  foregroundColor: palette.ink,
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Flexible(
+                      child: Text(
+                        clip?.clip.name ??
+                            (widget.catalog.canImport
+                                ? s.replaceReferenceLabel
+                                : s.savedVoiceLabel),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                    if (clip != null)
+                      Text(
+                        s.clipDurationLabel(
+                          (clip.duration / 1000).toStringAsFixed(1),
+                        ),
+                        style: TextStyle(fontSize: 12, color: color),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          if (clip != null)
+            IconButton(
+              key: const Key('role_attachment_play'),
+              tooltip: _playingRaw
+                  ? s.stopOriginalTooltip
+                  : s.playOriginalTooltip,
+              onPressed: _busyMedia || _saving ? null : _toggleRawPlayback,
+              visualDensity: VisualDensity.compact,
+              icon: Icon(
+                _playingRaw
+                    ? Icons.stop_rounded
+                    : Icons.play_arrow_rounded,
+                size: 20,
+                color: color,
+              ),
+            ),
+          IconButton(
+            tooltip: s.removeReferenceTooltip,
+            onPressed: _busyMedia || _saving ? null : _detach,
+            visualDensity: VisualDensity.compact,
+            icon: Icon(
+              Icons.close_rounded,
+              size: 18,
+              color: palette.ink.withValues(alpha: 0.65),
+            ),
+          ),
+        ],
+      ),
     );
   }
 
@@ -643,15 +852,20 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
     final palette = widget.palette;
     final length = _prompt.text.runes.length;
     final validationError = _validation(s);
-    final message = validationError ?? _error;
+    final recorderError = _recorder.errorMessage(s);
+    final message = validationError ?? _error ?? recorderError;
+    final showOpenSettings =
+        validationError == null &&
+        _error == null &&
+        _recorder.permissionPermanentlyDenied;
     final canSave =
         validationError == null &&
         !_saving &&
-        !_picking &&
+        !_busyMedia &&
         (_hasReferenceMedia || _description.isNotEmpty);
     final hint = palette.ink.withValues(alpha: .59);
     return PopScope<bool>(
-      canPop: !_dirty && !_saving,
+      canPop: !_dirty && !_saving && !_recorder.active,
       onPopInvokedWithResult: (popped, _) {
         if (!popped) unawaited(_close());
       },
@@ -748,7 +962,7 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
                                     key: const Key('role_name'),
                                     controller: _name,
                                     onChanged: _changed,
-                                    readOnly: _saving,
+                                    readOnly: _saving || _recorder.active,
                                     textInputAction: TextInputAction.next,
                                     cursorColor: palette.accent,
                                     style: TextStyle(
@@ -768,9 +982,9 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
                                     key: const Key('role_prompt'),
                                     controller: _prompt,
                                     onChanged: _changed,
-                                    readOnly: _saving,
+                                    readOnly: _saving || _recorder.active,
                                     maxLines: null,
-                                    minLines: 2,
+                                    minLines: 1,
                                     cursorColor: palette.accent,
                                     style: TextStyle(
                                       fontSize: 18,
@@ -787,7 +1001,8 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
                                       contentPadding: EdgeInsets.zero,
                                     ),
                                   ),
-                                  if (_prompt.text.trim().isEmpty)
+                                  if (_prompt.text.trim().isEmpty &&
+                                      !_recorder.visible)
                                     _promptGuide(palette, s),
                                   if (length >= 25)
                                     Align(
@@ -803,10 +1018,46 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
                                   const SizedBox(height: 16),
                                   _attachment(s),
                                   if (message != null)
-                                    Text(
-                                      message,
-                                      style: const TextStyle(
-                                        color: Color(0xffffbcaa),
+                                    Padding(
+                                      padding: const EdgeInsets.only(top: 10),
+                                      child: Wrap(
+                                        spacing: 8,
+                                        runSpacing: 4,
+                                        crossAxisAlignment:
+                                            WrapCrossAlignment.center,
+                                        children: [
+                                          Text(
+                                            message,
+                                            style: const TextStyle(
+                                              fontSize: 13,
+                                              color: Color(0xffffbcaa),
+                                            ),
+                                          ),
+                                          if (showOpenSettings)
+                                            TextButton(
+                                              key: const Key(
+                                                'record_open_settings',
+                                              ),
+                                              onPressed:
+                                                  widget.api.openAppSettings,
+                                              style: TextButton.styleFrom(
+                                                padding: EdgeInsets.zero,
+                                                minimumSize: const Size(0, 28),
+                                                foregroundColor: palette.accent,
+                                                tapTargetSize:
+                                                    MaterialTapTargetSize
+                                                        .shrinkWrap,
+                                              ),
+                                              child: Text(
+                                                s.openSettingsAction,
+                                                style: const TextStyle(
+                                                  fontSize: 13,
+                                                  decoration:
+                                                      TextDecoration.underline,
+                                                ),
+                                              ),
+                                            ),
+                                        ],
                                       ),
                                     ),
                                 ],
@@ -820,7 +1071,9 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
                                   children: [
                                     TextButton(
                                       key: const Key('role_sentence'),
-                                      onPressed: _editSentence,
+                                      onPressed: _busyMedia || _saving
+                                          ? null
+                                          : _editSentence,
                                       style: TextButton.styleFrom(
                                         foregroundColor: palette.ink,
                                         padding: EdgeInsets.zero,
@@ -857,7 +1110,7 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
                                       amplitude: _amplitude,
                                       onTap:
                                           _saving ||
-                                              _picking ||
+                                              _busyMedia ||
                                               length > 32 ||
                                               (_prompt.text.trim().isNotEmpty &&
                                                   _description.isEmpty)

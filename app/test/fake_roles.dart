@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:qwen_voice/services/role_api.dart';
@@ -10,7 +11,32 @@ class FakeRoles extends RoleApi {
   VoiceRegion? enrolled;
   int counter = 0;
   int designCounter = 0;
+  int recordStarts = 0;
+  int recordCancels = 0;
+  int openSettingsCalls = 0;
+  final StreamController<VoiceRecordingEvent> _recordEvents =
+      StreamController<VoiceRecordingEvent>.broadcast();
   final List<(String prompt, String name)> designedCalls = [];
+
+  void emitRecording({
+    String state = 'recording',
+    required int elapsedMs,
+    int maxDurationMs = 15000,
+    double rmsDb = -18.0,
+    double peak = 0.5,
+    bool limitReached = false,
+  }) {
+    _recordEvents.add(
+      VoiceRecordingEvent(
+        state: state,
+        elapsedMs: elapsedMs,
+        maxDurationMs: maxDurationMs,
+        rmsDb: rmsDb,
+        peak: peak,
+        limitReached: limitReached,
+      ),
+    );
+  }
   final items = [
     for (final entry in [
       ('natural', '标准自然', ''),
@@ -96,6 +122,38 @@ class FakeRoles extends RoleApi {
   @override
   Future<void> release(ReferenceClip clip) async {
     released = true;
+  }
+
+  @override
+  Stream<VoiceRecordingEvent> get recordingEvents => _recordEvents.stream;
+
+  @override
+  Future<int> startRecording() async {
+    recordStarts++;
+    return 15000;
+  }
+
+  @override
+  Future<ReferenceClip?> stopRecording({String? name}) async => ReferenceClip(
+    99,
+    name ?? '本地录音',
+    5400,
+    List.generate(
+      112,
+      (i) => .12 + .82 * (math.sin(i * 1.15) * math.cos(i * .23)).abs(),
+    ),
+    totalMs: 5400,
+    isRecording: true,
+  );
+
+  @override
+  Future<void> cancelRecording() async {
+    recordCancels++;
+  }
+
+  @override
+  Future<void> openAppSettings() async {
+    openSettingsCalls++;
   }
 
   @override

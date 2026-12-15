@@ -7,6 +7,7 @@ import 'package:qwen_voice/l10n/app_strings.dart';
 import 'package:qwen_voice/main.dart';
 import 'package:qwen_voice/models/reading_setup.dart';
 import 'package:qwen_voice/models/voice_models.dart';
+import 'package:qwen_voice/screens/braun_voice_home.dart';
 import 'package:qwen_voice/services/role_api.dart';
 import 'package:qwen_voice/services/tts_platform_channel.dart';
 import 'package:qwen_voice/widgets/reading_settings_sheet.dart';
@@ -481,7 +482,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('New Role'), findsOneWidget);
       expect(find.text('Save'), findsOneWidget);
-      expect(find.textContaining('Format: voice'), findsOneWidget);
+      expect(find.textContaining('Voice · mood · pace'), findsOneWidget);
       expect(find.text('Young female, bright, playful'), findsOneWidget);
       expect(tester.takeException(), isNull);
 
@@ -865,7 +866,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Nuevo rol'), findsOneWidget);
       expect(find.text('Guardar'), findsOneWidget);
-      expect(find.textContaining('Formato: voz'), findsOneWidget);
+      expect(find.textContaining('Voz · tono · ritmo'), findsOneWidget);
       expect(find.text('Mujer joven, alegre y clara'), findsOneWidget);
       expect(tester.takeException(), isNull);
 
@@ -933,6 +934,88 @@ void main() {
         findsOneWidget,
       );
       expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'Inline voice recorder has zero layout overflow in EN and ES on 320dp phone at 1.35x text scale',
+    (tester) async {
+      for (final (locale, recordBtn, recordingText, minHint, finishText, clipName)
+          in const [
+            (
+              Locale('en', 'US'),
+              'Record voice',
+              'Recording',
+              'Keep speaking…',
+              'Done & clone',
+              'Local recording',
+            ),
+            (
+              Locale('es', 'ES'),
+              'Grabar voz',
+              'Grabando',
+              'Sigue hablando…',
+              'Listo y clonar',
+              'Grabación local',
+            ),
+          ]) {
+        tester.platformDispatcher.localesTestValue = [locale];
+        tester.platformDispatcher.localeTestValue = locale;
+        tester.view.physicalSize = const Size(640, 1280); // 320x640 dp @ 2x
+        tester.view.devicePixelRatio = 2.0;
+
+        final roles = FakeRoles();
+        final bridge = FakeVoicePlatformBridge(systemDefaultTts: true);
+        await tester.pumpWidget(
+          MaterialApp(
+            key: ValueKey('inline_rec_${locale.languageCode}'),
+            theme: ThemeData.dark(),
+            builder: (context, child) => MediaQuery(
+              data: MediaQuery.of(context).copyWith(
+                textScaler: const TextScaler.linear(1.35),
+              ),
+              child: child!,
+            ),
+            home: BraunVoiceHome(bridge: bridge, roleApi: roles),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const Key('voice_list_btn')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('create_role')));
+        await tester.pumpAndSettle();
+
+        expect(find.text(recordBtn), findsOneWidget);
+        await tester.ensureVisible(find.byKey(const Key('role_record')));
+        await tester.tap(find.byKey(const Key('role_record')));
+        await tester.pumpAndSettle();
+
+        // < 1s state with disabled hint label
+        roles.emitRecording(elapsedMs: 400, rmsDb: -24, peak: 0.3);
+        await tester.pumpAndSettle();
+        expect(find.text(recordingText), findsOneWidget);
+        expect(find.text(minHint), findsOneWidget);
+        expect(tester.takeException(), isNull);
+
+        // >= 1s state with active finish button
+        roles.emitRecording(elapsedMs: 5400, rmsDb: -16, peak: 0.7);
+        await tester.pumpAndSettle();
+        expect(find.text(finishText), findsOneWidget);
+        expect(tester.takeException(), isNull);
+
+        await tester.ensureVisible(find.byKey(const Key('record_finish')));
+        await tester.tap(find.byKey(const Key('record_finish')));
+        await tester.pumpAndSettle();
+
+        expect(find.text(clipName), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      }
+      addTearDown(() {
+        tester.platformDispatcher.clearLocalesTestValue();
+        tester.platformDispatcher.clearLocaleTestValue();
+        tester.view.reset();
+      });
     },
   );
 }

@@ -368,10 +368,9 @@ void main() {
       await open(tester, roles, narrow: true);
       await tap(tester, 'create_role');
 
-      // Blank-state Voice Design guide is visible with formula, examples, and boundary note.
+      // Blank-state Voice Design guide is visible with concise formula and examples.
       expect(find.byKey(const Key('role_prompt_guide')), findsOneWidget);
-      expect(find.textContaining('性别年龄 · 音色质感'), findsOneWidget);
-      expect(find.textContaining('不会改写正文或自动加口癖'), findsOneWidget);
+      expect(find.textContaining('音色 · 情绪 · 语速'), findsOneWidget);
 
       const chipText = '年轻甜美少女，嗓音清脆软萌，轻快俏皮';
       final chip = find.text(chipText);
@@ -396,15 +395,14 @@ void main() {
       final roles = FakeRoles();
       final bridge = await open(tester, roles, narrow: true);
       await tap(tester, 'create_role');
-      expect(find.textContaining('性别年龄 · 音色质感'), findsOneWidget);
+      expect(find.textContaining('音色 · 情绪 · 语速'), findsOneWidget);
 
       await tap(tester, 'role_import');
       await tap(tester, 'voice_consent');
       await tap(tester, 'use_clip');
 
       expect(find.byKey(const Key('role_prompt_guide')), findsOneWidget);
-      expect(find.textContaining('已锁定原声线'), findsOneWidget);
-      expect(find.textContaining('避免与原声冲突'), findsOneWidget);
+      expect(find.textContaining('原声已锁定'), findsOneWidget);
 
       const cloneChip = '语速很快，紧凑利落';
       final chip = find.text(cloneChip);
@@ -654,4 +652,322 @@ void main() {
       await tester.pumpAndSettle();
     },
   );
+
+  testWidgets(
+    'Inline voice recording directly clones, attaches beneath prompt, previews raw and cloned audio, and saves',
+    (tester) async {
+      final roles = _RecordingScriptRoles();
+      final bridge = await open(tester, roles);
+      await tap(tester, 'create_role');
+      await tester.enterText(find.byKey(const Key('role_name')), '我的原声');
+      await tester.pumpAndSettle();
+
+      await tap(tester, 'role_record');
+      expect(find.byKey(const Key('inline_recording_card')), findsOneWidget);
+      expect(roles.recordStarts, 1);
+
+      // Under 1s: finish button is disabled with min-duration hint.
+      roles.emitRecording(elapsedMs: 600, rmsDb: -20, peak: 0.4);
+      await tester.pump();
+      expect(
+        tester
+            .widget<FilledButton>(find.byKey(const Key('record_finish')))
+            .onPressed,
+        isNull,
+      );
+
+      // Past 1s: finish button enables and directly clones & attaches.
+      roles.emitRecording(elapsedMs: 4200, rmsDb: -16, peak: 0.72);
+      await tester.pump();
+      await tap(tester, 'record_finish');
+
+      expect(find.byKey(const Key('inline_recording_card')), findsNothing);
+      expect(find.byKey(const Key('role_attachment')), findsOneWidget);
+      expect(find.byKey(const Key('role_attachment_play')), findsOneWidget);
+      expect(find.text('本地录音'), findsOneWidget);
+      expect(roles.enrolled?.clip.isRecording, isTrue);
+      expect(roles.enrolled?.duration, 4200);
+
+      // Play raw recorded audio inline.
+      await tap(tester, 'role_attachment_play');
+      expect(roles.playCount, 1);
+
+      // Preview cloned AI voice via bottom VoiceRibbon.
+      await tap(tester, 'role_wave');
+      expect(bridge.lastPreviewVoiceId, 'clone_rec_1');
+      expect(bridge.lastVoiceDesign, isFalse);
+
+      // Save new cloned role without needing a text prompt.
+      await tap(tester, 'role_save');
+      expect(roles.active, 'role1');
+      expect(roles.items.last['displayName'], '我的原声');
+      expect(roles.items.last['sourceId'], 'clone_rec_1');
+      expect(roles.items.last['sourceIsDesigned'], isFalse);
+    },
+  );
+
+  testWidgets(
+    'Reaching 15s limit auto-finishes recording and attaches cloned voice',
+    (tester) async {
+      final roles = _RecordingScriptRoles(nextDurationMs: 15000);
+      await open(tester, roles);
+      await tap(tester, 'create_role');
+      await tap(tester, 'role_record');
+
+      roles.emitRecording(
+        state: 'limit_reached',
+        elapsedMs: 15000,
+        rmsDb: -14,
+        peak: 0.8,
+        limitReached: true,
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('role_attachment')), findsOneWidget);
+      expect(find.textContaining('15.0 秒'), findsOneWidget);
+      expect(roles.enrolled?.duration, 15000);
+    },
+  );
+
+  testWidgets(
+    'Cancelling during cloning drops late enrollment and releases clip',
+    (tester) async {
+      final enrollGate = Completer<String>();
+      final roles = _RecordingScriptRoles()..pendingEnroll = enrollGate;
+      await open(tester, roles);
+      await tap(tester, 'create_role');
+      await tap(tester, 'role_record');
+
+      roles.emitRecording(elapsedMs: 2500, rmsDb: -18, peak: 0.6);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('record_finish')));
+      await tester.pump();
+      expect(find.byKey(const Key('inline_cloning_card')), findsOneWidget);
+
+      await tap(tester, 'record_clone_cancel');
+      expect(roles.cancelCount, 1);
+      expect(find.byKey(const Key('role_record')), findsOneWidget);
+
+      // Late enrollment completion must not attach and must release the clip.
+      enrollGate.complete('stale_clone');
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('role_attachment')), findsNothing);
+      expect(roles.releasedIds, [101]);
+    },
+  );
+
+  testWidgets(
+    'Re-recording keeps previous voice on cancel or NO_SPEECH and swaps on success',
+    (tester) async {
+      final roles = _RecordingScriptRoles();
+      await open(tester, roles);
+      await tap(tester, 'create_role');
+
+      // Record clip #1
+      await tap(tester, 'role_record');
+      roles.emitRecording(elapsedMs: 3000, rmsDb: -18, peak: 0.5);
+      await tester.pumpAndSettle();
+      await tap(tester, 'record_finish');
+      expect(find.byKey(const Key('role_attachment')), findsOneWidget);
+      expect(roles.releasedIds, isEmpty);
+
+      // Open options -> Re-record -> Cancel: clip #1 remains intact.
+      await tap(tester, 'role_attachment');
+      await tester.tap(find.text('重新录制'));
+      await tester.pumpAndSettle();
+      await tap(tester, 'record_cancel');
+      expect(roles.recordCancels, 1);
+      expect(find.byKey(const Key('role_attachment')), findsOneWidget);
+      expect(roles.releasedIds, isEmpty);
+
+      // Re-record -> NO_SPEECH failure: clip #1 remains intact with error shown.
+      roles.stopErrorCode = 'NO_SPEECH';
+      await tap(tester, 'role_attachment');
+      await tester.tap(find.text('重新录制'));
+      await tester.pumpAndSettle();
+      roles.emitRecording(elapsedMs: 1500, rmsDb: -55, peak: 0.02);
+      await tester.pumpAndSettle();
+      await tap(tester, 'record_finish');
+      expect(find.textContaining('声音太短或太轻'), findsOneWidget);
+      expect(find.byKey(const Key('role_attachment')), findsOneWidget);
+      expect(roles.releasedIds, isEmpty);
+
+      // Re-record -> Success with clip #2: replaces clip #1 and releases clip #1.
+      roles.stopErrorCode = null;
+      roles.nextDurationMs = 6800;
+      await tap(tester, 'role_attachment');
+      await tester.tap(find.text('重新录制'));
+      await tester.pumpAndSettle();
+      roles.emitRecording(elapsedMs: 6800, rmsDb: -15, peak: 0.7);
+      await tester.pumpAndSettle();
+      await tap(tester, 'record_finish');
+      expect(find.textContaining('6.8 秒'), findsOneWidget);
+      expect(roles.releasedIds, [101]);
+    },
+  );
+
+  testWidgets(
+    'Permission denial distinguishes one-time vs permanent denial and app pause cancels recording',
+    (tester) async {
+      final roles = _RecordingScriptRoles()..startErrorCode = 'PERMISSION_DENIED';
+      await open(tester, roles);
+      await tap(tester, 'create_role');
+
+      // One-time denial: shows message without Open Settings button.
+      await tap(tester, 'role_record');
+      expect(find.textContaining('需要麦克风权限'), findsOneWidget);
+      expect(find.byKey(const Key('record_open_settings')), findsNothing);
+
+      // Permanent denial: shows Open Settings button and invokes openAppSettings().
+      roles.startErrorCode = 'PERMISSION_PERMANENTLY_DENIED';
+      await tap(tester, 'role_record');
+      expect(find.byKey(const Key('record_open_settings')), findsOneWidget);
+      await tap(tester, 'record_open_settings');
+      expect(roles.openSettingsCalls, 1);
+
+      // Active recording cancelled cleanly on app pause.
+      roles.startErrorCode = null;
+      await tap(tester, 'role_record');
+      expect(find.byKey(const Key('inline_recording_card')), findsOneWidget);
+      // Edit sentence button is disabled while recording.
+      expect(
+        tester
+            .widget<TextButton>(find.byKey(const Key('role_sentence')))
+            .onPressed,
+        isNull,
+      );
+      for (final state in const [
+        AppLifecycleState.inactive,
+        AppLifecycleState.hidden,
+        AppLifecycleState.paused,
+        AppLifecycleState.hidden,
+        AppLifecycleState.inactive,
+        AppLifecycleState.resumed,
+      ]) {
+        tester.binding.handleAppLifecycleStateChanged(state);
+      }
+      await tester.pumpAndSettle();
+      expect(roles.recordCancels, 1);
+      expect(find.byKey(const Key('inline_recording_card')), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'Unexpected native stop, startup cancellation race, and validation masking are handled cleanly',
+    (tester) async {
+      final startGate = Completer<int>();
+      final roles = _RecordingScriptRoles()..pendingStart = startGate;
+      await open(tester, roles);
+      await tap(tester, 'create_role');
+
+      // 1. Startup race: native emits cancelled before startRecording() resolves.
+      await tester.tap(find.byKey(const Key('role_record')));
+      await tester.pump();
+      roles.emitRecording(state: 'cancelled', elapsedMs: 0);
+      await tester.pump();
+      startGate.complete(15000);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('inline_recording_card')), findsNothing);
+      expect(roles.recordCancels, 1);
+
+      // 2. Unexpected native 'stopped' under 1s surfaces recording error and exits recording.
+      roles.pendingStart = null;
+      await tap(tester, 'role_record');
+      roles.emitRecording(state: 'stopped', elapsedMs: 400);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('inline_recording_card')), findsNothing);
+      expect(find.textContaining('录音失败'), findsOneWidget);
+
+      // 3. Unexpected native 'stopped' >= 1s finishes and clones the captured audio.
+      await tap(tester, 'role_record');
+      roles.emitRecording(state: 'stopped', elapsedMs: 3200);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('role_attachment')), findsOneWidget);
+
+      // 4. RECORD_ERROR from stopRecording surfaces recordingFailedError (not trimEnrollError).
+      roles.stopErrorCode = 'RECORD_ERROR';
+      await tap(tester, 'role_attachment');
+      await tester.tap(find.text('重新录制'));
+      await tester.pumpAndSettle();
+      roles.emitRecording(elapsedMs: 2000, rmsDb: -18, peak: 0.5);
+      await tester.pumpAndSettle();
+      await tap(tester, 'record_finish');
+      expect(find.textContaining('录音失败'), findsOneWidget);
+
+      // 5. Validation error (duplicate name) must NOT display the Open Settings button.
+      roles.stopErrorCode = null;
+      roles.startErrorCode = 'PERMISSION_PERMANENTLY_DENIED';
+      await tap(tester, 'role_attachment');
+      await tester.tap(find.text('重新录制'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('record_open_settings')), findsOneWidget);
+      await tester.enterText(find.byKey(const Key('role_name')), '夜航');
+      await tester.pumpAndSettle();
+      expect(find.textContaining('这个名称已被使用'), findsOneWidget);
+      expect(find.byKey(const Key('record_open_settings')), findsNothing);
+    },
+  );
+}
+
+class _RecordingScriptRoles extends FakeRoles {
+  _RecordingScriptRoles({this.nextDurationMs = 4200});
+
+  int nextDurationMs;
+  int _clipSeq = 100;
+  int _cloneSeq = 0;
+  int playCount = 0;
+  int cancelCount = 0;
+  String? startErrorCode;
+  String? stopErrorCode;
+  Completer<int>? pendingStart;
+  Completer<String>? pendingEnroll;
+  final List<int> releasedIds = [];
+
+  @override
+  Future<int> startRecording() async {
+    if (pendingStart != null) return pendingStart!.future;
+    if (startErrorCode != null) {
+      throw PlatformException(code: startErrorCode!);
+    }
+    return super.startRecording();
+  }
+
+  @override
+  Future<ReferenceClip?> stopRecording({String? name}) async {
+    if (stopErrorCode != null) {
+      throw PlatformException(code: stopErrorCode!);
+    }
+    return ReferenceClip(
+      ++_clipSeq,
+      name ?? '本地录音',
+      nextDurationMs,
+      List.filled(112, .55),
+      totalMs: nextDurationMs,
+      isRecording: true,
+    );
+  }
+
+  @override
+  Future<bool> play(VoiceRegion region) async {
+    playCount++;
+    return true;
+  }
+
+  @override
+  Future<String> enroll(VoiceRegion region, String name) async {
+    enrolled = region;
+    if (pendingEnroll != null) return pendingEnroll!.future;
+    return 'clone_rec_${++_cloneSeq}';
+  }
+
+  @override
+  Future<void> release(ReferenceClip clip) async {
+    releasedIds.add(clip.id);
+    await super.release(clip);
+  }
+
+  @override
+  Future<void> cancel() async {
+    cancelCount++;
+  }
 }

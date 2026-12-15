@@ -1,7 +1,9 @@
 package io.bellbird.tts
 
+import android.Manifest
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
@@ -13,11 +15,19 @@ import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.util.concurrent.Executors
-import kotlin.math.abs
-import kotlin.math.sqrt
 
-/** A session keeps decoded audio on Android. Flutter receives only peaks and times. */
-class RoleMedia(private val activity: Activity) {
+/** A session keeps decoded or recorded audio on Android. Flutter receives only peaks and times. */
+class RoleMedia(
+    private val activity: Activity,
+    private val voiceRecorder: VoiceRecorder,
+    private val stopPreview: () -> Unit = {},
+    private val openAppSettings: () -> Unit = {},
+) {
+    companion object {
+        private const val REQ_PICK_MEDIA = 4120
+        private const val REQ_RECORD_AUDIO = 4121
+    }
+
     private val context = activity.applicationContext
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
@@ -25,9 +35,13 @@ class RoleMedia(private val activity: Activity) {
     private val tokenLock = Any()
     private var token = 0L
     @Volatile private var closed = false
-    @Volatile private var revision = 0
-    private var pending: MethodChannel.Result? = null
-    private data class Window(val uri: Uri, val pcm: DecodedPcm)
+    @Volatile private var playRevision = 0
+    @Volatile private var playingClipId: Int? = null
+    @Volatile private var workRevision = 0
+    private var nextClipId = 0
+    private var pendingPick: MethodChannel.Result? = null
+    private var pendingRecordPermission: MethodChannel.Result? = null
+    private data class Window(val uri: Uri?, val pcm: DecodedPcm)
     private val clips = mutableMapOf<Int, Window>()
 
     fun register(messenger: BinaryMessenger) {
@@ -37,8 +51,8 @@ class RoleMedia(private val activity: Activity) {
     private fun handle(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
             "pick" -> {
-                if (pending != null) return result.error("BUSY", null, null)
-                pending = result
+                if (pendingPick != null) return result.error("BUSY", null, null)
+                pendingPick = result
                 val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
                     type = "*/*"
@@ -46,18 +60,57 @@ class RoleMedia(private val activity: Activity) {
                 }
                 try {
                     @Suppress("DEPRECATION")
-                    activity.startActivityForResult(intent, 4120)
+                    activity.startActivityForResult(intent, REQ_PICK_MEDIA)
                 } catch (_: Exception) {
-                    pending = null
+                    pendingPick = null
                     result.error("PICK_FAILED", null, null)
                 }
             }
+            "recordStart" -> {
+                if (pendingRecordPermission != null) {
+                    return result.error("BUSY", null, null)
+                }
+                stop()
+                stopPreview()
+                if (activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+                    PackageManager.PERMISSION_GRANTED
+                ) {
+                    startRecorderOnWorker(result)
+                } else {
+                    pendingRecordPermission = result
+                    try {
+                        activity.requestPermissions(
+                            arrayOf(Manifest.permission.RECORD_AUDIO),
+                            REQ_RECORD_AUDIO,
+                        )
+                    } catch (_: Exception) {
+                        pendingRecordPermission = null
+                        result.error("RECORD_ERROR", null, null)
+                    }
+                }
+            }
+            "recordStop" -> {
+                val name = call.argument<String>("name").orEmpty().trim().ifEmpty { "本地录音" }
+                finishRecording(name, result)
+            }
+            "recordCancel" -> {
+                // Immediately unblock blocking AudioRecord.read(), then join teardown on worker so
+                // an immediate retry of recordStart never hits BUSY.
+                voiceRecorder.cancelAsync()
+                worker.execute { voiceRecorder.cancel() }
+                result.success(null)
+            }
+            "openAppSettings" -> {
+                runCatching { openAppSettings() }
+                result.success(null)
+            }
             "seek" -> {
                 val window = clips[call.argument<Int>("clip")] ?: return result.error("EXPIRED", null, null)
+                val uri = window.uri ?: return result.error("INVALID_RANGE", null, null)
                 val offset = call.argument<Number>("offsetMs")?.toLong() ?: 0L
                 if (offset < 0 || offset >= window.pcm.totalMs) return result.error("INVALID_RANGE", null, null)
                 stop()
-                decode(window.uri, offset, result)
+                decode(uri, offset, result)
             }
             "play", "enroll" -> {
                 if (call.method == "enroll") cancel() else stop()
@@ -70,14 +123,16 @@ class RoleMedia(private val activity: Activity) {
                 }
                 val first = (start.toLong() * pcm.sampleRate / 1000).toInt()
                 val last = (end.toLong() * pcm.sampleRate / 1000).toInt()
-                val rev = ++revision
                 if (call.method == "play") {
+                    val rev = ++playRevision
+                    playingClipId = id
                     worker.execute { play(pcm, first, last, rev, result) }
                 } else {
                     if (call.argument<Boolean>("authorized") != true) {
                         return result.error("UNAUTHORIZED", null, null)
                     }
                     val name = call.argument<String>("name").orEmpty().ifBlank { "新角色" }
+                    val rev = ++workRevision
                     worker.execute { enroll(pcm, first, last, name, rev, result) }
                 }
             }
@@ -88,12 +143,15 @@ class RoleMedia(private val activity: Activity) {
                     return result.error("INVALID_ARG", null, null)
                 }
                 val name = call.argument<String>("name").orEmpty().ifBlank { "新角色" }
-                val rev = ++revision
+                val rev = ++workRevision
                 worker.execute { design(prompt, name, rev, result) }
             }
             "release" -> {
-                stop()
-                clips.remove(call.argument<Int>("clip"))
+                val id = call.argument<Int>("clip")
+                if (id != null && id == playingClipId) {
+                    stop()
+                }
+                clips.remove(id)
                 result.success(null)
             }
             "cleanup" -> worker.execute {
@@ -131,9 +189,9 @@ class RoleMedia(private val activity: Activity) {
     }
 
     fun onResult(request: Int, code: Int, data: Intent?): Boolean {
-        if (request != 4120) return false
-        val reply = pending ?: return true
-        pending = null
+        if (request != REQ_PICK_MEDIA) return false
+        val reply = pendingPick ?: return true
+        pendingPick = null
         val uri = data?.data
         if (code != Activity.RESULT_OK || uri == null) {
             reply.success(null)
@@ -143,43 +201,122 @@ class RoleMedia(private val activity: Activity) {
         return true
     }
 
+    fun onRequestPermissionsResult(requestCode: Int, grantResults: IntArray): Boolean {
+        if (requestCode != REQ_RECORD_AUDIO) return false
+        val reply = pendingRecordPermission ?: return true
+        pendingRecordPermission = null
+        val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            startRecorderOnWorker(reply)
+        } else {
+            val code = classifyMicPermissionDenial(
+                activity.shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO),
+            )
+            reply.error(code, null, null)
+        }
+        return true
+    }
+
+    private fun startRecorderOnWorker(reply: MethodChannel.Result) {
+        worker.execute {
+            if (closed) {
+                main.post { reply.error("CANCELLED", null, null) }
+                return@execute
+            }
+            if (voiceRecorder.isRecording()) {
+                main.post { reply.error("BUSY", null, null) }
+                return@execute
+            }
+            val started = voiceRecorder.start()
+            main.post {
+                if (closed) {
+                    if (started.isSuccess) voiceRecorder.cancelAsync()
+                    reply.error("CANCELLED", null, null)
+                } else if (started.isSuccess) {
+                    reply.success(
+                        mapOf(
+                            "recording" to true,
+                            "sampleRate" to VoiceRecorder.SAMPLE_RATE,
+                            "maxDurationMs" to (VoiceRecorder.MAX_RECORD_SECONDS * 1_000),
+                        ),
+                    )
+                } else {
+                    val err = started.exceptionOrNull()
+                    val code = if (err is SecurityException) "PERMISSION_DENIED" else "RECORD_ERROR"
+                    reply.error(code, err?.message, null)
+                }
+            }
+        }
+    }
+
+    private fun finishRecording(name: String, reply: MethodChannel.Result) {
+        stop()
+        val rev = ++workRevision
+        worker.execute {
+            try {
+                val recorded = voiceRecorder.stop()
+                if (closed || rev != workRevision) {
+                    main.post { reply.error("CANCELLED", null, null) }
+                    return@execute
+                }
+                if (recorded == null || recorded.samples.isEmpty()) {
+                    main.post { reply.error("NO_SPEECH", null, null) }
+                    return@execute
+                }
+                val pcm = DecodedPcm(
+                    samples = recorded.samples,
+                    sampleRate = recorded.sampleRate,
+                    offsetMs = 0L,
+                    totalMs = recorded.durationMs,
+                )
+                val peaks = computeWaveformPeaks(pcm.samples)
+                main.post {
+                    if (closed || rev != workRevision) {
+                        reply.error("CANCELLED", null, null)
+                    } else if (!hasUsableSpeech(pcm, peaks)) {
+                        reply.error("NO_SPEECH", null, null)
+                    } else {
+                        val clipId = ++nextClipId
+                        clips[clipId] = Window(null, pcm)
+                        reply.success(buildClipPayload(clipId, name, pcm, peaks, isRecording = true))
+                    }
+                }
+            } catch (_: Exception) {
+                main.post { reply.error(if (closed || rev != workRevision) "CANCELLED" else "RECORD_ERROR", null, null) }
+            }
+        }
+    }
+
     private fun decode(uri: Uri, offsetMs: Long, reply: MethodChannel.Result) {
-        val rev = ++revision
+        val rev = ++workRevision
         worker.execute {
             try {
                 val name = runCatching {
                     context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
                         ?.use { if (it.moveToFirst()) it.getString(0) else null }
                 }.getOrNull() ?: "参考声音"
-                val pcm = AudioImportDecoder.decodeUri(context, uri, { closed || revision != rev }, offsetMs)
-                val peaks = DoubleArray(112) { i ->
-                    var max = 0
-                    for (j in i * pcm.samples.size / 112 until (i + 1) * pcm.samples.size / 112) {
-                        max = maxOf(max, abs(pcm.samples[j].toInt()))
-                    }
-                    sqrt(max / 32768.0)
-                }
+                val pcm = AudioImportDecoder.decodeUri(context, uri, { closed || workRevision != rev }, offsetMs)
+                val peaks = computeWaveformPeaks(pcm.samples)
                 main.post {
-                    if (closed || rev != revision) {
+                    if (closed || rev != workRevision) {
                         reply.error("CANCELLED", null, null)
-                    } else if (pcm.durationMs < 1000 || (pcm.totalMs <= pcm.durationMs && peaks.maxOrNull()!! < 0.05)) {
+                    } else if (!hasUsableSpeech(pcm, peaks)) {
                         reply.error("NO_SPEECH", null, null)
                     } else {
-                        clips[rev] = Window(uri, pcm)
-                        reply.success(mapOf("clip" to rev, "name" to name,
-                            "durationMs" to pcm.durationMs, "peaks" to peaks,
-                            "offsetMs" to pcm.offsetMs, "totalMs" to pcm.totalMs))
+                        val clipId = ++nextClipId
+                        clips[clipId] = Window(uri, pcm)
+                        reply.success(buildClipPayload(clipId, name, pcm, peaks, isRecording = false))
                     }
                 }
             } catch (_: Exception) {
-                main.post { reply.error(if (closed || rev != revision) "CANCELLED" else "DECODE", null, null) }
+                main.post { reply.error(if (closed || rev != workRevision) "CANCELLED" else "DECODE", null, null) }
             }
         }
     }
 
     private fun play(pcm: DecodedPcm, first: Int, last: Int, rev: Int, reply: MethodChannel.Result) {
-        // The worker owns the track throughout. stop() only invalidates its revision.
-        fun cancelled() = closed || revision != rev
+        // The worker owns the track throughout. stop() only invalidates playRevision.
+        fun cancelled() = closed || playRevision != rev
         var track: AudioTrack? = null
         try {
             val minBytes = AudioTrack.getMinBufferSize(
@@ -221,7 +358,7 @@ class RoleMedia(private val activity: Activity) {
     private fun enroll(pcm: DecodedPcm, first: Int, last: Int, name: String, rev: Int, reply: MethodChannel.Result) {
         try {
             val activeToken = synchronized(tokenLock) {
-                if (closed || rev != revision) throw InterruptedException()
+                if (closed || rev != workRevision) throw InterruptedException()
                 val fresh = EngineBridge.nativeCancelTokenNew()
                 check(fresh != 0L)
                 token = fresh
@@ -235,12 +372,12 @@ class RoleMedia(private val activity: Activity) {
                 managed.edit().putStringSet("owned", owned).apply()
             }
             main.post {
-                if (closed || revision != rev) reply.error("CANCELLED", null, null)
+                if (closed || workRevision != rev) reply.error("CANCELLED", null, null)
                 else if (op.isOk && voice != null) reply.success(voice.voiceId)
                 else reply.error(op.errorCode ?: "ENROLL", null, null)
             }
         } catch (_: Exception) {
-            main.post { reply.error(if (closed || rev != revision) "CANCELLED" else "ENROLL", null, null) }
+            main.post { reply.error(if (closed || rev != workRevision) "CANCELLED" else "ENROLL", null, null) }
         } finally {
             synchronized(tokenLock) {
                 if (token != 0L) EngineBridge.nativeCancelTokenFree(token)
@@ -252,7 +389,7 @@ class RoleMedia(private val activity: Activity) {
     private fun design(prompt: String, name: String, rev: Int, reply: MethodChannel.Result) {
         try {
             val activeToken = synchronized(tokenLock) {
-                if (closed || rev != revision) throw InterruptedException()
+                if (closed || rev != workRevision) throw InterruptedException()
                 val fresh = EngineBridge.nativeCancelTokenNew()
                 check(fresh != 0L)
                 token = fresh
@@ -271,12 +408,12 @@ class RoleMedia(private val activity: Activity) {
                 managed.edit().putStringSet("owned", owned).apply()
             }
             main.post {
-                if (closed || revision != rev) reply.error("CANCELLED", null, null)
+                if (closed || workRevision != rev) reply.error("CANCELLED", null, null)
                 else if (op.isOk && voice != null) reply.success(voice.voiceId)
                 else reply.error(op.errorCode ?: "DESIGN", op.errorMessage, null)
             }
         } catch (_: Exception) {
-            main.post { reply.error(if (closed || rev != revision) "CANCELLED" else "DESIGN", null, null) }
+            main.post { reply.error(if (closed || rev != workRevision) "CANCELLED" else "DESIGN", null, null) }
         } finally {
             synchronized(tokenLock) {
                 if (token != 0L) EngineBridge.nativeCancelTokenFree(token)
@@ -286,19 +423,24 @@ class RoleMedia(private val activity: Activity) {
     }
 
     fun stop() {
-        revision++
+        playRevision++
+        playingClipId = null
     }
 
     private fun cancel() {
         stop()
+        workRevision++
+        voiceRecorder.cancelAsync()
         synchronized(tokenLock) { if (token != 0L) EngineBridge.nativeCancel(token) }
     }
 
     fun destroy() {
         closed = true
         cancel()
-        pending?.error("CANCELLED", null, null)
-        pending = null
+        pendingPick?.error("CANCELLED", null, null)
+        pendingPick = null
+        pendingRecordPermission?.error("CANCELLED", null, null)
+        pendingRecordPermission = null
         clips.clear()
         worker.shutdown()
     }
