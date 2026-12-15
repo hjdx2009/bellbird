@@ -137,7 +137,7 @@ class SamplePassage {
     required this.lines,
     this.preferredVoiceId,
     this.isCustom = false,
-    this.isEnglish = false,
+    this.languageCode = 'zh',
   });
 
   final String id;
@@ -145,7 +145,10 @@ class SamplePassage {
   final List<String> lines;
   final String? preferredVoiceId;
   final bool isCustom;
-  final bool isEnglish;
+  final String languageCode;
+
+  bool get isEnglish => languageCode == 'en';
+  bool get isSpanish => languageCode == 'es';
 
   String get fullText => lines.join('\n');
 
@@ -241,7 +244,7 @@ class SamplePassage {
       id: 'harbor_dawn',
       title: 'Harbor Dawn',
       preferredVoiceId: 'en_narrator_studio',
-      isEnglish: true,
+      languageCode: 'en',
       lines: [
         'Across the quiet harbor at dawn,',
         'the first morning light touched the sails.',
@@ -255,7 +258,7 @@ class SamplePassage {
     SamplePassage(
       id: 'autumn_express',
       title: 'Autumn Express',
-      isEnglish: true,
+      languageCode: 'en',
       lines: [
         'Outside the window, golden maples drifted past,',
         'as the evening train curved along the ridge.',
@@ -266,26 +269,67 @@ class SamplePassage {
         'with the kettle already humming on the stove.',
       ],
     ),
+    SamplePassage(
+      id: 'harbor_dawn_es',
+      title: 'Amanecer en el puerto',
+      languageCode: 'es',
+      lines: [
+        'Sobre el puerto en calma al alba,',
+        'la primera luz tocaba las velas.',
+        'Una brisa salada llegaba del muelle,',
+        'con el eco lejano de una campana.',
+        'En la cubierta descansaban viejos mapas,',
+        'esperando que cambiara la marea',
+        'para iniciar un nuevo rumbo en el mar.',
+      ],
+    ),
+    SamplePassage(
+      id: 'autumn_express_es',
+      title: 'Expreso de otoño',
+      languageCode: 'es',
+      lines: [
+        'Tras la ventana pasaban arces dorados,',
+        'mientras el tren bordeaba la colina.',
+        'La lluvia trazaba hilos en el cristal,',
+        'y una luz cálida llenaba el vagón.',
+        'Más allá de los montes oscuros,',
+        'una pequeña estación esperaba en la niebla,',
+        'con la tetera ya cantando al fuego.',
+      ],
+    ),
   ];
 
   static SamplePassage get englishDefault =>
       curatedPassages.firstWhere((p) => p.isEnglish);
 
+  static SamplePassage get spanishDefault =>
+      curatedPassages.firstWhere((p) => p.isSpanish);
+
   static SamplePassage defaultForVoice(
     String voiceId, {
+    String? languageCode,
     bool preferEnglish = false,
   }) {
     for (final p in curatedPassages) {
       if (p.preferredVoiceId == voiceId) return p;
     }
-    return preferEnglish ? englishDefault : curatedPassages.first;
+    final resolved = languageCode ?? (preferEnglish ? 'en' : 'zh');
+    return switch (resolved) {
+      'es' => spanishDefault,
+      'en' => englishDefault,
+      _ => curatedPassages.first,
+    };
   }
 
-  static List<SamplePassage> curatedForLanguage({required bool preferEnglish}) {
-    if (!preferEnglish) return curatedPassages;
+  static List<SamplePassage> curatedForLanguage({
+    String? languageCode,
+    bool preferEnglish = false,
+  }) {
+    final resolved = languageCode ?? (preferEnglish ? 'en' : 'zh');
+    if (resolved == 'zh') return curatedPassages;
     return [
-      ...curatedPassages.where((p) => p.isEnglish),
-      ...curatedPassages.where((p) => !p.isEnglish),
+      ...curatedPassages.where((p) => p.languageCode == resolved),
+      ...curatedPassages.where((p) => p.languageCode != resolved),
     ];
   }
 }

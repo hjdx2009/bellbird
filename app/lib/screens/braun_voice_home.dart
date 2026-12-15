@@ -42,7 +42,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   AppLanguageController? _ownedLanguageController;
   AppLanguageController? _languageController;
   int _languageRevision = 0;
-  bool? _lastIsZh;
+  String? _lastLanguageCode;
   RoleCatalog? _catalog;
   bool _initialCleanup = true;
   StreamSubscription<PreviewPlaybackEvent>? _playbackSub;
@@ -102,13 +102,16 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     return owned;
   }
 
-  bool _preferEnglishForContext() {
-    if (!mounted) return false;
+  String _languageCodeForContext() {
+    if (!mounted) return 'zh';
     final controller = _languageController;
     final pref = controller?.preference ?? AppLanguage.system;
-    if (pref == AppLanguage.en) return true;
-    if (pref == AppLanguage.zh) return false;
-    return !AppStrings.of(context).isZh;
+    return switch (pref) {
+      AppLanguage.en => 'en',
+      AppLanguage.es => 'es',
+      AppLanguage.zh => 'zh',
+      AppLanguage.system => AppStrings.of(context).languageCode,
+    };
   }
 
   @override
@@ -134,14 +137,14 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   }
 
   void _syncDefaultPassageForLocale({bool stopIfChanged = false}) {
-    final isZh = AppStrings.of(context).isZh;
-    final previous = _lastIsZh;
-    _lastIsZh = isZh;
-    if (previous == null || previous == isZh) return;
+    final languageCode = AppStrings.of(context).languageCode;
+    final previous = _lastLanguageCode;
+    _lastLanguageCode = languageCode;
+    if (previous == null || previous == languageCode) return;
     if (!_passage.isCustom) {
       final expected = SamplePassage.defaultForVoice(
         _currentVoice.voiceId,
-        preferEnglish: !isZh,
+        languageCode: languageCode,
       );
       if (expected.id != _passage.id) {
         _timeline = PassageTimeline(expected);
@@ -280,7 +283,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     );
     final initialIdx = matchedIdx >= 0 ? matchedIdx : 0;
     final activeVoice = voices[initialIdx];
-    final preferEnglish = _preferEnglishForContext();
+    final languageCode = _languageCodeForContext();
 
     setState(() {
       if (revision == _refreshRevision) {
@@ -303,7 +306,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         _timeline = PassageTimeline(
           SamplePassage.defaultForVoice(
             activeVoice.voiceId,
-            preferEnglish: preferEnglish,
+            languageCode: languageCode,
           ),
         );
       }
@@ -497,7 +500,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       PreviewPhase.queued || PreviewPhase.generating => _retryProgress,
       _ => _timeline.startOf(_activeLineIndex()),
     };
-    final preferEnglish = _preferEnglishForContext();
+    final languageCode = _languageCodeForContext();
     setState(() {
       _fromPalette = _currentVoice.palette;
       if (_catalog case final catalog?) {
@@ -513,7 +516,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         _timeline = PassageTimeline(
           SamplePassage.defaultForVoice(
             voice.voiceId,
-            preferEnglish: preferEnglish,
+            languageCode: languageCode,
           ),
         );
       }

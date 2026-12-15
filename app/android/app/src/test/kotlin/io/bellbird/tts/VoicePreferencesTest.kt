@@ -225,6 +225,9 @@ class VoicePreferencesTest {
         assertEquals(VoicePreferences.APP_LANGUAGE_SYSTEM, VoicePreferences.normalizeAppLanguage("ja"))
         assertEquals(VoicePreferences.APP_LANGUAGE_EN, VoicePreferences.normalizeAppLanguage("en"))
         assertEquals(VoicePreferences.APP_LANGUAGE_EN, VoicePreferences.normalizeAppLanguage(" EN "))
+        assertEquals(VoicePreferences.APP_LANGUAGE_ES, VoicePreferences.normalizeAppLanguage("es"))
+        assertEquals(VoicePreferences.APP_LANGUAGE_ES, VoicePreferences.normalizeAppLanguage(" ES "))
+        assertEquals(VoicePreferences.APP_LANGUAGE_SYSTEM, VoicePreferences.normalizeAppLanguage("es-MX"))
         assertEquals(VoicePreferences.APP_LANGUAGE_ZH, VoicePreferences.normalizeAppLanguage("zh"))
         assertEquals(VoicePreferences.APP_LANGUAGE_ZH, VoicePreferences.normalizeAppLanguage("ZH"))
     }

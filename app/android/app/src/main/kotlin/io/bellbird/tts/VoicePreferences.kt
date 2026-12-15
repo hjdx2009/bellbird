@@ -21,6 +21,7 @@ object VoicePreferences {
     private const val KEY_APP_LANGUAGE = "app_language"
     const val APP_LANGUAGE_SYSTEM = "system"
     const val APP_LANGUAGE_EN = "en"
+    const val APP_LANGUAGE_ES = "es"
     const val APP_LANGUAGE_ZH = "zh"
     private const val FALLBACK_VOICE_ID = "zh_story_warm"
 
@@ -60,6 +61,7 @@ object VoicePreferences {
 
     internal fun normalizeAppLanguage(raw: String?): String = when (raw?.trim()?.lowercase()) {
         APP_LANGUAGE_EN -> APP_LANGUAGE_EN
+        APP_LANGUAGE_ES -> APP_LANGUAGE_ES
         APP_LANGUAGE_ZH -> APP_LANGUAGE_ZH
         else -> APP_LANGUAGE_SYSTEM
     }
