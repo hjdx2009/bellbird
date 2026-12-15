@@ -87,17 +87,17 @@ const RELEASE_CONFIG = {
       id: "core_qcom",
       status: "available",
       kind: "core",
-      version: "v0.2.1",
-      fileName: "bellbird-v0.2.1-qcom-arm64.apk",
-      size: "42.3 MiB",
+      version: "v0.2.2",
+      fileName: "bellbird-v0.2.2-qcom-arm64.apk",
+      size: "42.4 MiB",
       sha256:
-        "ebe0ed8120958468f7c5df5a4ade39587ff15f56fad872f3fe3000f78840ddc5",
+        "a0340ecf978b4ed89f76c1d106e9755087b9bbdbe14f81beaccf5c2856eaea62",
       sha256Url:
-        "https://github.com/keanji-x/bellbird/releases/download/v0.2.1/SHA256SUMS.txt",
+        "https://github.com/keanji-x/bellbird/releases/download/v0.2.2/SHA256SUMS.txt",
       releaseUrl:
-        "https://github.com/keanji-x/bellbird/releases/tag/v0.2.1",
+        "https://github.com/keanji-x/bellbird/releases/tag/v0.2.2",
       downloadUrl:
-        "https://github.com/keanji-x/bellbird/releases/download/v0.2.1/bellbird-v0.2.1-qcom-arm64.apk",
+        "https://github.com/keanji-x/bellbird/releases/download/v0.2.2/bellbird-v0.2.2-qcom-arm64.apk",
       mirrors: [
         {
           id: "quark",
@@ -413,7 +413,7 @@ const COPY = {
     },
     statusLabels: {
       chipAvailableAio: "现已可用 · v0.1.0-beta.1",
-      chipAvailableSplit: "现已可用 · v0.2.1 分级包",
+      chipAvailableSplit: "现已可用 · v0.2.2 分级包",
       chipUpcomingSplit: "待打包 · model-v1",
       chipDetect: "先测芯片 · 1 分钟",
       pkgAvailable: "当前可用",
@@ -429,14 +429,14 @@ const COPY = {
     groupLabels: {
       recommended: "当前建议下载",
       splitRequired: "需依次安装以下 2 个包（高通主程序 + 对应芯片模型包）",
-      upcomingPreview: "模型包筹备中 · 高通主程序（v0.2.1）+ 待编译芯片模型包",
+      upcomingPreview: "模型包筹备中 · 高通主程序（v0.2.2）+ 待编译芯片模型包",
       optionalTool: "不确定型号？可选辅助探测工具",
     },
     notices: {
       v79Aio:
         "骁龙 8 至尊版（SM8750 / v79）现已可一键下载 v0.1.0-beta.1 一体包（小米 15 真机 48 kHz Full-NPU 验证，1.60× 实时 / 232 ms 首包）。后续 v0.2.0 将拆分为高通通用主程序（bellbird-v0.2.0-qcom-arm64.apk）+ v79 纯数据模型包。",
       v79Split:
-        "骁龙 8 至尊版（SM8750 / v79）已完成小米 15 真机 48 kHz Full-NPU 验证（1.60× 实时 / 232 ms 首包）：请依次安装 42.3 MiB 高通主程序与 v79 模型包，后续升级主程序无需重下大模型。",
+        "骁龙 8 至尊版（SM8750 / v79）已完成小米 15 真机 48 kHz Full-NPU 验证（1.60× 实时 / 232 ms 首包）：请依次安装 42.4 MiB 高通主程序与 v79 模型包，后续升级主程序无需重下大模型。",
       v75Upcoming:
         "SM8650 / SM8650Q（含联想小新 Pad Pro GT TB710FU）已合入芯片注册表，请先运行 Bellbird-Detect 确认芯片并关注 Releases。",
       v75Split:
@@ -459,7 +459,7 @@ const COPY = {
       },
       core_qcom: {
         title: "Bellbird Core · 高通通用主程序",
-        desc: "高通骁龙全系（v69–v81）统一主程序（42.3 MiB），仅含高通运行时、极简暗色 UI 与原生系统 TTS 服务，与联发科 / CPU 轨道解耦无 SDK 污染。",
+        desc: "高通骁龙全系（v69–v81）统一主程序（42.4 MiB），仅含高通运行时、极简暗色 UI 与原生系统 TTS 服务，与联发科 / CPU 轨道解耦无 SDK 污染。",
       },
       core_mtk: {
         title: "Bellbird Core · 联发科主程序（预留轨道）",
@@ -520,7 +520,7 @@ const COPY = {
       split: [
         {
           title: "依次安装高通主程序 + 芯片模型包",
-          body: "先装 bellbird-v0.2.1-qcom-arm64.apk，再装对应芯片的 model-v1 模型包（纯数据模型包没有桌面图标属正常现象）。",
+          body: "先装 bellbird-v0.2.2-qcom-arm64.apk，再装对应芯片的 model-v1 模型包（纯数据模型包没有桌面图标属正常现象）。",
         },
         {
           title: "设为系统首选朗读引擎",
@@ -651,7 +651,7 @@ const COPY = {
     },
     statusLabels: {
       chipAvailableAio: "Available · v0.1.0-beta.1",
-      chipAvailableSplit: "Available · v0.2.1 Split",
+      chipAvailableSplit: "Available · v0.2.2 Split",
       chipUpcomingSplit: "ModelPack Pending",
       chipDetect: "1-min Check · Detect",
       pkgAvailable: "Available Now",
@@ -669,14 +669,14 @@ const COPY = {
       splitRequired:
         "Install Both Packages (Qualcomm Core App + Chipset ModelPack)",
       upcomingPreview:
-        "ModelPack Pending · Qualcomm Core (v0.2.1) + Upcoming Chipset Pack",
+        "ModelPack Pending · Qualcomm Core (v0.2.2) + Upcoming Chipset Pack",
       optionalTool: "Not sure about your SoC? Optional Quick Check",
     },
     notices: {
       v79Aio:
         "Snapdragon 8 Elite (SM8750 / v79) is ready today with the v0.1.0-beta.1 all-in-one APK (verified on Xiaomi 15 at 48 kHz Full-NPU, 1.60× realtime / 232 ms first chunk). Upcoming v0.2.0 splits into the unified Qualcomm Core (bellbird-v0.2.0-qcom-arm64.apk) + v79 data ModelPack.",
       v79Split:
-        "Snapdragon 8 Elite (SM8750 / v79) is verified on Xiaomi 15 (48 kHz Full-NPU, 1.60× realtime / 232 ms first chunk): install the 42.3 MiB Qualcomm Core app plus the v79 ModelPack so future app updates stay tiny.",
+        "Snapdragon 8 Elite (SM8750 / v79) is verified on Xiaomi 15 (48 kHz Full-NPU, 1.60× realtime / 232 ms first chunk): install the 42.4 MiB Qualcomm Core app plus the v79 ModelPack so future app updates stay tiny.",
       v75Upcoming:
         "SM8650 / SM8650Q (including Lenovo Xiaoxin Pad Pro GT TB710FU) is registered in Bellbird HAL. Run Bellbird-Detect and watch GitHub Releases.",
       v75Split:
@@ -699,7 +699,7 @@ const COPY = {
       },
       core_qcom: {
         title: "Bellbird Core · Unified Qualcomm App",
-        desc: "One Core APK (42.3 MiB) for all supported Snapdragon tiers (v69–v81)—dark UI, native Android TTS service, and Qualcomm runtime isolated from other vendor SDKs.",
+        desc: "One Core APK (42.4 MiB) for all supported Snapdragon tiers (v69–v81)—dark UI, native Android TTS service, and Qualcomm runtime isolated from other vendor SDKs.",
       },
       core_mtk: {
         title: "Bellbird Core · MediaTek Track (Reserved)",
@@ -760,7 +760,7 @@ const COPY = {
       split: [
         {
           title: "Install Qualcomm Core + ModelPack",
-          body: "Install bellbird-v0.2.1-qcom-arm64.apk first, then install your chipset’s model-v1 ModelPack APK (having no launcher icon for the data pack is expected).",
+          body: "Install bellbird-v0.2.2-qcom-arm64.apk first, then install your chipset’s model-v1 ModelPack APK (having no launcher icon for the data pack is expected).",
         },
         {
           title: "Set as preferred system TTS",
