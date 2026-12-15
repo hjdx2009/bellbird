@@ -712,6 +712,14 @@ internal object BatchStreamValidator {
         }
     }
 
+    // Only group items that can share a native stream and a single style prompt.
+    fun planStreamRange(items: List<ValidatedBatchItem>, start: Int, mode: BatchMode): IntRange {
+        if (mode == BatchMode.LOW_LATENCY) return IntRange.EMPTY
+        val range = planNextBatch4Wave(items, start, BatchStreamLimits.MAX_BATCH_ITEMS)
+        val minimum = if (mode == BatchMode.AUTO) 4 else 2
+        return if (range.count() >= minimum) range else IntRange.EMPTY
+    }
+
     /**
      * Groups consecutive speakable items starting at [startIndex] (up to [maxWaveSize]) that
      * share the exact same [ValidatedBatchItem.effectiveControl]. Stops cleanly at any

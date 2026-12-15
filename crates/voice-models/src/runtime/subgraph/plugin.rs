@@ -660,6 +660,86 @@ impl LmBackboneAccel for PluginLmBackbone {
 }
 
 impl LmBackboneSession for PluginLmSession<'_> {
+    fn save_prefill_lane(&mut self, lane: usize, len: usize) -> Result<(), TtsError> {
+        let params = AccelRunParams::new(4, PerfHint::Balanced.to_abi());
+        for shard in [
+            &self.parent.base_p0,
+            &self.parent.base_p1,
+            &self.parent.res_lm,
+        ] {
+            let id = [lane as f32];
+            let mut saved = [0.0];
+            shard
+                .run(
+                    &params,
+                    &[TensorIn::new(c"save_lane", &id, 1, [1, 0, 0, 0])],
+                    &mut [TensorOut::new(c"saved", &mut saved, 1, [1, 0, 0, 0])],
+                )
+                .map_err(|e| TtsError::Internal(format!("B4 snapshot: {e}")))?;
+            if saved[0] != len as f32 {
+                return Err(TtsError::Internal("B4 prefix length mismatch".into()));
+            }
+        }
+        Ok(())
+    }
+
+    fn decode_lanes(
+        &mut self,
+        ids: &[usize],
+        positions: &[usize; 4],
+        x: &[f32],
+        rope: Option<(&[f32], &[f32])>,
+        hint: PerfHint,
+        out: &mut [f32],
+        cancel: &CancelToken,
+    ) -> Result<(), TtsError> {
+        const H: usize = PluginLmBackbone::HIDDEN_DIM;
+        let params = AccelRunParams::new(4, hint.to_abi());
+        let mut slots = [-1f32; 4];
+        let mut hidden = vec![0f32; 4 * H];
+        let mut next = vec![f32::NAN; 4 * H];
+        if x.len() != ids.len() * H || out.len() != x.len() {
+            return Err(TtsError::InvalidArgument("invalid B4 input size".into()));
+        }
+        for (j, &b) in ids.iter().enumerate() {
+            if b >= 4 || slots[b] >= 0. || positions[b] >= self.parent.max_seq {
+                return Err(TtsError::InvalidArgument("invalid B4 position".into()));
+            }
+            slots[b] = positions[b] as f32;
+            hidden[b * H..(b + 1) * H].copy_from_slice(&x[j * H..(j + 1) * H]);
+        }
+        let shards: &[&AccelSubgraphHandle] = if rope.is_some() {
+            &[&self.parent.base_p0, &self.parent.base_p1]
+        } else {
+            &[&self.parent.res_lm]
+        };
+        for shard in shards {
+            if cancel.is_cancelled() {
+                return Err(TtsError::Cancelled);
+            }
+            let mut inputs = vec![
+                TensorIn::new(c"x_in", &hidden, 1, [8192, 0, 0, 0]),
+                TensorIn::new(c"positions", &slots, 1, [4, 0, 0, 0]),
+            ];
+            if let Some((cos, sin)) = rope {
+                inputs.push(TensorIn::new(c"cos_t", cos, 1, [512, 0, 0, 0]));
+                inputs.push(TensorIn::new(c"sin_t", sin, 1, [512, 0, 0, 0]));
+            }
+            shard
+                .run(
+                    &params,
+                    &inputs,
+                    &mut [TensorOut::new(c"x_out", &mut next, 1, [8192, 0, 0, 0])],
+                )
+                .map_err(|e| TtsError::Internal(format!("B4 decode: {e}")))?;
+            std::mem::swap(&mut hidden, &mut next);
+        }
+        for (j, &b) in ids.iter().enumerate() {
+            out[j * H..(j + 1) * H].copy_from_slice(&hidden[b * H..(b + 1) * H]);
+        }
+        Ok(())
+    }
+
     fn max_seq(&self) -> usize {
         self.parent.max_seq
     }
@@ -1642,6 +1722,23 @@ pub fn resolve_voxcpm_accel_bundle(
         }
     };
 
+    let full_b4 = |ready: bool| {
+        let enabled = ready
+            && [
+                "voxcpm2.base_lm.p0.b4",
+                "voxcpm2.base_lm.p1.b4",
+                "voxcpm2.res_lm.b4",
+                &locdit_b4_id,
+                &locenc_b4_id,
+            ]
+            .iter()
+            .all(|id| in_bundle(id));
+        if enabled {
+            try_open_b4(true, true, true)
+        } else {
+            (None, None)
+        }
+    };
     let (ep, loc_dit_b4, loc_enc_b1, loc_enc_b4, lm_backbone) = match config.policy {
         AccelPolicy::CpuOnly => unreachable!("CpuOnly returned early"),
         AccelPolicy::Auto => {
@@ -1661,7 +1758,10 @@ pub fn resolve_voxcpm_accel_bundle(
             };
 
             if lm_backbone.is_some() {
-                (ep_after_lm, None, loc_enc_b1, None, lm_backbone)
+                {
+                    let (dit, enc) = full_b4(lm_backbone.is_some());
+                    (ep_after_lm, dit, loc_enc_b1, enc, lm_backbone)
+                }
             } else {
                 // FullAccel not selected or failed -> fall back to Hybrid B4 if present in bundle, else Hybrid B1.
                 let has_b4 = is_v2 && in_bundle(&locdit_b4_id);
@@ -1695,7 +1795,10 @@ pub fn resolve_voxcpm_accel_bundle(
             } else {
                 (ep, None)
             };
-            (ep_after_lm, None, loc_enc_b1, None, lm_backbone)
+            {
+                let (dit, enc) = full_b4(lm_backbone.is_some());
+                (ep_after_lm, dit, loc_enc_b1, enc, lm_backbone)
+            }
         }
     };
 

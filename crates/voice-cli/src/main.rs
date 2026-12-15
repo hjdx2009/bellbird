@@ -1944,7 +1944,16 @@ fn run_bench_vox2_batch(args: &[String]) {
     let mut total_vae_ms = 0.0f64;
     let t_session = Instant::now();
 
-    let exec_plan = plan_vox2_batch_execution(requested_batch, vox.execution_profile(), lock_voice);
+    let mut exec_plan =
+        plan_vox2_batch_execution(requested_batch, vox.execution_profile(), lock_voice);
+    if requested_batch > 1
+        && vox.execution_profile().offloads_lm()
+        && vox.has_loc_dit_b4()
+        && vox.has_loc_enc_b4()
+    {
+        exec_plan.use_single_sentence_loop = false;
+        exec_plan.effective_batch = requested_batch;
+    }
     if exec_plan.requested_batch != exec_plan.effective_batch {
         eprintln!(
             "  [bench-vox2-batch] note: policy `{}` resolved to `{}` (offloads_lm={}); running effective_batch={} (requested_batch={})",

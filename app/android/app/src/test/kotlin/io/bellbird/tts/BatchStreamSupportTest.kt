@@ -22,6 +22,22 @@ import kotlin.math.sin
 
 class BatchStreamSupportTest {
 
+    @Test
+    fun streamRange_spansWavesButStopsAtStyleEmptyAndSessionBoundaries() {
+        val items = MutableList(19) { ValidatedBatchItem(it, "token$it", "朗读", "朗读", null) }
+        items[13] = items[13].copy(effectiveControl = "轻声")
+        items[16] = items[16].copy(spokenText = "")
+        assertEquals(0..12, BatchStreamValidator.planStreamRange(items, 0, BatchMode.AUTO))
+        assertEquals(5..12, BatchStreamValidator.planStreamRange(items, 5, BatchMode.AUTO))
+        assertEquals(IntRange.EMPTY, BatchStreamValidator.planStreamRange(items, 10, BatchMode.AUTO))
+        assertEquals(14..15, BatchStreamValidator.planStreamRange(items, 14, BatchMode.BATCH4))
+        assertEquals(IntRange.EMPTY, BatchStreamValidator.planStreamRange(items, 16, BatchMode.AUTO))
+        assertEquals(17..18, BatchStreamValidator.planStreamRange(items, 17, BatchMode.BATCH4))
+        assertEquals(IntRange.EMPTY, BatchStreamValidator.planStreamRange(items, 0, BatchMode.LOW_LATENCY))
+        assertEquals(IntRange.EMPTY, BatchStreamValidator.planStreamRange(items, 0, BatchMode.AUTO.forVoice("custom_test")))
+    }
+
+
     // -------------------------------------------------------------------------
     // 1. SafeCancelToken concurrency & UAF elimination tests
     // -------------------------------------------------------------------------
