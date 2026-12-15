@@ -83,7 +83,9 @@ class _ExcerptEditorSheetContentState
   Widget build(BuildContext context) {
     final s = AppStrings.of(context);
     final bottomInset = MediaQuery.of(context).viewInsets.bottom;
-    final curated = SamplePassage.curatedForLanguage(preferEnglish: !s.isZh);
+    final curated = SamplePassage.curatedForLanguage(
+      languageCode: s.languageCode,
+    );
     return Padding(
       padding: EdgeInsets.only(bottom: bottomInset),
       child: SheetContainer(

@@ -735,4 +735,213 @@ void main() {
     await tester.pumpAndSettle();
     await _saveRepaintBoundary(tester, boundary, '07_diagnostics_320dp_zh_end.png');
   });
+
+  testWidgets('Render Spanish UI snapshots for visual audit', (tester) async {
+    tester.platformDispatcher.localesTestValue = const [Locale('es', 'ES')];
+    tester.platformDispatcher.localeTestValue = const Locale('es', 'ES');
+    addTearDown(() {
+      tester.platformDispatcher.clearLocalesTestValue();
+      tester.platformDispatcher.clearLocaleTestValue();
+    });
+    await _loadRealFonts();
+    tester.view.physicalSize = const Size(784, 1744); // 392x872 dp @ 2.0x
+    tester.view.devicePixelRatio = 2.0;
+    addTearDown(tester.view.reset);
+
+    final boundary = GlobalKey();
+    final roles = FakeRoles()..active = 'natural';
+    final bridge = FakeVoicePlatformBridge(
+      systemDefaultTts: false,
+      engineStatus: const EngineStatus(ready: true, htpActive: true),
+    );
+    await tester.pumpWidget(
+      RepaintBoundary(
+        key: boundary,
+        child: MaterialApp(
+          key: const ValueKey('es_regular_app'),
+          debugShowCheckedModeBanner: false,
+          theme: ThemeData(
+            useMaterial3: true,
+            brightness: Brightness.dark,
+            fontFamily: 'NotoSansCJK',
+          ),
+          builder: _phone,
+          home: BraunVoiceHome(bridge: bridge, roleApi: roles),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await _saveRepaintBoundary(tester, boundary, 'es/01_home.png');
+
+    await tester.tap(find.byKey(const Key('system_settings_btn')));
+    await tester.pumpAndSettle();
+    await _saveRepaintBoundary(tester, boundary, 'es/02_settings.png');
+    await tester.tapAt(const Offset(20, 40));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('voice_list_btn')));
+    await tester.pumpAndSettle();
+    await _saveRepaintBoundary(tester, boundary, 'es/03_roles.png');
+
+    await tester.tap(find.byKey(const Key('create_role')));
+    await tester.pumpAndSettle();
+    await _saveRepaintBoundary(tester, boundary, 'es/04_role_editor.png');
+
+    final missingEsBridge = FakeVoicePlatformBridge(
+      systemDefaultTts: false,
+      voices: const [],
+      engineStatus: const EngineStatus(
+        ready: false,
+        error: '未找到内置模型文件（.qtts）',
+      ),
+      deviceModelGuideInfo: const DeviceModelGuideInfo(
+        socModel: 'SM8650Q',
+        hardware: 'qcom',
+        board: 'pineapple',
+        displaySocCode: 'SM8650Q',
+        chipNameZh: '骁龙 8 Gen 3',
+        chipNameEn: 'Snapdragon 8 Gen 3',
+        targetTag: 'qnn:v75',
+        hexagonArch: 'v75',
+        supportTier: 'compat',
+        recommendedPackFilename: 'bellbird-model-v1-sd8gen3-v75.apk',
+        downloadUrl: 'https://keanji-x.github.io/bellbird/download.html?chip=v75',
+      ),
+    );
+    await tester.pumpWidget(
+      RepaintBoundary(
+        key: boundary,
+        child: MaterialApp(
+          key: const ValueKey('missing_model_es_app'),
+          debugShowCheckedModeBanner: false,
+          theme: ThemeData(
+            useMaterial3: true,
+            brightness: Brightness.dark,
+            fontFamily: 'NotoSansCJK',
+          ),
+          builder: _phone,
+          home: BraunVoiceHome(
+            key: const ValueKey('missing_model_es'),
+            bridge: missingEsBridge,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('model_pack_setup_card')), findsOneWidget);
+    await _saveRepaintBoundary(tester, boundary, 'es/05_model_pack_guide.png');
+
+    // Narrow 320dp @ 1.35x text scale Spanish audit (Settings + Diagnostics + Model Pack).
+    tester.view.physicalSize = const Size(640, 1280); // 320x640 dp @ 2.0x
+    tester.view.devicePixelRatio = 2.0;
+    final narrowEsBridge = FakeVoicePlatformBridge(
+      systemDefaultTts: true,
+      engineStatus: const EngineStatus(ready: true, htpActive: true),
+    )
+      ..verdict = SelfCheckVerdict.healthy
+      ..report = File('android/app/src/test/resources/diagnostics-v2.md')
+          .readAsStringSync()
+          .trimRight();
+    await tester.pumpWidget(
+      RepaintBoundary(
+        key: boundary,
+        child: MaterialApp(
+          key: const ValueKey('narrow_settings_es_app'),
+          debugShowCheckedModeBanner: false,
+          theme: ThemeData(
+            useMaterial3: true,
+            brightness: Brightness.dark,
+            fontFamily: 'NotoSansCJK',
+          ),
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context).copyWith(
+              padding: const EdgeInsets.only(top: 40, bottom: 24),
+              viewPadding: const EdgeInsets.only(top: 40, bottom: 24),
+              textScaler: const TextScaler.linear(1.35),
+            ),
+            child: child!,
+          ),
+          home: BraunVoiceHome(
+            key: const ValueKey('narrow_settings_es_home'),
+            bridge: narrowEsBridge,
+            roleApi: FakeRoles()..active = 'natural',
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('system_settings_btn')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('language_switcher')), findsOneWidget);
+    expect(find.text('Ajustes de voz'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await _saveRepaintBoundary(
+      tester,
+      boundary,
+      'es/06_settings_narrow_320dp.png',
+    );
+    await tester.ensureVisible(find.text('Diagnóstico'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Diagnóstico'));
+    await tester.pumpAndSettle();
+    expect(find.text(narrowEsBridge.report!), findsOneWidget);
+    expect(find.text('Autoprueba superada'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await _saveRepaintBoundary(
+      tester,
+      boundary,
+      'es/07_diagnostics_320dp.png',
+    );
+    await tester.tap(find.text('Ejecutar autoprueba de 5 s'));
+    await tester.pumpAndSettle();
+    expect(find.text('Guardar WAV de prueba'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await _saveRepaintBoundary(
+      tester,
+      boundary,
+      'es/07_diagnostics_320dp_checked.png',
+    );
+    await tester.dragFrom(const Offset(160, 450), const Offset(0, -1500));
+    await tester.pumpAndSettle();
+    await _saveRepaintBoundary(
+      tester,
+      boundary,
+      'es/07_diagnostics_320dp_end.png',
+    );
+
+    await tester.pumpWidget(
+      RepaintBoundary(
+        key: boundary,
+        child: MaterialApp(
+          key: const ValueKey('narrow_model_pack_es_app'),
+          debugShowCheckedModeBanner: false,
+          theme: ThemeData(
+            useMaterial3: true,
+            brightness: Brightness.dark,
+            fontFamily: 'NotoSansCJK',
+          ),
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context).copyWith(
+              padding: const EdgeInsets.only(top: 40, bottom: 24),
+              viewPadding: const EdgeInsets.only(top: 40, bottom: 24),
+              textScaler: const TextScaler.linear(1.35),
+            ),
+            child: child!,
+          ),
+          home: BraunVoiceHome(
+            key: const ValueKey('narrow_model_pack_es_home'),
+            bridge: missingEsBridge,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('model_pack_setup_card')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await _saveRepaintBoundary(
+      tester,
+      boundary,
+      'es/08_model_pack_narrow_320dp.png',
+    );
+  });
 }

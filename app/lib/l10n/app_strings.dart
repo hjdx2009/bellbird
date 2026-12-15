@@ -8,6 +8,7 @@ import '../models/voice_models.dart';
 enum AppLanguage {
   system('system'),
   en('en'),
+  es('es'),
   zh('zh');
 
   const AppLanguage(this.storageKey);
@@ -17,6 +18,7 @@ enum AppLanguage {
   static AppLanguage fromStorageKey(String? raw) =>
       switch (raw?.trim().toLowerCase()) {
         'en' => AppLanguage.en,
+        'es' => AppLanguage.es,
         'zh' => AppLanguage.zh,
         _ => AppLanguage.system,
       };
@@ -33,6 +35,7 @@ class AppLanguageController extends ChangeNotifier {
 
   Locale? get localeOverride => switch (_preference) {
     AppLanguage.en => const Locale('en'),
+    AppLanguage.es => const Locale('es'),
     AppLanguage.zh => const Locale('zh'),
     AppLanguage.system => null,
   };
@@ -67,30 +70,36 @@ class _AppStringsDelegate extends LocalizationsDelegate<AppStrings> {
   const _AppStringsDelegate();
 
   @override
-  bool isSupported(Locale locale) =>
-      locale.languageCode == 'en' || locale.languageCode == 'zh';
+  bool isSupported(Locale locale) {
+    final code = locale.languageCode.toLowerCase();
+    return code == 'en' || code == 'es' || code == 'zh';
+  }
 
   @override
-  Future<AppStrings> load(Locale locale) => SynchronousFuture<AppStrings>(
-    AppStrings.isChineseLocale(locale) ? AppStrings.zh : AppStrings.en,
-  );
+  Future<AppStrings> load(Locale locale) =>
+      SynchronousFuture<AppStrings>(AppStrings.forLocale(locale));
 
   @override
   bool shouldReload(_AppStringsDelegate old) => false;
 }
 
-/// Lightweight Chinese / English localization catalog for Bellbird.
+/// Lightweight English / Spanish / Simplified Chinese localization catalog for Bellbird.
 ///
-/// Follows the same locale rule as Bellbird-Detect:
-/// any `zh*` system locale resolves to Simplified Chinese; all other locales
-/// resolve to English by default.
+/// Primary `zh*` system locales resolve to Simplified Chinese, primary `es*`
+/// locales (e.g. `es_ES`, `es_MX`, `es_419`) resolve to Spanish, and all other
+/// locales resolve to English by default.
 class AppStrings {
-  const AppStrings._({required this.isZh});
+  const AppStrings._({required this.languageCode});
 
-  static const AppStrings en = AppStrings._(isZh: false);
-  static const AppStrings zh = AppStrings._(isZh: true);
+  static const AppStrings en = AppStrings._(languageCode: 'en');
+  static const AppStrings es = AppStrings._(languageCode: 'es');
+  static const AppStrings zh = AppStrings._(languageCode: 'zh');
 
-  static const List<Locale> supportedLocales = [Locale('en'), Locale('zh')];
+  static const List<Locale> supportedLocales = [
+    Locale('en'),
+    Locale('es'),
+    Locale('zh'),
+  ];
 
   static const LocalizationsDelegate<AppStrings> delegate =
       _AppStringsDelegate();
@@ -100,13 +109,32 @@ class AppStrings {
     ...GlobalMaterialLocalizations.delegates,
   ];
 
-  final bool isZh;
+  final String languageCode;
+
+  bool get isZh => languageCode == 'zh';
+  bool get isEs => languageCode == 'es';
+
+  String _pick({required String en, required String es, required String zh}) =>
+      switch (languageCode) {
+        'zh' => zh,
+        'es' => es,
+        _ => en,
+      };
 
   static bool isChineseLocale(Locale? locale) =>
       locale != null && locale.languageCode.toLowerCase() == 'zh';
 
+  static bool isSpanishLocale(Locale? locale) =>
+      locale != null && locale.languageCode.toLowerCase() == 'es';
+
+  static AppStrings forLocale(Locale? locale) {
+    if (isChineseLocale(locale)) return zh;
+    if (isSpanishLocale(locale)) return es;
+    return en;
+  }
+
   /// Resolve system locale list: primary `zh*` -> Simplified Chinese;
-  /// everything else -> English.
+  /// primary `es*` -> Spanish; everything else -> English.
   static Locale resolveLocale(
     List<Locale>? locales,
     Iterable<Locale> supported,
@@ -114,7 +142,9 @@ class AppStrings {
     final primary = (locales != null && locales.isNotEmpty)
         ? locales.first
         : null;
-    return isChineseLocale(primary) ? const Locale('zh') : const Locale('en');
+    if (isChineseLocale(primary)) return const Locale('zh');
+    if (isSpanishLocale(primary)) return const Locale('es');
+    return const Locale('en');
   }
 
   static AppStrings fromPreference(
@@ -122,25 +152,27 @@ class AppStrings {
     Locale? systemLocale,
   }) => switch (preference) {
     AppLanguage.zh => zh,
+    AppLanguage.es => es,
     AppLanguage.en => en,
-    AppLanguage.system => isChineseLocale(systemLocale) ? zh : en,
+    AppLanguage.system => forLocale(systemLocale),
   };
 
   static AppStrings of(BuildContext context) {
     final controller = AppLanguageScope.maybeOf(context);
     final pref = controller?.preference ?? AppLanguage.system;
     if (pref == AppLanguage.zh) return zh;
+    if (pref == AppLanguage.es) return es;
     if (pref == AppLanguage.en) return en;
 
     final localized = Localizations.of<AppStrings>(context, AppStrings);
     if (localized != null) return localized;
 
     final locale = Localizations.maybeLocaleOf(context);
-    if (locale != null && isChineseLocale(locale)) return zh;
+    if (isChineseLocale(locale)) return zh;
+    if (isSpanishLocale(locale)) return es;
 
     final platformLocale = View.maybeOf(context)?.platformDispatcher.locale;
-    if (isChineseLocale(platformLocale)) return zh;
-    return en;
+    return forLocale(platformLocale);
   }
 
   /// Localized display title for built-in voices and style presets.
@@ -148,6 +180,20 @@ class AppStrings {
   String voiceTitle(VoiceItem voice) {
     if (voice.style?.custom == true) return voice.title;
     if (isZh) return voice.title;
+    if (isEs) {
+      return switch (voice.voiceId) {
+        'natural' => 'Natural',
+        'brisk' => 'Ágil',
+        'fast_crisp' => 'Rápida y nítida',
+        'calm_low' => 'Serena y grave',
+        'warm_gentle' => 'Cálida y suave',
+        'zh_story_warm' => 'Narradora cálida',
+        'zh_narrator_calm' => 'Narrador sereno',
+        'zh_youth_clear' => 'Voz joven clara',
+        'zh_night_soft' => 'Voz nocturna suave',
+        _ => voice.title,
+      };
+    }
     return switch (voice.voiceId) {
       'natural' => 'Natural',
       'brisk' => 'Brisk',
@@ -162,29 +208,61 @@ class AppStrings {
     };
   }
 
-  String newRoleName(int index) => isZh ? '新角色 $index' : 'New Role $index';
+  String newRoleName(int index) => _pick(
+    en: 'New Role $index',
+    es: 'Nuevo rol $index',
+    zh: '新角色 $index',
+  );
 
   String copyRoleName(String original) {
     if (isZh) {
       return '${String.fromCharCodes(original.runes.take(20))} 副本';
     }
+    if (isEs) {
+      return '${String.fromCharCodes(original.runes.take(18))} copia';
+    }
     return '${String.fromCharCodes(original.runes.take(19))} Copy';
   }
 
-  String get customPassageTitle => isZh ? '自定义试听' : 'Custom Excerpt';
+  String get customPassageTitle => _pick(
+    en: 'Custom Excerpt',
+    es: 'Texto personalizado',
+    zh: '自定义试听',
+  );
 
   // --- Voice Header ---
-  String get npuActiveTooltip =>
-      isZh ? '当前引擎使用 NPU 加速' : 'Engine accelerated by NPU';
-  String get cpuActiveTooltip => isZh ? '当前引擎使用 CPU' : 'Engine running on CPU';
-  String get systemSettingsTooltip =>
-      isZh ? '系统语音与息屏设置' : 'Voice & system settings';
-  String get chooseRoleHint => isZh ? '选择角色' : 'Choose role';
-  String get chooseVoiceHint => isZh ? '选择音色' : 'Choose voice';
+  String get npuActiveTooltip => _pick(
+    en: 'Engine accelerated by NPU',
+    es: 'Motor acelerado por NPU',
+    zh: '当前引擎使用 NPU 加速',
+  );
+  String get cpuActiveTooltip => _pick(
+    en: 'Engine running on CPU',
+    es: 'Motor ejecutándose en CPU',
+    zh: '当前引擎使用 CPU',
+  );
+  String get systemSettingsTooltip => _pick(
+    en: 'Voice & system settings',
+    es: 'Ajustes de voz y sistema',
+    zh: '系统语音与息屏设置',
+  );
+  String get chooseRoleHint => _pick(
+    en: 'Choose role',
+    es: 'Elegir rol',
+    zh: '选择角色',
+  );
+  String get chooseVoiceHint => _pick(
+    en: 'Choose voice',
+    es: 'Elegir voz',
+    zh: '选择音色',
+  );
 
   // --- Home & Player Controls ---
-  String get missingModelDefaultError =>
-      isZh ? '未找到内置模型文件（.qtts）' : 'No built-in model (.qtts) found';
+  String get missingModelDefaultError => _pick(
+    en: 'No built-in model (.qtts) found',
+    es: 'No se encontró el modelo (.qtts)',
+    zh: '未找到内置模型文件（.qtts）',
+  );
 
   String localizeEngineError(String? raw) {
     final trimmed = raw?.trim() ?? '';
@@ -198,357 +276,955 @@ class AppStrings {
 
   String missingModelNotice(String? rawError) {
     final msg = localizeEngineError(rawError);
-    return isZh
-        ? '$msg · 请安装含模型版本或放入 models/ 目录'
-        : '$msg · Install a model build or place .qtts in models/';
+    return _pick(
+      en: '$msg · Install a model build or place .qtts in models/',
+      es: '$msg · Instala un paquete de modelo o coloca .qtts en models/',
+      zh: '$msg · 请安装含模型版本或放入 models/ 目录',
+    );
   }
 
   // --- Model Pack Setup Card ---
-  String get modelGuideTitle => isZh ? '需要安装模型包' : 'Model Pack Required';
-  String get modelGuideIncompatibleHint => isZh
-      ? '检测到未匹配的模型包，请安装与本机芯片一致的版本'
-      : 'Installed pack does not match this chip — install the pack below';
-  String get modelGuideChipLabel => isZh ? '本机芯片' : 'Detected SoC';
-  String get modelGuideUnknownChip => isZh ? '未识别芯片' : 'Unrecognized SoC';
-  String get modelGuideRecommendedPackLabel =>
-      isZh ? '推荐模型包' : 'Recommended Pack';
-  String get modelGuideRecommendedDetectLabel =>
-      isZh ? '建议先检测' : 'Recommended Tool';
-  String get modelGuideStep1Supported => isZh
-      ? '前往下载引导页，下载并安装对应模型包'
-      : 'Open the download guide and install the matching pack above';
-  String get modelGuideStep2Supported => isZh
-      ? '装完无桌面图标，回到这里点击「重新检测」即可自动识别'
-      : 'No launcher icon after install — return here and tap Recheck';
-  String get modelGuideStep1Detect => isZh
-      ? '暂未匹配到 NPU 模型包，请先安装 Bellbird-Detect.apk 检测硬件'
-      : 'No verified NPU pack for this chip yet — install Bellbird-Detect.apk';
-  String get modelGuideStep2Detect => isZh
-      ? '安装完可用模型包（无桌面图标）后，回到这里点击「重新检测」'
-      : 'After installing a model pack (no launcher icon), tap Recheck here';
-  String get modelGuideOpenDownloadBtn =>
-      isZh ? '打开下载引导页' : 'Open Download Guide';
-  String get modelGuideCopyLinkBtn => isZh ? '复制链接' : 'Copy Link';
-  String get modelGuideRecheckBtn =>
-      isZh ? '我已安装，重新检测' : 'Installed · Recheck';
-  String get modelGuideRecheckingBtn => isZh ? '正在检测…' : 'Checking…';
-  String get modelGuideLinkCopiedSnack =>
-      isZh ? '已复制下载引导页链接' : 'Download guide link copied';
-  String get modelGuideBrowserFallbackSnack => isZh
-      ? '未能打开系统浏览器，已复制下载链接'
-      : "Couldn't open browser — download link copied";
-  String get modelGuideStillMissingSnack => isZh
-      ? '仍未检测到可用模型包，请确认已完成安装'
-      : 'No compatible model pack found yet. Check your installation.';
+  String get modelGuideTitle => _pick(
+    en: 'Model Pack Required',
+    es: 'Se requiere paquete de modelo',
+    zh: '需要安装模型包',
+  );
+  String get modelGuideIncompatibleHint => _pick(
+    en: 'Installed pack does not match this chip — install the pack below',
+    es: 'El paquete instalado no coincide con este chip; instala el siguiente',
+    zh: '检测到未匹配的模型包，请安装与本机芯片一致的版本',
+  );
+  String get modelGuideChipLabel => _pick(
+    en: 'Detected SoC',
+    es: 'SoC detectado',
+    zh: '本机芯片',
+  );
+  String get modelGuideUnknownChip => _pick(
+    en: 'Unrecognized SoC',
+    es: 'SoC no reconocido',
+    zh: '未识别芯片',
+  );
+  String get modelGuideRecommendedPackLabel => _pick(
+    en: 'Recommended Pack',
+    es: 'Paquete recomendado',
+    zh: '推荐模型包',
+  );
+  String get modelGuideRecommendedDetectLabel => _pick(
+    en: 'Recommended Tool',
+    es: 'Herramienta recomendada',
+    zh: '建议先检测',
+  );
+  String get modelGuideStep1Supported => _pick(
+    en: 'Open the download guide and install the matching pack above',
+    es: 'Abre la guía de descarga e instala el paquete indicado arriba',
+    zh: '前往下载引导页，下载并安装对应模型包',
+  );
+  String get modelGuideStep2Supported => _pick(
+    en: 'No launcher icon after install — return here and tap Recheck',
+    es: 'No crea icono tras instalar; vuelve aquí y toca Comprobar',
+    zh: '装完无桌面图标，回到这里点击「重新检测」即可自动识别',
+  );
+  String get modelGuideStep1Detect => _pick(
+    en: 'No verified NPU pack for this chip yet — install Bellbird-Detect.apk',
+    es: 'Aún no hay paquete NPU verificado para este chip; instala Bellbird-Detect.apk',
+    zh: '暂未匹配到 NPU 模型包，请先安装 Bellbird-Detect.apk 检测硬件',
+  );
+  String get modelGuideStep2Detect => _pick(
+    en: 'After installing a model pack (no launcher icon), tap Recheck here',
+    es: 'Tras instalar un paquete de modelo (sin icono), toca Comprobar aquí',
+    zh: '安装完可用模型包（无桌面图标）后，回到这里点击「重新检测」',
+  );
+  String get modelGuideOpenDownloadBtn => _pick(
+    en: 'Open Download Guide',
+    es: 'Abrir guía de descarga',
+    zh: '打开下载引导页',
+  );
+  String get modelGuideCopyLinkBtn => _pick(
+    en: 'Copy Link',
+    es: 'Copiar enlace',
+    zh: '复制链接',
+  );
+  String get modelGuideRecheckBtn => _pick(
+    en: 'Installed · Recheck',
+    es: 'Ya instalado · Comprobar',
+    zh: '我已安装，重新检测',
+  );
+  String get modelGuideRecheckingBtn => _pick(
+    en: 'Checking…',
+    es: 'Comprobando…',
+    zh: '正在检测…',
+  );
+  String get modelGuideLinkCopiedSnack => _pick(
+    en: 'Download guide link copied',
+    es: 'Enlace de descarga copiado',
+    zh: '已复制下载引导页链接',
+  );
+  String get modelGuideBrowserFallbackSnack => _pick(
+    en: "Couldn't open browser — download link copied",
+    es: 'No se pudo abrir el navegador; enlace copiado',
+    zh: '未能打开系统浏览器，已复制下载链接',
+  );
+  String get modelGuideStillMissingSnack => _pick(
+    en: 'No compatible model pack found yet. Check your installation.',
+    es: 'Aún no se detecta un paquete compatible. Revisa la instalación.',
+    zh: '仍未检测到可用模型包，请确认已完成安装',
+  );
 
-  String get preparingVoice => isZh ? '正在准备声音' : 'Preparing voice';
-  String get playbackFailed => isZh ? '暂时无法播放' : 'Playback failed';
-  String get diagnostics => isZh ? '诊断报告' : 'Diagnostics';
-  String get diagnosticsHint => isZh ? '先预览，再决定是否分享' : 'Review before sharing';
-  String get localOnly => isZh ? '仅在本机生成' : 'Generated on this device';
-  String get diagnosticsPrivacy => isZh
-      ? '仅含状态和统计，无正文、音频、音色名或设备标识。不会自动上传。'
-      : 'Stats only. No text, audio, voice names or device IDs. No uploads.';
-  String get diagnosticsClipboard => isZh
-      ? '复制会写入系统剪贴板。打开 GitHub 不会自动填写报告。'
-      : 'Copy uses your clipboard. GitHub opens a blank issue. You choose what to paste.';
-  String get runSelfCheck => isZh ? '运行 5 秒标准自检' : 'Run 5s Self-Check';
-  String get selfCheckRunning => isZh ? '正在自检…' : 'Running…';
+  String get preparingVoice => _pick(
+    en: 'Preparing voice',
+    es: 'Preparando voz',
+    zh: '正在准备声音',
+  );
+  String get playbackFailed => _pick(
+    en: 'Playback failed',
+    es: 'Error de reproducción',
+    zh: '暂时无法播放',
+  );
+  String get diagnostics => _pick(
+    en: 'Diagnostics',
+    es: 'Diagnóstico',
+    zh: '诊断报告',
+  );
+  String get diagnosticsHint => _pick(
+    en: 'Review before sharing',
+    es: 'Revisa antes de compartir',
+    zh: '先预览，再决定是否分享',
+  );
+  String get localOnly => _pick(
+    en: 'Generated on this device',
+    es: 'Generado en este dispositivo',
+    zh: '仅在本机生成',
+  );
+  String get diagnosticsPrivacy => _pick(
+    en: 'Stats only. No text, audio, voice names or device IDs. No uploads.',
+    es: 'Solo estadísticas. Sin texto, audio, nombres de voz ni IDs del dispositivo. Sin envíos automáticos.',
+    zh: '仅含状态和统计，无正文、音频、音色名或设备标识。不会自动上传。',
+  );
+  String get diagnosticsClipboard => _pick(
+    en: 'Copy uses your clipboard. GitHub opens a blank issue. You choose what to paste.',
+    es: 'Copiar usa el portapapeles. GitHub abre un reporte vacío; tú eliges qué pegar.',
+    zh: '复制会写入系统剪贴板。打开 GitHub 不会自动填写报告。',
+  );
+  String get runSelfCheck => _pick(
+    en: 'Run 5s Self-Check',
+    es: 'Ejecutar autoprueba de 5 s',
+    zh: '运行 5 秒标准自检',
+  );
+  String get selfCheckRunning => _pick(
+    en: 'Running…',
+    es: 'Ejecutando…',
+    zh: '正在自检…',
+  );
   String selfCheckSummary(SelfCheckVerdict verdict) => switch (verdict) {
-    SelfCheckVerdict.healthy => isZh ? '标准自检通过' : 'Self-check passed',
-    SelfCheckVerdict.subgraphAnomaly =>
-      isZh ? '模型计算异常' : 'Model computation anomaly',
-    SelfCheckVerdict.anchorFailed || SelfCheckVerdict.anchorContaminated =>
-      isZh ? '音色锚点异常' : 'Voice anchor issue',
-    SelfCheckVerdict.streamBoundaryArtifact =>
-      isZh ? '检测到音频接缝突变' : 'Audio jump at a block boundary',
-    SelfCheckVerdict.pcmAnomaly => isZh ? '输出音频异常' : 'Audio output anomaly',
-    SelfCheckVerdict.slowOrFallback =>
-      isZh ? '合成较慢或使用了回退路径' : 'Slow synthesis or fallback',
-    SelfCheckVerdict.engineNotReady => isZh ? '引擎尚未就绪' : 'Engine unavailable',
-    SelfCheckVerdict.synthesisFailed || SelfCheckVerdict.incomplete =>
-      selfCheckFailed,
+    SelfCheckVerdict.healthy => _pick(
+      en: 'Self-check passed',
+      es: 'Autoprueba superada',
+      zh: '标准自检通过',
+    ),
+    SelfCheckVerdict.subgraphAnomaly => _pick(
+      en: 'Model computation anomaly',
+      es: 'Anomalía de cálculo del modelo',
+      zh: '模型计算异常',
+    ),
+    SelfCheckVerdict.anchorFailed ||
+    SelfCheckVerdict.anchorContaminated => _pick(
+      en: 'Voice anchor issue',
+      es: 'Problema con el ancla de voz',
+      zh: '音色锚点异常',
+    ),
+    SelfCheckVerdict.streamBoundaryArtifact => _pick(
+      en: 'Audio jump at a block boundary',
+      es: 'Salto de audio entre bloques',
+      zh: '检测到音频接缝突变',
+    ),
+    SelfCheckVerdict.pcmAnomaly => _pick(
+      en: 'Audio output anomaly',
+      es: 'Anomalía en la salida de audio',
+      zh: '输出音频异常',
+    ),
+    SelfCheckVerdict.slowOrFallback => _pick(
+      en: 'Slow synthesis or fallback',
+      es: 'Síntesis lenta o ruta de respaldo',
+      zh: '合成较慢或使用了回退路径',
+    ),
+    SelfCheckVerdict.engineNotReady => _pick(
+      en: 'Engine unavailable',
+      es: 'Motor no disponible',
+      zh: '引擎尚未就绪',
+    ),
+    SelfCheckVerdict.synthesisFailed ||
+    SelfCheckVerdict.incomplete => selfCheckFailed,
   };
-  String get selfCheckHint => isZh
-      ? '固定公开文本和内置音色。可单独导出自检音频。'
-      : 'Fixed public text and built-in voice. Only the test clip can be saved.';
-  String get selfCheckFailed => isZh ? '自检未完成，请稍后重试' : 'Check incomplete. Try again later.';
-  String get exportSelfCheck => isZh ? '导出自检 WAV' : 'Save test WAV';
-  String get selfCheckSaved => isZh ? '已保存自检 WAV' : 'Test WAV saved';
-  String get selfCheckSaveFailed => isZh ? '无法保存自检 WAV' : 'Could not save test WAV';
-  String get copyReport => isZh ? '复制报告' : 'Copy report';
-  String get openIssue => isZh ? '打开 GitHub 议题页' : 'Open GitHub Issues';
-  String get reportCopied => isZh ? '报告已复制' : 'Report copied';
-  String get reportFailed => isZh ? '暂时无法生成报告' : 'Report unavailable';
-  String get copyFailed => isZh ? '复制失败，请重试' : 'Could not copy the report';
-  String get issueFailed => isZh ? '无法打开 GitHub' : 'Could not open GitHub';
+  String get selfCheckHint => _pick(
+    en: 'Fixed public text and built-in voice. Only the test clip can be saved.',
+    es: 'Texto público fijo y voz integrada. Solo se puede guardar el clip de prueba.',
+    zh: '固定公开文本和内置音色。可单独导出自检音频。',
+  );
+  String get selfCheckFailed => _pick(
+    en: 'Check incomplete. Try again later.',
+    es: 'Prueba incompleta. Inténtalo más tarde.',
+    zh: '自检未完成，请稍后重试',
+  );
+  String get exportSelfCheck => _pick(
+    en: 'Save test WAV',
+    es: 'Guardar WAV de prueba',
+    zh: '导出自检 WAV',
+  );
+  String get selfCheckSaved => _pick(
+    en: 'Test WAV saved',
+    es: 'WAV de prueba guardado',
+    zh: '已保存自检 WAV',
+  );
+  String get selfCheckSaveFailed => _pick(
+    en: 'Could not save test WAV',
+    es: 'No se pudo guardar el WAV de prueba',
+    zh: '无法保存自检 WAV',
+  );
+  String get copyReport => _pick(
+    en: 'Copy report',
+    es: 'Copiar informe',
+    zh: '复制报告',
+  );
+  String get openIssue => _pick(
+    en: 'Open GitHub Issues',
+    es: 'Abrir incidencias en GitHub',
+    zh: '打开 GitHub 议题页',
+  );
+  String get reportCopied => _pick(
+    en: 'Report copied',
+    es: 'Informe copiado',
+    zh: '报告已复制',
+  );
+  String get reportFailed => _pick(
+    en: 'Report unavailable',
+    es: 'Informe no disponible',
+    zh: '暂时无法生成报告',
+  );
+  String get copyFailed => _pick(
+    en: 'Could not copy the report',
+    es: 'No se pudo copiar el informe',
+    zh: '复制失败，请重试',
+  );
+  String get issueFailed => _pick(
+    en: 'Could not open GitHub',
+    es: 'No se pudo abrir GitHub',
+    zh: '无法打开 GitHub',
+  );
 
-  String get retry => isZh ? '重试' : 'Retry';
-  String get systemTtsEnabledShort => isZh ? '已设置' : 'Enabled';
-  String get systemTtsEnabledSemantics =>
-      isZh ? '已将 Bellbird 设为手机朗读引擎' : 'Bellbird is set as system TTS engine';
-  String get setupPromptEnable => isZh ? '设为手机朗读引擎' : 'Set as system TTS';
-  String get setupPromptResume => isZh ? '继续设置朗读引擎' : 'Finish TTS setup';
-  String get setupPromptUnknown => isZh ? '未能确认 · 重新检测' : 'Not verified · Recheck';
-  String get editAuditionTextTooltip => isZh ? '编辑试听文本' : 'Edit audition text';
-  String get cancelPreviewLabel => isZh ? '取消试听' : 'Cancel preview';
-  String get pausePreviewLabel => isZh ? '暂停试听' : 'Pause preview';
-  String get startPreviewLabel => isZh ? '开始试听' : 'Play preview';
-  String get prevRoleLabel => isZh ? '上一个角色' : 'Previous role';
-  String get prevVoiceLabel => isZh ? '上一个音色' : 'Previous voice';
-  String get nextRoleLabel => isZh ? '下一个角色' : 'Next role';
-  String get nextVoiceLabel => isZh ? '下一个音色' : 'Next voice';
-  String get switchRoleTooltip => isZh ? '切换角色' : 'Switch role';
-  String get switchVoiceTooltip => isZh ? '切换音色' : 'Switch voice';
+  String get retry => _pick(en: 'Retry', es: 'Reintentar', zh: '重试');
+  String get systemTtsEnabledShort => _pick(
+    en: 'Enabled',
+    es: 'Activado',
+    zh: '已设置',
+  );
+  String get systemTtsEnabledSemantics => _pick(
+    en: 'Bellbird is set as system TTS engine',
+    es: 'Bellbird es el motor TTS del sistema',
+    zh: '已将 Bellbird 设为手机朗读引擎',
+  );
+  String get setupPromptEnable => _pick(
+    en: 'Set as system TTS',
+    es: 'Usar como TTS del sistema',
+    zh: '设为手机朗读引擎',
+  );
+  String get setupPromptResume => _pick(
+    en: 'Finish TTS setup',
+    es: 'Completar ajuste de TTS',
+    zh: '继续设置朗读引擎',
+  );
+  String get setupPromptUnknown => _pick(
+    en: 'Not verified · Recheck',
+    es: 'Sin verificar · Comprobar',
+    zh: '未能确认 · 重新检测',
+  );
+  String get editAuditionTextTooltip => _pick(
+    en: 'Edit audition text',
+    es: 'Editar texto de prueba',
+    zh: '编辑试听文本',
+  );
+  String get cancelPreviewLabel => _pick(
+    en: 'Cancel preview',
+    es: 'Cancelar prueba',
+    zh: '取消试听',
+  );
+  String get pausePreviewLabel => _pick(
+    en: 'Pause preview',
+    es: 'Pausar prueba',
+    zh: '暂停试听',
+  );
+  String get startPreviewLabel => _pick(
+    en: 'Play preview',
+    es: 'Reproducir prueba',
+    zh: '开始试听',
+  );
+  String get prevRoleLabel => _pick(
+    en: 'Previous role',
+    es: 'Rol anterior',
+    zh: '上一个角色',
+  );
+  String get prevVoiceLabel => _pick(
+    en: 'Previous voice',
+    es: 'Voz anterior',
+    zh: '上一个音色',
+  );
+  String get nextRoleLabel => _pick(
+    en: 'Next role',
+    es: 'Siguiente rol',
+    zh: '下一个角色',
+  );
+  String get nextVoiceLabel => _pick(
+    en: 'Next voice',
+    es: 'Siguiente voz',
+    zh: '下一个音色',
+  );
+  String get switchRoleTooltip => _pick(
+    en: 'Switch role',
+    es: 'Cambiar rol',
+    zh: '切换角色',
+  );
+  String get switchVoiceTooltip => _pick(
+    en: 'Switch voice',
+    es: 'Cambiar voz',
+    zh: '切换音色',
+  );
 
-  String get switchVoiceFailedSnack =>
-      isZh ? '未能切换音色，请重试' : "Couldn't switch voice. Please retry.";
-  String get updateRoleFailedSnack =>
-      isZh ? '角色更新失败，请重试' : "Couldn't update role. Please retry.";
+  String get switchVoiceFailedSnack => _pick(
+    en: "Couldn't switch voice. Please retry.",
+    es: 'No se pudo cambiar la voz. Reintenta.',
+    zh: '未能切换音色，请重试',
+  );
+  String get updateRoleFailedSnack => _pick(
+    en: "Couldn't update role. Please retry.",
+    es: 'No se pudo actualizar el rol. Reintenta.',
+    zh: '角色更新失败，请重试',
+  );
 
   // --- Reading Settings Sheet ---
-  String get voiceSettingsTitle => isZh ? '语音设置' : 'Voice Settings';
-  String get openAppInfoFallbackSnack => isZh
-      ? '无法打开，请在系统设置中查找 Bellbird 的应用信息'
-      : "Couldn't open settings. Find Bellbird in system App Info.";
-  String get systemTtsEngineTitle => isZh ? '手机朗读引擎' : 'System TTS Engine';
-  String get systemTtsSelectAction => isZh ? '选择引擎' : 'Select';
-  String get systemTtsRecheckAction => isZh ? '重新检测' : 'Recheck';
-  String get systemTtsSubtitleEnabled =>
-      isZh ? '当前使用 Bellbird' : 'Currently using Bellbird';
-  String get systemTtsSubtitleDisabled => isZh
-      ? '选择 Bellbird，在阅读应用中听书'
-      : 'Select Bellbird to read in reader apps';
-  String get systemTtsSubtitleUnknown => isZh
-      ? '暂时无法确认系统使用的朗读引擎'
-      : 'Unable to verify the active system TTS engine';
-  String get viewSetupSteps => isZh ? '查看设置步骤' : 'View setup steps';
-  String get lockScreenSectionTitle =>
-      isZh ? '锁屏后朗读中断？' : 'Playback stops when screen locks?';
-  String get batterySettingsTitle => isZh ? '电池设置' : 'Battery settings';
-  String get batterySettingsSubtitle => isZh
-      ? '检查 Bellbird 的后台耗电限制'
-      : 'Unrestrict background battery usage';
-  String get autoStartTitle => isZh ? '后台自启动' : 'Background autostart';
-  String get autoStartSubtitle =>
-      isZh ? '允许阅读应用唤醒 Bellbird' : 'Allow reader apps to wake Bellbird';
-  String get languageSectionTitle => isZh ? '界面语言' : 'Language';
-  String get languageSystemLabel => isZh ? '跟随系统' : 'System';
+  String get voiceSettingsTitle => _pick(
+    en: 'Voice Settings',
+    es: 'Ajustes de voz',
+    zh: '语音设置',
+  );
+  String get openAppInfoFallbackSnack => _pick(
+    en: "Couldn't open settings. Find Bellbird in system App Info.",
+    es: 'No se pudo abrir. Busca Bellbird en Información de la app.',
+    zh: '无法打开，请在系统设置中查找 Bellbird 的应用信息',
+  );
+  String get systemTtsEngineTitle => _pick(
+    en: 'System TTS Engine',
+    es: 'Motor TTS del sistema',
+    zh: '手机朗读引擎',
+  );
+  String get systemTtsSelectAction => _pick(
+    en: 'Select',
+    es: 'Elegir',
+    zh: '选择引擎',
+  );
+  String get systemTtsRecheckAction => _pick(
+    en: 'Recheck',
+    es: 'Comprobar',
+    zh: '重新检测',
+  );
+  String get systemTtsSubtitleEnabled => _pick(
+    en: 'Currently using Bellbird',
+    es: 'Usando Bellbird actualmente',
+    zh: '当前使用 Bellbird',
+  );
+  String get systemTtsSubtitleDisabled => _pick(
+    en: 'Select Bellbird to read in reader apps',
+    es: 'Elige Bellbird para escuchar en apps de lectura',
+    zh: '选择 Bellbird，在阅读应用中听书',
+  );
+  String get systemTtsSubtitleUnknown => _pick(
+    en: 'Unable to verify the active system TTS engine',
+    es: 'No se puede verificar el motor TTS activo',
+    zh: '暂时无法确认系统使用的朗读引擎',
+  );
+  String get viewSetupSteps => _pick(
+    en: 'View setup steps',
+    es: 'Ver pasos de configuración',
+    zh: '查看设置步骤',
+  );
+  String get lockScreenSectionTitle => _pick(
+    en: 'Playback stops when screen locks?',
+    es: '¿Se detiene al bloquear la pantalla?',
+    zh: '锁屏后朗读中断？',
+  );
+  String get batterySettingsTitle => _pick(
+    en: 'Battery settings',
+    es: 'Ajustes de batería',
+    zh: '电池设置',
+  );
+  String get batterySettingsSubtitle => _pick(
+    en: 'Unrestrict background battery usage',
+    es: 'Quita restricciones de batería en segundo plano',
+    zh: '检查 Bellbird 的后台耗电限制',
+  );
+  String get autoStartTitle => _pick(
+    en: 'Background autostart',
+    es: 'Inicio en segundo plano',
+    zh: '后台自启动',
+  );
+  String get autoStartSubtitle => _pick(
+    en: 'Allow reader apps to wake Bellbird',
+    es: 'Permite que las apps de lectura activen Bellbird',
+    zh: '允许阅读应用唤醒 Bellbird',
+  );
+  String get languageSectionTitle => _pick(
+    en: 'Language',
+    es: 'Idioma',
+    zh: '界面语言',
+  );
+  String get languageSystemLabel => _pick(
+    en: 'System',
+    es: 'Sistema',
+    zh: '跟随系统',
+  );
 
   // --- Reading Setup Guide ---
-  String get guideTitleFailed => isZh ? '无法打开设置' : "Couldn't open settings";
-  String get guideTitleManual => isZh ? '手动查找朗读设置' : 'Find TTS settings manually';
-  String get guideTitleDefault =>
-      isZh ? '让手机用 Bellbird 朗读' : 'Use Bellbird for system TTS';
-  String get guideSubtitleFailed => isZh
-      ? '可以按以下步骤手动设置，或重新尝试。'
-      : 'Follow the steps below manually, or try again.';
-  String get guideSubtitleManual => isZh
-      ? '未能直达朗读设置，请在系统设置中搜索。'
-      : "Couldn't open TTS settings directly. Search in Settings.";
-  String get guideSubtitleDefault => isZh
-      ? '支持系统语音的应用可使用当前音色。'
-      : 'Apps using system TTS will read with the selected voice.';
-  String get guideStepSearchTitle =>
-      isZh ? '搜索「文字转语音」' : 'Search "Text-to-speech"';
-  String get guideStepSearchDesc =>
-      isZh ? '打开手机设置，在搜索框输入关键词' : 'Open system Settings and search for it';
-  String get guideStepPreferredTitle =>
-      isZh ? '找到「首选引擎」' : 'Tap "Preferred engine"';
-  String get guideStepPreferredDesc =>
-      isZh ? '在手机的「文字转语音」设置中查找' : "In your phone's Text-to-speech settings";
-  String get guideStepSelectTitle => isZh ? '选择 Bellbird' : 'Select Bellbird';
-  String get guideStepSelectDesc =>
-      isZh ? '按系统提示确认，返回这里查看结果' : 'Confirm the prompt, then return here';
-  String get guideStepReaderTitle =>
-      isZh ? '回到阅读应用' : 'Return to your reader app';
-  String get guideStepReaderDesc =>
-      isZh ? '在朗读设置中选择系统语音' : 'Choose system TTS in its read-aloud settings';
-  String get guideActionManual => isZh ? '打开系统设置首页' : 'Open System Settings';
-  String get guideActionDefault => isZh ? '前往系统设置' : 'Open TTS Settings';
+  String get guideTitleFailed => _pick(
+    en: "Couldn't open settings",
+    es: 'No se pudieron abrir los ajustes',
+    zh: '无法打开设置',
+  );
+  String get guideTitleManual => _pick(
+    en: 'Find TTS settings manually',
+    es: 'Buscar ajustes de TTS',
+    zh: '手动查找朗读设置',
+  );
+  String get guideTitleDefault => _pick(
+    en: 'Use Bellbird for system TTS',
+    es: 'Usar Bellbird como TTS',
+    zh: '让手机用 Bellbird 朗读',
+  );
+  String get guideSubtitleFailed => _pick(
+    en: 'Follow the steps below manually, or try again.',
+    es: 'Sigue estos pasos manualmente o inténtalo de nuevo.',
+    zh: '可以按以下步骤手动设置，或重新尝试。',
+  );
+  String get guideSubtitleManual => _pick(
+    en: "Couldn't open TTS settings directly. Search in Settings.",
+    es: 'No se pudo abrir TTS directamente. Búscalo en Ajustes.',
+    zh: '未能直达朗读设置，请在系统设置中搜索。',
+  );
+  String get guideSubtitleDefault => _pick(
+    en: 'Apps using system TTS will read with the selected voice.',
+    es: 'Las apps con TTS del sistema usarán la voz seleccionada.',
+    zh: '支持系统语音的应用可使用当前音色。',
+  );
+  String get guideStepSearchTitle => _pick(
+    en: 'Search "Text-to-speech"',
+    es: 'Busca «Texto a voz»',
+    zh: '搜索「文字转语音」',
+  );
+  String get guideStepSearchDesc => _pick(
+    en: 'Open system Settings and search for it',
+    es: 'Abre los Ajustes del teléfono y búscalo',
+    zh: '打开手机设置，在搜索框输入关键词',
+  );
+  String get guideStepPreferredTitle => _pick(
+    en: 'Tap "Preferred engine"',
+    es: 'Toca «Motor preferido»',
+    zh: '找到「首选引擎」',
+  );
+  String get guideStepPreferredDesc => _pick(
+    en: "In your phone's Text-to-speech settings",
+    es: 'En los ajustes de Texto a voz del teléfono',
+    zh: '在手机的「文字转语音」设置中查找',
+  );
+  String get guideStepSelectTitle => _pick(
+    en: 'Select Bellbird',
+    es: 'Selecciona Bellbird',
+    zh: '选择 Bellbird',
+  );
+  String get guideStepSelectDesc => _pick(
+    en: 'Confirm the prompt, then return here',
+    es: 'Confirma el aviso y vuelve aquí',
+    zh: '按系统提示确认，返回这里查看结果',
+  );
+  String get guideStepReaderTitle => _pick(
+    en: 'Return to your reader app',
+    es: 'Vuelve a tu app de lectura',
+    zh: '回到阅读应用',
+  );
+  String get guideStepReaderDesc => _pick(
+    en: 'Choose system TTS in its read-aloud settings',
+    es: 'Elige el TTS del sistema en lectura en voz alta',
+    zh: '在朗读设置中选择系统语音',
+  );
+  String get guideActionManual => _pick(
+    en: 'Open System Settings',
+    es: 'Abrir ajustes del sistema',
+    zh: '打开系统设置首页',
+  );
+  String get guideActionDefault => _pick(
+    en: 'Open TTS Settings',
+    es: 'Abrir ajustes de TTS',
+    zh: '前往系统设置',
+  );
 
   // --- Excerpt Editor Sheet ---
-  String get excerptSheetTitle => isZh ? '试听文本' : 'Audition Text';
-  String get excerptInputHint => isZh ? '输入或粘贴文字' : 'Type or paste text';
-  String get excerptPreviewAction => isZh ? '试听' : 'Preview';
-  String get curatedPassagesTitle => isZh ? '精选片段' : 'Curated Passages';
+  String get excerptSheetTitle => _pick(
+    en: 'Audition Text',
+    es: 'Texto de prueba',
+    zh: '试听文本',
+  );
+  String get excerptInputHint => _pick(
+    en: 'Type or paste text',
+    es: 'Escribe o pega un texto',
+    zh: '输入或粘贴文字',
+  );
+  String get excerptPreviewAction => _pick(
+    en: 'Preview',
+    es: 'Escuchar',
+    zh: '试听',
+  );
+  String get curatedPassagesTitle => _pick(
+    en: 'Curated Passages',
+    es: 'Fragmentos seleccionados',
+    zh: '精选片段',
+  );
 
   // --- Voice List Sheet ---
-  String get selectVoiceTitle => isZh ? '选择音色' : 'Select Voice';
-  String get selectRoleTitle => isZh ? '选择角色' : 'Select Role';
-  String get createRoleAction => isZh ? '新建' : 'New';
-  String get myRolesSection => isZh ? '我的角色' : 'My Roles';
-  String get builtinStylesSection => isZh ? '内置风格' : 'Built-in Styles';
-  String manageRoleTooltip(String title) =>
-      isZh ? '管理$title' : 'Manage $title';
-  String get voiceRowPauseHint => isZh ? '暂停' : 'Pause';
-  String get voiceRowPlayHint => isZh ? '播放' : 'Play';
-  String get voiceRowSwitchAndPlayHint => isZh ? '切换并播放' : 'Select and play';
+  String get selectVoiceTitle => _pick(
+    en: 'Select Voice',
+    es: 'Elegir voz',
+    zh: '选择音色',
+  );
+  String get selectRoleTitle => _pick(
+    en: 'Select Role',
+    es: 'Elegir rol',
+    zh: '选择角色',
+  );
+  String get createRoleAction => _pick(en: 'New', es: 'Nuevo', zh: '新建');
+  String get myRolesSection => _pick(
+    en: 'My Roles',
+    es: 'Mis roles',
+    zh: '我的角色',
+  );
+  String get builtinStylesSection => _pick(
+    en: 'Built-in Styles',
+    es: 'Estilos integrados',
+    zh: '内置风格',
+  );
+  String manageRoleTooltip(String title) => _pick(
+    en: 'Manage $title',
+    es: 'Gestionar $title',
+    zh: '管理$title',
+  );
+  String get voiceRowPauseHint => _pick(en: 'Pause', es: 'Pausar', zh: '暂停');
+  String get voiceRowPlayHint => _pick(
+    en: 'Play',
+    es: 'Reproducir',
+    zh: '播放',
+  );
+  String get voiceRowSwitchAndPlayHint => _pick(
+    en: 'Select and play',
+    es: 'Elegir y reproducir',
+    zh: '切换并播放',
+  );
 
   // --- Role Menu & Confirmation ---
-  String get roleLockedTimbre => isZh ? '已锁定专属音色' : 'Locked custom timbre';
-  String get roleLinkedReference =>
-      isZh ? '已绑定参考声音' : 'Reference voice linked';
-  String get roleOriginalVoice => isZh ? '沿用原声' : 'Original voice';
-  String get roleActionEdit => isZh ? '编辑角色' : 'Edit role';
-  String get roleActionDuplicate => isZh ? '复制为新角色' : 'Duplicate role';
-  String get roleActionDelete => isZh ? '删除角色' : 'Delete role';
-  String deleteRoleConfirmTitle(String title) =>
-      isZh ? '删除「$title」？' : 'Delete "$title"?';
-  String deleteRoleConfirmDetail(bool active) => isZh
-      ? (active ? '将切回「标准自然」。删除后无法恢复。' : '删除后无法恢复。')
-      : (active
-            ? 'Will switch back to "Natural". This cannot be undone.'
-            : 'This cannot be undone.');
-  String get deleteAction => isZh ? '删除' : 'Delete';
-  String get cancelAction => isZh ? '取消' : 'Cancel';
+  String get roleLockedTimbre => _pick(
+    en: 'Locked custom timbre',
+    es: 'Timbre personalizado fijado',
+    zh: '已锁定专属音色',
+  );
+  String get roleLinkedReference => _pick(
+    en: 'Reference voice linked',
+    es: 'Voz de referencia vinculada',
+    zh: '已绑定参考声音',
+  );
+  String get roleOriginalVoice => _pick(
+    en: 'Original voice',
+    es: 'Voz original',
+    zh: '沿用原声',
+  );
+  String get roleActionEdit => _pick(
+    en: 'Edit role',
+    es: 'Editar rol',
+    zh: '编辑角色',
+  );
+  String get roleActionDuplicate => _pick(
+    en: 'Duplicate role',
+    es: 'Duplicar rol',
+    zh: '复制为新角色',
+  );
+  String get roleActionDelete => _pick(
+    en: 'Delete role',
+    es: 'Eliminar rol',
+    zh: '删除角色',
+  );
+  String deleteRoleConfirmTitle(String title) => _pick(
+    en: 'Delete "$title"?',
+    es: '¿Eliminar «$title»?',
+    zh: '删除「$title」？',
+  );
+  String deleteRoleConfirmDetail(bool active) => _pick(
+    en: active
+        ? 'Will switch back to "Natural". This cannot be undone.'
+        : 'This cannot be undone.',
+    es: active
+        ? 'Volverá a «Natural». Esta acción no se puede deshacer.'
+        : 'Esta acción no se puede deshacer.',
+    zh: active ? '将切回「标准自然」。删除后无法恢复。' : '删除后无法恢复。',
+  );
+  String get deleteAction => _pick(en: 'Delete', es: 'Eliminar', zh: '删除');
+  String get cancelAction => _pick(en: 'Cancel', es: 'Cancelar', zh: '取消');
 
   // --- Role Editor ---
-  String get backTooltip => isZh ? '返回' : 'Back';
-  String get editRoleTitle => isZh ? '编辑角色' : 'Edit Role';
-  String get newRoleTitle => isZh ? '新建角色' : 'New Role';
-  String get savingSemantics => isZh ? '保存中' : 'Saving';
-  String get saveAction => isZh ? '保存' : 'Save';
-  String get roleNameHint => isZh ? '名称' : 'Name';
-  String get rolePromptDesignHint => isZh
-      ? '写音色、情绪和语速，如「甜美软萌少女，轻快俏皮」'
-      : 'Describe timbre, mood & pace, e.g. "Warm female, calm"';
-  String get rolePromptCloneHint => isZh
-      ? '写语速或腔调，如「语速偏快，语调轻快上扬」（可选）'
-      : 'Describe pace or tone, e.g. "Brisk, upbeat" (optional)';
-  String get roleGuideDesignFormula => isZh
-      ? '写法：性别年龄 · 音色质感 · 语气情绪 · 语速'
-      : 'Format: voice · timbre · mood · pace';
-  String get roleGuideCloneFormula => isZh
-      ? '已锁定原声线，只需写语速、情绪或腔调'
-      : 'Voice locked — only describe pace, mood, or tone';
-  List<String> get roleDesignExamples => isZh
-      ? const [
-          '年轻甜美少女，嗓音清脆软萌，轻快俏皮',
-          '沉稳中年男声，低沉磁性，语速舒缓',
-          '青年女声，清亮自然，语速偏快利落',
-        ]
-      : const [
-          'Young female, bright, playful',
-          'Mature male, deep, calm pace',
-          'Crisp female, brisk, clear',
-        ];
-  List<String> get roleCloneExamples => isZh
-      ? const ['语速很快，紧凑利落', '语速偏快，语调轻快上扬', '温柔舒缓，娓娓道来']
-      : const [
-          'Fast pace, crisp and tight',
-          'Slightly brisk, bright tone',
-          'Warm, gentle, unhurried',
-        ];
-  String get roleGuideDesignBoundary => isZh
-      ? '只描述「怎么说」，不会改写正文或自动加口癖（如句尾加「喵」）。'
-      : "Describes how it sounds only — won't rewrite text or add catchphrases.";
-  String get roleGuideCloneBoundary => isZh
-      ? '无需重复写性别音色，避免与原声冲突；只控腔调，不改正文。'
-      : 'No need to repeat voice timbre; controls delivery only.';
-  String get roleValidationInvalidPrompt =>
-      isZh ? '请用文字描述说话风格' : 'Describe the speaking style in words';
-  String get roleValidationNameTooLong =>
-      isZh ? '名称最多 24 个字' : 'Name can be at most 24 characters';
-  String get roleValidationPromptTooLong =>
-      isZh ? '说话风格最多 32 个字' : 'Style prompt can be at most 32 characters';
-  String get roleValidationDuplicateName =>
-      isZh ? '这个名称已被使用' : 'This name is already in use';
-  String get roleValidationMaxRoles => isZh
-      ? '已保存 24 个角色，请先删除不再使用的角色'
-      : 'Limit of 24 roles reached. Delete one first.';
-  String get discardChangesTitle => isZh ? '放弃修改？' : 'Discard changes?';
-  String get discardChangesDetail =>
-      isZh ? '未保存的内容会丢失。' : 'Unsaved changes will be lost.';
-  String get discardAction => isZh ? '放弃' : 'Discard';
-  String get saveRoleFailedError => isZh
-      ? '没有保存成功，内容已保留，请重试'
-      : "Couldn't save. Your edits are kept — please retry.";
-  String get editLineTitle => isZh ? '换一句' : 'Edit Line';
-  String get editLineHint => isZh ? '输入朗读句子' : 'Enter a line to preview';
-  String get doneAction => isZh ? '完成' : 'Done';
-  String get referenceAudioTitle => isZh ? '参考声音' : 'Reference Audio';
-  String get retrimAction => isZh ? '重新截取' : 'Trim again';
-  String get replaceFileAction => isZh ? '更换文件' : 'Choose another file';
-  String get importLoadingLabel => isZh ? '正在读取…' : 'Loading…';
-  String get importAudioVideoLabel =>
-      isZh ? '导入视频或音频' : 'Import video or audio';
-  String get replaceReferenceLabel =>
-      isZh ? '更换参考声音' : 'Replace reference audio';
-  String get savedVoiceLabel => isZh ? '已保存的声音' : 'Saved voice';
-  String clipDurationLabel(String seconds) =>
-      isZh ? '  $seconds 秒' : '  ${seconds}s';
-  String get removeReferenceTooltip =>
-      isZh ? '移除参考声音' : 'Remove reference audio';
-  String get removeReferenceTitle =>
-      isZh ? '移除参考声音？' : 'Remove reference audio?';
-  String get removeReferenceDetail => isZh
-      ? '保留名称和描述，改用内置音色。'
-      : 'Keep name & style and switch to the built-in voice.';
-  String get removeAction => isZh ? '移除' : 'Remove';
-  String get importNoSpeechError => isZh
-      ? '请选一段更长、更清晰的人声'
-      : 'Choose a longer, clearer speech clip';
-  String get importReadFailedError => isZh
-      ? '无法读取声音，请选择带声音的视频或音频'
-      : "Couldn't read audio. Pick an audio or video file with speech.";
-  String get rolePreviewFailedHint =>
-      isZh ? '暂时无法播放，轻点波形重试' : 'Playback failed — tap waveform to retry';
+  String get backTooltip => _pick(en: 'Back', es: 'Atrás', zh: '返回');
+  String get editRoleTitle => _pick(
+    en: 'Edit Role',
+    es: 'Editar rol',
+    zh: '编辑角色',
+  );
+  String get newRoleTitle => _pick(
+    en: 'New Role',
+    es: 'Nuevo rol',
+    zh: '新建角色',
+  );
+  String get savingSemantics => _pick(
+    en: 'Saving',
+    es: 'Guardando',
+    zh: '保存中',
+  );
+  String get saveAction => _pick(en: 'Save', es: 'Guardar', zh: '保存');
+  String get roleNameHint => _pick(en: 'Name', es: 'Nombre', zh: '名称');
+  String get rolePromptDesignHint => _pick(
+    en: 'Describe timbre, mood & pace, e.g. "Warm female, calm"',
+    es: 'Describe timbre, tono y ritmo, p. ej. «Mujer cálida, serena»',
+    zh: '写音色、情绪和语速，如「甜美软萌少女，轻快俏皮」',
+  );
+  String get rolePromptCloneHint => _pick(
+    en: 'Describe pace or tone, e.g. "Brisk, upbeat" (optional)',
+    es: 'Describe ritmo o tono, p. ej. «Ágil y alegre» (opcional)',
+    zh: '写语速或腔调，如「语速偏快，语调轻快上扬」（可选）',
+  );
+  String get roleGuideDesignFormula => _pick(
+    en: 'Format: voice · timbre · mood · pace',
+    es: 'Formato: voz · timbre · ánimo · ritmo',
+    zh: '写法：性别年龄 · 音色质感 · 语气情绪 · 语速',
+  );
+  String get roleGuideCloneFormula => _pick(
+    en: 'Voice locked — only describe pace, mood, or tone',
+    es: 'Voz fijada: describe solo ritmo, ánimo o tono',
+    zh: '已锁定原声线，只需写语速、情绪或腔调',
+  );
+  List<String> get roleDesignExamples => switch (languageCode) {
+    'zh' => const [
+      '年轻甜美少女，嗓音清脆软萌，轻快俏皮',
+      '沉稳中年男声，低沉磁性，语速舒缓',
+      '青年女声，清亮自然，语速偏快利落',
+    ],
+    'es' => const [
+      'Mujer joven, alegre y clara',
+      'Hombre maduro, grave y sereno',
+      'Mujer nítida, ágil y clara',
+    ],
+    _ => const [
+      'Young female, bright, playful',
+      'Mature male, deep, calm pace',
+      'Crisp female, brisk, clear',
+    ],
+  };
+  List<String> get roleCloneExamples => switch (languageCode) {
+    'zh' => const ['语速很快，紧凑利落', '语速偏快，语调轻快上扬', '温柔舒缓，娓娓道来'],
+    'es' => const [
+      'Ritmo rápido, firme y nítido',
+      'Algo ágil, tono luminoso',
+      'Cálida, suave y pausada',
+    ],
+    _ => const [
+      'Fast pace, crisp and tight',
+      'Slightly brisk, bright tone',
+      'Warm, gentle, unhurried',
+    ],
+  };
+  String get roleGuideDesignBoundary => _pick(
+    en: "Describes how it sounds only — won't rewrite text or add catchphrases.",
+    es: 'Solo describe cómo suena; no reescribe el texto ni añade muletillas.',
+    zh: '只描述「怎么说」，不会改写正文或自动加口癖（如句尾加「喵」）。',
+  );
+  String get roleGuideCloneBoundary => _pick(
+    en: 'No need to repeat voice timbre; controls delivery only.',
+    es: 'No repitas el timbre; solo controla la entonación y el ritmo.',
+    zh: '无需重复写性别音色，避免与原声冲突；只控腔调，不改正文。',
+  );
+  String get roleValidationInvalidPrompt => _pick(
+    en: 'Describe the speaking style in words',
+    es: 'Describe el estilo de habla con palabras',
+    zh: '请用文字描述说话风格',
+  );
+  String get roleValidationNameTooLong => _pick(
+    en: 'Name can be at most 24 characters',
+    es: 'El nombre admite hasta 24 caracteres',
+    zh: '名称最多 24 个字',
+  );
+  String get roleValidationPromptTooLong => _pick(
+    en: 'Style prompt can be at most 32 characters',
+    es: 'El estilo admite hasta 32 caracteres',
+    zh: '说话风格最多 32 个字',
+  );
+  String get roleValidationDuplicateName => _pick(
+    en: 'This name is already in use',
+    es: 'Este nombre ya está en uso',
+    zh: '这个名称已被使用',
+  );
+  String get roleValidationMaxRoles => _pick(
+    en: 'Limit of 24 roles reached. Delete one first.',
+    es: 'Límite de 24 roles alcanzado. Elimina uno primero.',
+    zh: '已保存 24 个角色，请先删除不再使用的角色',
+  );
+  String get discardChangesTitle => _pick(
+    en: 'Discard changes?',
+    es: '¿Descartar cambios?',
+    zh: '放弃修改？',
+  );
+  String get discardChangesDetail => _pick(
+    en: 'Unsaved changes will be lost.',
+    es: 'Se perderán los cambios sin guardar.',
+    zh: '未保存的内容会丢失。',
+  );
+  String get discardAction => _pick(en: 'Discard', es: 'Descartar', zh: '放弃');
+  String get saveRoleFailedError => _pick(
+    en: "Couldn't save. Your edits are kept — please retry.",
+    es: 'No se pudo guardar. Tus cambios siguen aquí; reintenta.',
+    zh: '没有保存成功，内容已保留，请重试',
+  );
+  String get editLineTitle => _pick(
+    en: 'Edit Line',
+    es: 'Cambiar frase',
+    zh: '换一句',
+  );
+  String get editLineHint => _pick(
+    en: 'Enter a line to preview',
+    es: 'Escribe una frase de prueba',
+    zh: '输入朗读句子',
+  );
+  String get doneAction => _pick(en: 'Done', es: 'Listo', zh: '完成');
+  String get referenceAudioTitle => _pick(
+    en: 'Reference Audio',
+    es: 'Audio de referencia',
+    zh: '参考声音',
+  );
+  String get retrimAction => _pick(
+    en: 'Trim again',
+    es: 'Recortar de nuevo',
+    zh: '重新截取',
+  );
+  String get replaceFileAction => _pick(
+    en: 'Choose another file',
+    es: 'Elegir otro archivo',
+    zh: '更换文件',
+  );
+  String get importLoadingLabel => _pick(
+    en: 'Loading…',
+    es: 'Cargando…',
+    zh: '正在读取…',
+  );
+  String get importAudioVideoLabel => _pick(
+    en: 'Import video or audio',
+    es: 'Importar video o audio',
+    zh: '导入视频或音频',
+  );
+  String get replaceReferenceLabel => _pick(
+    en: 'Replace reference audio',
+    es: 'Cambiar audio de referencia',
+    zh: '更换参考声音',
+  );
+  String get savedVoiceLabel => _pick(
+    en: 'Saved voice',
+    es: 'Voz guardada',
+    zh: '已保存的声音',
+  );
+  String clipDurationLabel(String seconds) => _pick(
+    en: '  ${seconds}s',
+    es: '  $seconds s',
+    zh: '  $seconds 秒',
+  );
+  String get removeReferenceTooltip => _pick(
+    en: 'Remove reference audio',
+    es: 'Quitar audio de referencia',
+    zh: '移除参考声音',
+  );
+  String get removeReferenceTitle => _pick(
+    en: 'Remove reference audio?',
+    es: '¿Quitar audio de referencia?',
+    zh: '移除参考声音？',
+  );
+  String get removeReferenceDetail => _pick(
+    en: 'Keep name & style and switch to the built-in voice.',
+    es: 'Conserva el nombre y estilo con la voz integrada.',
+    zh: '保留名称和描述，改用内置音色。',
+  );
+  String get removeAction => _pick(en: 'Remove', es: 'Quitar', zh: '移除');
+  String get importNoSpeechError => _pick(
+    en: 'Choose a longer, clearer speech clip',
+    es: 'Elige un clip de voz más largo y claro',
+    zh: '请选一段更长、更清晰的人声',
+  );
+  String get importReadFailedError => _pick(
+    en: "Couldn't read audio. Pick an audio or video file with speech.",
+    es: 'No se pudo leer el audio. Elige un audio o video con voz.',
+    zh: '无法读取声音，请选择带声音的视频或音频',
+  );
+  String get rolePreviewFailedHint => _pick(
+    en: 'Playback failed — tap waveform to retry',
+    es: 'Error al reproducir: toca la onda para reintentar',
+    zh: '暂时无法播放，轻点波形重试',
+  );
 
   // --- Voice Ribbon ---
-  String get cancelGenerationLabel => isZh ? '取消生成' : 'Cancel generation';
-  String get pausePlaybackLabel => isZh ? '暂停播放' : 'Pause playback';
-  String get playThisLineLabel => isZh ? '播放这句话' : 'Play this line';
+  String get cancelGenerationLabel => _pick(
+    en: 'Cancel generation',
+    es: 'Cancelar generación',
+    zh: '取消生成',
+  );
+  String get pausePlaybackLabel => _pick(
+    en: 'Pause playback',
+    es: 'Pausar reproducción',
+    zh: '暂停播放',
+  );
+  String get playThisLineLabel => _pick(
+    en: 'Play this line',
+    es: 'Reproducir esta frase',
+    zh: '播放这句话',
+  );
 
   // --- Role Trim ---
-  String get cloningVoiceTitle => isZh ? '克隆声音' : 'Cloning Voice';
-  String get trimVoiceTitle => isZh ? '截取人声' : 'Trim Voice';
-  String get cancelProcessingAction => isZh ? '取消处理' : 'Cancel';
-  String get trimHeading => isZh ? '选一段清晰的独白' : 'Select a clear speech clip';
-  String get trimSubheading => isZh
-      ? '拖动两端，选取只有一个人说话的片段。'
-      : 'Drag the handles to select a clean single-speaker clip.';
-  String get trimStartLabel => isZh ? '起点' : 'Start';
-  String get trimEndLabel => isZh ? '终点' : 'End';
-  String get trimEarlierTooltip => isZh ? '提前 0.1 秒' : 'Earlier 0.1s';
-  String get trimLaterTooltip => isZh ? '延后 0.1 秒' : 'Later 0.1s';
-  String get trimPrevSegmentTooltip => isZh ? '上一段' : 'Previous segment';
-  String get trimNextSegmentTooltip => isZh ? '下一段' : 'Next segment';
-  String trimSelectedDuration(String seconds) =>
-      isZh ? '已选 $seconds 秒' : 'Selected ${seconds}s';
-  String get stopOriginalTooltip => isZh ? '停止原声' : 'Stop original';
-  String get playOriginalTooltip => isZh ? '播放原声' : 'Play original';
-  String get voiceConsentLabel => isZh
-      ? '这是我的声音，或已获本人授权'
-      : 'This is my voice, or I have permission to use it';
-  String get useThisClipAction => isZh ? '使用这段声音' : 'Use this clip';
-  String get trimPlayError => isZh
-      ? '原声播放失败，请重新选择片段'
-      : 'Playback failed. Please select another clip.';
-  String get trimSeekError => isZh
-      ? '无法读取这一段，请换一个位置'
-      : "Couldn't load this segment. Try another position.";
-  String get trimEnrollError => isZh
-      ? '未能提取声音，请换一段清晰的独白'
-      : "Couldn't extract voice. Try a clearer solo speech clip.";
+  String get cloningVoiceTitle => _pick(
+    en: 'Cloning Voice',
+    es: 'Clonando voz',
+    zh: '克隆声音',
+  );
+  String get trimVoiceTitle => _pick(
+    en: 'Trim Voice',
+    es: 'Recortar voz',
+    zh: '截取人声',
+  );
+  String get cancelProcessingAction => _pick(
+    en: 'Cancel',
+    es: 'Cancelar',
+    zh: '取消处理',
+  );
+  String get trimHeading => _pick(
+    en: 'Select a clear speech clip',
+    es: 'Elige un fragmento claro de voz',
+    zh: '选一段清晰的独白',
+  );
+  String get trimSubheading => _pick(
+    en: 'Drag the handles to select a clean single-speaker clip.',
+    es: 'Arrastra los extremos para seleccionar solo una persona hablando.',
+    zh: '拖动两端，选取只有一个人说话的片段。',
+  );
+  String get trimStartLabel => _pick(en: 'Start', es: 'Inicio', zh: '起点');
+  String get trimEndLabel => _pick(en: 'End', es: 'Fin', zh: '终点');
+  String get trimEarlierTooltip => _pick(
+    en: 'Earlier 0.1s',
+    es: '0,1 s antes',
+    zh: '提前 0.1 秒',
+  );
+  String get trimLaterTooltip => _pick(
+    en: 'Later 0.1s',
+    es: '0,1 s después',
+    zh: '延后 0.1 秒',
+  );
+  String get trimPrevSegmentTooltip => _pick(
+    en: 'Previous segment',
+    es: 'Tramo anterior',
+    zh: '上一段',
+  );
+  String get trimNextSegmentTooltip => _pick(
+    en: 'Next segment',
+    es: 'Tramo siguiente',
+    zh: '下一段',
+  );
+  String trimSelectedDuration(String seconds) => _pick(
+    en: 'Selected ${seconds}s',
+    es: 'Seleccionado: $seconds s',
+    zh: '已选 $seconds 秒',
+  );
+  String get stopOriginalTooltip => _pick(
+    en: 'Stop original',
+    es: 'Detener original',
+    zh: '停止原声',
+  );
+  String get playOriginalTooltip => _pick(
+    en: 'Play original',
+    es: 'Reproducir original',
+    zh: '播放原声',
+  );
+  String get voiceConsentLabel => _pick(
+    en: 'This is my voice, or I have permission to use it',
+    es: 'Es mi voz o tengo permiso para usarla',
+    zh: '这是我的声音，或已获本人授权',
+  );
+  String get useThisClipAction => _pick(
+    en: 'Use this clip',
+    es: 'Usar este fragmento',
+    zh: '使用这段声音',
+  );
+  String get trimPlayError => _pick(
+    en: 'Playback failed. Please select another clip.',
+    es: 'Error de reproducción. Selecciona otro fragmento.',
+    zh: '原声播放失败，请重新选择片段',
+  );
+  String get trimSeekError => _pick(
+    en: "Couldn't load this segment. Try another position.",
+    es: 'No se pudo cargar este tramo. Prueba otra posición.',
+    zh: '无法读取这一段，请换一个位置',
+  );
+  String get trimEnrollError => _pick(
+    en: "Couldn't extract voice. Try a clearer solo speech clip.",
+    es: 'No se pudo extraer la voz. Prueba un clip más claro.',
+    zh: '未能提取声音，请换一段清晰的独白',
+  );
 
   // --- Platform Bridge Fallbacks ---
-  String engineStatusCheckFailed(Object error) =>
-      isZh ? '引擎状态检查失败：$error' : 'Engine status check failed: $error';
-  String get prosodyStatusUnavailable =>
-      isZh ? '无法读取语气导演状态' : 'Unable to read prosody director status';
-  String prosodyStatusReadFailed(Object error) =>
-      isZh ? '读取状态失败：$error' : 'Failed to read status: $error';
-  String get prosodyConfigNoResult =>
-      isZh ? '更新语气导演配置未返回结果' : 'Updating prosody settings returned no result';
-  String prosodyConfigUpdateFailed(Object error) =>
-      isZh ? '更新配置失败：$error' : 'Failed to update settings: $error';
-  String get prosodyImportNoResult =>
-      isZh ? '导入未返回结果' : 'Import returned no result';
-  String prosodyImportException(Object error) =>
-      isZh ? '导入失败：$error' : 'Import failed: $error';
-  String get prosodyDeleteNoResult =>
-      isZh ? '删除未返回结果' : 'Delete returned no result';
-  String prosodyDeleteException(Object error) =>
-      isZh ? '删除失败：$error' : 'Delete failed: $error';
+  String engineStatusCheckFailed(Object error) => _pick(
+    en: 'Engine status check failed: $error',
+    es: 'Error al comprobar el motor: $error',
+    zh: '引擎状态检查失败：$error',
+  );
+  String get prosodyStatusUnavailable => _pick(
+    en: 'Unable to read prosody director status',
+    es: 'No se pudo leer el estado del director de prosodia',
+    zh: '无法读取语气导演状态',
+  );
+  String prosodyStatusReadFailed(Object error) => _pick(
+    en: 'Failed to read status: $error',
+    es: 'Error al leer el estado: $error',
+    zh: '读取状态失败：$error',
+  );
+  String get prosodyConfigNoResult => _pick(
+    en: 'Updating prosody settings returned no result',
+    es: 'La actualización de prosodia no devolvió resultado',
+    zh: '更新语气导演配置未返回结果',
+  );
+  String prosodyConfigUpdateFailed(Object error) => _pick(
+    en: 'Failed to update settings: $error',
+    es: 'Error al actualizar ajustes: $error',
+    zh: '更新配置失败：$error',
+  );
+  String get prosodyImportNoResult => _pick(
+    en: 'Import returned no result',
+    es: 'La importación no devolvió resultado',
+    zh: '导入未返回结果',
+  );
+  String prosodyImportException(Object error) => _pick(
+    en: 'Import failed: $error',
+    es: 'Error al importar: $error',
+    zh: '导入失败：$error',
+  );
+  String get prosodyDeleteNoResult => _pick(
+    en: 'Delete returned no result',
+    es: 'La eliminación no devolvió resultado',
+    zh: '删除未返回结果',
+  );
+  String prosodyDeleteException(Object error) => _pick(
+    en: 'Delete failed: $error',
+    es: 'Error al eliminar: $error',
+    zh: '删除失败：$error',
+  );
 }

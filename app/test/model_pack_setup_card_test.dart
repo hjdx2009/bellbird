@@ -313,6 +313,27 @@ void main() {
           locale: const Locale('en', 'US'),
           guide: _unknownSocGuide,
         ),
+        (
+          name: '392x872_es_v75',
+          size: const Size(392, 872),
+          scale: 1.0,
+          locale: const Locale('es', 'ES'),
+          guide: _sd8Gen3TabletGuide,
+        ),
+        (
+          name: '320dp_135x_es_incompatible',
+          size: const Size(320, 640),
+          scale: 1.35,
+          locale: const Locale('es', 'MX'),
+          guide: _incompatiblePackGuide,
+        ),
+        (
+          name: '320dp_135x_es_unknown',
+          size: const Size(320, 640),
+          scale: 1.35,
+          locale: const Locale('es', '419'),
+          guide: _unknownSocGuide,
+        ),
       ];
 
       for (final sc in scenarios) {

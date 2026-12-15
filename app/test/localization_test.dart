@@ -33,7 +33,7 @@ class _SlowEnrollRoles extends FakeRoles {
 }
 
 void main() {
-  test('Locale resolution maps zh* to Chinese and all other locales to English', () {
+  test('Locale resolution maps zh* to Chinese, es* to Spanish, and others to English', () {
     expect(
       AppStrings.resolveLocale(
         const [Locale('zh', 'CN')],
@@ -47,6 +47,48 @@ void main() {
         AppStrings.supportedLocales,
       ),
       const Locale('zh'),
+    );
+    expect(
+      AppStrings.resolveLocale(
+        const [Locale('es')],
+        AppStrings.supportedLocales,
+      ),
+      const Locale('es'),
+    );
+    expect(
+      AppStrings.resolveLocale(
+        const [Locale('es', 'ES')],
+        AppStrings.supportedLocales,
+      ),
+      const Locale('es'),
+    );
+    expect(
+      AppStrings.resolveLocale(
+        const [Locale('es', 'MX')],
+        AppStrings.supportedLocales,
+      ),
+      const Locale('es'),
+    );
+    expect(
+      AppStrings.resolveLocale(
+        const [Locale('es', '419')],
+        AppStrings.supportedLocales,
+      ),
+      const Locale('es'),
+    );
+    expect(
+      AppStrings.resolveLocale(
+        const [Locale('es', 'MX'), Locale('en', 'US')],
+        AppStrings.supportedLocales,
+      ),
+      const Locale('es'),
+    );
+    expect(
+      AppStrings.resolveLocale(
+        const [Locale('en', 'US'), Locale('es', 'ES')],
+        AppStrings.supportedLocales,
+      ),
+      const Locale('en'),
     );
     expect(
       AppStrings.resolveLocale(
@@ -182,6 +224,7 @@ void main() {
     expect(find.byIcon(Icons.translate_rounded), findsOneWidget);
     expect(find.text('System'), findsOneWidget);
     expect(find.text('English'), findsOneWidget);
+    expect(find.text('Español'), findsOneWidget);
     expect(find.text('简体中文'), findsOneWidget);
     expect(find.text('Expressive Prosody'), findsNothing);
     expect(find.text('智能情感朗读'), findsNothing);
@@ -283,6 +326,9 @@ void main() {
     await bridge.setAppLanguage('en');
     expect(stored, 'en');
     expect(await bridge.getAppLanguage(), 'en');
+    await bridge.setAppLanguage('es');
+    expect(stored, 'es');
+    expect(await bridge.getAppLanguage(), 'es');
     await bridge.setAppLanguage('zh');
     expect(stored, 'zh');
     expect(await bridge.getAppLanguage(), 'zh');
@@ -551,4 +597,342 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+    'Spanish system locales (es_ES, es_MX, es_419) start in Spanish with Spanish defaults',
+    (tester) async {
+      addTearDown(() {
+        tester.platformDispatcher.clearLocalesTestValue();
+        tester.platformDispatcher.clearLocaleTestValue();
+      });
+
+      for (final locale in const [
+        Locale('es', 'ES'),
+        Locale('es', 'MX'),
+        Locale('es', '419'),
+      ]) {
+        tester.platformDispatcher.localesTestValue = [locale];
+        tester.platformDispatcher.localeTestValue = locale;
+
+        final roles = FakeRoles()..active = 'natural';
+        final bridge = FakeVoicePlatformBridge(systemDefaultTts: false);
+        await tester.pumpWidget(
+          QwenVoiceApp(
+            key: ValueKey('es_${locale.countryCode}'),
+            bridge: bridge,
+            roleApi: roles,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('Natural'), findsOneWidget);
+        expect(find.text('Usar como TTS del sistema'), findsOneWidget);
+        expect(
+          find.text('Sobre el puerto en calma al alba,'),
+          findsOneWidget,
+        );
+      }
+
+      // Role picker renders Spanish built-in style names while preserving custom names.
+      await tester.tap(find.byKey(const Key('voice_list_btn')));
+      await tester.pumpAndSettle();
+      expect(find.text('Elegir rol'), findsOneWidget);
+      expect(find.text('Nuevo'), findsOneWidget);
+      expect(find.text('Mis roles'), findsOneWidget);
+      expect(find.text('Estilos integrados'), findsOneWidget);
+      expect(find.text('Ágil'), findsOneWidget);
+      expect(find.text('Rápida y nítida'), findsOneWidget);
+      expect(find.text('Serena y grave'), findsOneWidget);
+      expect(find.text('Cálida y suave'), findsOneWidget);
+      expect(find.text('夜航'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'Switching manually to Español updates live and persists across restarts',
+    (tester) async {
+      tester.platformDispatcher.localesTestValue = const [Locale('en', 'US')];
+      tester.platformDispatcher.localeTestValue = const Locale('en', 'US');
+      addTearDown(() {
+        tester.platformDispatcher.clearLocalesTestValue();
+        tester.platformDispatcher.clearLocaleTestValue();
+      });
+
+      final roles = FakeRoles()..active = 'natural';
+      final bridge = FakeVoicePlatformBridge(systemDefaultTts: false);
+      await tester.pumpWidget(QwenVoiceApp(bridge: bridge, roleApi: roles));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('system_settings_btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('language_option_es')));
+      await tester.pumpAndSettle();
+
+      expect(bridge.appLanguage, 'es');
+      expect(find.text('Ajustes de voz'), findsOneWidget);
+      expect(find.text('Sistema'), findsOneWidget);
+      expect(find.text('English'), findsOneWidget);
+      expect(find.text('Español'), findsOneWidget);
+      expect(find.text('简体中文'), findsOneWidget);
+      expect(
+        tester.getTopLeft(find.byKey(const Key('language_switcher'))).dy,
+        lessThan(tester.getTopLeft(find.text('Motor TTS del sistema')).dy),
+      );
+
+      // Dismiss settings and verify Home updated to Spanish including default passage.
+      await tester.tapAt(const Offset(10, 20));
+      await tester.pumpAndSettle();
+      expect(find.text('Usar como TTS del sistema'), findsOneWidget);
+      expect(
+        find.text('Sobre el puerto en calma al alba,'),
+        findsOneWidget,
+      );
+
+      // Cold restart with persisted 'es' overrides a Chinese system locale.
+      tester.platformDispatcher.localesTestValue = const [Locale('zh', 'CN')];
+      tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
+      await tester.pumpWidget(
+        QwenVoiceApp(
+          key: const ValueKey('restarted_es'),
+          bridge: bridge,
+          roleApi: roles,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Usar como TTS del sistema'), findsOneWidget);
+      expect(
+        find.text('Sobre el puerto en calma al alba,'),
+        findsOneWidget,
+      );
+    },
+  );
+
+  testWidgets(
+    'Spanish UI has zero layout overflow across all screens and sheets on 320dp phone at 1.35x text scale',
+    (tester) async {
+      tester.platformDispatcher.localesTestValue = const [Locale('es', 'MX')];
+      tester.platformDispatcher.localeTestValue = const Locale('es', 'MX');
+      tester.view.physicalSize = const Size(640, 1280); // 320x640 dp @ 2x
+      tester.view.devicePixelRatio = 2.0;
+      addTearDown(() {
+        tester.platformDispatcher.clearLocalesTestValue();
+        tester.platformDispatcher.clearLocaleTestValue();
+        tester.view.reset();
+      });
+
+      final roles = _LongVideoRoles()..active = 'natural';
+      final bridge = FakeVoicePlatformBridge(
+        systemDefaultTts: false,
+        autoPlay: false,
+        engineStatus: const EngineStatus(ready: true, htpActive: true),
+      )
+        ..report = '## Bellbird diagnostics v2\n```text\nverdict=HEALTHY\n```';
+
+      await tester.pumpWidget(
+        MediaQuery(
+          data: const MediaQueryData(
+            size: Size(320, 640),
+            padding: EdgeInsets.only(top: 40, bottom: 24),
+            textScaler: TextScaler.linear(1.35),
+          ),
+          child: QwenVoiceApp(bridge: bridge, roleApi: roles),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+
+      // 1. Home states: NPU tooltip, failed retry.
+      await tester.tap(find.text('NPU'));
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(find.text('Motor acelerado por NPU'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      await tester.tap(find.byKey(const Key('play_pause_btn')));
+      await tester.pump();
+      bridge.emit(failed: true);
+      await tester.pumpAndSettle();
+      expect(find.text('Error de reproducción'), findsOneWidget);
+      expect(find.text('Reintentar'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      await tester.tap(find.byKey(const Key('preview_retry')));
+      await tester.pump();
+      bridge.emit(completed: true);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+
+      // 2. Reading Guide (default -> manual -> failed).
+      bridge.destination = SettingsDestination.manual;
+      await tester.tap(find.byKey(const Key('open_tts_settings_btn')));
+      await tester.pumpAndSettle();
+      expect(find.text('Usar Bellbird como TTS'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      final launchBtn = find.byKey(const Key('launch_reading_settings'));
+      await tester.ensureVisible(launchBtn);
+      await tester.tap(launchBtn);
+      await tester.pumpAndSettle();
+      expect(find.text('Buscar ajustes de TTS'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      bridge.destination = SettingsDestination.failed;
+      await tester.ensureVisible(launchBtn);
+      await tester.tap(launchBtn);
+      await tester.pumpAndSettle();
+      expect(find.text('No se pudieron abrir los ajustes'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      Navigator.of(
+        tester.element(find.text('No se pudieron abrir los ajustes')),
+      ).pop();
+      await tester.pumpAndSettle();
+
+      // 3. Voice Settings Sheet (4-item language switcher + Diagnostics v2).
+      await tester.tap(find.byKey(const Key('system_settings_btn')));
+      await tester.pumpAndSettle();
+      expect(find.text('Ajustes de voz'), findsOneWidget);
+      expect(find.byKey(const Key('language_switcher')), findsOneWidget);
+      expect(find.text('Sistema'), findsOneWidget);
+      expect(find.text('English'), findsOneWidget);
+      expect(find.text('Español'), findsOneWidget);
+      expect(find.text('简体中文'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      // Open Diagnostics v2 in Spanish and verify machine-readable snapshot is untouched.
+      await tester.ensureVisible(find.text('Diagnóstico'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Diagnóstico'));
+      await tester.pumpAndSettle();
+      expect(find.text('Generado en este dispositivo'), findsOneWidget);
+      expect(find.text('Ejecutar autoprueba de 5 s'), findsOneWidget);
+      expect(find.text('Copiar informe'), findsOneWidget);
+      expect(find.text('Abrir incidencias en GitHub'), findsOneWidget);
+      expect(
+        find.textContaining('## Bellbird diagnostics v2'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('verdict=HEALTHY'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      await tester.tap(find.text('Ejecutar autoprueba de 5 s'));
+      await tester.pumpAndSettle();
+      expect(find.text('Guardar WAV de prueba'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+
+      // 4. Excerpt Editor Sheet (Spanish passages listed first).
+      await tester.tap(find.byKey(const Key('excerpt_editor_trigger')));
+      await tester.pumpAndSettle();
+      expect(find.text('Texto de prueba'), findsOneWidget);
+      expect(find.text('Fragmentos seleccionados'), findsOneWidget);
+      expect(find.text('Amanecer en el puerto'), findsOneWidget);
+      expect(find.text('Expreso de otoño'), findsOneWidget);
+      expect(
+        tester.getTopLeft(find.text('Amanecer en el puerto')).dy,
+        lessThan(tester.getTopLeft(find.text('Harbor Dawn')).dy),
+      );
+      expect(tester.takeException(), isNull);
+      Navigator.of(tester.element(find.text('Texto de prueba'))).pop();
+      await tester.pumpAndSettle();
+
+      // 5. Voice List Sheet -> Role Menu -> Delete Confirm.
+      await tester.tap(find.byKey(const Key('voice_list_btn')));
+      await tester.pumpAndSettle();
+      expect(find.text('Elegir rol'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      await tester.tap(find.byKey(const ValueKey('manage_night0')));
+      await tester.pumpAndSettle();
+      expect(find.text('Editar rol'), findsOneWidget);
+      expect(find.text('Duplicar rol'), findsOneWidget);
+      expect(find.text('Eliminar rol'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      await tester.tap(find.text('Eliminar rol'));
+      await tester.pumpAndSettle();
+      expect(find.text('Eliminar'), findsOneWidget);
+      expect(find.text('Cancelar'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.tap(find.text('Cancelar'));
+      await tester.pumpAndSettle();
+
+      // 6. Role Editor (design guide -> import -> RoleTrim -> clone guide -> edit line -> discard).
+      await tester.tap(find.byKey(const Key('voice_list_btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('create_role')));
+      await tester.pumpAndSettle();
+      expect(find.text('Nuevo rol'), findsOneWidget);
+      expect(find.text('Guardar'), findsOneWidget);
+      expect(find.textContaining('Formato: voz'), findsOneWidget);
+      expect(find.text('Mujer joven, alegre y clara'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      final importBtn = find.byKey(const Key('role_import'));
+      await tester.ensureVisible(importBtn);
+      await tester.tap(importBtn);
+      await tester.pumpAndSettle();
+      expect(find.text('Recortar voz'), findsOneWidget);
+      expect(find.text('Elige un fragmento claro de voz'), findsOneWidget);
+      expect(find.text('Usar este fragmento'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      final consent = find.byKey(const Key('voice_consent'));
+      await tester.ensureVisible(consent);
+      await tester.tap(consent);
+      await tester.pumpAndSettle();
+      final useClip = find.byKey(const Key('use_clip'));
+      await tester.ensureVisible(useClip);
+      await tester.tap(useClip);
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('Voz fijada'), findsOneWidget);
+      expect(find.text('Ritmo rápido, firme y nítido'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      final attachment = find.byKey(const Key('role_attachment'));
+      await tester.ensureVisible(attachment);
+      await tester.tap(attachment);
+      await tester.pumpAndSettle();
+      expect(find.text('Audio de referencia'), findsOneWidget);
+      expect(find.text('Recortar de nuevo'), findsOneWidget);
+      expect(find.text('Elegir otro archivo'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      Navigator.of(tester.element(find.text('Audio de referencia'))).pop();
+      await tester.pumpAndSettle();
+
+      final sentenceBtn = find.byKey(const Key('role_sentence'));
+      await tester.ensureVisible(sentenceBtn);
+      await tester.tap(sentenceBtn);
+      await tester.pumpAndSettle();
+      expect(find.text('Cambiar frase'), findsOneWidget);
+      expect(find.text('Listo'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.tap(find.text('Listo'));
+      await tester.pumpAndSettle();
+
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(find.text('¿Descartar cambios?'), findsOneWidget);
+      expect(find.text('Descartar'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.tap(find.text('Descartar'));
+      await tester.pumpAndSettle();
+
+      // 7. Missing model notice in Spanish (even if native returns Chinese fallback text).
+      bridge.engineStatus = const EngineStatus(
+        ready: false,
+        error: '未找到模型文件（.qtts），请安装配套模型包或导入本地模型',
+      );
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining('No se encontró el modelo (.qtts)'),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
 }

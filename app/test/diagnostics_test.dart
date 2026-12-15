@@ -210,6 +210,14 @@ void main() {
       expect(bridge.openedExternalUrls, isEmpty);
 
       bridge.report = 'changed after preview';
+      language.setPreference(AppLanguage.es);
+      await tester.pumpAndSettle();
+      expect(find.text('Diagnóstico'), findsOneWidget);
+      expect(find.text('Anomalía en la salida de audio'), findsOneWidget);
+      expect(find.text('Copiar informe'), findsOneWidget);
+      expect(find.text(original), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
       language.setPreference(AppLanguage.zh);
       await tester.pumpAndSettle();
       expect(find.text('诊断报告'), findsOneWidget);
