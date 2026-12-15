@@ -23,9 +23,7 @@ object VoicePreferences {
     const val APP_LANGUAGE_EN = "en"
     const val APP_LANGUAGE_ES = "es"
     const val APP_LANGUAGE_ZH = "zh"
-    private const val FALLBACK_VOICE_ID = "zh_story_warm"
-
-    private const val BASE_VOX_VOICE = "voxcpm_default"
+    const val DEFAULT_VOICE_ID = "voxcpm_default"
 
     const val PROSODY_MODE_OFF = 0
     const val PROSODY_MODE_RULES_ONLY = 1
@@ -46,7 +44,13 @@ object VoicePreferences {
         context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
 
     fun getDefaultVoiceId(context: Context): String =
-        prefs(context).getString(KEY_DEFAULT_VOICE_ID, FALLBACK_VOICE_ID) ?: FALLBACK_VOICE_ID
+        getDefaultVoiceId(prefs(context))
+
+    internal fun getDefaultVoiceId(sharedPrefs: android.content.SharedPreferences): String =
+        sharedPrefs.getString(KEY_DEFAULT_VOICE_ID, null)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: DEFAULT_VOICE_ID
 
     fun setDefaultVoiceId(context: Context, voiceId: String) {
         prefs(context).edit().putString(KEY_DEFAULT_VOICE_ID, voiceId).apply()
@@ -190,7 +194,7 @@ object VoicePreferences {
     // Commit the source and its delivery together for background TTS.
     private fun android.content.SharedPreferences.Editor.select(item: StylePresetEntry) =
         putString(KEY_DEFAULT_STYLE_PRESET_ID, item.id)
-            .putString(KEY_DEFAULT_VOICE_ID, item.sourceId.ifEmpty { BASE_VOX_VOICE })
+            .putString(KEY_DEFAULT_VOICE_ID, item.sourceId.ifEmpty { DEFAULT_VOICE_ID })
 
     fun parseCustomStylePresetsJson(raw: String?): List<StylePresetEntry> {
         if (raw.isNullOrBlank()) return emptyList()
@@ -555,7 +559,7 @@ object VoicePreferences {
                 .putString(KEY_CUSTOM_STYLE_PRESETS_JSON, serializeCustomStylePresetsJson(updated))
             if (getDefaultStylePresetIdLocked(context) == presetId) {
                 editor.putString(KEY_DEFAULT_STYLE_PRESET_ID, DEFAULT_STYLE_PRESET_ID)
-                    .putString(KEY_DEFAULT_VOICE_ID, BASE_VOX_VOICE)
+                    .putString(KEY_DEFAULT_VOICE_ID, DEFAULT_VOICE_ID)
             }
             editor.apply()
             true

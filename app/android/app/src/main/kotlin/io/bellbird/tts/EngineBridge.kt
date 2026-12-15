@@ -19,7 +19,6 @@ import java.nio.file.FileSystemException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.StandardOpenOption
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.CRC32
 
@@ -332,11 +331,6 @@ object EngineBridge {
     const val STATUS_ERR_INTERNAL = 99
 
     @Volatile
-    private var initialized = false
-
-    private val asyncInitStarted = AtomicBoolean(false)
-
-    @Volatile
     private var thermalRegistered = false
 
     @Volatile
@@ -346,11 +340,11 @@ object EngineBridge {
     private var lastInitError: String? = null
 
     private val cachedVoices = VoiceCatalog { parseVoicesJson(nativeListVoicesJson()) }
+    private val initGate = EngineInitGate(cachedVoices)
 
     @Volatile
     private var cachedBuiltinStylePresets: List<StylePresetEntry>? = null
 
-    private val initLock = Any()
     private val presetCacheLock = Any()
 
     init {
@@ -808,218 +802,212 @@ object EngineBridge {
             emptyList()
         }
 
-    fun ensureInitialized(context: Context): Boolean {
-        if (initialized) return true
-        synchronized(initLock) {
-            if (initialized) return true
-            val appCtx = context.applicationContext
-            installBreadcrumb(appCtx)
-            Diagnostics.engine = EngineFacts(init = InitState.LOADING)
-            val trustedPacks = discoverTrustedModelPacks(appCtx) { state, rejected ->
-                Diagnostics.engine = Diagnostics.engine.copy(pack = state, signatureRejected = rejected)
-            }
-            val bundledBackends = resolveBundledAccelBackends(appCtx)
-            Diagnostics.engine = Diagnostics.engine.copy(
-                packCode = trustedPacks.singleOrNull()?.versionCode,
-                qnnPlugin = "qnn" in bundledBackends,
-            )
+    fun ensureInitialized(context: Context): Boolean = initGate.ensureInitialized {
+        val appCtx = context.applicationContext
+        installBreadcrumb(appCtx)
+        Diagnostics.engine = EngineFacts(init = InitState.LOADING)
+        val trustedPacks = discoverTrustedModelPacks(appCtx) { state, rejected ->
+            Diagnostics.engine = Diagnostics.engine.copy(pack = state, signatureRejected = rejected)
+        }
+        val bundledBackends = resolveBundledAccelBackends(appCtx)
+        Diagnostics.engine = Diagnostics.engine.copy(
+            packCode = trustedPacks.singleOrNull()?.versionCode,
+            qnnPlugin = "qnn" in bundledBackends,
+        )
 
-            // Register durable custom-voice storage (`filesDir/voices`, never `cacheDir`) before
-            // loading the model so persisted `.bbvoice` characters and built-in anchors are available immediately.
-            val voicesDir = voicesDirectory(appCtx)
-            Diagnostics.engine = Diagnostics.engine.copy(
-                anchorBefore = hasPersistedVoiceAnchor(voicesDir, "voxcpm_default"),
-            )
-            if (!voicesDir.exists()) {
-                voicesDir.mkdirs()
-            }
-            val voicesDirStatus = nativeSetVoicesDir(voicesDir.absolutePath)
-            if (voicesDirStatus != STATUS_OK) {
-                Log.w(TAG, "Failed to register custom voices dir ${voicesDir.absolutePath}: status=$voicesDirStatus")
-            }
+        // Register durable custom-voice storage (`filesDir/voices`, never `cacheDir`) before
+        // loading the model so persisted `.bbvoice` characters and built-in anchors are available immediately.
+        val voicesDir = voicesDirectory(appCtx)
+        Diagnostics.engine = Diagnostics.engine.copy(
+            anchorBefore = hasPersistedVoiceAnchor(voicesDir, VoicePreferences.DEFAULT_VOICE_ID),
+        )
+        if (!voicesDir.exists()) {
+            voicesDir.mkdirs()
+        }
+        val voicesDirStatus = nativeSetVoicesDir(voicesDir.absolutePath)
+        if (voicesDirStatus != STATUS_OK) {
+            Log.w(TAG, "Failed to register custom voices dir ${voicesDir.absolutePath}: status=$voicesDirStatus")
+        }
 
-            // Build self-contained per-source bundles: each model source is coupled strictly to its
-            // OWN accelerator graphs & anchors (filesystem sources strictly stage empty accel map).
-            val localApkModels = listQttsAssets(appCtx.assets, "APK asset")
-            val localApkSource = ModelSourceBundle<ModelSourcePayload>(
-                tier = ModelSourceTier.LOCAL_APK,
-                sourceLabel = "APK asset",
-                modelNames = localApkModels,
+        // Build self-contained per-source bundles: each model source is coupled strictly to its
+        // OWN accelerator graphs & anchors (filesystem sources strictly stage empty accel map).
+        val localApkModels = listQttsAssets(appCtx.assets, "APK asset")
+        val localApkSource = ModelSourceBundle<ModelSourcePayload>(
+            tier = ModelSourceTier.LOCAL_APK,
+            sourceLabel = "APK asset",
+            modelNames = localApkModels,
+            allowsSourceAccel = true,
+            payload = ModelSourcePayload.AssetPayload(appCtx.assets, sourceStampSuffix = null),
+            sourceKey = "local_apk",
+        )
+        val companionSources = trustedPacks.map { pack ->
+            val packLabel = "companion pack ${pack.packageName}"
+            val packSnapshotKey = "${pack.packageName}:${pack.versionCode}:${pack.lastUpdateTime}"
+            ModelSourceBundle<ModelSourcePayload>(
+                tier = ModelSourceTier.COMPANION_PACK,
+                sourceLabel = packLabel,
+                modelNames = listQttsAssets(pack.assets, packLabel),
                 allowsSourceAccel = true,
-                payload = ModelSourcePayload.AssetPayload(appCtx.assets, sourceStampSuffix = null),
-                sourceKey = "local_apk",
-            )
-            val companionSources = trustedPacks.map { pack ->
-                val packLabel = "companion pack ${pack.packageName}"
-                val packSnapshotKey = "${pack.packageName}:${pack.versionCode}:${pack.lastUpdateTime}"
-                ModelSourceBundle<ModelSourcePayload>(
-                    tier = ModelSourceTier.COMPANION_PACK,
-                    sourceLabel = packLabel,
-                    modelNames = listQttsAssets(pack.assets, packLabel),
-                    allowsSourceAccel = true,
-                    payload = ModelSourcePayload.AssetPayload(
-                        assets = pack.assets,
-                        packCode = pack.versionCode,
-                        sourceStampSuffix = "${pack.packageName}@${pack.versionCode}:${pack.lastUpdateTime}",
-                    ),
-                    sourceKey = "companion:$packSnapshotKey",
-                )
-            }
-            val privateFiles = listQttsFilesInDir(File(appCtx.filesDir, "models"))
-            val privateSource = ModelSourceBundle<ModelSourcePayload>(
-                tier = ModelSourceTier.PRIVATE_FILES_DIR,
-                sourceLabel = "local file (filesDir/models)",
-                modelNames = privateFiles.map { it.name },
-                allowsSourceAccel = false,
-                payload = ModelSourcePayload.DirectoryPayload(privateFiles.associateBy { it.name }),
-                sourceKey = "private_files",
-            )
-            val externalFiles = listQttsFilesInDir(appCtx.getExternalFilesDir("models"))
-            val externalSource = ModelSourceBundle<ModelSourcePayload>(
-                tier = ModelSourceTier.EXTERNAL_FILES_DIR,
-                sourceLabel = "local file (externalFilesDir/models)",
-                modelNames = externalFiles.map { it.name },
-                allowsSourceAccel = false,
-                payload = ModelSourcePayload.DirectoryPayload(externalFiles.associateBy { it.name }),
-                sourceKey = "external_files",
-            )
-
-            val orderedSources = prioritizeLastWinner(
-                sources = buildOrderedModelSources(
-                    localApk = localApkSource,
-                    trustedPacks = companionSources,
-                    privateFilesDir = privateSource,
-                    externalFilesDir = externalSource,
+                payload = ModelSourcePayload.AssetPayload(
+                    assets = pack.assets,
+                    packCode = pack.versionCode,
+                    sourceStampSuffix = "${pack.packageName}@${pack.versionCode}:${pack.lastUpdateTime}",
                 ),
-                lastWinnerKey = VoicePreferences.getLastModelSourceKey(appCtx),
+                sourceKey = "companion:$packSnapshotKey",
             )
+        }
+        val privateFiles = listQttsFilesInDir(File(appCtx.filesDir, "models"))
+        val privateSource = ModelSourceBundle<ModelSourcePayload>(
+            tier = ModelSourceTier.PRIVATE_FILES_DIR,
+            sourceLabel = "local file (filesDir/models)",
+            modelNames = privateFiles.map { it.name },
+            allowsSourceAccel = false,
+            payload = ModelSourcePayload.DirectoryPayload(privateFiles.associateBy { it.name }),
+            sourceKey = "private_files",
+        )
+        val externalFiles = listQttsFilesInDir(appCtx.getExternalFilesDir("models"))
+        val externalSource = ModelSourceBundle<ModelSourcePayload>(
+            tier = ModelSourceTier.EXTERNAL_FILES_DIR,
+            sourceLabel = "local file (externalFilesDir/models)",
+            modelNames = externalFiles.map { it.name },
+            allowsSourceAccel = false,
+            payload = ModelSourcePayload.DirectoryPayload(externalFiles.associateBy { it.name }),
+            sourceKey = "external_files",
+        )
 
-            if (orderedSources.isEmpty()) {
-                // Still clean up any stale accel caches when no model source exists.
-                syncAccelForSource(
-                    appCtx = appCtx,
-                    bundledBackends = bundledBackends,
-                    sourceAssets = null,
-                    sourceStampSuffix = null,
-                    sourceLabel = "empty",
-                )
-                Diagnostics.engine = Diagnostics.engine.progress(InitState.MISSING)
-                activeModelName = ""
-                lastInitError = "未找到模型文件（.qtts），请安装配套模型包或导入本地模型"
-                Log.w(TAG, "Bellbird native engine unavailable: $lastInitError")
-                return false
-            }
+        val orderedSources = prioritizeLastWinner(
+            sources = buildOrderedModelSources(
+                localApk = localApkSource,
+                trustedPacks = companionSources,
+                privateFilesDir = privateSource,
+                externalFilesDir = externalSource,
+            ),
+            lastWinnerKey = VoicePreferences.getLastModelSourceKey(appCtx),
+        )
 
-            var firstFailure: String? = null
-            val outcome = tryInitializeOrderedModelSources(
-                sources = orderedSources,
-                prepareSource = { source ->
-                    val packCode = (source.payload as? ModelSourcePayload.AssetPayload)?.packCode
-                    Diagnostics.engine = Diagnostics.engine.preparing(source.tier, packCode)
-                    when (val payload = source.payload) {
-                        is ModelSourcePayload.AssetPayload -> {
-                            // Do NOT seed bundled voice anchors here: defer until openModel succeeds
-                            // so a failed candidate never pollutes voicesDir for the eventual winner.
-                            syncAccelForSource(
-                                appCtx = appCtx,
-                                bundledBackends = bundledBackends,
-                                sourceAssets = if (source.allowsSourceAccel) payload.assets else null,
-                                sourceStampSuffix = payload.sourceStampSuffix,
-                                sourceLabel = source.sourceLabel,
-                            )?.absolutePath
-                        }
-                        is ModelSourcePayload.DirectoryPayload -> {
-                            // Filesystem models strictly stage empty accel map (clean stale cache, CPU-only).
-                            syncAccelForSource(
-                                appCtx = appCtx,
-                                bundledBackends = bundledBackends,
-                                sourceAssets = null,
-                                sourceStampSuffix = null,
-                                sourceLabel = source.sourceLabel,
-                            )?.absolutePath
-                        }
+        if (orderedSources.isEmpty()) {
+            // Still clean up any stale accel caches when no model source exists.
+            syncAccelForSource(
+                appCtx = appCtx,
+                bundledBackends = bundledBackends,
+                sourceAssets = null,
+                sourceStampSuffix = null,
+                sourceLabel = "empty",
+            )
+            Diagnostics.engine = Diagnostics.engine.progress(InitState.MISSING)
+            activeModelName = ""
+            lastInitError = "未找到模型文件（.qtts），请安装配套模型包或导入本地模型"
+            Log.w(TAG, "Bellbird native engine unavailable: $lastInitError")
+            return@ensureInitialized false
+        }
+
+        var firstFailure: String? = null
+        val outcome = tryInitializeOrderedModelSources(
+            sources = orderedSources,
+            prepareSource = { source ->
+                val packCode = (source.payload as? ModelSourcePayload.AssetPayload)?.packCode
+                Diagnostics.engine = Diagnostics.engine.preparing(source.tier, packCode)
+                when (val payload = source.payload) {
+                    is ModelSourcePayload.AssetPayload -> {
+                        // Do NOT seed bundled voice anchors here: defer until openModel succeeds
+                        // so a failed candidate never pollutes voicesDir for the eventual winner.
+                        syncAccelForSource(
+                            appCtx = appCtx,
+                            bundledBackends = bundledBackends,
+                            sourceAssets = if (source.allowsSourceAccel) payload.assets else null,
+                            sourceStampSuffix = payload.sourceStampSuffix,
+                            sourceLabel = source.sourceLabel,
+                        )?.absolutePath
                     }
-                },
-                openModel = { source, modelName, cacheDir ->
-                    Diagnostics.engine = Diagnostics.engine.progress(InitState.LOADING)
-                    when (val payload = source.payload) {
-                        is ModelSourcePayload.AssetPayload -> {
-                            tryInitFromAssetManager(
-                                assets = payload.assets,
-                                assetName = modelName,
-                                sourceLabel = source.sourceLabel,
-                                cacheDir = cacheDir,
-                            )
-                        }
-                        is ModelSourcePayload.DirectoryPayload -> {
-                            val modelFile = payload.filesByName[modelName]
-                            if (modelFile == null) {
-                                "本地模型文件缺失（$modelName）"
+                    is ModelSourcePayload.DirectoryPayload -> {
+                        // Filesystem models strictly stage empty accel map (clean stale cache, CPU-only).
+                        syncAccelForSource(
+                            appCtx = appCtx,
+                            bundledBackends = bundledBackends,
+                            sourceAssets = null,
+                            sourceStampSuffix = null,
+                            sourceLabel = source.sourceLabel,
+                        )?.absolutePath
+                    }
+                }
+            },
+            openModel = { source, modelName, cacheDir ->
+                Diagnostics.engine = Diagnostics.engine.progress(InitState.LOADING)
+                when (val payload = source.payload) {
+                    is ModelSourcePayload.AssetPayload -> {
+                        tryInitFromAssetManager(
+                            assets = payload.assets,
+                            assetName = modelName,
+                            sourceLabel = source.sourceLabel,
+                            cacheDir = cacheDir,
+                        )
+                    }
+                    is ModelSourcePayload.DirectoryPayload -> {
+                        val modelFile = payload.filesByName[modelName]
+                        if (modelFile == null) {
+                            "本地模型文件缺失（$modelName）"
+                        } else {
+                            val status = nativeInitFromPath(modelFile.absolutePath, cacheDir)
+                            if (status == STATUS_ERR_INVALID_MODEL) {
+                                Diagnostics.engine = Diagnostics.engine.progress(InitState.INVALID_MODEL)
+                            }
+                            if (status == STATUS_OK) {
+                                Log.i(TAG, "Bellbird native engine opened from local file: ${modelFile.absolutePath}")
+                                null
                             } else {
-                                val status = nativeInitFromPath(modelFile.absolutePath, cacheDir)
-                                if (status == STATUS_ERR_INVALID_MODEL) {
-                                    Diagnostics.engine = Diagnostics.engine.progress(InitState.INVALID_MODEL)
-                                }
-                                if (status == STATUS_OK) {
-                                    Log.i(TAG, "Bellbird native engine opened from local file: ${modelFile.absolutePath}")
-                                    null
-                                } else {
-                                    val err = "本地模型加载失败（${modelFile.name}，错误码 $status）"
-                                    Log.e(TAG, err)
-                                    err
-                                }
+                                val err = "本地模型加载失败（${modelFile.name}，错误码 $status）"
+                                Log.e(TAG, err)
+                                err
                             }
                         }
-                    }.also { error ->
-                        if (error != null && Diagnostics.engine.init == InitState.LOADING) {
-                            Diagnostics.engine = Diagnostics.engine.progress(InitState.OPEN_FAILED)
-                        }
                     }
-                },
-                onFirstError = { err -> firstFailure = err },
-                onModelOpened = { source, modelName ->
-                    // Seed bundled built-in voice anchors ONLY from the winning source, then re-call
-                    // nativeSetVoicesDir so the initialized engine immediately loads any newly seeded
-                    // `.bbvoice` anchors while preserving pre-existing user anchors.
-                    val payload = source.payload
-                    if (payload is ModelSourcePayload.AssetPayload) {
-                        seedBundledBuiltinAnchorsFromSource(
-                            assets = payload.assets,
-                            voicesDir = voicesDir,
-                            sourceLabel = source.sourceLabel,
-                        )
-                        val reloadStatus = nativeSetVoicesDir(voicesDir.absolutePath)
-                        Diagnostics.engine = Diagnostics.engine.copy(anchorReload = reloadStatus == STATUS_OK)
-                        if (reloadStatus != STATUS_OK) {
-                            Log.w(TAG, "Failed to reload custom voices dir after anchor seeding: status=$reloadStatus")
-                        }
+                }.also { error ->
+                    if (error != null && Diagnostics.engine.init == InitState.LOADING) {
+                        Diagnostics.engine = Diagnostics.engine.progress(InitState.OPEN_FAILED)
                     }
-                    // Finalize ALL published engine metadata BEFORE releasing `@Volatile initialized = true`.
-                    activeModelName = modelName
-                    lastInitError = null
-                    cachedVoices.refresh()
-                    registerThermalObserver(appCtx)
-                    if (source.sourceKey.isNotEmpty()) {
-                        VoicePreferences.setLastModelSourceKey(appCtx, source.sourceKey)
+                }
+            },
+            onFirstError = { err -> firstFailure = err },
+            onModelOpened = { source, modelName ->
+                // Seed bundled built-in voice anchors ONLY from the winning source, then re-call
+                // nativeSetVoicesDir so the initialized engine immediately loads any newly seeded
+                // `.bbvoice` anchors while preserving pre-existing user anchors.
+                val payload = source.payload
+                if (payload is ModelSourcePayload.AssetPayload) {
+                    seedBundledBuiltinAnchorsFromSource(
+                        assets = payload.assets,
+                        voicesDir = voicesDir,
+                        sourceLabel = source.sourceLabel,
+                    )
+                    val reloadStatus = nativeSetVoicesDir(voicesDir.absolutePath)
+                    Diagnostics.engine = Diagnostics.engine.copy(anchorReload = reloadStatus == STATUS_OK)
+                    if (reloadStatus != STATUS_OK) {
+                        Log.w(TAG, "Failed to reload custom voices dir after anchor seeding: status=$reloadStatus")
                     }
-                    Diagnostics.engine = Diagnostics.engine.progress(InitState.READY)
-                    initialized = true
-                    Log.i(TAG, "Bellbird native engine initialized from ${source.sourceLabel}: $modelName")
-                },
-            )
+                }
+                // Finalize engine metadata before EngineInitGate refreshes cachedVoices and releases initialized=true.
+                activeModelName = modelName
+                lastInitError = null
+                registerThermalObserver(appCtx)
+                if (source.sourceKey.isNotEmpty()) {
+                    VoicePreferences.setLastModelSourceKey(appCtx, source.sourceKey)
+                }
+                Diagnostics.engine = Diagnostics.engine.progress(InitState.READY)
+                Log.i(TAG, "Bellbird native engine initialized from ${source.sourceLabel}: $modelName")
+            },
+        )
 
-            if (outcome != null) {
-                return true
-            }
-
-            if (Diagnostics.engine.init == InitState.LOADING) {
-                Diagnostics.engine = Diagnostics.engine.progress(InitState.STAGE_FAILED)
-            }
-            activeModelName = ""
-            lastInitError = firstFailure ?: "未找到模型文件（.qtts），请安装配套模型包或导入本地模型"
-            Log.w(TAG, "Bellbird native engine unavailable: $lastInitError")
-            return false
+        if (outcome != null) {
+            return@ensureInitialized true
         }
+
+        if (Diagnostics.engine.init == InitState.LOADING) {
+            Diagnostics.engine = Diagnostics.engine.progress(InitState.STAGE_FAILED)
+        }
+        activeModelName = ""
+        lastInitError = firstFailure ?: "未找到模型文件（.qtts），请安装配套模型包或导入本地模型"
+        Log.w(TAG, "Bellbird native engine unavailable: $lastInitError")
+        false
     }
 
     private fun seedBundledBuiltinAnchorsFromSource(
@@ -1046,51 +1034,56 @@ object EngineBridge {
     fun voicesDirectory(context: Context): File =
         File(context.applicationContext.filesDir, "voices")
 
-    fun isInitialized(): Boolean = initialized
+    fun isInitialized(): Boolean = initGate.initialized
 
     /** Triggers background native initialization once without blocking the calling thread. */
     fun triggerAsyncInit(context: Context) {
-        if (initialized) return
-        if (!asyncInitStarted.compareAndSet(false, true)) return
         val appCtx = context.applicationContext
-        Thread({
-            try {
-                ensureInitialized(appCtx)
-            } finally {
-                if (!initialized) {
-                    asyncInitStarted.set(false)
-                }
-            }
-        }, "BellbirdAsyncInit").start()
+        initGate.triggerAsyncInit { ensureInitialized(appCtx) }
     }
 
     /** Non-blocking status snapshot safe for Binder/UI threads (never triggers model load). */
-    fun getCachedEngineStatus(): Map<String, Any?> = hashMapOf(
-        "ready" to initialized,
-        "modelName" to activeModelName,
-        "error" to lastInitError,
-        "htpActive" to (initialized && nativeIsHtpActive()),
-        "supportsBatch4" to (initialized && nativeSupportsBatch4()),
-        "supportsStyleControl" to (initialized && nativeSupportsStyleControl()),
-    )
+    fun getCachedEngineStatus(): Map<String, Any?> {
+        val ready = initGate.initialized
+        return hashMapOf(
+            "ready" to ready,
+            "modelName" to activeModelName,
+            "error" to lastInitError,
+            "htpActive" to (ready && nativeIsHtpActive()),
+            "supportsBatch4" to (ready && nativeSupportsBatch4()),
+            "supportsStyleControl" to (ready && nativeSupportsStyleControl()),
+        )
+    }
 
-    /** Non-blocking voice list snapshot safe for Binder threads. */
-    fun listCachedVoices(): List<VoiceEntry> = cachedVoices.snapshot
+    /** Non-blocking voice list snapshot safe for Binder threads (zero locks, zero JNI). */
+    fun listCachedVoices(): List<VoiceEntry> = initGate.listCachedVoices()
+
+    /**
+     * Non-blocking voice snapshot for Binder metadata callbacks: reads the lock-free snapshot
+     * without ever acquiring `initLock` or `VoiceCatalog`'s monitor, and kicks off background
+     * initialization if the engine is not yet ready (enabling self-recovery after model install).
+     */
+    fun listCachedVoicesOrTriggerInit(context: Context): List<VoiceEntry> {
+        if (initGate.initialized) return initGate.listCachedVoices()
+        val appCtx = context.applicationContext
+        return initGate.readCachedVoicesOrTriggerInit { ensureInitialized(appCtx) }
+    }
 
     /** Non-blocking HTP active check reflecting actual runtime execution profile & poison state. */
-    fun isHtpActiveIfInitialized(): Boolean = initialized && nativeIsHtpActive()
+    fun isHtpActiveIfInitialized(): Boolean = initGate.initialized && nativeIsHtpActive()
 
     /** Non-blocking Batch=4 capability check. */
-    fun supportsBatch4IfInitialized(): Boolean = initialized && nativeSupportsBatch4()
+    fun supportsBatch4IfInitialized(): Boolean = initGate.initialized && nativeSupportsBatch4()
 
     fun getEngineStatus(context: Context): Map<String, Any?> {
         ensureInitialized(context)
+        val ready = initGate.initialized
         return hashMapOf(
-            "ready" to initialized,
+            "ready" to ready,
             "modelName" to activeModelName,
             "error" to lastInitError,
-            "supportsStyleControl" to (initialized && nativeSupportsStyleControl()),
-            "supportsVoiceCloning" to (initialized && nativeSupportsVoiceCloning()),
+            "supportsStyleControl" to (ready && nativeSupportsStyleControl()),
+            "supportsVoiceCloning" to (ready && nativeSupportsVoiceCloning()),
             "htpActive" to isHtpActiveIfInitialized(),
         )
     }
@@ -1439,7 +1432,7 @@ object EngineBridge {
 
     /** Non-blocking check for callers already on the UI thread (e.g. initial duration estimate). */
     fun isStyleControlActiveIfInitialized(): Boolean =
-        initialized && nativeSupportsStyleControl()
+        initGate.initialized && nativeSupportsStyleControl()
 
     fun listBuiltinStylePresetsJson(): String = nativeListStylePresetsJson()
 
