@@ -880,6 +880,7 @@ class BellbirdEngineService : Service() {
                     var uttSamples = 0L
                     val scanner = if (request.detectPauses) RmsPauseScanner(EngineBridge.SAMPLE_RATE) else null
 
+                    val measurement = Diagnostics.streams.begin(Route.AIDL_SINGLE)
                     val payload = session.cancelToken.useStream(
                         token = rawToken,
                         open = {
@@ -894,7 +895,14 @@ class BellbirdEngineService : Service() {
                                 session = session,
                             )
                         },
-                        free = EngineBridge::nativeStreamFree,
+                        free = { handle ->
+                            try {
+                                measurement.capture(handle)
+                            } finally {
+                                EngineBridge.nativeStreamFree(handle)
+                            }
+                        },
+                        onFinish = { measurement.finish(isSessionStopped(session)) },
                     ) { streamHandle ->
                         if (statusBuf[0] == EngineBridge.STATUS_ERR_CANCELLED || isSessionStopped(session)) {
                             return
@@ -910,6 +918,7 @@ class BellbirdEngineService : Service() {
                             return
                         }
 
+                        measurement.outcome = Outcome.READ_FAILED
                         val aligned = alignmentAllowed() && runCatching {
                             EngineBridge.nativeStreamEnableAlignment(
                                 streamHandle, currentItem.rawText, currentItem.leadingTrimUtf16,
@@ -941,6 +950,7 @@ class BellbirdEngineService : Service() {
                                 }
                                 directBuf.position(0)
                                 directBuf.get(pcmBytes, 0, bytesWritten)
+                                measurement.add(pcmBytes, bytesWritten)
                                 scanner?.feed(pcmBytes, 0, bytesWritten)
                                 writer.write(pcmBytes, bytesWritten)
                                 uttSamples += bytesWritten / FRAME_BYTES
@@ -948,6 +958,7 @@ class BellbirdEngineService : Service() {
                             if (isFinal) break
                         }
                         if (isSessionStopped(session)) return
+                        measurement.outcome = Outcome.DONE
                         val tokens = if (aligned && uttSamples > 0 && alignmentAllowed()) {
                             runCatching {
                                 EngineBridge.nativeStreamTakeAlignmentTokens(

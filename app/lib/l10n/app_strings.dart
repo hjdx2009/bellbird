@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../models/diagnostic_snapshot.dart';
 import '../models/voice_models.dart';
 
 /// User-selectable UI language preference persisted in platform preferences.
@@ -246,11 +247,35 @@ class AppStrings {
   String get diagnosticsHint => isZh ? '先预览，再决定是否分享' : 'Review before sharing';
   String get localOnly => isZh ? '仅在本机生成' : 'Generated on this device';
   String get diagnosticsPrivacy => isZh
-      ? '仅含运行状态、系统参数和最近三次合成的统计值。无正文、音频、音色名称或设备标识。不会自动上传。'
-      : 'System and engine status plus up to three recent synthesis summaries. No input text, audio, voice names or device IDs. No uploads.';
+      ? '仅含状态和统计，无正文、音频、音色名或设备标识。不会自动上传。'
+      : 'Stats only. No text, audio, voice names or device IDs. No uploads.';
   String get diagnosticsClipboard => isZh
       ? '复制会写入系统剪贴板。打开 GitHub 不会自动填写报告。'
       : 'Copy uses your clipboard. GitHub opens a blank issue. You choose what to paste.';
+  String get runSelfCheck => isZh ? '运行 5 秒标准自检' : 'Run 5s Self-Check';
+  String get selfCheckRunning => isZh ? '正在自检…' : 'Running…';
+  String selfCheckSummary(SelfCheckVerdict verdict) => switch (verdict) {
+    SelfCheckVerdict.healthy => isZh ? '标准自检通过' : 'Self-check passed',
+    SelfCheckVerdict.subgraphAnomaly =>
+      isZh ? '模型计算异常' : 'Model computation anomaly',
+    SelfCheckVerdict.anchorFailed || SelfCheckVerdict.anchorContaminated =>
+      isZh ? '音色锚点异常' : 'Voice anchor issue',
+    SelfCheckVerdict.streamBoundaryArtifact =>
+      isZh ? '检测到音频接缝突变' : 'Audio jump at a block boundary',
+    SelfCheckVerdict.pcmAnomaly => isZh ? '输出音频异常' : 'Audio output anomaly',
+    SelfCheckVerdict.slowOrFallback =>
+      isZh ? '合成较慢或使用了回退路径' : 'Slow synthesis or fallback',
+    SelfCheckVerdict.engineNotReady => isZh ? '引擎尚未就绪' : 'Engine unavailable',
+    SelfCheckVerdict.synthesisFailed || SelfCheckVerdict.incomplete =>
+      selfCheckFailed,
+  };
+  String get selfCheckHint => isZh
+      ? '固定公开文本和内置音色。可单独导出自检音频。'
+      : 'Fixed public text and built-in voice. Only the test clip can be saved.';
+  String get selfCheckFailed => isZh ? '自检未完成，请稍后重试' : 'Check incomplete. Try again later.';
+  String get exportSelfCheck => isZh ? '导出自检 WAV' : 'Save test WAV';
+  String get selfCheckSaved => isZh ? '已保存自检 WAV' : 'Test WAV saved';
+  String get selfCheckSaveFailed => isZh ? '无法保存自检 WAV' : 'Could not save test WAV';
   String get copyReport => isZh ? '复制报告' : 'Copy report';
   String get openIssue => isZh ? '打开 GitHub 议题页' : 'Open GitHub Issues';
   String get reportCopied => isZh ? '报告已复制' : 'Report copied';

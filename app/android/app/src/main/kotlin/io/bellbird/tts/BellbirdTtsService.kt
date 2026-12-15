@@ -279,6 +279,7 @@ class BellbirdTtsService : TextToSpeechService() {
                 }
             }
             if (streamHandle != 0L) {
+                measurement.capture(streamHandle)
                 EngineBridge.nativeStreamFree(streamHandle)
             }
             if (cancelToken != 0L) {

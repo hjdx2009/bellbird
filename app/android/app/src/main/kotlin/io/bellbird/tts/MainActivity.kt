@@ -21,6 +21,8 @@ class MainActivity : FlutterActivity() {
         private const val RECORDING_EVENT_CHANNEL = "io.bellbird.tts/voice_recording_events"
         private const val REQUEST_CODE_RECORD_AUDIO = 4101
         private const val REQUEST_CODE_PICK_AUDIO = 4102
+        private const val REQ_SAVE_SELF_CHECK = 4103
+        private val selfCheckGate = SelfCheckGate()
         private const val REQ_IMPORT_PROSODY_MODEL = 4201
     }
 
@@ -30,6 +32,10 @@ class MainActivity : FlutterActivity() {
         val setAsDefault: Boolean,
         val result: MethodChannel.Result,
     )
+
+    private var selfCheckId = 0L
+    private var selfCheckClip: PublicSelfCheck? = null
+    private var pendingExport: MethodChannel.Result? = null
 
     private var eventSink: EventChannel.EventSink? = null
     private var recordingEventSink: EventChannel.EventSink? = null
@@ -84,10 +90,18 @@ class MainActivity : FlutterActivity() {
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, METHOD_CHANNEL)
             .setMethodCallHandler { call, result ->
                 when (call.method) {
-                    "getDiagnosticReport" -> {
+                    "runSelfCheck" -> {
+                        if (call.arguments != null) result.success(null) else runSelfCheck(result)
+                    }
+                    "exportSelfCheck" -> exportSelfCheck(call.arguments, result)
+                    "discardSelfCheck" -> {
+                        if (call.arguments == selfCheckId.toString()) selfCheckClip = null
+                        result.success(null)
+                    }
+                    "getDiagnosticSnapshot" -> {
                         Thread({
-                            val report = runCatching { buildDiagnosticSnapshot(applicationContext) }.getOrNull()
-                            runOnUiThread { result.success(report) }
+                            val snapshot = runCatching { buildDiagnosticSnapshot(applicationContext) }.getOrNull()
+                            runOnUiThread { result.success(snapshot?.toMap()) }
                         }, "BellbirdDiagnostics").start()
                     }
                     "getEngineStatus" -> {
@@ -624,8 +638,68 @@ class MainActivity : FlutterActivity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
     }
 
-    @Suppress("DEPRECATION")
+    private fun runSelfCheck(result: MethodChannel.Result) {
+        val id = selfCheckGate.begin() ?: return result.success(null)
+        selfCheckId = id
+        selfCheckClip = null
+        Diagnostics.selfCheck = null
+        Thread({
+            val clip = runCatching { PublicSelfCheck.run(applicationContext) }.getOrNull()
+            // Capture the completed run before releasing the gate. A later run
+            // must never supply the verdict for this clip.
+            val snapshot = runCatching { buildDiagnosticSnapshot(applicationContext) }.getOrNull()
+            runOnUiThread {
+                val alive = !activityDestroyed.get()
+                val exportable = alive && snapshot != null && clip != null
+                selfCheckGate.complete(exportable)
+                if (alive) {
+                    selfCheckClip = if (exportable) clip else null
+                    result.success(snapshot?.toMap(if (exportable) id else null))
+                }
+            }
+        }, "BellbirdSelfCheck").start()
+    }
+
+    private fun exportSelfCheck(id: Any?, result: MethodChannel.Result) {
+        if (id != selfCheckId.toString() || selfCheckClip == null || !selfCheckGate.beginExport(selfCheckId)) {
+            return result.success(false)
+        }
+        pendingExport = result
+        try {
+            startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "audio/wav"
+                putExtra(Intent.EXTRA_TITLE, "Bellbird-Self-Check.wav")
+            }, REQ_SAVE_SELF_CHECK)
+        } catch (_: Exception) {
+            pendingExport = null
+            selfCheckGate.endExport()
+            result.success(false)
+        }
+    }
+
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == REQ_SAVE_SELF_CHECK) {
+            val result = pendingExport ?: return
+            pendingExport = null
+            val uri = data?.data
+            val clip = selfCheckClip
+            if (resultCode != Activity.RESULT_OK || uri == null || uri.scheme != "content" || clip == null) {
+                selfCheckGate.endExport()
+                result.success(if (resultCode == Activity.RESULT_CANCELED) null else false)
+                return
+            }
+            Thread({
+                val saved = runCatching {
+                    checkNotNull(contentResolver.openOutputStream(uri, "wt")).use(clip::writeTo)
+                }.isSuccess
+                runOnUiThread {
+                    selfCheckGate.endExport()
+                    if (!activityDestroyed.get()) result.success(saved)
+                }
+            }, "BellbirdSaveSelfCheck").start()
+            return
+        }
         if (roleMedia.onResult(requestCode, resultCode, data)) return
         if (requestCode == REQUEST_CODE_PICK_AUDIO) {
             val pending = pendingAudioPick
@@ -686,6 +760,12 @@ class MainActivity : FlutterActivity() {
 
     override fun onDestroy() {
         activityDestroyed.set(true)
+        selfCheckClip = null
+        pendingExport?.let {
+            pendingExport = null
+            selfCheckGate.endExport()
+            it.success(null)
+        }
         synchronized(enrollCancelLock) {
             for (tok in activeEnrollTokens) {
                 EngineBridge.nativeCancel(tok)

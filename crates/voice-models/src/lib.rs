@@ -6,6 +6,7 @@
 
 pub mod code2wav;
 mod diagnostics;
+pub mod observation;
 pub mod mock;
 pub(crate) mod nn;
 pub mod qtts_format;
@@ -29,6 +30,10 @@ use voice_contract::{
 
 /// Pull-mode PCM stream returned by any Voice pipeline.
 pub trait PcmStream: Send {
+    fn observation(&self) -> Option<&observation::Observation> {
+        None
+    }
+
     /// Configure a queued stream before its first read. On-demand sources have no queue.
     fn configure_buffering(&mut self, _: runtime::buffering::Buffering) -> Result<(), TtsError> {
         Ok(())
@@ -59,6 +64,11 @@ pub trait BatchPcmStream: Send {
 
 /// Model-agnostic Voice synthesis pipeline trait.
 pub trait VoicePipeline: Send + Sync {
+    /// Opt-in only. No request or voice argument can reach the public sample.
+    fn public_self_check(&self, _thermal: ThermalLevel) -> Result<Box<dyn PcmStream>, TtsError> {
+        Err(TtsError::InvalidModel("self-check unsupported".into()))
+    }
+
     fn pipeline_name(&self) -> &'static str;
     fn list_voices(&self) -> Vec<VoiceInfo>;
 

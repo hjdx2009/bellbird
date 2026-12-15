@@ -1140,9 +1140,66 @@ pub unsafe extern "C" fn bellbird_prosody_validate_file_json(
     }
 }
 
+/// The only input source for the public WAV. No user text, style, voice or settings.
+#[no_mangle]
+pub extern "C" fn bellbird_open_self_check() -> *mut StreamHandle {
+    let Ok(engine) = crate::current_engine() else {
+        return ptr::null_mut();
+    };
+    let thermal = crate::ThermalLevel::from(engine.thermal.load(std::sync::atomic::Ordering::Acquire));
+    let Ok(inner) = engine.pipeline.public_self_check(thermal) else {
+        return ptr::null_mut();
+    };
+    Box::into_raw(Box::new(StreamHandle {
+        inner,
+        alignment: Default::default(),
+    }))
+}
+
+/// # Safety
+/// A null handle requests inventory. Otherwise the handle must be live and
+/// exclusively borrowed. Output must be writable for capacity doubles.
+#[no_mangle]
+pub unsafe extern "C" fn bellbird_observation(
+    handle: *const StreamHandle, output: *mut f64, capacity: usize,
+) -> usize {
+    if output.is_null() || capacity > 1024 { return 0; }
+    let out = std::slice::from_raw_parts_mut(output, capacity);
+    match handle.as_ref() {
+        Some(h) => h.inner.observation().map_or(0, |o| o.encode(out)),
+        None => voice_models::observation::Observation::engine(out),
+    }
+}
+
+/// # Safety
+/// The caller owns the live, writable, process-private file descriptor throughout this call.
+#[cfg(unix)]
+#[no_mangle]
+pub unsafe extern "C" fn bellbird_install_breadcrumb(fd: i32) -> i64 {
+    use std::os::fd::BorrowedFd;
+    if fd < 0 { return -1; }
+    BorrowedFd::borrow_raw(fd).try_clone_to_owned().ok()
+        .and_then(|owned| voice_models::observation::install(&owned.into()))
+        .map_or(-1, |v| v as i64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observation_bounds_and_inventory() {
+        let mut out = [0.; 1024];
+        unsafe {
+            assert_eq!(bellbird_observation(ptr::null(), ptr::null_mut(), 0), 0);
+            assert_eq!(bellbird_observation(ptr::null(), out.as_mut_ptr(), 2), 0);
+            let len = bellbird_observation(ptr::null(), out.as_mut_ptr(), out.len());
+            assert_eq!(out[0], 2.);
+            assert_eq!(len, (out[1] + out[2] * out[3]) as usize);
+            #[cfg(unix)]
+            assert_eq!(bellbird_install_breadcrumb(-1), -1);
+        }
+    }
 
     #[test]
     fn audiobook_adapter_checks_handle_and_propagates_stream_rejection() {

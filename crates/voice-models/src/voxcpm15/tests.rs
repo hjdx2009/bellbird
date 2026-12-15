@@ -10,6 +10,7 @@ fn concurrent_prompt_publication_is_voice_local_and_first_writer_wins() {
     .unwrap();
     let cache = VoxCpmSharedCache::with_tokenizer(tok);
     let candidate = |id: &str| VoxCpmVoicePrompt {
+        origin: Default::default(),
         prompt_text: id.into(),
         prompt_patches: vec![vec![1.0]],
         cached_feat_embeds: None,
@@ -500,6 +501,7 @@ fn mini_cpm_decode_step_batch_matches_single_lane() {
             .collect();
 
         let backbone = MiniCpmBackbone {
+            observed: None,
             layers,
             final_norm: (0..h).map(|i| 1.0 + (i as f32) * 0.002).collect(),
             hidden_size: h,
@@ -661,6 +663,7 @@ fn voxcpm_loc_enc_batch_matches_single_lane() {
             bias: vec![0.02; h],
         },
         encoder: MiniCpmBackbone {
+            observed: None,
             layers: vec![MiniCpmBlock {
                 input_norm: vec![1.0; h],
                 post_attn_norm: vec![1.0; h],
@@ -835,6 +838,7 @@ fn normal_synthesis_preserves_builtin_anchor_and_voice_design_preview_avoids_dou
     }];
     let custom_id = "custom_0123456789abcdef";
     let custom_voices = std::sync::RwLock::new(vec![crate::voice_store::StoredVoiceMeta {
+        origin: Default::default(),
         voice_id: custom_id.into(),
         display_name: "设计角色".into(),
         language_tag: "zh-CN".into(),
@@ -843,6 +847,7 @@ fn normal_synthesis_preserves_builtin_anchor_and_voice_design_preview_avoids_dou
     }]);
 
     let make_prompt = |val: f32| VoxCpmVoicePrompt {
+        origin: Default::default(),
         prompt_text: String::new(),
         prompt_patches: vec![vec![val; 8]; 12],
         cached_feat_embeds: None,

@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'package:qwen_voice/models/diagnostic_snapshot.dart';
 import 'package:qwen_voice/models/model_guide_info.dart';
 import 'package:qwen_voice/models/reading_setup.dart';
 import 'package:qwen_voice/models/voice_models.dart';
@@ -647,7 +648,8 @@ void main() {
     final narrowBridge = FakeVoicePlatformBridge(
       systemDefaultTts: true,
       engineStatus: const EngineStatus(ready: true, htpActive: true),
-    )..report = File('android/app/src/test/resources/diagnostics-v1.md')
+    )..verdict = SelfCheckVerdict.healthy
+      ..report = File('android/app/src/test/resources/diagnostics-v2.md')
         .readAsStringSync()
         .trimRight();
     await tester.pumpWidget(
@@ -691,6 +693,15 @@ void main() {
     expect(find.text(narrowBridge.report!), findsOneWidget);
     expect(tester.takeException(), isNull);
     await _saveRepaintBoundary(tester, boundary, 'en/07_diagnostics_320dp.png');
+    expect(find.text('Self-check passed'), findsOneWidget);
+    await tester.tap(find.text('Run 5s Self-Check'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    await _saveRepaintBoundary(
+      tester,
+      boundary,
+      'en/07_diagnostics_320dp_checked.png',
+    );
     await tester.dragFrom(const Offset(160, 450), const Offset(0, -1500));
     await tester.pumpAndSettle();
     await _saveRepaintBoundary(tester, boundary, 'en/07_diagnostics_320dp_end.png');
@@ -711,6 +722,15 @@ void main() {
     expect(find.text(narrowBridge.report!), findsOneWidget);
     expect(tester.takeException(), isNull);
     await _saveRepaintBoundary(tester, boundary, '07_diagnostics_320dp_zh.png');
+    expect(find.text('标准自检通过'), findsOneWidget);
+    await tester.tap(find.text('运行 5 秒标准自检'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    await _saveRepaintBoundary(
+      tester,
+      boundary,
+      '07_diagnostics_320dp_zh_checked.png',
+    );
     await tester.dragFrom(const Offset(160, 450), const Offset(0, -1500));
     await tester.pumpAndSettle();
     await _saveRepaintBoundary(tester, boundary, '07_diagnostics_320dp_zh_end.png');

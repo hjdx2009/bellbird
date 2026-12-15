@@ -17,7 +17,7 @@ private fun previousExit(context: Context): Exit {
         null, ApplicationExitInfo.REASON_UNKNOWN -> Exit.UNKNOWN
         ApplicationExitInfo.REASON_LOW_MEMORY -> Exit.LOW_MEMORY
         ApplicationExitInfo.REASON_CRASH -> Exit.CRASH
-        ApplicationExitInfo.REASON_CRASH_NATIVE -> Exit.NATIVE_CRASH
+        ApplicationExitInfo.REASON_CRASH_NATIVE -> Exit.CRASH_NATIVE
         ApplicationExitInfo.REASON_ANR -> Exit.ANR
         ApplicationExitInfo.REASON_USER_REQUESTED, ApplicationExitInfo.REASON_USER_STOPPED -> Exit.USER
         else -> Exit.OTHER
@@ -25,7 +25,8 @@ private fun previousExit(context: Context): Exit {
 }
 
 // No model initialization, package discovery, log reading or DSP activation on export.
-internal fun buildDiagnosticSnapshot(context: Context): String {
+internal fun buildDiagnosticSnapshot(context: Context): DiagnosticSnapshot {
+    runCatching { EngineBridge.installBreadcrumb(context) }
     val engine = Diagnostics.engine
     val streams = Diagnostics.streams.snapshot()
     val ready = engine.init == InitState.READY
@@ -45,5 +46,6 @@ internal fun buildDiagnosticSnapshot(context: Context): String {
             hasPersistedVoiceAnchor(EngineBridge.voicesDirectory(context), "voxcpm_default")
         }.getOrNull(),
     )
-    return diagnosticMarkdown(env, engine, streams)
+    val inventory = runCatching { decodeObservation(EngineBridge.nativeObservation(0)) }.getOrNull()
+    return diagnosticSnapshot(env, engine, streams, Diagnostics.previous, inventory, Diagnostics.selfCheck)
 }

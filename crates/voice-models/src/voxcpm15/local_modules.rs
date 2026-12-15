@@ -437,10 +437,11 @@ where
 
         if !(use_cfg_zero_star && step <= zero_init_steps) {
             step_guard(&mut || {
-                eval_velocity(t, dt, out_patches, vel_active)?;
+                let probe = crate::observation::Probe::start(crate::observation::Op::Dit);
+                eval_velocity(t, dt, out_patches, vel_active).inspect_err(|err| probe.record_error(err))?;
                 // Verify output integrity BEFORE checking post-call cancellation so a faulty
                 // plugin returning NaN/unwritten sentinel during concurrent cancel still poisons!
-                if !vel_active.iter().all(|v| v.is_finite()) {
+                if !probe.finish(vel_active) {
                     return Err(TtsError::Internal(
                         "CFM velocity predictor produced non-finite output".into(),
                     ));
@@ -462,6 +463,7 @@ where
                         1.0f32
                     };
                     if !st_star.is_finite() {
+                        crate::observation::record(|s| s.latent_bad += 1);
                         return Err(TtsError::Internal(
                             "CFM CFG-Zero* produced non-finite scale".into(),
                         ));
@@ -474,6 +476,8 @@ where
                     }
                 }
                 if !out_patches.iter().all(|v| v.is_finite()) {
+                    let bad = out_patches.iter().filter(|v| !v.is_finite()).count();
+                    crate::observation::record(|s| s.latent_bad += bad as u64);
                     return Err(TtsError::Internal(
                         "CFM Euler update produced non-finite patch state".into(),
                     ));

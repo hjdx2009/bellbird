@@ -1,5 +1,6 @@
 //! Concrete `voice_accel_v3` C-ABI plugin adapters and accelerator bundle resolver.
 
+use crate::observation::{enter, Catalog, Op, Phase, Probe};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -467,6 +468,7 @@ impl PatchEncoder for PluginPatchEncoder {
         self.health
             .execute_guarded("LocEnc", &self.info.backend_name, cancel, || {
                 out_lm_embed.fill(f32::NAN);
+                let probe = Probe::start(Op::Enc);
                 {
                     let mut outputs = [TensorOut::new(
                         name_out,
@@ -476,9 +478,10 @@ impl PatchEncoder for PluginPatchEncoder {
                     )];
                     self.handle
                         .run(&params, &inputs, &mut outputs)
+                        .inspect_err(|_| probe.failed())
                         .map_err(|e| e.to_string())?;
                 }
-                Ok(out_lm_embed.iter().all(|v| v.is_finite()))
+                Ok(probe.finish(out_lm_embed))
             })
     }
 }
@@ -706,6 +709,7 @@ impl LmBackboneSession for PluginLmSession<'_> {
             .execute_guarded("BaseLM", &self.parent.info.backend_name, cancel, || {
                 let mut h_mid = [f32::NAN; PluginLmBackbone::HIDDEN_DIM];
                 x_out.fill(f32::NAN);
+                let probe = Probe::start(Op::P0);
                 {
                     let in0 = [
                         TensorIn::new(c"x_in", x_in, 3, [1, 1, h_dim, 0]),
@@ -716,11 +720,13 @@ impl LmBackboneSession for PluginLmSession<'_> {
                     self.parent
                         .base_p0
                         .run(&params, &in0, &mut out0)
+                        .inspect_err(|_| probe.failed())
                         .map_err(|e| e.to_string())?;
                 }
-                if !h_mid.iter().all(|v| v.is_finite()) {
+                if !probe.finish(&h_mid) {
                     return Ok(false);
                 }
+                let probe = Probe::start(Op::P1);
                 {
                     let in1 = [
                         TensorIn::new(c"x_in", &h_mid, 3, [1, 1, h_dim, 0]),
@@ -731,9 +737,10 @@ impl LmBackboneSession for PluginLmSession<'_> {
                     self.parent
                         .base_p1
                         .run(&params, &in1, &mut out1)
+                        .inspect_err(|_| probe.failed())
                         .map_err(|e| e.to_string())?;
                 }
-                Ok(x_out.iter().all(|v| v.is_finite()))
+                Ok(probe.finish(x_out))
             });
         if res.is_err() {
             self.clear_cached_prefix();
@@ -774,15 +781,17 @@ impl LmBackboneSession for PluginLmSession<'_> {
             .health
             .execute_guarded("ResLM", &self.parent.info.backend_name, cancel, || {
                 x_out.fill(f32::NAN);
+                let probe = Probe::start(Op::Res);
                 {
                     let ins = [TensorIn::new(c"x_in", x_in, 3, [1, 1, h_dim, 0])];
                     let mut outs = [TensorOut::new(c"x_out", x_out, 3, [1, 1, h_dim, 0])];
                     self.parent
                         .res_lm
                         .run(&params, &ins, &mut outs)
+                        .inspect_err(|_| probe.failed())
                         .map_err(|e| e.to_string())?;
                 }
-                Ok(x_out.iter().all(|v| v.is_finite()))
+                Ok(probe.finish(x_out))
             });
         if res.is_err() {
             self.clear_cached_prefix();
@@ -861,6 +870,7 @@ impl LmBackboneSession for PluginLmSession<'_> {
                 || {
                     mid_slice.fill(f32::NAN);
                     out_slice.fill(f32::NAN);
+                    let probe = Probe::start(Op::P0);
                     {
                         let in0 = [
                             TensorIn::new(c"x_in", x_slice, 3, [1, c_u32, h_dim, 0]),
@@ -872,11 +882,13 @@ impl LmBackboneSession for PluginLmSession<'_> {
                         self.parent
                             .base_p0
                             .run(&params, &in0, &mut out0)
+                            .inspect_err(|_| probe.failed())
                             .map_err(|e| e.to_string())?;
                     }
-                    if !mid_slice.iter().all(|v| v.is_finite()) {
+                    if !probe.finish(mid_slice) {
                         return Ok(false);
                     }
+                    let probe = Probe::start(Op::P1);
                     {
                         let in1 = [
                             TensorIn::new(c"x_in", mid_slice, 3, [1, c_u32, h_dim, 0]),
@@ -888,9 +900,10 @@ impl LmBackboneSession for PluginLmSession<'_> {
                         self.parent
                             .base_p1
                             .run(&params, &in1, &mut out1)
+                            .inspect_err(|_| probe.failed())
                             .map_err(|e| e.to_string())?;
                     }
-                    Ok(out_slice.iter().all(|v| v.is_finite()))
+                    Ok(probe.finish(out_slice))
                 },
             );
             if let Err(err) = step_res {
@@ -958,6 +971,7 @@ impl LmBackboneSession for PluginLmSession<'_> {
                 cancel,
                 || {
                     out_slice.fill(f32::NAN);
+                    let probe = Probe::start(Op::Res);
                     {
                         let ins = [TensorIn::new(c"x_in", x_slice, 3, [1, c_u32, h_dim, 0])];
                         let mut outs =
@@ -965,9 +979,10 @@ impl LmBackboneSession for PluginLmSession<'_> {
                         self.parent
                             .res_lm
                             .run(&params, &ins, &mut outs)
+                            .inspect_err(|_| probe.failed())
                             .map_err(|e| e.to_string())?;
                     }
-                    Ok(out_slice.iter().all(|v| v.is_finite()))
+                    Ok(probe.finish(out_slice))
                 },
             );
             if let Err(err) = step_res {
@@ -1162,6 +1177,10 @@ const ACCEL_BUNDLE_MANIFEST_FILENAME: &str = "accel_bundle_manifest.json";
 /// Returns `None` if the file is absent, a symlink, oversized, malformed, or declares no valid subgraphs
 /// (callers gracefully fall back to probing `backend_cache_dir` for graph files).
 pub fn read_bundle_manifest_subgraphs(backend_cache_dir: &Path) -> Option<Vec<String>> {
+    read_catalog(backend_cache_dir, &mut Catalog::default())
+}
+
+fn read_catalog(backend_cache_dir: &Path, catalog: &mut Catalog) -> Option<Vec<String>> {
     use std::io::Read;
 
     let path = backend_cache_dir.join(ACCEL_BUNDLE_MANIFEST_FILENAME);
@@ -1177,6 +1196,7 @@ pub fn read_bundle_manifest_subgraphs(backend_cache_dir: &Path) -> Option<Vec<St
         return None;
     }
     let parsed: serde_json::Value = serde_json::from_slice(&buf).ok()?;
+    catalog.manifest(&parsed);
     let root = parsed.as_object()?;
     let subgraphs = root.get("subgraphs")?;
     match subgraphs {
@@ -1237,6 +1257,9 @@ pub fn resolve_voxcpm_accel_bundle(
     use voice_hal::plugin_abi::{discover_plugin_candidates, DEFAULT_PLUGIN_BACKENDS};
     use voice_hal::soc_registry::AccelAuthPolicy;
 
+    let _init = enter(Phase::InitPlugin);
+    let mut catalog = Catalog::default();
+    catalog.publish();
     if config.policy == AccelPolicy::CpuOnly {
         return VoxCpmHtpBundle::cpu_only();
     }
@@ -1361,7 +1384,8 @@ pub fn resolve_voxcpm_accel_bundle(
         // Single authoritative manifest inspection scoped strictly to `backend_cache_dir`.
         // If a valid manifest is present and omits required `locdit.b1`, skip this candidate
         // cleanly BEFORE calling `voice_accel_open_v3`.
-        let manifest_subgraphs = read_bundle_manifest_subgraphs(&backend_cache_dir);
+        let manifest_subgraphs = read_catalog(&backend_cache_dir, &mut catalog);
+        catalog.publish();
         if let Some(ref declared) = manifest_subgraphs {
             if !declared.iter().any(|s| s == &locdit_b1_id) {
                 crate::diagnostics::log(|| {
@@ -1374,14 +1398,17 @@ pub fn resolve_voxcpm_accel_bundle(
             }
         }
 
-        match AccelSubgraphHandle::open_with_perf(
+        let _phase = enter(Phase::OpenDit);
+        let result = AccelSubgraphHandle::open_with_perf(
             Arc::clone(&lib),
             dir,
             &backend_cache_dir,
             model_fp,
             &locdit_b1_id,
             init_perf,
-        ) {
+        );
+        catalog.opened(Op::Dit, result.is_ok(), lib.info().backend_id == "qnn");
+        match result {
             Ok(handle) => {
                 committed = Some(CommittedPlugin {
                     lib,
@@ -1410,19 +1437,26 @@ pub fn resolve_voxcpm_accel_bundle(
         manifest_subgraphs,
     }) = committed
     else {
-        return VoxCpmHtpBundle::cpu_only();
+        return VoxCpmHtpBundle { catalog, ..Default::default() };
     };
 
     let health = Arc::new(AccelBackendHealth::new());
+    let catalog = std::cell::RefCell::new(catalog);
     let open = |subgraph_id: &str| {
-        AccelSubgraphHandle::open_with_perf(
+        let op = Op::find(subgraph_id);
+        let _phase = op.map(|op| enter(op.phase()));
+        let result = AccelSubgraphHandle::open_with_perf(
             Arc::clone(&lib),
             dir,
             &backend_cache_dir,
             model_fp,
             subgraph_id,
             init_perf,
-        )
+        );
+        if let Some(op) = op {
+            catalog.borrow_mut().opened(op, result.is_ok(), lib.info().backend_id == "qnn");
+        }
+        result
     };
     let open_optional = |enabled: bool, subgraph_id: &str, fallback_note: &str| {
         if !enabled {
@@ -1618,6 +1652,7 @@ pub fn resolve_voxcpm_accel_bundle(
     };
 
     VoxCpmHtpBundle {
+        catalog: catalog.into_inner(),
         profile: ep,
         loc_dit_b1: Some(loc_dit_b1),
         loc_dit_b4,

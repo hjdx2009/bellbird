@@ -72,6 +72,22 @@ class DiagnosticsTest {
         assertEquals(1L, quiet.hardJumpCount)
     }
 
+    @Test fun aidlAttemptsFinishOnceEvenWithoutAStreamHandle() {
+        val history = RecentStreams()
+        for (token in listOf(0L, 1L, 2L)) {
+            val guard = SafeCancelToken(cancelFn = {}, freeFn = {})
+            if (token == 2L) guard.cancel()
+            val measurement = history.begin(Route.AIDL_SINGLE)
+            guard.useStream(
+                token, open = { 0L }, free = { error("no stream to free") },
+                onFinish = { measurement.finish(guard.isCancelled()) },
+            ) { Unit }
+        }
+        val entries = history.snapshot()
+        assertEquals(listOf(Outcome.CANCELLED, Outcome.OPEN_FAILED, Outcome.OPEN_FAILED), entries.map { it.outcome })
+        assertEquals(listOf(false, false, true), entries.map { it.first })
+    }
+
     @Test fun historyHasFixedCapacityDetachedSnapshotsAndNoSystemTrackCounter() {
         val history = RecentStreams()
         assertTrue(history.snapshot().isEmpty())
@@ -123,14 +139,15 @@ class DiagnosticsTest {
             "qnn:v75\n```\n[leak](https://invalid.example)", "ASCIIOnlySecret",
             "user@example.org", "00:11:22:33:44:55", "10.20.30.40", "abc\u0000xyz",
         )
-        val baseline = diagnosticMarkdown(env.copy(target = Target.UNKNOWN), EngineFacts(), emptyList())
+        val baseline = diagnosticSnapshot(env.copy(target = Target.UNKNOWN), EngineFacts(), emptyList())
+        assertNull(baseline.verdict)
         for (attack in attacks) {
             // Feed hostile values through both raw hardware fallback and tag projection.
             val guide = resolveDeviceModelGuideInfo(attack, attack, attack)
             for (raw in listOf(guide.displaySocCode, guide.targetTag, attack)) {
-                val report = diagnosticMarkdown(env.copy(target = Target.fromTag(raw)), EngineFacts(), emptyList())
-                assertEquals(baseline, report)
-                assertFalse(report.contains(attack))
+                val snapshot = diagnosticSnapshot(env.copy(target = Target.fromTag(raw)), EngineFacts(), emptyList())
+                assertEquals(baseline, snapshot)
+                assertFalse(snapshot.report.contains(attack))
             }
         }
         assertEquals(Target.V75, Target.fromTag("qnn:v75"))
@@ -138,11 +155,13 @@ class DiagnosticsTest {
     }
 
     @Test fun snapshotTypesCannotHoldFreeTextBuffersOrExceptions() {
-        val facts = listOf(EngineFacts::class.java, EnvironmentFacts::class.java, StreamFacts::class.java, PcmHealth::class.java)
+        val facts = listOf(EngineFacts::class.java, EnvironmentFacts::class.java, StreamFacts::class.java, PcmHealth::class.java, Observation::class.java, Operator::class.java, Quarter::class.java, Breadcrumb::class.java)
         val scalars = setOf(Int::class.javaObjectType, Long::class.javaObjectType, Boolean::class.javaObjectType, Double::class.javaObjectType)
         for (type in facts) for (field in type.declaredFields) {
             val t = field.type
-            assertTrue(field.name, t.isPrimitive || t.isEnum || t in scalars || t == PcmHealth::class.java)
+            val closedList = t == List::class.java && (field.genericType as java.lang.reflect.ParameterizedType)
+                .actualTypeArguments.single() in listOf(Quarter::class.java, Operator::class.java)
+            assertTrue(field.name, t.isPrimitive || t.isEnum || t in scalars || t in facts || closedList)
         }
     }
 
@@ -168,18 +187,131 @@ class DiagnosticsTest {
         )
         val stream = StreamFacts(
             Route.PREVIEW, true, Outcome.DONE, 420, 0,
-            PcmHealth(16384, 0, 0, -9.031, -42.144, 2879.0 / 2880),
+            PcmHealth(16384, 0, 0, -9.031, -42.144, 2879.0 / 2880, listOf(
+                Quarter(6000, -9.031, 0.017, 0), Quarter(6000, -9.031, 0.017, 0),
+                Quarter(6000, -9.031, 0.017, 0), Quarter(6000, -11.9, 0.018, 0),
+            )), audioMs = 1120.0,
         )
-        val report = diagnosticMarkdown(env, facts, listOf(stream))
-        val golden = javaClass.getResourceAsStream("/diagnostics-v1.md")!!.bufferedReader().use { it.readText() }
+        val standard = standardStream().let { it.copy(observation = it.observation!!.copy(
+            setupMs = 3.0, firstPatchMs = 231.5, firstEmitMs = 254.0, anchorFailed = false,
+        )) }
+        val snapshot = diagnosticSnapshot(env, facts, listOf(stream), Breadcrumb(Phase.IDLE, 320), standard.observation, standard)
+        val report = snapshot.report
+        assertEquals(Verdict.HEALTHY, snapshot.verdict)
+        assertEquals(mapOf("report" to report, "verdict" to "HEALTHY"), snapshot.toMap())
+        val golden = javaClass.getResourceAsStream("/diagnostics-v2.md")!!.bufferedReader().use { it.readText() }
         assertEquals(golden.trimEnd(), report)
-        assertTrue(report.startsWith("## Bellbird diagnostics v1\n```text\n"))
+        assertTrue(report.startsWith("## Bellbird diagnostics v2\n```text\n"))
         assertTrue(report.contains("underruns=0\npeak_abs=16384"))
-        assertTrue(report.endsWith("body_rms_dbfs=-9.0\ntail_rms_dbfs=-42.1\ntail_hf_ratio=1.000\n```"))
-        val missing = diagnosticMarkdown(env.copy(htpActive = null), EngineFacts(), listOf(
+        assertTrue(report.contains("body_rms_dbfs=-9.0\ntail_rms_dbfs=-42.1\ntail_hf_ratio=1.000"))
+        val missing = diagnosticSnapshot(env.copy(htpActive = null), EngineFacts(), listOf(
             stream.copy(route = Route.SYSTEM, health = null, underruns = null, outcome = Outcome.REJECTED),
-        ))
+        )).report
         assertTrue(missing.contains("htp_active=unknown"))
         assertTrue(missing.contains("underruns=unknown\npeak_abs=unknown"))
+    }
+    private fun wire(extra: Boolean = false): DoubleArray {
+        val rows = if (extra) 6 else 5
+        val width = if (extra) 11 else 10
+        val a = DoubleArray(26 + rows * width)
+        doubleArrayOf(2.0, 26.0, width.toDouble(), rows.toDouble(),
+            1.0, 210.0, 180.0, 540.0, 340.0, 40.0, 1.0, 0.0, 2.8, 1.2, 0.0,
+            1.0, 32.0, -21.2, 0.0, 1.0, 0.0, 100.0, 0.0, 0.0, 1024.0, 122.0,
+        ).copyInto(a)
+        repeat(rows) { i ->
+            doubleArrayOf((i + 1).toDouble(), 1.0, 2.0, if (i == 4) 42.0 else 48.0,
+                if (i == 3) 400.0 else 41.0, 1.2 + i, 0.3 + i / 10.0, 0.0, 0.9, 0.0,
+            ).copyInto(a, 26 + width * i)
+        }
+        return a
+    }
+
+    private fun standardStream(): StreamFacts {
+        val q = listOf(-18.0, -20.0, -24.0, -48.0).map { Quarter(6000, it, 0.08, 0) }
+        return StreamFacts(Route.SELF_CHECK, true, Outcome.DONE, 310, null,
+            PcmHealth(20152, 0, 0, -19.0, -48.0, 0.08, q), decodeObservation(wire()), 3200.0)
+    }
+
+    @Test fun wireHandlesExtensionsAndRejectsHostileNumbers() {
+        val next = decodeObservation(wire(true))!!
+        assertEquals("op_6", next.ops.last().label)
+        assertEquals(decodeObservation(wire())!!.ops, next.ops.take(5))
+        assertNull(decodeObservation(wire().dropLast(1).toDoubleArray()))
+        for ((i, value) in listOf(0 to 3.0, 1 to 2.0, 2 to -1.0, 3 to 1e100,
+            26 to 1.5, 36 to 1.0, 28 to 1000.0, 27 to Double.NaN, 4 to Double.POSITIVE_INFINITY)) {
+            assertNull(decodeObservation(wire().also { it[i] = value }))
+        }
+        assertEquals(Backend.UNKNOWN, decodeObservation(wire().also { it[27] = 99.0 })!!.ops.first().backend)
+    }
+
+    @Test fun verdictIsDeterministicAndNeverPassesMissingEvidence() {
+        val s = standardStream()
+        val o = s.observation!!
+        assertEquals(Verdict.HEALTHY, verdict(s))
+        assertEquals(Verdict.INCOMPLETE, verdict(s.copy(observation = o.copy(ops = o.ops.drop(1)))))
+        assertEquals(Verdict.ENGINE_NOT_READY, verdict(s.copy(observation = null, outcome = Outcome.OPEN_FAILED)))
+        assertEquals(Verdict.SYNTHESIS_FAILED, verdict(s.copy(observation = null, outcome = Outcome.REJECTED)))
+        assertEquals(Verdict.SLOW_OR_FALLBACK, verdict(s.copy(firstPcmMs = 4151)))
+        assertEquals(Verdict.ANCHOR_CONTAMINATED, verdict(s.copy(observation = o.copy(anchorHealthy = false))))
+        assertEquals(Verdict.SUBGRAPH_ANOMALY, verdict(s.copy(outcome = Outcome.READ_FAILED,
+            observation = o.copy(ops = listOf(o.ops.first().copy(bad = 1))))))
+    }
+
+    @Test fun exactRollingQuartersAreIndependentOfReadSizeAndExposeEarlierBuzz() {
+        val signal = pcm(24000 + 120) {
+            when ((it - 120) / 6000) {
+                0 -> 4096
+                1 -> 2048
+                2 -> if (it % 2 == 0) 256 else -256
+                else -> 0
+            }
+        }
+        val q = measure(signal, 478).quarters
+        assertEquals(q, measure(signal).quarters)
+        assertEquals(4, q.size)
+        assertTrue(q.all { it!!.samples == 6000 })
+        assertEquals(-18.06, q[0]!!.db, 0.01)
+        assertEquals(-24.08, q[1]!!.db, 0.01)
+        assertTrue(q[2]!!.hf!! > 0.99)
+        assertNull(q[3]!!.hf)
+        val partial = measure(pcm(24007) { if (it == 24006) 32767 else 0 }).quarters
+        assertEquals(6007, partial[3]!!.samples)
+        assertEquals(1, partial[3]!!.jumps)
+        val short = measure(pcm(6024) { 1 }).quarters
+        assertEquals(listOf(null, null, 24, 6000), short.map { it?.samples })
+    }
+
+    @Test fun sparseIntraBlockSpikesReachBothTheStructuredVerdictAndSharedReport() {
+        for (spikes in listOf(0, 7)) {
+            val signal = pcm(76800) { i ->
+                if (i in 1..(2400 * spikes) && i % 2400 == 0) 26000
+                else (4000 * sin(PI * i / 24)).toInt()
+            }
+            val health = measure(signal)
+            assertEquals(2L * spikes, health.hardJumpCount)
+            assertEquals(0L, health.clipCount)
+            val check = standardStream().copy(health = health)
+            val snapshot = diagnosticSnapshot(env, EngineFacts(), emptyList(), check = check)
+            val expected = if (spikes == 0) Verdict.HEALTHY else Verdict.PCM_ANOMALY
+            assertEquals(expected, snapshot.verdict)
+            assertTrue(snapshot.report.contains("verdict=$expected"))
+            assertTrue(snapshot.report.contains("boundary_jumps=0 intra_jumps=${2 * spikes}"))
+        }
+    }
+
+    @Test fun seamCountsExcludeReadSplitsAndSumToHardJumps() {
+        val h = measure(pcm(6) { if (it in 2..3) -32768 else 32767 }, 2)
+        val s = standardStream()
+        val seam = s.copy(health = h, observation = s.observation!!.copy(boundary = 1))
+        assertEquals(2, h.quarters.last()!!.jumps)
+        assertTrue(buildString { appendObservation(seam) }.contains("boundary_jumps=1 intra_jumps=1"))
+        assertEquals(Verdict.STREAM_BOUNDARY_ARTIFACT, verdict(seam))
+    }
+
+    @Test fun stageCodesAreClosedAndCountersArePreserved() {
+        assertEquals(Breadcrumb(Phase.OPEN_ENC, 57), previousBreadcrumb(57L * 256 + 6))
+        assertEquals(Breadcrumb(Phase.IDLE, 0), previousBreadcrumb(0))
+        assertNull(previousBreadcrumb(255))
+        assertNull(previousBreadcrumb(-1))
     }
 }

@@ -5,6 +5,7 @@ import 'dart:ui' show PlatformDispatcher;
 import 'package:flutter/services.dart';
 
 import '../l10n/app_strings.dart';
+import '../models/diagnostic_snapshot.dart';
 import '../models/model_guide_info.dart';
 import '../models/prosody_models.dart';
 import '../models/voice_models.dart';
@@ -13,7 +14,10 @@ import '../models/reading_setup.dart';
 /// Platform bridge contract between single-page Flutter UI and Kotlin Android shell.
 /// Injectable for clean widget tests.
 abstract class VoicePlatformBridge {
-  Future<String?> getDiagnosticReport();
+  Future<DiagnosticSnapshot?> getDiagnosticSnapshot();
+  Future<SelfCheckResult?> runSelfCheck();
+  Future<bool?> exportSelfCheck(String runId);
+  Future<void> discardSelfCheck(String runId);
   Future<EngineStatus> getEngineStatus();
   Future<DeviceModelGuideInfo> getDeviceModelGuideInfo();
   Future<bool> openExternalUrl(String url);
@@ -66,8 +70,34 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
   );
 
   @override
-  Future<String?> getDiagnosticReport() =>
-      _channel.invokeMethod<String>('getDiagnosticReport');
+  Future<DiagnosticSnapshot?> getDiagnosticSnapshot() async {
+    final data = await _channel.invokeMapMethod<Object?, Object?>(
+      'getDiagnosticSnapshot',
+    );
+    return DiagnosticSnapshot.fromMap(data);
+  }
+
+  @override
+  Future<SelfCheckResult?> runSelfCheck() async {
+    final data = await _channel.invokeMapMethod<Object?, Object?>('runSelfCheck');
+    final snapshot = DiagnosticSnapshot.fromMap(data);
+    if (snapshot == null) return null;
+    final id = data?['exportId'];
+    return (snapshot: snapshot, exportId: id is String ? id : null);
+  }
+
+  @override
+  Future<bool?> exportSelfCheck(String runId) =>
+      _channel.invokeMethod<bool>('exportSelfCheck', runId);
+
+  @override
+  Future<void> discardSelfCheck(String runId) async {
+    try {
+      await _channel.invokeMethod<void>('discardSelfCheck', runId);
+    } on Exception {
+      // Activity teardown also drops the in-memory clip.
+    }
+  }
 
   @override
   Future<EngineStatus> getEngineStatus() async {
