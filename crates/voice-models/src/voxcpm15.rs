@@ -2979,7 +2979,7 @@ impl<'a> VoxCpm15Engine<'a> {
 
                 if let Some(lm) = lm_session.as_deref_mut() {
                     if w > 1 {
-                        lm.save_prefill_lane(b, pre.prefill_len)?;
+                        lm.save_prefill_lane(b, pre.prefill_len, cancel)?;
                     }
                     positions[b] = pre.prefill_len;
                 }

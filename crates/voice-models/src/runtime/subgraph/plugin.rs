@@ -677,28 +677,57 @@ impl LmBackboneAccel for PluginLmBackbone {
     }
 }
 
+// Serialize the whole operation, including validation of every shard. A partial
+// device write makes the cached KV prefix unsafe to advertise on the next stream.
+pub(super) fn guarded_batch_step(
+    health: &AccelBackendHealth,
+    prefix: &LmPrefixCacheState,
+    backend: &str,
+    cancel: &CancelToken,
+    step: impl FnOnce() -> Result<(), TtsError>,
+) -> Result<(), TtsError> {
+    health.execute_guarded_result("BatchLM", backend, cancel, step)
+        .inspect_err(|_| prefix.clear())
+}
+
 impl LmBackboneSession for PluginLmSession<'_> {
-    fn save_prefill_lane(&mut self, lane: usize, len: usize) -> Result<(), TtsError> {
+    fn save_prefill_lane(
+        &mut self,
+        lane: usize,
+        len: usize,
+        cancel: &CancelToken,
+    ) -> Result<(), TtsError> {
         let params = AccelRunParams::new(4, PerfHint::Balanced.to_abi());
-        for shard in [
-            &self.parent.base_p0,
-            &self.parent.base_p1,
-            &self.parent.res_lm,
-        ] {
-            let id = [lane as f32];
-            let mut saved = [0.0];
-            shard
-                .run(
-                    &params,
-                    &[TensorIn::new(c"save_lane", &id, 1, [1, 0, 0, 0])],
-                    &mut [TensorOut::new(c"saved", &mut saved, 1, [1, 0, 0, 0])],
-                )
-                .map_err(|e| TtsError::Internal(format!("B4 snapshot: {e}")))?;
-            if saved[0] != len as f32 {
-                return Err(TtsError::Internal("B4 prefix length mismatch".into()));
-            }
-        }
-        Ok(())
+        guarded_batch_step(
+            &self.parent.health,
+            &self.parent.cached_prefix,
+            &self.parent.info.backend_name,
+            cancel,
+            || {
+                for shard in [
+                    &self.parent.base_p0,
+                    &self.parent.base_p1,
+                    &self.parent.res_lm,
+                ] {
+                    if cancel.is_cancelled() {
+                        return Err(TtsError::Cancelled);
+                    }
+                    let id = [lane as f32];
+                    let mut saved = [0.0];
+                    shard
+                        .run(
+                            &params,
+                            &[TensorIn::new(c"save_lane", &id, 1, [1, 0, 0, 0])],
+                            &mut [TensorOut::new(c"saved", &mut saved, 1, [1, 0, 0, 0])],
+                        )
+                        .map_err(|e| TtsError::Internal(format!("B4 snapshot: {e}")))?;
+                    if saved[0] != len as f32 {
+                        return Err(TtsError::Internal("B4 prefix length mismatch".into()));
+                    }
+                }
+                Ok(())
+            },
+        )
     }
 
     fn decode_lanes(
@@ -712,6 +741,9 @@ impl LmBackboneSession for PluginLmSession<'_> {
         cancel: &CancelToken,
     ) -> Result<(), TtsError> {
         const H: usize = PluginLmBackbone::HIDDEN_DIM;
+        const WIDTH: u32 = 4;
+        const X: u32 = WIDTH * H as u32;
+        const ROPE: u32 = WIDTH * PluginLmBackbone::HEAD_DIM as u32;
         let params = AccelRunParams::new(4, hint.to_abi());
         let mut slots = [-1f32; 4];
         let mut hidden = vec![0f32; 4 * H];
@@ -731,27 +763,40 @@ impl LmBackboneSession for PluginLmSession<'_> {
         } else {
             &[&self.parent.res_lm]
         };
-        for shard in shards {
-            if cancel.is_cancelled() {
-                return Err(TtsError::Cancelled);
-            }
-            let mut inputs = vec![
-                TensorIn::new(c"x_in", &hidden, 1, [8192, 0, 0, 0]),
-                TensorIn::new(c"positions", &slots, 1, [4, 0, 0, 0]),
-            ];
-            if let Some((cos, sin)) = rope {
-                inputs.push(TensorIn::new(c"cos_t", cos, 1, [512, 0, 0, 0]));
-                inputs.push(TensorIn::new(c"sin_t", sin, 1, [512, 0, 0, 0]));
-            }
-            shard
-                .run(
-                    &params,
-                    &inputs,
-                    &mut [TensorOut::new(c"x_out", &mut next, 1, [8192, 0, 0, 0])],
-                )
-                .map_err(|e| TtsError::Internal(format!("B4 decode: {e}")))?;
-            std::mem::swap(&mut hidden, &mut next);
-        }
+        guarded_batch_step(
+            &self.parent.health,
+            &self.parent.cached_prefix,
+            &self.parent.info.backend_name,
+            cancel,
+            || {
+                for shard in shards {
+                    if cancel.is_cancelled() {
+                        return Err(TtsError::Cancelled);
+                    }
+                    let mut inputs = vec![
+                        TensorIn::new(c"x_in", &hidden, 1, [X, 0, 0, 0]),
+                        TensorIn::new(c"positions", &slots, 1, [4, 0, 0, 0]),
+                    ];
+                    if let Some((cos, sin)) = rope {
+                        inputs.push(TensorIn::new(c"cos_t", cos, 1, [ROPE, 0, 0, 0]));
+                        inputs.push(TensorIn::new(c"sin_t", sin, 1, [ROPE, 0, 0, 0]));
+                    }
+                    next.fill(f32::NAN);
+                    shard
+                        .run(
+                            &params,
+                            &inputs,
+                            &mut [TensorOut::new(c"x_out", &mut next, 1, [X, 0, 0, 0])],
+                        )
+                        .map_err(|e| TtsError::Internal(format!("B4 decode: {e}")))?;
+                    if !next.iter().all(|v| v.is_finite()) {
+                        return Err(TtsError::Internal("invalid B4 LM output".into()));
+                    }
+                    std::mem::swap(&mut hidden, &mut next);
+                }
+                Ok(())
+            },
+        )?;
         for (j, &b) in ids.iter().enumerate() {
             out[j * H..(j + 1) * H].copy_from_slice(&hidden[b * H..(b + 1) * H]);
         }

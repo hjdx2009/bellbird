@@ -580,7 +580,12 @@ fn validate_patch_encode_io(
 /// Holding `&mut dyn LmBackboneSession` statically guarantees no other stream can reset or
 /// overwrite the accelerator's persistent KV cache until the utterance ends or cancels.
 pub trait LmBackboneSession {
-    fn save_prefill_lane(&mut self, _lane: usize, _len: usize) -> Result<(), TtsError> {
+    fn save_prefill_lane(
+        &mut self,
+        _lane: usize,
+        _len: usize,
+        _cancel: &CancelToken,
+    ) -> Result<(), TtsError> {
         Err(TtsError::InvalidArgument(
             "LM batch prefill unsupported".into(),
         ))
