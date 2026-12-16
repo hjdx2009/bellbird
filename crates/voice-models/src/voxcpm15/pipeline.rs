@@ -3522,7 +3522,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
             .name("voxcpm15-batch4".into())
             .spawn(move || {
                 let _permit = permit;
-                if start_rx.recv().is_err() {
+                if !wait_for_batch_start(&start_rx, &cancel_worker) {
                     return;
                 }
                 if cancel_worker.is_cancelled() {
@@ -4044,6 +4044,18 @@ pub(crate) enum BatchStreamItem {
     Error(TtsError),
 }
 
+// Cancelling the token alone leaves the stream's start sender connected.
+fn wait_for_batch_start(start: &mpsc::Receiver<()>, cancel: &CancelToken) -> bool {
+    while !cancel.is_cancelled() {
+        match start.recv_timeout(std::time::Duration::from_millis(20)) {
+            Ok(()) => return true,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+        }
+    }
+    false
+}
+
 fn send_batch_cancellable(
     tx: &mpsc::SyncSender<BatchStreamItem>,
     mut item: BatchStreamItem,
@@ -4202,6 +4214,36 @@ impl crate::BatchPcmStream for BatchChannelStream {
 mod tests {
     use super::*;
     use crate::BatchPcmStream;
+
+    #[test]
+    fn cancelling_before_first_read_releases_worker_with_stream_alive() {
+        let cancel = CancelToken::new();
+        let worker_cancel = cancel.clone();
+        let (start, wait) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            assert!(!wait_for_batch_start(&wait, &worker_cancel));
+            drop(tx);
+        });
+        let mut stream = BatchChannelStream::new(rx, cancel.clone(), worker);
+        stream.start = Some(start);
+
+        let output = stream.rx.as_ref().unwrap();
+        assert!(matches!(
+            output.recv_timeout(std::time::Duration::from_millis(50)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        cancel.cancel();
+        assert!(matches!(
+            output.recv_timeout(std::time::Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        stream.worker.take().unwrap().join().unwrap();
+        assert!(matches!(
+            stream.read_pcm_into(&mut [0; 2]),
+            Err(TtsError::Cancelled)
+        ));
+    }
 
     #[test]
     fn dropping_before_first_read_releases_waiting_worker() {

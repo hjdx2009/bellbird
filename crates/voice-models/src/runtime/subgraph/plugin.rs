@@ -593,6 +593,24 @@ pub struct PluginLmBackbone {
 }
 
 impl PluginLmBackbone {
+    // Optional QNN v3 query. Older plugins reject the query and retain B1.
+    fn batch4_ready(&self) -> bool {
+        let params = AccelRunParams::new(4, PerfHint::Balanced.to_abi());
+        [&self.base_p0, &self.base_p1, &self.res_lm]
+            .iter()
+            .all(|shard| {
+                let mut ready = [0.0];
+                shard
+                    .run(
+                        &params,
+                        &[TensorIn::new(c"query_b4", &[0.0], 1, [1, 0, 0, 0])],
+                        &mut [TensorOut::new(c"b4_ready", &mut ready, 1, [1, 0, 0, 0])],
+                    )
+                    .is_ok()
+                    && ready[0] == 1.0
+            })
+    }
+
     pub const STATIC_MAX_SEQ: usize = 256;
     pub const MIN_STATIC_MAX_SEQ: usize = 64;
     pub const MAX_STATIC_MAX_SEQ: usize = 4096;
@@ -1692,7 +1710,7 @@ pub fn resolve_voxcpm_accel_bundle(
         });
         (dit_b4, enc_b4)
     };
-    let try_open_full_lm = |base_ep: ExecutionProfile| -> (ExecutionProfile, Option<Arc<dyn LmBackboneAccel>>) {
+    let try_open_full_lm = |base_ep: ExecutionProfile| {
         let shards = open("voxcpm2.base_lm.p0").and_then(|p0| {
             open("voxcpm2.base_lm.p1")
                 .and_then(|p1| open("voxcpm2.res_lm").map(|res| (p0, p1, res)))
@@ -1701,29 +1719,29 @@ pub fn resolve_voxcpm_accel_bundle(
             Ok((p0, p1, res)) => {
                 let target = base_ep.target().expect("committed HybridAccel has target");
                 let lm_max_seq = manifest_lm_max_seq.unwrap_or(PluginLmBackbone::STATIC_MAX_SEQ);
-                crate::diagnostics::log(|| format!(
+                crate::diagnostics::log(|| {
+                    format!(
                     "[voice-hetero] Full-Accel VoxCPM2 active on {target} (base_lm.p0 + base_lm.p1 + res_lm + locdit.b1 + locenc.b1, kv_max_seq={lm_max_seq})"
-                ));
-                let lm: Arc<dyn LmBackboneAccel> = Arc::new(PluginLmBackbone::with_max_seq(
-                    p0,
-                    p1,
-                    res,
-                    lm_max_seq,
-                    Arc::clone(&health),
-                ));
+                )
+                });
+                let lm =
+                    PluginLmBackbone::with_max_seq(p0, p1, res, lm_max_seq, Arc::clone(&health));
                 (ExecutionProfile::FullAccel(target), Some(lm))
             }
             Err(first_err) => {
-                crate::diagnostics::log(|| format!(
+                crate::diagnostics::log(|| {
+                    format!(
                     "[voice-hetero] optional Full-Accel LM shards unavailable ({first_err}); staying on {base_ep}"
-                ));
+                )
+                });
                 (base_ep, None)
             }
         }
     };
 
-    let full_b4 = |ready: bool| {
-        let enabled = ready
+    // Both Auto and explicit FullAccel must agree on the complete usable graph set.
+    let finish_full = |ep, enc_b1: Option<Arc<dyn PatchEncoder>>, lm: Option<PluginLmBackbone>| {
+        let ready = plugin_supports_b4
             && [
                 "voxcpm2.base_lm.p0.b4",
                 "voxcpm2.base_lm.p1.b4",
@@ -1732,12 +1750,11 @@ pub fn resolve_voxcpm_accel_bundle(
                 &locenc_b4_id,
             ]
             .iter()
-            .all(|id| in_bundle(id));
-        if enabled {
-            try_open_b4(true, true, true)
-        } else {
-            (None, None)
-        }
+            .all(|id| in_bundle(id))
+            && lm.as_ref().is_some_and(PluginLmBackbone::batch4_ready);
+        let (dit_b4, enc_b4) = try_open_b4(ready, ready, enc_b1.is_some());
+        let lm = lm.map(|lm| Arc::new(lm) as Arc<dyn LmBackboneAccel>);
+        (ep, dit_b4, enc_b1, enc_b4, lm)
     };
     let (ep, loc_dit_b4, loc_enc_b1, loc_enc_b4, lm_backbone) = match config.policy {
         AccelPolicy::CpuOnly => unreachable!("CpuOnly returned early"),
@@ -1758,10 +1775,7 @@ pub fn resolve_voxcpm_accel_bundle(
             };
 
             if lm_backbone.is_some() {
-                {
-                    let (dit, enc) = full_b4(lm_backbone.is_some());
-                    (ep_after_lm, dit, loc_enc_b1, enc, lm_backbone)
-                }
+                finish_full(ep_after_lm, loc_enc_b1, lm_backbone)
             } else {
                 // FullAccel not selected or failed -> fall back to Hybrid B4 if present in bundle, else Hybrid B1.
                 let has_b4 = is_v2 && in_bundle(&locdit_b4_id);
@@ -1795,10 +1809,7 @@ pub fn resolve_voxcpm_accel_bundle(
             } else {
                 (ep, None)
             };
-            {
-                let (dit, enc) = full_b4(lm_backbone.is_some());
-                (ep_after_lm, dit, loc_enc_b1, enc, lm_backbone)
-            }
+            finish_full(ep_after_lm, loc_enc_b1, lm_backbone)
         }
     };
 
